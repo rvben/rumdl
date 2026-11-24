@@ -261,8 +261,11 @@ jobs:
           echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
           # shuck ships prebuilt binaries (the linter is the shuck-cli package;
           # `shuck check -` needs >= 0.0.43 for stdin support, `shuck format -`
-          # is exercised by shuck:format; latest covers both).
-          curl -fsSL https://github.com/ewhauser/shuck/releases/latest/download/shuck-cli-x86_64-unknown-linux-gnu.tar.xz | tar -xJ -C /tmp
+          # is exercised by shuck:format; v0.2.11 covers both). Pinned with a
+          # sha256 so a replaced release asset fails the job; bump both together.
+          curl -fsSL -o /tmp/shuck.tar.xz https://github.com/ewhauser/shuck/releases/download/v0.2.11/shuck-cli-x86_64-unknown-linux-gnu.tar.xz
+          echo "7cf0a7811bae7c33dad70c0affa4f766c413766782090c9d37197d853bc7c5da  /tmp/shuck.tar.xz" | sha256sum -c -
+          tar -xJf /tmp/shuck.tar.xz -C /tmp
           sudo install /tmp/shuck-cli-x86_64-unknown-linux-gnu/shuck /usr/local/bin/
 
       - name: Record required tool versions and resolved executables
@@ -491,8 +494,9 @@ jobs:
         run: |
           set -o pipefail
           set -eux
-          curl -sSfL https://github.com/bytecodealliance/wasmtime/releases/download/v46.0.1/wasmtime-v46.0.1-x86_64-linux.tar.xz \
-            | tar -xJ
+          curl -sSfL -o /tmp/wasmtime.tar.xz https://github.com/bytecodealliance/wasmtime/releases/download/v46.0.1/wasmtime-v46.0.1-x86_64-linux.tar.xz
+          echo "9ae0b17ea298bcc52277a8208d6ab7fae8e1a89579672f9d82f9d86c116edb62  /tmp/wasmtime.tar.xz" | sha256sum -c -
+          tar -xJf /tmp/wasmtime.tar.xz
           echo "${PWD}/wasmtime-v46.0.1-x86_64-linux" >> "$GITHUB_PATH"
 
       - name: Build and smoke-test the WASI CLI under wasmtime
