@@ -311,3 +311,37 @@ fn the_oracle_detects_the_corruption_the_fixed_width_caused() {
         assert_ne!(structure(source, true), structure(broken, true), "{source:?}");
     }
 }
+
+#[test]
+fn md010_preserves_make_recipes_across_fence_aliases() {
+    use assert_cmd::cargo::cargo_bin_cmd;
+
+    for (rules, expected_label) in [("MD010", "bsdmake"), ("MD010,MD040", "make")] {
+        let original = "```bsdmake\nall:\n\t@echo ok\n```\n";
+        let expected = format!("```{expected_label}\nall:\n\t@echo ok\n```\n");
+        for input in [original, expected.as_str()] {
+            cargo_bin_cmd!("rumdl")
+                .args([
+                    "fmt",
+                    "--isolated",
+                    "--enable",
+                    rules,
+                    "--config",
+                    "MD010.code-blocks=true",
+                    "--config",
+                    "MD010.ignore-code-languages=['make']",
+                    "--config",
+                    "MD010.spaces-per-tab=4",
+                    "--config",
+                    "MD040.style='consistent'",
+                    "--config",
+                    "MD040.preferred-aliases={Makefile='make'}",
+                    "-",
+                ])
+                .write_stdin(input)
+                .assert()
+                .success()
+                .stdout(expected.clone());
+        }
+    }
+}

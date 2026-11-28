@@ -220,15 +220,21 @@ impl MD010NoHardTabs {
     fn ignored_language_lines(&self, ctx: &crate::lint_context::LintContext) -> std::collections::HashSet<usize> {
         let mut ignored = std::collections::HashSet::new();
 
+        let language_key = |label: &str| {
+            crate::linguist_data::resolve_canonical(label)
+                .unwrap_or(label)
+                .to_ascii_lowercase()
+        };
+        let ignored_languages: std::collections::HashSet<_> = self
+            .config
+            .ignore_code_languages
+            .iter()
+            .map(|listed| language_key(listed))
+            .collect();
+
         for detail in ctx.code_block_details.iter().chain(ctx.colon_fence_details()) {
             let label = Self::fence_language(&detail.info_string, ctx.flavor);
-            if label.is_empty()
-                || !self
-                    .config
-                    .ignore_code_languages
-                    .iter()
-                    .any(|listed| listed.eq_ignore_ascii_case(label.as_ref()))
-            {
+            if label.is_empty() || !ignored_languages.contains(&language_key(&label)) {
                 continue;
             }
 
@@ -1209,6 +1215,18 @@ mod tests {
             rule.check(&ctx).unwrap().is_empty(),
             "an uppercase fence label must match a lowercase configured language"
         );
+    }
+
+    #[test]
+    fn custom_fence_labels_match_by_spelling_and_ignore_ascii_case() {
+        let content = "```TEAM-DSL\n\tkeep\n```\n```other-dsl\n\tfix\n```";
+        let ctx = LintContext::new(content, crate::config::MarkdownFlavor::Standard, None);
+        let rule = MD010NoHardTabs::from_config_struct(MD010Config {
+            code_blocks: true,
+            ignore_code_languages: vec!["team-dsl".into()],
+            ..Default::default()
+        });
+        assert_eq!(rule.fix(&ctx).unwrap(), content.replace("\tfix", "    fix"));
     }
 
     #[test]

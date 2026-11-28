@@ -16,7 +16,8 @@ pub struct MD010Config {
     pub code_blocks: bool,
 
     /// Fence languages whose tabs are never reported (default: empty).
-    /// Matched case-insensitively against the first word of the info string.
+    /// Known GitHub Linguist names and aliases match the same language.
+    /// Other fence labels match by spelling, ignoring ASCII case.
     /// Only has an effect when `code-blocks` is true, and an indented code block
     /// has no info string, so it can never match.
     #[serde(default)]
