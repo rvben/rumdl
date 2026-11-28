@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.9](https://github.com/rvben/rumdl/compare/v0.3.8...v0.3.9) - 2026-11-28
+
+### Fixed
+
+- **MD010**: preserve recipe tabs across fence language aliases ([7214829](https://github.com/rvben/rumdl/commit/7214829b591cacd3cfe967e03869fad4f464b2f4))
+- **MD001**: preserve ExDoc admonitions and tabs when enabled ([4442a15](https://github.com/rvben/rumdl/commit/4442a15efad5e969b47d6bb8abe7c3db3dc2cc26))
+- **config**: preserve unset enable in configuration output ([03f7391](https://github.com/rvben/rumdl/commit/03f7391191427ae77d2c3bcd9beef73a65757e91))
+
 ## [0.3.8](https://github.com/rvben/rumdl/compare/v0.3.7...v0.3.8) - 2026-11-27
 
 ### Added
