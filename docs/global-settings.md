@@ -30,6 +30,8 @@ order. These settings control file selection, rule enablement, and general linti
 | [`disable`](#disable)                     | `string[]` | `[]`           | Disable specific rules                    |
 | [`extend-enable`](#extend-enable)         | `string[]` | `[]`           | Additional rules to enable (additive)     |
 | [`extend-disable`](#extend-disable)       | `string[]` | `[]`           | Additional rules to disable (additive)    |
+| [`fixable`](#fixable)                     | `string[]` | `[]`           | Limit which rules may apply fixes         |
+| [`unfixable`](#unfixable)                 | `string[]` | `[]`           | Prevent fixes from specific rules         |
 | [`per-file-ignores`](#per-file-ignores)   | `table`    | `{}`           | Disable specific rules for specific files |
 | [`exclude`](#exclude)                     | `string[]` | `[]`           | Files/directories to exclude              |
 | [`include`](#include)                     | `string[]` | `[]`           | Files/directories to include              |
@@ -603,6 +605,23 @@ extend-disable = ["MD033"]  # Always disabled, even if --disable overrides the l
 ```
 
 With `rumdl check --disable MD041 .`, the result is: MD013 replaced by MD041 (from CLI), plus MD033 (from `extend-disable`, always additive). Final disabled set: MD041, MD033.
+
+### `fixable`
+
+An empty list (the default) allows all enabled rules that offer fixes to apply
+them. A nonempty list restricts `rumdl fmt` and `rumdl check --fix` to fixes
+from the listed rules. Other enabled rules still report violations.
+
+### `unfixable`
+
+An empty list (the default) blocks no fixes. A listed rule still reports
+violations, but its fixes are blocked even if it also appears in `fixable`.
+For example, to keep MD010 diagnostics and leave tab fixes to another tool:
+
+```toml
+[global]
+unfixable = ["MD010"]
+```
 
 ### `per-file-ignores`
 

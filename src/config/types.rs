@@ -695,13 +695,13 @@ pub struct GlobalConfig {
     #[serde(skip_serializing_if = "Option::is_none", alias = "output_format")]
     pub output_format: Option<String>,
 
-    /// Rules that are allowed to be fixed when --fix is used
-    /// If specified, only these rules will be fixed
+    /// Rules allowed to apply automatic fixes. An empty list allows all otherwise eligible fixes.
+    /// A nonempty list limits fixes to the listed rules. Other enabled rules still report violations.
     #[serde(default)]
     pub fixable: Vec<String>,
 
-    /// Rules that should never be fixed, even when --fix is used
-    /// Takes precedence over fixable
+    /// Rules whose fixes are blocked even when listed in fixable. An empty list blocks no fixes.
+    /// These rules still report violations when enabled.
     #[serde(default)]
     pub unfixable: Vec<String>,
 
