@@ -7,10 +7,15 @@ use crate::utils::range_utils::calculate_heading_range;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
+mod exdoc;
+
 /// Configuration for MD001 (Heading increment)
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, schemars::JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub(super) struct MD001Config {
+    /// Preserve ExDoc admonition titles and tab headings.
+    #[serde(default, alias = "exdoc_headings")]
+    pub exdoc_headings: bool,
     /// Whether a title field in front matter counts as an implicit level-1 heading
     #[serde(default = "default_front_matter_title", alias = "front_matter_title")]
     pub front_matter_title: bool,
@@ -29,6 +34,7 @@ fn default_front_matter_title() -> bool {
 impl Default for MD001Config {
     fn default() -> Self {
         Self {
+            exdoc_headings: false,
             front_matter_title: default_front_matter_title(),
             front_matter_title_pattern: None,
         }
@@ -110,6 +116,7 @@ impl RuleConfig for MD001Config {
 ///
 #[derive(Debug, Clone)]
 pub struct MD001HeadingIncrement {
+    pub exdoc_headings: bool,
     /// Whether to treat frontmatter title field as an implicit H1
     pub front_matter_title: bool,
     /// Optional regex pattern to match custom title fields in frontmatter
@@ -119,6 +126,7 @@ pub struct MD001HeadingIncrement {
 impl Default for MD001HeadingIncrement {
     fn default() -> Self {
         Self {
+            exdoc_headings: false,
             front_matter_title: true,
             front_matter_title_pattern: None,
         }
@@ -139,6 +147,7 @@ impl MD001HeadingIncrement {
     /// Create a new instance with specified settings
     pub fn new(front_matter_title: bool) -> Self {
         Self {
+            exdoc_headings: false,
             front_matter_title,
             front_matter_title_pattern: None,
         }
@@ -157,6 +166,7 @@ impl MD001HeadingIncrement {
         });
 
         Self {
+            exdoc_headings: false,
             front_matter_title,
             front_matter_title_pattern,
         }
@@ -165,11 +175,14 @@ impl MD001HeadingIncrement {
     /// An empty pattern is read as "no pattern": compiled, it would match every line
     /// and turn any front matter at all into an implicit level-1 heading.
     fn from_config_struct(config: MD001Config, values_withheld: bool) -> Self {
-        Self::with_pattern_from(
-            config.front_matter_title,
-            config.front_matter_title_pattern.filter(|p| !p.is_empty()),
-            values_withheld,
-        )
+        Self {
+            exdoc_headings: config.exdoc_headings,
+            ..Self::with_pattern_from(
+                config.front_matter_title,
+                config.front_matter_title_pattern.filter(|p| !p.is_empty()),
+                values_withheld,
+            )
+        }
     }
 
     /// Check if the document has a front matter title field
@@ -227,7 +240,7 @@ impl MD001HeadingIncrement {
 
 impl Rule for MD001HeadingIncrement {
     fn native_format_policy(&self) -> Option<crate::format_proof::NativeFormatPolicy> {
-        (self.front_matter_title && self.front_matter_title_pattern.is_none())
+        (!self.exdoc_headings && self.front_matter_title && self.front_matter_title_pattern.is_none())
             .then_some(crate::format_proof::NativeFormatPolicy::for_rule::<Self>(1))
     }
 
@@ -248,6 +261,8 @@ impl Rule for MD001HeadingIncrement {
             None
         };
 
+        let mut enclosing = Vec::new();
+        let mut exdoc = self.exdoc_headings.then(|| exdoc::Headings::parse(ctx));
         for valid_heading in ctx.headings() {
             let heading = valid_heading.heading;
             let line_info = valid_heading.line_info;
@@ -265,16 +280,36 @@ impl Rule for MD001HeadingIncrement {
 
             let level = heading.level as usize;
 
+            if let Some(roles) = &mut exdoc {
+                roles.enter_heading(line_info.byte_offset, &mut prev_level, &mut enclosing);
+                if matches!(level, 3 | 4) && roles.admonitions.contains(&valid_heading.line_num) {
+                    continue;
+                }
+                if level == 3 && roles.tab_headings.contains(&valid_heading.line_num) {
+                    prev_level = Some(level);
+                    continue;
+                }
+            }
             let (fix_info, new_prev) = Self::compute_heading_fix(prev_level, heading);
+            let changes_role = exdoc.as_ref().is_some_and(|roles| {
+                (fix_info.fixed_level == 3 && roles.tab_headings.contains(&valid_heading.line_num))
+                    || (matches!(fix_info.fixed_level, 3 | 4) && roles.admonitions.contains(&valid_heading.line_num))
+            });
             // Keep the raw violation for suppression accounting, but track the
             // original level when this heading will not be rewritten.
             let disabled = (valid_heading.first_line_num()..=valid_heading.line_num)
                 .any(|line| ctx.is_rule_disabled(self.name(), line));
-            prev_level = if disabled { Some(level) } else { new_prev };
+            prev_level = if disabled || changes_role {
+                Some(level)
+            } else {
+                new_prev
+            };
 
             if fix_info.needs_fix {
                 let line_content = line_info.content(ctx.content);
-                let fix = if heading.style == crate::lint_context::HeadingStyle::ATX {
+                let fix = if changes_role {
+                    None
+                } else if heading.style == crate::lint_context::HeadingStyle::ATX {
                     // Rewriting only the `#` run leaves every container prefix untouched.
                     let marker_start = line_info.byte_offset + heading.marker_column;
                     Some(Fix::new(

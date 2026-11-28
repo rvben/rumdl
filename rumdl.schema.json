@@ -1874,6 +1874,16 @@
       "description": "Heading levels should only increment by one level at a time",
       "type": "object",
       "properties": {
+        "exdoc-headings": {
+          "description": "Preserve ExDoc admonition titles and tab headings.",
+          "type": "boolean",
+          "default": false
+        },
+        "exdoc_headings": {
+          "description": "Preserve ExDoc admonition titles and tab headings.",
+          "type": "boolean",
+          "default": false
+        },
         "front-matter-title": {
           "description": "Whether a title field in front matter counts as an implicit level-1 heading",
           "type": "boolean",
