@@ -682,6 +682,13 @@ impl Rule for MD025SingleTitle {
     }
 
     crate::impl_rule_config_sections!(MD025Config);
+
+    fn config_aliases(&self) -> Option<std::collections::HashMap<String, String>> {
+        Some(std::collections::HashMap::from([(
+            "front-matter-title-pattern".into(),
+            "front-matter-title".into(),
+        )]))
+    }
 }
 
 #[cfg(test)]

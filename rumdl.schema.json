@@ -1482,7 +1482,7 @@
       "minimum": 0
     },
     "MarkdownFlavor": {
-      "description": "Markdown flavor/dialect. Accepts: standard, gfm, mkdocs, mdx, pandoc, quarto, obsidian, kramdown, azure_devops, myst, hugo, mdg, gh-aw (preview). Aliases: commonmark/github map to standard, qmd/rmd/rmarkdown map to quarto, jekyll maps to kramdown, azure/ado map to azure_devops, mystmd maps to myst, goldmark maps to hugo, markdown_with_gherkin maps to mdg.",
+      "description": "Markdown flavor/dialect. Accepts: standard, gfm, mkdocs, mdx, pandoc, quarto, obsidian, kramdown, azure_devops, myst, hugo, mdg, gh-aw (preview). Aliases: commonmark/github map to standard, qmd/rmd/rmarkdown map to quarto, jekyll maps to kramdown, azure-devops/azure/ado map to azure_devops, mystmd maps to myst, goldmark maps to hugo, markdown_with_gherkin maps to mdg.",
       "type": "string",
       "enum": [
         "standard",
@@ -1500,6 +1500,7 @@
         "kramdown",
         "jekyll",
         "azure_devops",
+        "azure-devops",
         "azure",
         "ado",
         "myst",
@@ -2663,6 +2664,11 @@
           "minimum": 0,
           "maximum": 255
         },
+        "front-matter-title-pattern": {
+          "description": "Regex matching front matter title lines, or an exact field-name shorthand\nsuch as `title`. An empty string disables front matter title detection.",
+          "type": "string",
+          "default": "title"
+        },
         "severity": {
           "$ref": "#/$defs/Severity"
         },
@@ -3740,14 +3746,14 @@
       "type": "object",
       "properties": {
         "absolute-links": {
-          "description": "How to handle absolute links (paths starting with /)\n- \"ignore\" (default): Skip validation for absolute links\n- \"warn\": Report a warning for absolute links\n- \"relative_to_docs\": Resolve relative to MkDocs docs_dir and validate\n- \"relative_to_roots\": Resolve relative to one or more configured root directories One of `ignore`, `warn`, `relative_to_docs`, `relative_to_roots`.",
-          "default": "ignore",
-          "type": "string"
+          "description": "How to handle absolute links (paths starting with /)\n- \"ignore\" (default): Skip validation for absolute links\n- \"warn\": Report a warning for absolute links\n- \"relative-to-docs\" or \"relative_to_docs\": Resolve relative to MkDocs docs_dir and validate\n- \"relative-to-roots\" or \"relative_to_roots\": Resolve relative to one or more configured root directories",
+          "type": "string",
+          "default": "ignore"
         },
         "absolute_links": {
-          "description": "How to handle absolute links (paths starting with /)\n- \"ignore\" (default): Skip validation for absolute links\n- \"warn\": Report a warning for absolute links\n- \"relative_to_docs\": Resolve relative to MkDocs docs_dir and validate\n- \"relative_to_roots\": Resolve relative to one or more configured root directories One of `ignore`, `warn`, `relative_to_docs`, `relative_to_roots`.",
-          "default": "ignore",
-          "type": "string"
+          "description": "How to handle absolute links (paths starting with /)\n- \"ignore\" (default): Skip validation for absolute links\n- \"warn\": Report a warning for absolute links\n- \"relative-to-docs\" or \"relative_to_docs\": Resolve relative to MkDocs docs_dir and validate\n- \"relative-to-roots\" or \"relative_to_roots\": Resolve relative to one or more configured root directories",
+          "type": "string",
+          "default": "ignore"
         },
         "check-frontmatter": {
           "description": "Also check path-shaped values in the document's frontmatter.\n\nOff by default, because frontmatter has no syntax marking a value as a\nlink: a path-shaped value is only a guess at one. Static-site generators\nalso resolve frontmatter paths from the site root rather than the\ndocument's own directory, so checking them like body links reports\nworking paths as broken.\n\nEnable it for projects whose frontmatter paths really are relative to\nthe document, and use `ignore-frontmatter-fields` for the keys that are\nnot.\n\nExample:\n```toml\n[MD057]\ncheck-frontmatter = true\nignore-frontmatter-fields = [\"image\", \"cover\"]\n```",

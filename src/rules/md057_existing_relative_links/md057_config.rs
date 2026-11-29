@@ -11,9 +11,11 @@ pub enum AbsoluteLinksOption {
     /// Warn about absolute links (they can't be validated as local paths)
     Warn,
     /// Resolve absolute links relative to MkDocs docs_dir and validate
+    #[serde(alias = "relative-to-docs")]
     RelativeToDocs,
     /// Resolve absolute links relative to one or more explicit root directories.
     /// First match wins; reports broken only when all roots miss.
+    #[serde(alias = "relative-to-roots")]
     RelativeToRoots,
 }
 
@@ -26,9 +28,10 @@ pub struct MD057Config {
     /// How to handle absolute links (paths starting with /)
     /// - "ignore" (default): Skip validation for absolute links
     /// - "warn": Report a warning for absolute links
-    /// - "relative_to_docs": Resolve relative to MkDocs docs_dir and validate
-    /// - "relative_to_roots": Resolve relative to one or more configured root directories
+    /// - "relative-to-docs" or "relative_to_docs": Resolve relative to MkDocs docs_dir and validate
+    /// - "relative-to-roots" or "relative_to_roots": Resolve relative to one or more configured root directories
     #[serde(alias = "absolute_links")]
+    #[schemars(with = "String")]
     pub absolute_links: AbsoluteLinksOption,
 
     /// Warn when relative links contain unnecessary path traversal.

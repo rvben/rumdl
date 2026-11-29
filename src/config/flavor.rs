@@ -50,7 +50,7 @@ pub enum MarkdownFlavor {
     #[serde(rename = "kramdown")]
     Kramdown,
     /// Azure DevOps flavor — treats `:::lang` blocks as opaque code fences
-    #[serde(rename = "azure_devops", alias = "azure", alias = "ado")]
+    #[serde(rename = "azure_devops", alias = "azure-devops", alias = "azure", alias = "ado")]
     AzureDevOps,
     /// MyST (Markedly Structured Text) flavor — directives, roles, dollar math, % comments
     #[serde(rename = "myst", alias = "mystmd")]
@@ -69,9 +69,9 @@ pub enum MarkdownFlavor {
 /// Custom JSON schema for MarkdownFlavor that includes all accepted values and aliases
 fn markdown_flavor_schema(_gen: &mut schemars::SchemaGenerator) -> schemars::Schema {
     schemars::json_schema!({
-        "description": "Markdown flavor/dialect. Accepts: standard, gfm, mkdocs, mdx, pandoc, quarto, obsidian, kramdown, azure_devops, myst, hugo, mdg, gh-aw (preview). Aliases: commonmark/github map to standard, qmd/rmd/rmarkdown map to quarto, jekyll maps to kramdown, azure/ado map to azure_devops, mystmd maps to myst, goldmark maps to hugo, markdown_with_gherkin maps to mdg.",
+        "description": "Markdown flavor/dialect. Accepts: standard, gfm, mkdocs, mdx, pandoc, quarto, obsidian, kramdown, azure_devops, myst, hugo, mdg, gh-aw (preview). Aliases: commonmark/github map to standard, qmd/rmd/rmarkdown map to quarto, jekyll maps to kramdown, azure-devops/azure/ado map to azure_devops, mystmd maps to myst, goldmark maps to hugo, markdown_with_gherkin maps to mdg.",
         "type": "string",
-        "enum": ["standard", "gfm", "github", "commonmark", "mkdocs", "mdx", "pandoc", "quarto", "qmd", "rmd", "rmarkdown", "obsidian", "kramdown", "jekyll", "azure_devops", "azure", "ado", "myst", "mystmd", "hugo", "goldmark", "mdg", "markdown_with_gherkin", "gh-aw"]
+        "enum": ["standard", "gfm", "github", "commonmark", "mkdocs", "mdx", "pandoc", "quarto", "qmd", "rmd", "rmarkdown", "obsidian", "kramdown", "jekyll", "azure_devops", "azure-devops", "azure", "ado", "myst", "mystmd", "hugo", "goldmark", "mdg", "markdown_with_gherkin", "gh-aw"]
     })
 }
 
@@ -116,7 +116,7 @@ impl FromStr for MarkdownFlavor {
             "quarto" | "qmd" | "rmd" | "rmarkdown" => Ok(MarkdownFlavor::Quarto),
             "obsidian" => Ok(MarkdownFlavor::Obsidian),
             "kramdown" | "jekyll" => Ok(MarkdownFlavor::Kramdown),
-            "azure_devops" | "azure" | "ado" => Ok(MarkdownFlavor::AzureDevOps),
+            "azure_devops" | "azure-devops" | "azure" | "ado" => Ok(MarkdownFlavor::AzureDevOps),
             "myst" | "mystmd" => Ok(MarkdownFlavor::MyST),
             "hugo" | "goldmark" => Ok(MarkdownFlavor::Hugo),
             // GFM and CommonMark are aliases for Standard since the base parser

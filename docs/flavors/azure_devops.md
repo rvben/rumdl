@@ -4,7 +4,7 @@ For projects hosted on [Azure DevOps](https://azure.microsoft.com/en-us/products
 or repositories that use Azure DevOps Markdown.
 
 **Config name**: `azure_devops`  
-**Aliases**: `azure`, `ado`
+**Aliases**: `azure-devops`, `azure`, `ado`
 
 ## Supported Patterns
 

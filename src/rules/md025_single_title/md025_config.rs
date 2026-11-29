@@ -12,7 +12,11 @@ pub struct MD025Config {
 
     /// Regex matching front matter title lines, or an exact field-name shorthand
     /// such as `title`. An empty string disables front matter title detection.
-    #[serde(default = "default_front_matter_title", alias = "front_matter_title")]
+    #[serde(
+        default = "default_front_matter_title",
+        alias = "front_matter_title",
+        alias = "front-matter-title-pattern"
+    )]
     pub front_matter_title: String,
 
     /// Allows several sections of the document to each start a new level-1 heading.

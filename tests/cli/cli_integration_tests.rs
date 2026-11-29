@@ -4266,3 +4266,63 @@ fn md001_reports_skips_without_converting_ordinary_headings_to_exdoc_widgets() {
             .stderr(predicate::str::contains("Expected heading level 3"));
     }
 }
+
+#[test]
+fn azure_devops_hyphen_alias_selects_the_configured_flavor() {
+    let dir = tempdir().unwrap();
+    create_config(dir.path(), "[global]\nflavor = \"azure-devops\"\n");
+    cargo_bin_cmd!("rumdl")
+        .current_dir(dir.path())
+        .args(["config", "get", "global.flavor"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("\"azure_devops\" [from project config]"));
+    cargo_bin_cmd!("rumdl")
+        .current_dir(dir.path())
+        .args(["check", "--isolated", "--no-cache", "--flavor", "azure-devops", "-"])
+        .write_stdin("# Title\n")
+        .assert()
+        .success();
+}
+
+#[test]
+fn md057_hyphen_aliases_resolve_absolute_links() {
+    let dir = tempdir().unwrap();
+    fs::create_dir(dir.path().join("docs")).unwrap();
+    fs::write(dir.path().join("mkdocs.yml"), "site_name: Test\n").unwrap();
+    fs::write(dir.path().join("docs/test.md"), "[broken](/missing.md)\n").unwrap();
+    for (value, diagnostic) in [
+        ("relative-to-docs", "does not exist"),
+        ("relative-to-roots", "was not found under the project root"),
+    ] {
+        create_config(
+            dir.path(),
+            &format!("[global]\nenable = [\"MD057\"]\n[MD057]\nabsolute-links = \"{value}\"\n"),
+        );
+        cargo_bin_cmd!("rumdl")
+            .current_dir(dir.path())
+            .args(["check", "--no-cache", "--deny-config-warnings", "docs/test.md"])
+            .assert()
+            .code(1)
+            .stdout(predicate::str::contains(diagnostic))
+            .stderr(predicate::str::is_empty());
+    }
+}
+
+#[test]
+fn md025_front_matter_title_pattern_alias_applies_the_regex() {
+    let dir = tempdir().unwrap();
+    create_config(
+        dir.path(),
+        "[global]\nenable = [\"MD025\"]\n[MD025]\nfront-matter-title-pattern = '^heading:'\n",
+    );
+    for (field, status) in [("heading", 1), ("title", 0)] {
+        cargo_bin_cmd!("rumdl")
+            .current_dir(dir.path())
+            .args(["check", "--no-cache", "--deny-config-warnings", "-"])
+            .write_stdin(format!("---\n{field}: Example\n---\n\n# Body\n"))
+            .assert()
+            .code(status)
+            .stderr(predicate::str::is_empty());
+    }
+}

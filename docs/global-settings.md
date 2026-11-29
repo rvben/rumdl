@@ -1019,8 +1019,9 @@ flavor = "mkdocs"  # Use MkDocs flavor
 - `"mdg"`: Markdown with Gherkin; steers headings, Doc String fences, and Gherkin tables toward the one spelling Gherkin accepts, and withholds corrections that are not safe
 - `"gh-aw"`: GitHub Agentic Workflows; preserves runtime imports, conditionals, and Markdown-looking message templates (preview)
 
-**Aliases**: `"gfm"`, `"commonmark"`, and `"github"` map to `"standard"`; `"qmd"`, `"rmd"`, and `"rmarkdown"` map to `"quarto"`; `"jekyll"` maps to `"kramdown"`; `"azure"` and `"ado"` map to
-`"azure_devops"`; `"mystmd"` maps to `"myst"`; `"goldmark"` maps to `"hugo"`; and `"markdown_with_gherkin"` maps to `"mdg"`
+**Aliases**: `"gfm"`, `"commonmark"`, and `"github"` map to `"standard"`; `"qmd"`, `"rmd"`, and `"rmarkdown"` map to `"quarto"`; `"jekyll"` maps to `"kramdown"`.
+The aliases `"azure-devops"`, `"azure"`, and `"ado"` map to `"azure_devops"`.
+`"mystmd"` maps to `"myst"`; `"goldmark"` maps to `"hugo"`; and `"markdown_with_gherkin"` maps to `"mdg"`
 
 **Behavior**:
 
@@ -1036,7 +1037,7 @@ flavor = "mkdocs"  # Use MkDocs flavor
 - Use `mkdocs` for MkDocs or Material for MkDocs projects
 - Use `mdx` for React/Next.js documentation with JSX components
 - Use `quarto` for scientific documents with R/Python code execution
-- Use `azure_devops` (or `azure` / `ado`) for Azure DevOps wiki content with `:::mermaid` blocks
+- Use `azure_devops` (or `azure-devops` / `azure` / `ado`) for Azure DevOps wiki content with `:::mermaid` blocks
 - Use `mdg` (or `markdown_with_gherkin`) for Markdown with Gherkin; files whose name ends in `.feature.md` are detected automatically
 - Use `gh-aw` for GitHub Agentic Workflow sources; ordinary `.md` files are not auto-detected, so prefer a `.github/workflows/**/*.md` per-file mapping
 
@@ -1075,7 +1076,7 @@ Specifies Markdown flavors for specific files or file patterns. This allows diff
 - `"quarto"`: Quarto/RMarkdown for scientific publishing
 - `"obsidian"`: Obsidian notes
 - `"kramdown"` or `"jekyll"`: Jekyll/kramdown content
-- `"azure_devops"`, `"azure"`, or `"ado"`: Azure DevOps wikis
+- `"azure_devops"`, `"azure-devops"`, `"azure"`, or `"ado"`: Azure DevOps wikis
 - `"myst"` or `"mystmd"`: MyST/Jupyter Book content
 - `"hugo"` or `"goldmark"`: Hugo/Goldmark content
 - `"mdg"` or `"markdown_with_gherkin"`: Markdown with Gherkin feature files (`.feature.md`)
