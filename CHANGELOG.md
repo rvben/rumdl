@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.10](https://github.com/rvben/rumdl/compare/v0.3.9...v0.3.10) - 2026-11-29
+
+### Fixed
+
+- **rules**: handle MkDocs list indentation, figure IDs and pipe prose ([3000b21](https://github.com/rvben/rumdl/commit/3000b217f5a686e128a958b13abbdaad1b79ced7))
+- **config**: accept hyphenated Azure and link modes and the MD025 title pattern alias ([345d526](https://github.com/rvben/rumdl/commit/345d526e24b53bb865d80c120aa8422e6b3ad2ff))
+
 ## [0.3.9](https://github.com/rvben/rumdl/compare/v0.3.8...v0.3.9) - 2026-11-28
 
 ### Fixed

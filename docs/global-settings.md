@@ -1682,7 +1682,7 @@ find . -name "*.md" -o -name "*.markdown" | head -10
 
 ```yaml
 - repo: https://github.com/rvben/rumdl-pre-commit
-  rev: v0.3.9
+  rev: v0.3.10
   hooks:
     - id: rumdl
       args: [--config=.rumdl.toml]
