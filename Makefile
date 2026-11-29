@@ -508,10 +508,18 @@ check-rule-docs:
 	python3 scripts/test_check_rule_docs.py
 	python3 scripts/check-rule-docs.py
 
+.PHONY: schemastore-source sync-schemastore-pr
+schemastore-source:
+	python3 scripts/schemastore_pr.py source
+
+sync-schemastore-pr:
+	bash scripts/sync-schemastore-pr.sh
+
 # Hermetic tests for the release workflow's GitHub Release asset guard
 # (scripts/release_assets.py), which otherwise executes only when a tag is
 # released.
 test-release-scripts:
+	python3 scripts/schemastore_pr_test.py
 	python3 scripts/release_assets_test.py
 	python3 scripts/artifact_sizes_test.py
 
