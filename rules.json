@@ -907,5 +907,15 @@
     "fix": "Fix is sometimes available.",
     "fix_availability": "Sometimes",
     "url": "https://rumdl.dev/md096/"
+  },
+  {
+    "code": "MD097",
+    "name": "no-formatting-in-table-headers",
+    "aliases": [],
+    "summary": "Table headers should not contain inline formatting",
+    "category": "table",
+    "fix": "Fix is not available.",
+    "fix_availability": "None",
+    "url": "https://rumdl.dev/md097/"
   }
 ]

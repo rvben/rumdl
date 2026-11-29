@@ -507,6 +507,9 @@
     "MD096": {
       "$ref": "#/$defs/MD096"
     },
+    "MD097": {
+      "$ref": "#/$defs/MD097"
+    },
     "blank-line-after-frontmatter": {
       "$ref": "#/$defs/MD071"
     },
@@ -668,6 +671,9 @@
     },
     "no-formatting-in-headings": {
       "$ref": "#/$defs/MD093"
+    },
+    "no-formatting-in-table-headers": {
+      "$ref": "#/$defs/MD097"
     },
     "no-hard-tabs": {
       "$ref": "#/$defs/MD010"
@@ -1063,6 +1069,9 @@
         "MD096": {
           "$ref": "#/$defs/MD096"
         },
+        "MD097": {
+          "$ref": "#/$defs/MD097"
+        },
         "blank-line-after-frontmatter": {
           "$ref": "#/$defs/MD071"
         },
@@ -1227,6 +1236,9 @@
         },
         "no-formatting-in-headings": {
           "$ref": "#/$defs/MD093"
+        },
+        "no-formatting-in-table-headers": {
+          "$ref": "#/$defs/MD097"
         },
         "no-hard-tabs": {
           "$ref": "#/$defs/MD010"
@@ -4942,6 +4954,34 @@
         },
         "severity": {
           "$ref": "#/$defs/Severity"
+        }
+      }
+    },
+    "MD097": {
+      "description": "Table headers should not contain inline formatting",
+      "type": "object",
+      "properties": {
+        "code": {
+          "description": "Report inline code spans in table headers.",
+          "type": "boolean",
+          "default": true
+        },
+        "emphasis": {
+          "description": "Report ordinary emphasis (`*`/`_`) in table headers.",
+          "type": "boolean",
+          "default": true
+        },
+        "strong": {
+          "description": "Report strong emphasis (`**`/`__`) in table headers.",
+          "type": "boolean",
+          "default": true
+        },
+        "severity": {
+          "$ref": "#/$defs/Severity"
+        },
+        "enabled": {
+          "type": "boolean",
+          "description": "Enables or disables this rule."
         }
       }
     }

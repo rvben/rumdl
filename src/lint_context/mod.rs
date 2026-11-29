@@ -2554,6 +2554,15 @@ impl<'a> LintContext<'a> {
         self.line_index().multi_line_range(start_line, end_line)
     }
 
+    /// Source lines on which the native Markdown parser opens a pipe table.
+    pub(crate) fn pipe_table_header_lines(&self) -> impl Iterator<Item = usize> + '_ {
+        self.parser_table_ranges.iter().filter_map(|&(start, _)| {
+            let line = self.line_number_at_offset(start);
+            let info = self.line_info(line)?;
+            (!info.in_front_matter && !info.in_code_block && !info.in_markdown_span).then_some(line)
+        })
+    }
+
     /// Native parser span for a table opening on this 1-indexed source line.
     /// The scanner may own fewer rows than the parser (for example a final
     /// pipe-less GFM row). Reordering rules must not rewrite just that subset.

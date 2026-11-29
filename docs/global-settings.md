@@ -245,6 +245,7 @@ Current opt-in rules:
 | MD080 | Heading anchor collision     |
 | MD082 | No empty sections            |
 | MD096 | Table row sorting            |
+| MD097 | Plain table headers          |
 
 ```toml
 [global]

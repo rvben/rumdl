@@ -36,86 +36,31 @@ mod md093_config;
 #[cfg(test)]
 mod tests;
 
-use std::collections::HashSet;
-
-use crate::lint_context::{LintContext, SourcePositions};
-use crate::rule::{FixCapability, LintError, LintResult, LintWarning, Rule, RuleCategory, Severity};
+use super::inline_formatting::InlineFormatting;
+use crate::lint_context::LintContext;
+use crate::rule::{FixCapability, LintError, LintResult, Rule, RuleCategory};
 use md093_config::MD093Config;
 
-/// Longest excerpt of the offending span shown in a message.
-const MAX_EXCERPT_CHARS: usize = 40;
-
-/// What was found, for the message.
-#[derive(Clone, Copy)]
-enum Construct {
-    Code,
-    Strong,
-    Emphasis,
-}
-
-impl Construct {
-    fn noun(self) -> &'static str {
-        match self {
-            Construct::Code => "Inline code",
-            Construct::Strong => "Strong emphasis",
-            Construct::Emphasis => "Emphasis",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct MD093NoFormattingInHeadings {
-    config: MD093Config,
+    formatting: InlineFormatting,
+}
+
+impl Default for MD093NoFormattingInHeadings {
+    fn default() -> Self {
+        Self::from_config_struct(MD093Config::default())
+    }
 }
 
 impl MD093NoFormattingInHeadings {
     fn from_config_struct(config: MD093Config) -> Self {
-        Self { config }
-    }
-
-    /// Lines carrying the text of a valid heading. For a setext heading that is
-    /// the text line rather than the underline, which is also the line every
-    /// inline span of that heading sits on.
-    fn heading_lines(ctx: &LintContext) -> HashSet<usize> {
-        ctx.headings().map(|heading| heading.line_num).collect()
-    }
-
-    fn warning(
-        &self,
-        ctx: &LintContext,
-        positions: &mut SourcePositions<'_>,
-        span: (usize, usize),
-        construct: Construct,
-    ) -> LintWarning {
-        let (line_idx, line, column) = positions.position(span.0);
-        let column = column + 1;
-        let source = &ctx.content[span.0..span.1];
-        // Cache both endpoints so nested spans do not repeatedly count their
-        // contents. Preserve the existing single-line range for multiline spans.
-        let source_line = &ctx.lines[line_idx];
-        let end_column = if span.1 <= source_line.byte_offset + source_line.byte_len {
-            positions.column_on_line(line_idx, span.1) + 1
-        } else {
-            column + source.chars().count()
-        };
-        LintWarning {
-            rule_name: Some(self.name().to_string()),
-            severity: Severity::Warning,
-            line,
-            column,
-            end_line: line,
-            end_column,
-            message: format!("{} in heading: {}", construct.noun(), excerpt(source)),
-            fix: None,
+        Self {
+            formatting: InlineFormatting {
+                code: config.code,
+                strong: config.strong,
+                emphasis: config.emphasis,
+            },
         }
-    }
-}
-
-/// One line of source, shortened for a message.
-fn excerpt(source: &str) -> String {
-    match source.char_indices().nth(MAX_EXCERPT_CHARS) {
-        Some((cut, _)) => format!("{}...", &source[..cut]),
-        None => source.to_string(),
     }
 }
 
@@ -136,49 +81,12 @@ impl Rule for MD093NoFormattingInHeadings {
         // Every switch off is the only cheap answer. Whether a document has
         // headings is not decidable from a character: an ATX heading needs `#`,
         // a setext heading needs neither.
-        !self.config.code && !self.config.strong && !self.config.emphasis
+        self.formatting.disabled()
     }
 
     fn check(&self, ctx: &LintContext) -> LintResult {
-        let heading_lines = Self::heading_lines(ctx);
-        if heading_lines.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        let mut warnings = Vec::new();
-        let mut positions = SourcePositions::new(ctx.content, &ctx.lines);
-
-        if self.config.code {
-            for span in ctx.source_code_spans() {
-                if heading_lines.contains(&span.line) {
-                    warnings.push(self.warning(
-                        ctx,
-                        &mut positions,
-                        (span.byte_offset, span.byte_end),
-                        Construct::Code,
-                    ));
-                }
-            }
-        }
-
-        for span in ctx.source_emphasis_spans() {
-            let construct = if span.is_strong {
-                Construct::Strong
-            } else {
-                Construct::Emphasis
-            };
-            let wanted = if span.is_strong {
-                self.config.strong
-            } else {
-                self.config.emphasis
-            };
-            if wanted && heading_lines.contains(&span.line) {
-                warnings.push(self.warning(ctx, &mut positions, (span.byte_offset, span.byte_end), construct));
-            }
-        }
-
-        warnings.sort_by_key(|warning| (warning.line, warning.column));
-        Ok(warnings)
+        let lines = ctx.headings().map(|heading| heading.line_num);
+        Ok(self.formatting.check(ctx, lines, self.name(), "heading"))
     }
 
     fn fix_capability(&self) -> FixCapability {

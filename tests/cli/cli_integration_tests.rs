@@ -4401,3 +4401,32 @@ fn md051_pymdown_list_figures_use_python_markdown_indentation() {
         assert!(output.contains(&format!("Link fragment '{id}'")), "{output}");
     }
 }
+
+#[test]
+fn table_header_formatting_is_opt_in_and_configurable_independently_of_headings() {
+    let dir = tempdir().unwrap();
+    fs::write(
+        dir.path().join("table.md"),
+        "# Catalog\n\n| **Name** | `Type` | *Description* |\n| --- | --- | --- |\n",
+    )
+    .unwrap();
+    cargo_bin_cmd!("rumdl")
+        .current_dir(dir.path())
+        .args(["check", "--isolated", "--no-cache", "table.md"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("[MD097]").count(0))
+        .stderr(predicate::str::is_empty());
+    create_config(
+        dir.path(),
+        "[global]\nenable = [\"no-formatting-in-table-headers\"]\n[MD097]\ncode = false\nemphasis = false\n[MD093]\nstrong = false\n",
+    );
+    cargo_bin_cmd!("rumdl")
+        .current_dir(dir.path())
+        .args(["check", "--no-cache", "--deny-config-warnings", "table.md"])
+        .assert()
+        .code(1)
+        .stdout(predicate::str::contains("[MD097]").count(1))
+        .stdout(predicate::str::contains("Strong emphasis in table header: **Name**"))
+        .stderr(predicate::str::is_empty());
+}

@@ -4,6 +4,7 @@ pub mod front_matter_utils;
 pub mod heading_utils;
 pub mod strong_style;
 
+mod inline_formatting;
 mod md001_heading_increment;
 mod md003_heading_style;
 pub mod md004_unordered_list_style;
@@ -84,6 +85,7 @@ mod md091_no_markdown_in_html;
 mod md093_no_formatting_in_headings;
 mod md095_link_confusables;
 mod md096_table_sort;
+mod md097_no_formatting_in_table_headers;
 
 pub use code_fence_utils::CodeFenceStyle;
 pub use md001_heading_increment::MD001HeadingIncrement;
@@ -170,6 +172,7 @@ pub use md091_no_markdown_in_html::MD091NoMarkdownInHtml;
 pub use md093_no_formatting_in_headings::MD093NoFormattingInHeadings;
 pub use md095_link_confusables::MD095LinkConfusables;
 pub use md096_table_sort::MD096TableSort;
+pub use md097_no_formatting_in_table_headers::MD097NoFormattingInTableHeaders;
 
 mod md012_no_multiple_blanks;
 pub use md012_no_multiple_blanks::MD012NoMultipleBlanks;
@@ -756,6 +759,12 @@ const RULES: &[RuleEntry] = &[
         name: "MD096",
         primary_alias: "table-sort",
         ctor: MD096TableSort::from_config,
+        opt_in: true,
+    },
+    RuleEntry {
+        name: "MD097",
+        primary_alias: "no-formatting-in-table-headers",
+        ctor: MD097NoFormattingInTableHeaders::from_config,
         opt_in: true,
     },
 ];
