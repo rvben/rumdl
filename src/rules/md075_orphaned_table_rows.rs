@@ -200,13 +200,13 @@ impl MD075OrphanedTableRows {
         prefix.bytes().filter(|&b| b == b'>').count()
     }
 
-    /// Check whether a Case 1 candidate has at least one outer table pipe.
+    /// Check whether a candidate has at least one outer table pipe.
     ///
     /// An outer pipe preserves supported table styles while excluding bare pipe-delimited
     /// prose that the formatter could otherwise merge into the preceding table.
-    fn has_outer_table_pipe(line: &str) -> bool {
+    fn has_outer_table_pipe(line: &str, flavor: crate::config::MarkdownFlavor) -> bool {
         let candidate = strip_blockquote_prefix(line).trim();
-        candidate.starts_with('|') || candidate.ends_with('|')
+        candidate.starts_with('|') || TableUtils::has_unescaped_trailing_pipe(candidate, flavor)
     }
 
     /// Ensure candidate orphan rows are in the same render context as the table.
@@ -293,7 +293,7 @@ impl MD075OrphanedTableRows {
                 if table_line_set.contains(&j) {
                     break;
                 }
-                if Self::has_outer_table_pipe(content_lines[j])
+                if Self::has_outer_table_pipe(content_lines[j], ctx.flavor)
                     && self.is_table_row_line(content_lines[j], ctx.flavor)
                     && self.row_matches_table_context(table_block, content_lines, j)
                 {
@@ -364,6 +364,10 @@ impl MD075OrphanedTableRows {
             return Vec::new();
         }
 
+        let is_candidate = |i: usize| {
+            Self::has_outer_table_pipe(content_lines[i], ctx.flavor)
+                && self.is_table_row_line(content_lines[i], ctx.flavor)
+        };
         let mut groups = Vec::new();
         let mut i = 0;
 
@@ -379,7 +383,7 @@ impl MD075OrphanedTableRows {
             }
 
             // Look for consecutive pipe rows
-            if self.is_table_row_line(content_lines[i], ctx.flavor) {
+            if is_candidate(i) {
                 if Self::is_templated_pipe_line(content_lines[i]) {
                     i += 1;
                     continue;
@@ -393,7 +397,7 @@ impl MD075OrphanedTableRows {
                         && !table_line_set.contains(&i)
                         && !orphaned_line_set.contains(&i)
                         && !continuation_line_set.contains(&i)
-                        && self.is_table_row_line(content_lines[i], ctx.flavor)
+                        && is_candidate(i)
                     {
                         i += 1;
                     }
@@ -409,7 +413,7 @@ impl MD075OrphanedTableRows {
                         && !table_line_set.contains(&i)
                         && !orphaned_line_set.contains(&i)
                         && !continuation_line_set.contains(&i)
-                        && self.is_table_row_line(content_lines[i], ctx.flavor)
+                        && is_candidate(i)
                     {
                         i += 1;
                     }
@@ -425,7 +429,7 @@ impl MD075OrphanedTableRows {
                     && !table_line_set.contains(&i)
                     && !orphaned_line_set.contains(&i)
                     && !continuation_line_set.contains(&i)
-                    && self.is_table_row_line(content_lines[i], ctx.flavor)
+                    && is_candidate(i)
                 {
                     if Self::is_templated_pipe_line(content_lines[i]) {
                         break;
@@ -1414,17 +1418,29 @@ More text.";
     }
 
     #[test]
-    fn test_should_not_skip_two_pipes_without_outer_pipes() {
+    fn bare_pipe_prose_is_not_a_headerless_table() {
         let rule = MD075OrphanedTableRows::default();
-        let content = "\
-a | b
-c | d";
-        let ctx = LintContext::new(content, crate::config::MarkdownFlavor::Standard, None);
+        for content in [
+            "a | b\nc | d",
+            "a | b \\|\nc | d \\|",
+            "The result is *a - (b | c) - d*\nwhere *(b | c)* means exactly one of the two.",
+            "> Read (a | b | c).\n> Either x | y | z also works.",
+        ] {
+            let ctx = LintContext::new(content, crate::config::MarkdownFlavor::Standard, None);
+            assert!(rule.check(&ctx).unwrap().is_empty(), "{content}");
+        }
+    }
 
-        assert!(!rule.should_skip(&ctx));
-        let result = rule.check(&ctx).unwrap();
-        assert_eq!(result.len(), 1);
-        assert!(result[0].message.contains("without a table header"));
+    #[test]
+    fn headerless_rows_with_a_single_outer_pipe_can_follow_pipe_prose() {
+        let rule = MD075OrphanedTableRows::default();
+        for rows in ["| a | b\n| c | d", "a | b |\nc | d |", "> | a | b |\n> | c | d |"] {
+            let content = format!("prose | text\n{rows}\nmore | prose");
+            let ctx = LintContext::new(&content, crate::config::MarkdownFlavor::Standard, None);
+            let warnings = rule.check(&ctx).unwrap();
+            assert_eq!(warnings.len(), 1, "{rows}");
+            assert_eq!(warnings[0].line, 2);
+        }
     }
 
     #[test]
@@ -1583,8 +1599,8 @@ Extensions||
         let rule = MD075OrphanedTableRows::default();
         let content = "\
 Notes ||
-`alpha` | `beta`
-`gamma` | `delta`";
+| `alpha` | `beta` |
+| `gamma` | `delta` |";
         let ctx = LintContext::new(content, crate::config::MarkdownFlavor::Standard, None);
         let result = rule.check(&ctx).unwrap();
 

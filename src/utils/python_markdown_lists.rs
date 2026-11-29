@@ -15,7 +15,8 @@
 //! merges two paragraphs changes the document. [`differing_regions`] compares
 //! two texts line by line so a fixer can refuse such a rewrite.
 //!
-//! Only list handling is modelled. Headers, quotes, rules, references and the
+//! For directive checks the model also enters blockquotes and admonition bodies.
+//! For list rewrite comparisons only list handling is modelled. Headers, quotes, rules, references and the
 //! MkDocs extensions are read as ordinary paragraph text, identically before
 //! and after a rewrite.
 
@@ -48,6 +49,8 @@ type Block<'a> = Vec<Ln<'a>>;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tag {
     Root,
+    Quote,
+    Admonition,
     List,
     Li,
     P,
@@ -70,9 +73,12 @@ enum State {
     List,
     LooseList,
     Detabbed,
+    Container,
 }
 
 struct Parser {
+    /// Source lines with a block opener at the margin of their rendered container.
+    directive_lines: Option<Vec<bool>>,
     nodes: Vec<Node>,
     state: Vec<State>,
     kinds: Vec<Vec<Leaf>>,
@@ -89,6 +95,24 @@ struct Parser {
 
 fn leading_spaces(text: &str) -> usize {
     text.bytes().take_while(|&b| b == b' ').count()
+}
+
+fn is_admonition_opener(text: &str) -> bool {
+    match text.as_bytes().first() {
+        Some(b'!' | b'?') => crate::utils::mkdocs_admonitions::is_admonition_start(text),
+        Some(b'=') => crate::utils::mkdocs_tabs::is_tab_marker(text),
+        _ => false,
+    }
+}
+
+/// Python-Markdown strips one quote marker and at most one space per nesting level.
+fn quote_content(text: &str) -> Option<&str> {
+    let indent = leading_spaces(text);
+    if indent >= TAB {
+        return None;
+    }
+    let after = text[indent..].strip_prefix('>')?;
+    Some(after.strip_prefix(' ').unwrap_or(after))
 }
 
 fn is_blank(text: &str) -> bool {
@@ -257,6 +281,7 @@ fn loose_detab(block: Block<'_>, level: usize) -> Block<'_> {
 impl Parser {
     fn new(total_lines: usize) -> Self {
         Parser {
+            directive_lines: None,
             nodes: vec![Node {
                 tag: Tag::Root,
                 children: Vec::new(),
@@ -336,6 +361,18 @@ impl Parser {
             let leading_empty = front.len() >= 2 && front[0].text.is_empty();
             if blank || leading_empty {
                 self.run_empty(&mut blocks);
+            } else if self.directive_lines.is_some()
+                && let Some(at) = front.iter().position(|line| is_admonition_opener(line.text))
+            {
+                self.run_admonition(parent, &mut blocks, at);
+            } else if self.directive_lines.is_some()
+                && starts_with_tab(front)
+                && let Some(container) = self
+                    .last_child(parent)
+                    .filter(|&node| self.tag(node) == Tag::Admonition)
+            {
+                let body = blocks.pop_front().unwrap_or_default();
+                self.parse_admonition_body(container, body, &mut blocks);
             } else if self.indent_test(parent, front) {
                 self.run_indent(parent, &mut blocks);
             } else if starts_with_tab(front) {
@@ -344,11 +381,53 @@ impl Parser {
                 self.run_header(parent, &mut blocks, at);
             } else if olist_test(front) || ulist_test(front) {
                 self.run_list(parent, &mut blocks);
+            } else if self.directive_lines.is_some()
+                && let Some(at) = front.iter().position(|l| quote_content(l.text).is_some())
+            {
+                self.run_quote(parent, &mut blocks, at);
             } else {
                 self.run_paragraph(parent, &mut blocks);
             }
         }
         self.depth -= 1;
+    }
+
+    /// Consecutive quote blocks reuse their quote element, including the list it holds.
+    fn run_quote(&mut self, parent: usize, blocks: &mut VecDeque<Block<'_>>, at: usize) {
+        let mut before = blocks.pop_front().unwrap_or_default();
+        let mut body = before.split_off(at);
+        self.parse_chunk(parent, &before);
+        let quote = match self.last_child(parent) {
+            Some(node) if self.tag(node) == Tag::Quote => node,
+            _ => self.sub_element(parent, Tag::Quote),
+        };
+        for line in &mut body {
+            if let Some(content) = quote_content(line.text) {
+                line.text = content;
+            }
+        }
+        self.state.push(State::Container);
+        self.parse_chunk(quote, &body);
+        self.state.pop();
+    }
+
+    fn run_admonition(&mut self, parent: usize, blocks: &mut VecDeque<Block<'_>>, at: usize) {
+        let mut before = blocks.pop_front().unwrap_or_default();
+        let body = before.split_off(at + 1);
+        before.pop();
+        self.parse_chunk(parent, &before);
+        let container = self.sub_element(parent, Tag::Admonition);
+        self.parse_admonition_body(container, body, blocks);
+    }
+
+    fn parse_admonition_body<'a>(&mut self, container: usize, body: Block<'a>, blocks: &mut VecDeque<Block<'a>>) {
+        let (inside, after) = detab(body);
+        self.state.push(State::Container);
+        self.parse_chunk(container, &inside);
+        self.state.pop();
+        if !after.is_empty() {
+            blocks.push_front(after);
+        }
     }
 
     fn run_empty(&mut self, blocks: &mut VecDeque<Block<'_>>) {
@@ -570,6 +649,12 @@ impl Parser {
             self.nodes[p].text = Some(id);
             id
         };
+        if let Some(lines) = &mut self.directive_lines {
+            for line in &block {
+                lines[line.idx] =
+                    !line.text.starts_with("    ") && line.text.trim_start_matches(' ').starts_with("///");
+            }
+        }
         self.record(&block, |l| (!is_blank(l.text)).then_some(Leaf::Para(id)));
     }
 }
@@ -624,7 +709,7 @@ fn fence_prefix_len(text: &str) -> usize {
     }
 }
 
-fn preprocess<'a>(source: &Source<'a>) -> Vec<(usize, Cow<'a, str>)> {
+fn preprocess<'a>(source: &Source<'a>, preserve_quote_margin: bool) -> Vec<(usize, Cow<'a, str>)> {
     let mut out = Vec::with_capacity(source.lines.len());
     for (idx, raw) in source.lines.iter().enumerate() {
         if source.fence_inside.contains(&idx) {
@@ -637,7 +722,12 @@ fn preprocess<'a>(source: &Source<'a>) -> Vec<(usize, Cow<'a, str>)> {
             Cow::Borrowed(raw)
         };
         if source.fence_openers.contains(&idx) {
-            text = Cow::Owned(format!("{}\u{2}fence\u{3}", &text[..fence_prefix_len(&text)]));
+            let prefix = if preserve_quote_margin {
+                text.find(['`', '~']).unwrap_or_else(|| fence_prefix_len(&text))
+            } else {
+                fence_prefix_len(&text)
+            };
+            text = Cow::Owned(format!("{}\u{2}fence\u{3}", &text[..prefix]));
         } else if idx > 0 && text.bytes().all(|b| b == b' ') {
             // Python-Markdown clears a whitespace-only line only when a newline
             // precedes it, so the first line of the document keeps its spaces.
@@ -687,9 +777,8 @@ impl Parser {
     }
 }
 
-/// Per source line, what the parser produced.
-fn line_model(source: &Source<'_>) -> Option<LineModel> {
-    let prepared = preprocess(source);
+fn parse_source(source: &Source<'_>, track_directive_lines: bool) -> Option<Parser> {
+    let prepared = preprocess(source, track_directive_lines);
     let lines: Vec<_> = prepared.iter().map(|(idx, text)| Ln { idx: *idx, text }).collect();
     // Every nesting level re-measures the indentation of the lines below it, so
     // the work grows with the square of the indentation; a document past the
@@ -705,11 +794,17 @@ fn line_model(source: &Source<'_>) -> Option<LineModel> {
         return None;
     }
     let mut parser = Parser::new(source.lines.len());
+    if track_directive_lines {
+        parser.directive_lines = Some(vec![false; source.lines.len()]);
+    }
     let blocks = split_blocks(&lines);
     parser.parse_blocks(0, blocks);
-    if parser.overrun {
-        return None;
-    }
+    (!parser.overrun).then_some(parser)
+}
+
+/// Per source line, what the parser produced.
+fn line_model(source: &Source<'_>) -> Option<LineModel> {
+    let parser = parse_source(source, false)?;
     let (paras, codes) = parser.leaf_depths();
     let item_depth = parser
         .kinds
@@ -730,6 +825,11 @@ fn line_model(source: &Source<'_>) -> Option<LineModel> {
     })
 }
 
+/// PyMdown openers in paragraph text after quote, admonition and list margins are removed.
+pub(crate) fn directive_lines(source: &Source<'_>) -> Option<Vec<bool>> {
+    parse_source(source, true)?.directive_lines
+}
+
 /// Whether the parser reads each line as the start of a list item. `None`
 /// when the document is too deeply nested to model.
 pub(crate) fn marker_lines(source: &Source<'_>) -> Option<Vec<bool>> {
@@ -746,7 +846,7 @@ pub(crate) fn marker_lines(source: &Source<'_>) -> Option<Vec<bool>> {
 /// is neither indented nor a list. Lines in different regions cannot influence
 /// each other.
 fn regions(source: &Source<'_>) -> Vec<usize> {
-    let prepared = preprocess(source);
+    let prepared = preprocess(source, false);
     let lines: Vec<_> = prepared.iter().map(|(idx, text)| Ln { idx: *idx, text }).collect();
     let mut region_of = vec![0; source.lines.len()];
     let mut starts: Vec<usize> = Vec::new();

@@ -4326,3 +4326,78 @@ fn md025_front_matter_title_pattern_alias_applies_the_regex() {
             .stderr(predicate::str::is_empty());
     }
 }
+
+#[test]
+fn md051_indexes_pymdown_html_ids_for_both_fragment_paths() {
+    let dir = tempdir().unwrap();
+    let target = "# Target\n\n[local](#Chart)\n\n/// html | figure.plot#Chart.wide\nPlot.\n///\n\n```md\n/// html | div#example\n///\n```\n";
+    fs::write(dir.path().join("target.md"), target).unwrap();
+    fs::write(
+        dir.path().join("index.md"),
+        "# Index\n\n[chart](target.md#Chart)\n\n[missing](target.md#example)\n",
+    )
+    .unwrap();
+    cargo_bin_cmd!("rumdl")
+        .current_dir(dir.path())
+        .args([
+            "check",
+            "--isolated",
+            "--no-cache",
+            "--enable",
+            "MD051",
+            "--flavor",
+            "mkdocs",
+            "index.md",
+            "target.md",
+        ])
+        .assert()
+        .code(1)
+        .stdout(predicate::str::contains("[MD051]").count(1))
+        .stdout(predicate::str::contains("fragment 'example'"));
+    cargo_bin_cmd!("rumdl")
+        .current_dir(dir.path())
+        .args(["check", "--isolated", "--no-cache", "--enable", "MD051", "target.md"])
+        .assert()
+        .code(1)
+        .stdout(predicate::str::contains("#Chart"));
+}
+
+#[test]
+fn md051_pymdown_list_figures_use_python_markdown_indentation() {
+    let dir = tempdir().unwrap();
+    let mut target = String::new();
+    let mut index = String::new();
+    for (container, opener, margin) in [("plain", "", ""), ("quote", "", "> "), ("note", "!!! note\n", "    ")] {
+        for indent in [4, 6, 7, 8] {
+            let pad = " ".repeat(indent);
+            let id = format!("{container}-{indent}");
+            target.push_str(&format!(
+                "[local](#{id})\n\n{opener}{margin}- item\n{margin}\n{margin}{pad}/// html | figure#{id}\n{margin}{pad}Plot.\n{margin}{pad}///\n\n"
+            ));
+            index.push_str(&format!("[figure](target.md#{id})\n\n"));
+        }
+    }
+    fs::write(dir.path().join("target.md"), target).unwrap();
+    fs::write(dir.path().join("index.md"), index).unwrap();
+    let result = cargo_bin_cmd!("rumdl")
+        .current_dir(dir.path())
+        .args([
+            "check",
+            "--isolated",
+            "--no-cache",
+            "--enable",
+            "MD051",
+            "--flavor",
+            "mkdocs",
+            "index.md",
+            "target.md",
+        ])
+        .assert()
+        .code(1)
+        .stdout(predicate::str::contains("[MD051]").count(6));
+    let output = std::str::from_utf8(&result.get_output().stdout).unwrap();
+    for id in ["plain-8", "quote-8", "note-8"] {
+        assert!(output.contains(&format!("Link anchor '#{id}'")), "{output}");
+        assert!(output.contains(&format!("Link fragment '{id}'")), "{output}");
+    }
+}

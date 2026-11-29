@@ -454,32 +454,26 @@ impl MD077ListContinuationIndent {
             if let Some(ref li) = info.list_item {
                 // The items CommonMark opens on this line; the byte columns are
                 // the fallback for a line the container pass did not read.
-                let fallback = [CommonMarkItem {
-                    marker_column: li.marker_column,
-                    content_column: li.content_column,
-                    is_empty: false,
-                }];
-                let chain: &[CommonMarkItem] = if li.commonmark_items.is_empty() {
-                    &fallback
-                } else {
-                    &li.commonmark_items
-                };
-                let first = chain[0];
+                let mut items = li
+                    .commonmark_items
+                    .iter()
+                    .map(|item| (item.marker_column, item.content_column, item.is_empty));
+                let first = items.next().unwrap_or((li.marker_column, li.content_column, false));
+                let first_marker = first.0;
                 // A marker left of the content column cannot nest inside this
                 // item: it closes the item and starts a list of its own, which
                 // then owns every line below it.
-                if first.marker_column > marker_col && first.marker_column < content_col {
+                if first_marker > marker_col && first_marker < content_col {
                     break;
                 }
-                if first.marker_column > marker_col {
+                if first_marker > marker_col {
                     // A sibling-or-shallower marker closes every nested item at
                     // or past its column before this one opens.
-                    while nested_stack.last().is_some_and(|&(m, _, _)| m >= first.marker_column) {
+                    while nested_stack.last().is_some_and(|&(m, _, _)| m >= first_marker) {
                         nested_stack.pop();
                     }
-                    for item in chain {
-                        nested_stack.push((item.marker_column, item.content_column, item.is_empty));
-                    }
+                    nested_stack.push(first);
+                    nested_stack.extend(items);
                     // Sticky: once a nested child appears, every later line is a
                     // (lazy) continuation of the deeper item, which owns it under
                     // CommonMark. Ancestors must defer so the deepest item claims
@@ -674,24 +668,6 @@ impl MD077ListContinuationIndent {
         }
     }
 
-    /// The opening line of every fenced block, and the other lines inside one.
-    fn fence_lines(
-        ctx: &NativeListSource<'_, '_>,
-        line_count: usize,
-    ) -> (std::collections::BTreeSet<usize>, std::collections::BTreeSet<usize>) {
-        let last_line = line_count.saturating_sub(1);
-        let line_of = |offset: usize| ctx.offset_to_line_col(offset).0.saturating_sub(1).min(last_line);
-        let mut openers = std::collections::BTreeSet::new();
-        let mut inside = std::collections::BTreeSet::new();
-        for block in ctx.code_block_details.iter().filter(|b| b.is_fenced) {
-            let first = line_of(block.start);
-            let last = line_of(block.end.saturating_sub(1).max(block.start));
-            openers.insert(first);
-            inside.extend(first + 1..=last);
-        }
-        (openers, inside)
-    }
-
     /// Per line, whether Python-Markdown reads it as the start of a list item.
     fn parser_marker_lines(ctx: &NativeListSource<'_, '_>) -> Option<Vec<bool>> {
         use crate::utils::python_markdown_lists::{Source, marker_lines};
@@ -704,7 +680,7 @@ impl MD077ListContinuationIndent {
         }) {
             return None;
         }
-        let (openers, inside) = Self::fence_lines(ctx, lines.len());
+        let (openers, inside) = ctx.fence_lines(lines.len());
         let mut markers = marker_lines(&Source {
             lines: &lines,
             fence_openers: &openers,
@@ -778,7 +754,7 @@ impl MD077ListContinuationIndent {
                 .saturating_sub(1)
                 .min(lines.len().saturating_sub(1))
         };
-        let (openers, inside) = Self::fence_lines(ctx, lines.len());
+        let (openers, inside) = ctx.fence_lines(lines.len());
         let before = Source {
             lines: &lines,
             fence_openers: &openers,
@@ -1245,7 +1221,10 @@ impl MD077ListContinuationIndent {
                 || info.in_mkdocstrings
                 || info.in_esm_block
                 || info.in_math_block
-                || info.in_admonition
+                || (info.in_admonition
+                    && (!ctx.flavor.requires_strict_list_indent()
+                        || !info.is_container_marker
+                        || ctx.fenced_block_overlaps_line(info)))
                 || info.in_content_tab
                 || info.in_pymdown_block
                 || info.in_definition_list
@@ -1259,6 +1238,21 @@ impl MD077ListContinuationIndent {
         // A line beginning inside a code span retains its literal whitespace:
         // re-indenting it would change rendered code in either parser reading.
         structural() || protected()
+    }
+
+    fn block_indent_warning(line: usize, actual: usize, required: usize, block: &str) -> LintWarning {
+        LintWarning {
+            rule_name: Some("MD077".to_string()),
+            line,
+            column: 1,
+            end_line: line,
+            end_column: actual + 1,
+            severity: Severity::Warning,
+            fix: None,
+            message: format!(
+                "{block} needs {required} spaces of indentation to nest inside its list item in MkDocs (found {actual})"
+            ),
+        }
     }
 
     /// Build the warning for an over-indented continuation line. The fix is a
@@ -1631,6 +1625,33 @@ impl MD077ListContinuationIndent {
                     .as_ref()
                     .is_none_or(|markers| markers.get(item_line - 1).copied().unwrap_or(false));
             let is_pm_item = is_item && read_as_marker && !bare && !paren;
+            // A CommonMark child has flattened when the renderer keeps it on
+            // the same level as its parent. Stacked markers on a single line
+            // have their own paragraph and blank-line rules.
+            if strict_indent
+                && is_pm_item
+                && shared.is_none()
+                && item.nesting_depth > 0
+                && let Some(&parent) = open
+                    .iter()
+                    .rev()
+                    .find(|&&p| items[p].1.nesting_depth < item.nesting_depth)
+                && pm_items[parent]
+                && !shared_line[parent]
+                && item.nesting_depth == items[parent].1.nesting_depth + 1
+                && level == pm_levels[parent]
+                && ctx
+                    .line_info(item_line)
+                    .and_then(|info| info.list_item.as_ref())
+                    .is_some_and(|li| li.is_ordered)
+            {
+                warnings.push(Self::block_indent_warning(
+                    item_line,
+                    item.marker_column,
+                    4 * (level + 1),
+                    "Ordered child",
+                ));
+            }
             pm_levels.push(level);
             pm_items.push(is_pm_item);
             open.push(i);
@@ -1825,6 +1846,16 @@ impl MD077ListContinuationIndent {
                 if Self::is_python_markdown_code(ctx, scope, line) || (scope.tight_only && line.saw_blank) {
                     return ControlFlow::Continue(());
                 }
+                if line.info.in_admonition {
+                    if let Some(floor) = scope.code_column.and_then(|column| column.checked_sub(4))
+                        && line.saw_blank
+                        && actual < floor
+                        && flagged_lines.insert(line.line_num)
+                    {
+                        warnings.push(Self::block_indent_warning(line.line_num, actual, floor, "Admonition"));
+                    }
+                    return ControlFlow::Continue(());
+                }
                 let under_indented = actual < required;
                 let loose_escape = line.saw_blank && under_indented;
                 // Don't reindent a line the parser classified in place as a code
@@ -1942,7 +1973,7 @@ impl MD077ListContinuationIndent {
                 if Self::is_python_markdown_code(ctx, scope, line) || (scope.tight_only && line.saw_blank) {
                     return ControlFlow::Continue(());
                 }
-                if actual <= required || outside_item.contains(&line.line_num) {
+                if line.info.in_admonition || actual <= required || outside_item.contains(&line.line_num) {
                     return ControlFlow::Continue(());
                 }
                 let fix_target = Self::compute_fix_target(actual, required, task_col, uses_content_col, uses_task_col);
@@ -3236,6 +3267,52 @@ mod tests {
         assert_eq!(warnings.len(), 1);
         assert!(warnings[0].message.contains("4 spaces"));
         assert!(warnings[0].message.contains("MkDocs"));
+    }
+
+    #[test]
+    fn mkdocs_reports_the_admonition_opener_that_escapes_its_item() {
+        let content = "- parent\n\n  !!! note\n      First paragraph.\n\n      Second paragraph.\n";
+        let warnings = check_mkdocs(content);
+        assert_eq!(warnings.iter().map(|w| w.line).collect::<Vec<_>>(), [3]);
+        assert!(warnings[0].fix.is_none());
+        assert_eq!(fix_mkdocs(content), content);
+        assert!(check_mkdocs("!!! note\n    - parent\n\n      - child\n").is_empty());
+        let ordered = check_mkdocs("1. parent\n\n   !!! note\n       Body.\n");
+        assert_eq!(
+            ordered.iter().map(|w| (w.line, w.fix.is_none())).collect::<Vec<_>>(),
+            [(3, true)]
+        );
+        assert!(check_mkdocs("- parent\n\n    !!! note\n        Nested body.\n").is_empty());
+        assert!(check_mkdocs("- parent\n\n!!! note\n    Top-level body.\n").is_empty());
+        assert!(check_mkdocs("- parent\n\n    ```md\n  !!! note\n      code sample\n    ```\n").is_empty());
+    }
+
+    #[test]
+    fn mkdocs_reports_ordered_children_flattened_by_python_markdown() {
+        for (parent, indent) in [("1. parent", "   "), ("- parent", "  ")] {
+            let content = format!("{parent}\n{indent}1. child\n{indent}2. another\n");
+            let warnings = check_mkdocs(&content);
+            assert_eq!(warnings.iter().map(|w| w.line).collect::<Vec<_>>(), [2, 3], "{parent}");
+            assert!(warnings.iter().all(|w| w.fix.is_none()));
+            assert_eq!(fix_mkdocs(&content), content);
+            assert!(check(&content).is_empty());
+        }
+        let siblings = check_mkdocs("- parent\n\n  1. child\n   2. sibling\n");
+        assert_eq!(siblings.iter().map(|w| w.line).collect::<Vec<_>>(), [3, 4]);
+        let loose = check_mkdocs("1. parent\n\n   1. child\n");
+        assert_eq!(
+            loose.iter().map(|w| (w.line, w.fix.is_none())).collect::<Vec<_>>(),
+            [(3, true)]
+        );
+        for content in [
+            "> 1. parent\n>    1. child\n",
+            "1. first\n2. sibling\n",
+            "1. first\n 2. sibling\n",
+            "- parent\n    1. nested\n    2. sibling\n",
+            "1. parent\n\ntext\n\n  1. independent list\n",
+        ] {
+            assert!(check_mkdocs(content).is_empty(), "{content}");
+        }
     }
 
     #[test]

@@ -136,6 +136,24 @@ impl NativeListSource<'_, '_> {
         self.offsets.partition_point(|&start| start <= offset)
     }
 
+    /// The opening line of every fenced block, and the other lines inside one.
+    pub(crate) fn fence_lines(
+        &self,
+        line_count: usize,
+    ) -> (std::collections::BTreeSet<usize>, std::collections::BTreeSet<usize>) {
+        let last_line = line_count.saturating_sub(1);
+        let line_of = |offset: usize| self.offset_to_line_col(offset).0.saturating_sub(1).min(last_line);
+        let mut openers = std::collections::BTreeSet::new();
+        let mut inside = std::collections::BTreeSet::new();
+        for block in self.code_block_details.iter().filter(|b| b.is_fenced) {
+            let first = line_of(block.start);
+            let last = line_of(block.end.saturating_sub(1).max(block.start));
+            openers.insert(first);
+            inside.extend(first + 1..=last);
+        }
+        (openers, inside)
+    }
+
     fn fenced_block_index(&self) -> &FencedBlockIndex {
         self.fenced_blocks.get_or_init(|| {
             let mut index = FencedBlockIndex::default();

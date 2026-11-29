@@ -35,6 +35,100 @@ static BLOCK_OPEN_PATTERN: LazyLock<Regex> =
 /// Matches: /// (with optional whitespace before and after)
 static BLOCK_CLOSE_PATTERN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(\s*)///\s*$").unwrap());
 
+/// The shorthand HTML selector accepts one ID and any number of classes.
+pub(crate) fn html_shorthand_id(line: &str) -> Option<std::ops::Range<usize>> {
+    static SELECTOR: LazyLock<Regex> = LazyLock::new(|| {
+        let ident = r"(?:--|-?[a-zA-Z_\x{a0}-\x{10ffff}])[a-zA-Z0-9_\-\x{a0}-\x{10ffff}]*";
+        Regex::new(&format!(
+            r"^/{{3,}}[ \t]*(?i:html)[ \t]*\|[ \t]*{ident}(?:\.{ident})*#({ident})(?:\.{ident})*[ \t]*$"
+        ))
+        .unwrap()
+    });
+    Some(SELECTOR.captures(line)?.get(1)?.range())
+}
+
+/// Consume quote markers and indentation up to a fence's opening column.
+/// A quote marker beyond that column is part of the code sample.
+fn fence_margin(text: &str, limit: usize) -> (usize, usize, &str) {
+    let mut column = 0;
+    let mut quotes = 0;
+    let mut end = 0;
+    for byte in text.bytes() {
+        if column >= limit {
+            break;
+        }
+        match byte {
+            b' ' => column += 1,
+            b'\t' => column += 4 - column % 4,
+            b'>' => {
+                column += 1;
+                quotes += 1;
+            }
+            _ => break,
+        }
+        end += 1;
+    }
+    (column, quotes, &text[end..])
+}
+
+/// A SuperFences header accepts a language, a braced attribute list or the
+/// highlighter's options. Other trailing text leaves the block as Markdown.
+fn is_superfence_header(header: &str) -> bool {
+    static HEADER: LazyLock<Regex> = LazyLock::new(|| {
+        let highlights = r"\d+(?:-\d+)?(?:[ \t]+\d+(?:-\d+)?)*";
+        let option = format!(
+            r#"(?:title(?:="[^"]*"|='[^']*')?|hl_lines=(?:"{highlights}"|'{highlights}')|linenums=(?:"\d[^"]*"|'\d[^']*'))"#
+        );
+        Regex::new(&format!(
+            r"^(?:[\w#.+-]+(?:[ \t]+|$))?(?:\{{.*\}}|(?:{option}(?:[ \t]+|$))*)$"
+        ))
+        .unwrap()
+    });
+    HEADER.is_match(header.trim_matches([' ', '\t']))
+}
+
+/// SuperFences can enclose a sample farther inside a list or admonition than
+/// a CommonMark fence. A matching closer at the opening margin confirms it.
+pub(crate) fn add_nested_fences(
+    lines: &[&str],
+    openers: &mut std::collections::BTreeSet<usize>,
+    inside: &mut std::collections::BTreeSet<usize>,
+) {
+    let mut open: Option<(usize, usize, usize, &str)> = None;
+    let mut after_blank = false;
+    for (idx, &raw) in lines.iter().enumerate() {
+        let raw = raw.trim_end_matches([' ', '\t', '\r']);
+        if let Some((first, margin, depth, marker)) = open {
+            let (width, quotes, content) = fence_margin(raw, margin);
+            if quotes <= depth && content.is_empty() {
+                after_blank = true;
+                continue;
+            }
+            if width >= margin && quotes <= depth && !(after_blank && quotes < depth) {
+                after_blank = false;
+                if width == margin && content == marker {
+                    openers.insert(first);
+                    inside.extend(first + 1..=idx);
+                    open = None;
+                }
+                continue;
+            }
+            open = None;
+        }
+        if openers.contains(&idx) || inside.contains(&idx) {
+            continue;
+        }
+        let (margin, depth, text) = fence_margin(raw, usize::MAX);
+        if let Some(&mark @ (b'`' | b'~')) = text.as_bytes().first() {
+            let width = text.bytes().take_while(|&b| b == mark).count();
+            if width >= 3 && is_superfence_header(&text[width..]) {
+                open = Some((idx, margin, depth, &text[..width]));
+                after_blank = false;
+            }
+        }
+    }
+}
+
 /// Check if a line is a block opening marker
 pub fn is_block_open(line: &str) -> bool {
     BLOCK_OPEN_PATTERN.is_match(line)

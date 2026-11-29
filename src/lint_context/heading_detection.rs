@@ -894,8 +894,10 @@ fn trailing_state<'a>(
                 item_chains[index] = opened
                     .iter()
                     .zip(&item_spans)
-                    .map_while(|(marker, span)| match marker {
+                    .enumerate()
+                    .map_while(|(depth, (marker, span))| match marker {
                         Marker::Item(content_column, _) => Some(CommonMarkItem {
+                            nesting_depth: entered.matched + depth,
                             marker_column: span.marker_column,
                             content_column: *content_column,
                             is_empty: span.is_empty,

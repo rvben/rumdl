@@ -237,6 +237,8 @@ pub struct ListItemInfo {
 /// measured against it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CommonMarkItem {
+    /// Number of enclosing list items in the CommonMark container stack.
+    pub nesting_depth: usize,
     /// The column the marker starts on.
     pub marker_column: usize,
     /// The column a continuation of the item's content has to reach: the start
