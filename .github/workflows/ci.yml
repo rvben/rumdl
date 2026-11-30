@@ -63,6 +63,9 @@ jobs:
       - name: Test dependency branch guard
         run: make test-dependency-scripts
 
+      - name: Test ExDoc render wrapper cleanup
+        run: make test-exdoc-render
+
       - name: Check Rust formatting
         run: make fmt-check
 

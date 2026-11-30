@@ -515,6 +515,10 @@ schemastore-source:
 sync-schemastore-pr:
 	bash scripts/sync-schemastore-pr.sh
 
+.PHONY: test-exdoc-render
+test-exdoc-render:
+	python3 scripts/exdoc_render_check_test.py
+
 # Hermetic tests for the release workflow's GitHub Release asset guard
 # (scripts/release_assets.py), which otherwise executes only when a tag is
 # released.

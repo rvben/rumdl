@@ -9,14 +9,11 @@
 # With no fixture arguments, every tests/fixtures/exdoc/*.md is checked. Options
 # are passed through to the Elixir script (--mode, --enable, --all-rules, --html).
 #
-# --cleanup undoes what the run installed, for a one-off check:
-#
-#   - The elixir and erlang versions that `mise exec` had to install are removed
-#     afterwards. A version that was already installed is never touched.
-#   - Mix.install's package cache, Mix's home and Hex's home live in a temporary
-#     directory that is deleted at the end, so ~/.mix, ~/.hex and Mix's cache
-#     directory are left as they were. Hex and the ExDoc dependencies are
-#     downloaded again on every --cleanup run.
+# --cleanup gives this check temporary Mix and Hex homes and a temporary
+# Mix.install package cache. These are removed when the check exits. Mise
+# keeps the Elixir and Erlang runtimes it installs, so other checks and
+# projects can continue using them. Hex and the ExDoc dependencies are
+# downloaded again on every --cleanup run.
 #
 # Environment:
 #
@@ -91,29 +88,8 @@ if [ "$cleanup" = no ]; then
     exit $?
 fi
 
-# --cleanup: remember what was already installed, run in a scratch directory,
-# then remove only what this run added.
-installed_elixir=yes
-installed_erlang=yes
-if [ "$have_mise" = yes ]; then
-    mise where "elixir@$elixir_version" >/dev/null 2>&1 || installed_elixir=no
-    mise where "erlang@$erlang_version" >/dev/null 2>&1 || installed_erlang=no
-fi
-
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/exdoc-render-check.XXXXXX")
-
-remove_what_this_run_added() {
-    rm -rf "$scratch"
-    if [ "$have_mise" = yes ]; then
-        if [ "$installed_elixir" = no ]; then
-            mise uninstall "elixir@$elixir_version" || true
-        fi
-        if [ "$installed_erlang" = no ]; then
-            mise uninstall "erlang@$erlang_version" || true
-        fi
-    fi
-}
-trap remove_what_this_run_added EXIT
+trap 'rm -rf "$scratch"' EXIT
 trap 'exit 130' INT TERM
 
 MIX_INSTALL_DIR="$scratch/mix-install"
@@ -121,6 +97,4 @@ MIX_HOME="$scratch/mix"
 HEX_HOME="$scratch/hex"
 export MIX_INSTALL_DIR MIX_HOME HEX_HOME
 
-status=0
-run_exs "$@" || status=$?
-exit "$status"
+run_exs "$@"
