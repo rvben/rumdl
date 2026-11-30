@@ -9,9 +9,14 @@ fn put(root: &Path, path: &str, content: impl AsRef<[u8]>) {
     fs::write(path, content).unwrap();
 }
 
-fn run(root: &Path, args: &[&str]) -> Output {
+fn check_assets(root: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_rumdl"));
     command.current_dir(root).arg("check-assets");
+    command
+}
+
+fn run(root: &Path, args: &[&str]) -> Output {
+    let mut command = check_assets(root);
     if !args.contains(&"--root") {
         command.args(["--root", "."]);
     }
@@ -31,6 +36,131 @@ fn report(output: &Output, code: i32) -> serde_json::Value {
         String::from_utf8_lossy(&output.stderr)
     );
     serde_json::from_slice(&output.stdout).unwrap()
+}
+
+#[test]
+fn single_directory_and_asset_exclusions_preserve_the_scan() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    put(root, "docs/index.md", "# Home\n");
+    put(root, "docs/overrides/guide.md", "![Guide](/guide.png)\n");
+    for path in ["guide.png", "unused.png", "overrides/404.html", "stylesheets/extra.css"] {
+        put(root, &format!("docs/{path}"), "");
+    }
+
+    let explicit = ["--root", "docs", "--source", "docs", "--assets", "docs"];
+    let scan = |paths: &[&str], filters: &[&str], code| {
+        let output = check_assets(root)
+            .args(paths)
+            .args(filters)
+            .args(["--no-config", "--output-format", "json"])
+            .output()
+            .unwrap();
+        report(&output, code)
+    };
+    let all = scan(&explicit, &[], 1);
+    assert_eq!(all["assets_considered"], 4);
+    assert_eq!(all["sources_scanned"], 2);
+    assert_eq!(all["mentioned_but_unresolved"], serde_json::json!([]));
+    assert_eq!(
+        all["unreferenced"],
+        serde_json::json!(["overrides/404.html", "stylesheets/extra.css", "unused.png"])
+    );
+    let keep = ["--keep", "overrides/**", "--keep", "stylesheets/**"];
+    let filtered = scan(&explicit, &keep, 1);
+    assert_eq!(filtered["assets_considered"], 2);
+    assert_eq!(filtered["sources_scanned"], 2);
+    assert_eq!(filtered["unreferenced"], serde_json::json!(["unused.png"]));
+    assert_eq!(filtered["mentioned_but_unresolved"], serde_json::json!([]));
+
+    assert_eq!(scan(&["docs"], &[], 1), all);
+    for paths in [&explicit[..], &["docs"][..]] {
+        for filters in [
+            keep,
+            ["--exclude", "overrides/**", "--exclude", "stylesheets/**"],
+            ["--keep", "overrides/**", "--exclude", "stylesheets/**"],
+        ] {
+            assert_eq!(scan(paths, &filters, 1), filtered);
+        }
+    }
+    fs::remove_file(root.join("docs/unused.png")).unwrap();
+    let clean = scan(&explicit, &keep, 0);
+    assert_eq!(clean["assets_considered"], 1);
+    assert_eq!(clean["sources_scanned"], 2);
+    assert_eq!(clean["unreferenced"], serde_json::json!([]));
+    assert_eq!(clean["mentioned_but_unresolved"], serde_json::json!([]));
+    assert_eq!(scan(&["docs"], &keep, 0), clean);
+}
+
+#[test]
+fn single_directory_discovers_the_source_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir(root.join(".git")).unwrap();
+    put(root, ".rumdl.toml", "invalid TOML");
+    put(root, "docs/.rumdl.toml", "[global]\nflavor = \"mkdocs\"\n");
+    put(
+        root,
+        "docs/index.md",
+        "# Guide\n\n!!! note\n\n    ![Image](/nested.png)\n",
+    );
+    put(root, "docs/nested.png", "");
+
+    for paths in [
+        &["docs"][..],
+        &["--root", "docs", "--source", "docs", "--assets", "docs"],
+    ] {
+        let mut cmd = check_assets(root);
+        cmd.args(paths)
+            .args(["--include", "**/*.png", "--output-format", "json"]);
+        let configured = report(&cmd.output().unwrap(), 0);
+        assert_eq!(configured["assets_considered"], 1);
+        assert_eq!(configured["unreferenced"], serde_json::json!([]));
+        assert_eq!(configured["mentioned_but_unresolved"], serde_json::json!([]));
+        let isolated = report(&cmd.arg("--no-config").output().unwrap(), 0);
+        assert_eq!(isolated["mentioned_but_unresolved"], serde_json::json!(["nested.png"]));
+    }
+}
+
+#[test]
+fn single_directory_help_and_invalid_invocations() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let output = check_assets(root).arg("--help").output().unwrap();
+    assert_eq!(output.status.code(), Some(0));
+    let help = String::from_utf8(output.stdout).unwrap();
+    for syntax in [
+        "[OPTIONS] <DIR>",
+        "--root <DIR> --source <DIR> --assets <DIR>",
+        "--exclude",
+        "--keep",
+    ] {
+        assert!(help.contains(syntax), "{help}");
+    }
+
+    let invalid: &[(&[&str], &str)] = &[
+        (&[], "--root"),
+        (&["--root", "docs", "--source", "docs"], "--assets"),
+        (&["--source", "docs", "--assets", "docs"], "--root"),
+        (&["--root", "docs", "--assets", "docs"], "--source"),
+        (&["docs", "--root", "docs"], "--root"),
+        (&["docs", "--source", "docs"], "--source"),
+        (&["docs", "--assets", "docs"], "--assets"),
+        (&["docs", "extra"], "extra"),
+        (
+            &["--root", ".", "--root", ".", "--source", ".", "--assets", "."],
+            "--root",
+        ),
+        (&["nonexistent-directory"], "nonexistent-directory"),
+    ];
+    for &(args, diagnostic) in invalid {
+        let output = check_assets(root).args(args).output().unwrap();
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        assert!(output.stdout.is_empty(), "{args:?}");
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        let message = stderr.split("Usage:").next().unwrap();
+        assert!(message.contains(diagnostic), "{args:?}: {stderr}");
+    }
 }
 
 #[test]

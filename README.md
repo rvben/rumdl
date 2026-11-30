@@ -698,15 +698,16 @@ Lint Markdown files and print warnings/errors (main subcommand)
 
 #### `check-assets`
 
-Find assets unreferenced in complete Markdown source directories without modifying files:
+Scan a documentation directory for unreferenced assets. Exclude assets used by
+templates or CSS with globs relative to that directory.
 
 ```bash
-rumdl check-assets --root docs --source docs --assets docs/images
+rumdl check-assets docs --exclude 'overrides/**' --exclude 'stylesheets/**'
 ```
 
-Use `--keep` for assets referenced outside Markdown, such as images used by CSS
-or templates. See [the asset scan documentation](docs/check-assets.md) for
-scan boundaries, reference handling, include/keep globs, and JSON output.
+Markdown in excluded directories still supplies references. For separate
+source and asset directories, use `--root`, `--source`, and `--assets`.
+See [the asset scan documentation](docs/check-assets.md) for examples and JSON output.
 
 #### `fmt [PATHS...]`
 

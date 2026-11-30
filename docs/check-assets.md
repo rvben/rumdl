@@ -6,15 +6,23 @@ description: "Find images and other asset files that no Markdown link, image, HT
 
 `rumdl check-assets` reports files that have neither a parsed Markdown
 reference nor a literal filename mention in the selected source directories.
-It does not read CSS, themes, site configuration, or generated pages. Use
-`--keep` for assets used by those files. The command never deletes or modifies
-files.
+When Markdown and assets share a directory, pass that directory once.
+Use `--exclude` for assets used by CSS, themes, site configuration, or
+generated pages. The command only reports findings.
+
+```bash
+rumdl check-assets docs --exclude 'overrides/**' --exclude 'stylesheets/**'
+```
+
+Here `docs` serves as the URL root, the Markdown source directory, and the
+asset directory. The globs are relative to `docs`. Markdown files inside
+`overrides/` and `stylesheets/` still contribute references.
+
+Use the explicit form to choose the directories separately.
 
 ```bash
 rumdl check-assets --root docs --source docs --assets docs/images
 ```
-
-Three options say where to look:
 
 - `--root` is the URL root: a leading-slash link such as `/images/logo.png`
   resolves from this directory, and reported paths are relative to it. With
@@ -26,14 +34,8 @@ Three options say where to look:
 Use complete source directories, including any other directories that
 reference these assets. `--source` and `--assets` can each be repeated. All
 directories must be within `--root`. Directory arguments are relative to the
-current working directory. Sites with other URL mappings need keep patterns.
-
-When assets are stored next to the Markdown that uses them, give the same
-directory to all three options:
-
-```bash
-rumdl check-assets --root docs --source docs --assets docs
-```
+current working directory. Use exclusion patterns for assets served under
+other URL mappings.
 
 The command scans every Markdown file recursively, including hidden and
 ignored files. It uses rumdl's Markdown extension list, shown in the report.
@@ -85,22 +87,23 @@ dependency or build trees.
 ## Select assets and output
 
 By default every non-Markdown file in the asset directories is considered,
-including hidden files. `--include` and `--keep` accept repeatable,
-root-relative globs. `/` separates path components; `**` matches across
+including hidden files. `--include` and `--exclude` accept repeatable,
+root-relative globs. `--keep` is an alias for `--exclude`. In a glob,
+`/` separates path components and `**` matches across
 directories. Glob metacharacters in literal filenames need character classes,
-for example `[[]` to match `[`. Use keep patterns for tooling files such as
-`--keep '**/.DS_Store' --keep '**/.gitkeep'` when needed.
+for example `[[]` to match `[`. To exclude tooling files, use patterns such
+as `--exclude '**/.DS_Store' --exclude '**/.gitkeep'`.
 
 ```bash
-rumdl check-assets --root docs --source docs --assets docs \
-  --include '**/*.{png,jpg,svg}' --keep 'images/theme/**' \
+rumdl check-assets docs \
+  --include '**/*.{png,jpg,svg}' --exclude 'images/theme/**' \
   --output-format json
 ```
 
 JSON contains `schema_version`, `source_extensions`, `sources_scanned`,
 `assets_considered`, `unreferenced`, and `mentioned_but_unresolved`. Paths use
 `/` separators and are sorted lexically. The asset count excludes files
-filtered by include and keep patterns. A glob matching nothing is clean. Exit
+filtered by include and exclude patterns. A glob matching nothing is clean. Exit
 code 0 means no unreferenced assets, 1 means findings, and 2 means an
 incomplete or invalid scan. Mentions alone do not fail the command.
 

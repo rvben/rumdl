@@ -18,22 +18,28 @@ pub enum AssetOutput {
 }
 
 #[derive(Debug, Args)]
+#[command(
+    override_usage = "rumdl check-assets [OPTIONS] <DIR>\n       rumdl check-assets [OPTIONS] --root <DIR> --source <DIR> --assets <DIR>"
+)]
 pub struct CheckAssetsArgs {
+    /// Use one directory as the URL root, Markdown source directory, and asset directory
+    #[arg(value_name = "DIR", conflicts_with_all = ["root", "source", "assets"])]
+    pub directory: Option<PathBuf>,
     /// URL root: a leading-slash link such as /img/a.png resolves from this directory, and reported paths are relative to it
-    #[arg(long, value_name = "DIR")]
-    pub root: PathBuf,
+    #[arg(long, required_unless_present = "directory", value_name = "DIR")]
+    pub root: Option<PathBuf>,
     /// Directory of Markdown files to read, scanned recursively without ignore filters (repeatable)
-    #[arg(long, required = true, value_name = "DIR")]
+    #[arg(long, required_unless_present = "directory", value_name = "DIR")]
     pub source: Vec<PathBuf>,
     /// Directory of asset files to report on, scanned recursively and within --root (repeatable; may be a --source directory)
-    #[arg(long, required = true, value_name = "DIR")]
+    #[arg(long, required_unless_present = "directory", value_name = "DIR")]
     pub assets: Vec<PathBuf>,
     /// Only consider asset paths matching a root-relative glob (repeatable)
     #[arg(long, value_name = "GLOB")]
     pub include: Vec<String>,
-    /// Keep asset paths matching a root-relative glob (repeatable)
-    #[arg(long, value_name = "GLOB")]
-    pub keep: Vec<String>,
+    /// Exclude matching assets from the report. Globs are root-relative and repeatable. Markdown sources are still scanned.
+    #[arg(long, visible_alias = "keep", value_name = "GLOB")]
+    pub exclude: Vec<String>,
     /// Markdown flavor used to read sources (default: from configuration, then the file extension)
     #[arg(
         long,
@@ -139,22 +145,22 @@ fn resolve_flavors(
 }
 
 pub fn handle(args: CheckAssetsArgs, config_path: Option<&str>, isolated: bool, inline_overrides: &[toml::Table]) {
-    let flavors = |sources: &[PathBuf]| {
-        resolve_flavors(
-            sources,
-            &args.source,
-            args.flavor,
-            config_path,
-            isolated,
-            inline_overrides,
-        )
+    let (root, sources, assets) = match args.directory {
+        Some(dir) => (dir.clone(), vec![dir.clone()], vec![dir]),
+        None => (
+            args.root.expect("clap requires --root for explicit directories"),
+            args.source,
+            args.assets,
+        ),
     };
+    let flavors =
+        |files: &[PathBuf]| resolve_flavors(files, &sources, args.flavor, config_path, isolated, inline_overrides);
     let report = match scan(&AssetScanOptions {
-        root: args.root.clone(),
-        sources: args.source.clone(),
-        assets: args.assets.clone(),
-        include: args.include.clone(),
-        keep: args.keep.clone(),
+        root,
+        sources: sources.clone(),
+        assets,
+        include: args.include,
+        keep: args.exclude,
         flavors: &flavors,
     }) {
         Ok(report) => report,
