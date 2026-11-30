@@ -1758,6 +1758,32 @@ Normal paragraph.
     }
 
     #[test]
+    fn test_sentence_double_space_after_sentence_inside_emphasis() {
+        // A sentence can end inside the span, before its closing delimiters
+        let config = MD064Config {
+            allow_sentence_double_space: true,
+        };
+        let rule = MD064NoMultipleConsecutiveSpaces::from_config_struct(config);
+
+        for content in [
+            "Read this first.  **Built not to stall.**  The rest follows.",
+            "- **Built not to stall.**  The rest follows.",
+            "Then *really?*  Yes.",
+            "That was ~~bad!~~  Learn from it.",
+        ] {
+            let ctx = LintContext::new(content, crate::config::MarkdownFlavor::Standard, None);
+            let result = rule.check(&ctx).unwrap();
+            assert!(result.is_empty(), "Should allow 2 spaces in {content:?}");
+        }
+
+        // No sentence ends inside the span
+        let content = "Read **this note:**  the rest follows.";
+        let ctx = LintContext::new(content, crate::config::MarkdownFlavor::Standard, None);
+        let result = rule.check(&ctx).unwrap();
+        assert_eq!(result.len(), 1, "Should flag 2 spaces after a colon inside emphasis");
+    }
+
+    #[test]
     fn test_sentence_double_space_after_extended_markdown() {
         // Extended markdown syntax (highlight, superscript)
         let config = MD064Config {

@@ -188,10 +188,18 @@ pub fn is_cjk_char(c: char) -> bool {
     )
 }
 
+/// Check if a character is an emphasis, strong or strikethrough delimiter
+///
+/// A sentence can end inside such a span, as in `**Done.**`, so the
+/// delimiters can close it like a quote or a bracket.
+pub fn is_closing_emphasis(c: char) -> bool {
+    matches!(c, '*' | '_' | '~')
+}
+
 /// Check if a character is closing punctuation that can follow sentence-ending punctuation
-/// This includes closing quotes, parentheses, and brackets
+/// This includes closing quotes, parentheses, brackets, and emphasis delimiters
 fn is_trailing_close_punctuation(c: char) -> bool {
-    is_closing_quote(c) || is_ascii_closing_bracket(c)
+    is_closing_quote(c) || is_ascii_closing_bracket(c) || is_closing_emphasis(c)
 }
 
 /// Check if multiple spaces occur immediately after sentence-ending punctuation.
@@ -205,8 +213,9 @@ fn is_trailing_close_punctuation(c: char) -> bool {
 /// - With closing quotes: `."`, `!"`, `?"`, `.'`, `!'`, `?'`, `."`, `?"`, `!"`
 /// - With closing parenthesis: `.)`, `!)`, `?)`
 /// - With closing bracket: `.]`, `!]`, `?]`
+/// - With closing emphasis: `.*`, `.**`, `!_`, `?__`, `.~~`
 /// - Ellipsis: `...`
-/// - Combinations: `.")`  (quote then paren), `?')`
+/// - Combinations: `.")`  (quote then paren), `?')`, `."**`
 ///
 /// Does NOT treat as sentence ending:
 /// - Abbreviations: `Dr.`, `Mr.`, `Prof.`, etc. (when detectable)
@@ -644,6 +653,25 @@ mod tests {
 
         // Underscore bold
         assert!(is_after_sentence_ending("The word is __critical__.  Next", 25));
+    }
+
+    #[test]
+    fn test_after_sentence_ending_inside_emphasis() {
+        let ends_sentence = |text: &str| is_after_sentence_ending(text, text.find("  ").unwrap());
+        assert!(ends_sentence("**Built to last.**  Next"));
+        assert!(ends_sentence("__Built to last.__  Next"));
+        assert!(ends_sentence("*Built to last.*  Next"));
+        assert!(ends_sentence("_Really?_  Next"));
+        assert!(ends_sentence("~~Wrong!~~  Next"));
+        assert!(ends_sentence("***Both.***  Next"));
+        assert!(ends_sentence("**He said \"Yes.\"**  Next"));
+        assert!(ends_sentence("(**See below.**)  Next"));
+
+        // No sentence ends inside these spans
+        assert!(!ends_sentence("**Note:**  Next"));
+        assert!(!ends_sentence("**bold**  word"));
+        assert!(!ends_sentence("Ask **Dr.**  Smith"));
+        assert!(!ends_sentence("**  Next"));
     }
 
     #[test]
