@@ -11,8 +11,9 @@ use crate::utils::regex_cache::{
     WIKI_LINK_REGEX,
 };
 use crate::utils::sentence_utils::{
-    SentenceEmphasis, get_abbreviations, is_cjk_char, is_cjk_sentence_ending, is_closing_bracket, is_closing_quote,
-    is_opening_quote, text_ends_with_abbreviation, text_ends_with_numbered_abbreviation,
+    SentenceEmphasis, ends_with_latin_sentence_punctuation, get_abbreviations, is_cjk_char, is_cjk_sentence_ending,
+    is_closing_bracket, is_closing_quote, is_opening_quote, text_ends_with_abbreviation,
+    text_ends_with_numbered_abbreviation,
 };
 use crate::utils::unicode::joins_cjk_soft_break;
 use pulldown_cmark::{BrokenLink, CowStr, Event, LinkType, Options, Parser, Tag, TagEnd};
@@ -4442,8 +4443,9 @@ fn sentence_pack_separators(
         .windows(2)
         .map(|pair| SentencePackSeparator {
             text: if options.sentence_double_space
-                && ends_with_sentence_punct(pair[0].trim_end_matches(|c| is_closing_bracket(c) || is_closing_quote(c)))
-            {
+                && ends_with_latin_sentence_punctuation(
+                    pair[0].trim_end_matches(|c| is_closing_bracket(c) || is_closing_quote(c)),
+                ) {
                 "  "
             } else {
                 " "

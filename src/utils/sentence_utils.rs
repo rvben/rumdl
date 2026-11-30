@@ -10,6 +10,7 @@
 //! - Closing quote detection (straight and curly)
 //! - Both forward-looking (reflow) and backward-looking (MD064) sentence detection
 
+use crate::utils::header_id_utils::is_backslash_escaped;
 use pulldown_cmark::{Event, Parser, TagEnd};
 use std::collections::{HashMap, HashSet};
 
@@ -189,6 +190,20 @@ pub fn is_cjk_char(c: char) -> bool {
     )
 }
 
+/// Whether the visible end of a sentence can take two spaces after Latin punctuation.
+pub(crate) fn ends_with_latin_sentence_punctuation(text: &str) -> bool {
+    if text.ends_with(['!', '?']) || text.ends_with("...") {
+        return true;
+    }
+    let Some(word) = text.strip_suffix('.') else {
+        return false;
+    };
+    if word.ends_with('\\') {
+        return !is_backslash_escaped(text, word.len());
+    }
+    word.chars().next_back().is_some_and(|c| !c.is_whitespace() && c != '.')
+}
+
 /// Whether a character can appear in an emphasis or strikethrough delimiter.
 pub fn is_closing_emphasis(c: char) -> bool {
     matches!(c, '*' | '_' | '~')
@@ -283,7 +298,8 @@ impl SentenceEmphasis {
     /// or abbreviation before adding a second space.
     pub(crate) fn latin_join(&self, source: &str, gap: usize, abbreviations: &HashSet<String>) -> bool {
         let (bare, marked) = self.trim_closers(&source[..gap], is_closing_bracket);
-        bare.ends_with(['.', '!', '?']) && (!marked || !self.ends_in_short_form(bare, &source[gap..], abbreviations))
+        ends_with_latin_sentence_punctuation(bare)
+            && (!marked || !self.ends_in_short_form(bare, &source[gap..], abbreviations))
     }
 
     pub(crate) fn allows_double_space(&self, source: &str, gap: usize, abbreviations: &HashSet<String>) -> bool {
@@ -293,31 +309,17 @@ impl SentenceEmphasis {
     }
 
     fn is_sentence_end(&self, bare: &str, following: &str, abbreviations: &HashSet<String>) -> bool {
-        let Some(last) = bare.chars().next_back() else {
-            return false;
-        };
-        if matches!(last, '!' | '?') || is_cjk_sentence_ending(last) || bare.ends_with("...") {
-            return true;
-        }
-        let Some(word) = bare.strip_suffix('.') else {
-            return false;
-        };
-        if self.ends_in_short_form(bare, following, abbreviations) {
-            return false;
-        }
-        let Some(prev) = word.chars().next_back() else {
-            return false;
-        };
-        prev.is_alphanumeric()
-            || is_closing_quote(prev)
-            || matches!(prev, ')' | ']' | '`' | '*' | '_' | '~' | '=' | '^')
-            || is_cjk_char(prev)
+        bare.ends_with(is_cjk_sentence_ending)
+            || (ends_with_latin_sentence_punctuation(bare) && !self.ends_in_short_form(bare, following, abbreviations))
     }
 
     fn ends_in_short_form(&self, bare: &str, following: &str, abbreviations: &HashSet<String>) -> bool {
         let Some(word) = bare.strip_suffix('.') else {
             return false;
         };
+        if bare.ends_with("...") {
+            return false;
+        }
         if text_ends_with_abbreviation(bare, abbreviations) || text_ends_with_numbered_abbreviation(bare, following) {
             return true;
         }

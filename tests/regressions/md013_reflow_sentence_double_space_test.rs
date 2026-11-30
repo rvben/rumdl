@@ -29,10 +29,10 @@ fn fmt_with_rules(dir: &Path, content: &str, settings: &[&str], rules: &str) -> 
     let file_path = dir.join("example.md");
     fs::write(&file_path, content).unwrap();
 
-    let run = |subcommand: &str| {
+    let run = |args: &[&str]| {
         let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_rumdl"));
         command
-            .arg(subcommand)
+            .args(args)
             .arg("--no-config")
             .arg("--no-cache")
             .arg("--enable")
@@ -45,16 +45,18 @@ fn fmt_with_rules(dir: &Path, content: &str, settings: &[&str], rules: &str) -> 
         command.arg(&file_path).output().expect("Failed to execute rumdl")
     };
 
-    let output = run("fmt");
+    let output = run(&["fmt"]);
     let status = output.status.code();
     assert!(
         status == Some(0) || status == Some(1),
         "rumdl fmt should succeed, got status {status:?}; stderr: {}",
         String::from_utf8_lossy(&output.stderr)
     );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!stderr.contains("rule conflict loop"), "{stderr}");
     let formatted = fs::read_to_string(&file_path).unwrap();
 
-    let output = run("check");
+    let output = run(&["check"]);
     assert_eq!(
         output.status.code(),
         Some(0),
@@ -62,11 +64,12 @@ fn fmt_with_rules(dir: &Path, content: &str, settings: &[&str], rules: &str) -> 
         String::from_utf8_lossy(&output.stdout)
     );
 
-    run("fmt");
+    let second = run(&["check", "--fix"]);
+    assert!(second.status.success(), "{}", String::from_utf8_lossy(&second.stderr));
     assert_eq!(
         fs::read_to_string(&file_path).unwrap(),
         formatted,
-        "a second fmt pass must change nothing"
+        "a second fix pass must change nothing"
     );
     formatted
 }
@@ -496,15 +499,42 @@ fn sentence_spacing_preserves_inline_jsx_in_recovery() {
 }
 
 #[test]
-fn sentence_spacing_keeps_a_marked_sentence_ending_in_a_symbol() {
+fn sentence_spacing_keeps_a_sentence_ending_in_a_symbol() {
     let dir = TempDir::new().unwrap();
-    for mode in ["normalize", "sentence-pack"] {
+    let cases = [
+        ("**Use C++.**", "  "),
+        ("Use C++.", "  "),
+        ("Learn C#.", "  "),
+        ("It reached 95%.", "  "),
+        ("Use ++.", "  "),
+        ("See src/.", "  "),
+        ("It shipped 🎉.", "  "),
+        ("Try cafe\u{301}.", "  "),
+        (r"Use a literal backslash\\.", "  "),
+        ("Use .", " "),
+        ("Use ..", " "),
+        (r"Use **C++\.**", " "),
+    ];
+    let mut input = String::new();
+    let mut expected = String::new();
+    for (sentence, gap) in cases {
+        if !input.is_empty() {
+            input.push('\n');
+            expected.push('\n');
+        }
+        input.push_str(&format!("{sentence}\nNext sentence.\n"));
+        expected.push_str(&format!("{sentence}{gap}Next sentence.\n"));
+    }
+    for mode in ["sentence-pack", "normalize"] {
         let mode = format!("MD013.reflow-mode=\"{mode}\"");
         let settings = [ON, &[mode.as_str()]].concat();
-        assert_eq!(
-            fmt_with_rules(dir.path(), "**Use C++.**\nNext sentence.\n", &settings, "MD013"),
-            "**Use C++.**  Next sentence.\n"
-        );
+        for rules in ["MD013,MD064", "MD013"] {
+            assert_eq!(
+                fmt_with_rules(dir.path(), &input, &settings, rules),
+                expected,
+                "{rules}, {mode}"
+            );
+        }
     }
 }
 
