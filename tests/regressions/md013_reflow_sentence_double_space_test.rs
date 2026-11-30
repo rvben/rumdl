@@ -185,3 +185,41 @@ fn test_normalize_mode_joins_sentences_with_two_spaces() {
     let settings = [ON, &["MD013.reflow-mode=\"normalize\""]].concat();
     assert_eq!(fmt(dir.path(), input, &settings), expected);
 }
+
+#[test]
+fn test_two_spaces_stay_after_a_sentence_that_ends_inside_emphasis() {
+    let dir = TempDir::new().unwrap();
+    let input = "**Built not to stall.**  The sounds of the next cue are opened and decoded early, so nothing ever waits on the disk.\n";
+    let expected = indoc! {"
+        **Built not to stall.**  The sounds of the next cue are opened and decoded
+        early, so nothing ever waits on the disk.
+    "};
+    assert_eq!(fmt(dir.path(), input, ON), expected);
+}
+
+#[test]
+fn test_a_line_break_after_a_sentence_that_ends_inside_emphasis_joins_with_two_spaces() {
+    let dir = TempDir::new().unwrap();
+    let input = indoc! {"
+        **Built not to stall.**
+        The sounds of the next cue are opened and decoded early, so nothing ever waits on the disk.
+    "};
+    let expected = indoc! {"
+        **Built not to stall.**  The sounds of the next cue are opened and decoded
+        early, so nothing ever waits on the disk.
+    "};
+    assert_eq!(fmt(dir.path(), input, ON), expected);
+}
+
+#[test]
+fn test_emphasis_that_ends_no_sentence_still_takes_one_space() {
+    let dir = TempDir::new().unwrap();
+    // Italic, strong and strikethrough spans each end a sentence, while the
+    // colon inside the last one ends none
+    let input = "*First.*  Then __second!__  And ~~third?~~  Then **a note:**  this one runs on past the limit of eighty columns.\n";
+    let expected = indoc! {"
+        *First.*  Then __second!__  And ~~third?~~  Then **a note:** this one runs on
+        past the limit of eighty columns.
+    "};
+    assert_eq!(fmt(dir.path(), input, ON), expected);
+}

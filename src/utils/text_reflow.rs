@@ -12,7 +12,7 @@ use crate::utils::regex_cache::{
 };
 use crate::utils::sentence_utils::{
     get_abbreviations, is_after_sentence_ending_with_abbreviations, is_cjk_char, is_cjk_sentence_ending,
-    is_closing_bracket, is_closing_quote, is_opening_quote, text_ends_with_abbreviation,
+    is_closing_bracket, is_closing_emphasis, is_closing_quote, is_opening_quote, text_ends_with_abbreviation,
     text_ends_with_numbered_abbreviation,
 };
 use crate::utils::unicode::joins_cjk_soft_break;
@@ -2524,10 +2524,13 @@ fn ends_with_sentence_punct(text: &str) -> bool {
     text.ends_with('.') || text.ends_with('!') || text.ends_with('?')
 }
 
-/// Whether `text` ends with `.`, `!` or `?` before any brackets or quotes
-/// that close the sentence, as in `done.` or `(“done.”)`.
+/// Whether `text` ends with `.`, `!` or `?` before any brackets, quotes or
+/// emphasis delimiters that close the sentence, as in `done.`, `(“done.”)` or
+/// `**done.**`.
 fn ends_latin_sentence(text: &str) -> bool {
-    ends_with_sentence_punct(text.trim_end_matches(|c| is_closing_bracket(c) || is_closing_quote(c)))
+    ends_with_sentence_punct(
+        text.trim_end_matches(|c| is_closing_bracket(c) || is_closing_quote(c) || is_closing_emphasis(c)),
+    )
 }
 
 /// Whether `text` ends with a CJK sentence ender followed by the brackets or
@@ -7078,6 +7081,8 @@ mod tests {
         let on = Some(&abbreviations);
         assert_eq!(gap_separator("It ended.", "  ", on), "  ");
         assert_eq!(gap_separator("It ended.)", "   ", on), "  ");
+        assert_eq!(gap_separator("**It ended.**", "  ", on), "  ");
+        assert_eq!(gap_separator("**It goes**", "  ", on), " ");
         assert_eq!(gap_separator("It ended.", " ", on), " ");
         assert_eq!(gap_separator("It goes", "  ", on), " ");
         assert_eq!(gap_separator("Ask Dr.", "  ", on), " ");
