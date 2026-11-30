@@ -5,6 +5,7 @@ mod discovery_mixed_dir_file_args_issue_741_test;
 mod embedded_markdown_fix_gate_issue_643_test;
 mod escaped_brackets_test;
 mod exdoc_admonition_heading_issue_1023_test;
+mod exdoc_pipe_rows_test;
 mod exdoc_support;
 mod exdoc_tabset_issue_1023_test;
 mod fenced_code_on_list_marker_test;

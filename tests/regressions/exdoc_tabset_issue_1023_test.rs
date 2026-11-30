@@ -47,9 +47,12 @@ fn md001_is_the_only_rule_that_changes_tabs_under_the_title() {
 
 #[test]
 fn default_mode_rewrites_the_first_tab_under_the_title() {
-    let after = format_md001(TABS_UNDER_TITLE, Mode::Default);
-    assert!(after.contains("\n## Elixir\n"), "{after}");
-    assert!(after.contains("\n### Erlang\n"), "{after}");
+    let source = TABS_UNDER_TITLE.replace("\r\n", "\n");
+    for input in [source.clone(), source.replace('\n', "\r\n")] {
+        let after = format_md001(&input, Mode::Default);
+        assert!(after.lines().any(|line| line == "## Elixir"), "{after}");
+        assert!(after.lines().any(|line| line == "### Erlang"), "{after}");
+    }
 }
 
 #[test]

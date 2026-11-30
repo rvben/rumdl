@@ -60,14 +60,19 @@ fn run(subcommand: &str, args: &[&str], mode: Mode, input: &str) -> Output {
 
 /// Lines MD001 reports for `input`, from the JSON diagnostics.
 pub fn md001_lines(input: &str, mode: Mode) -> Vec<usize> {
-    let output = run("check", &["--enable", "MD001", "--output-format", "json"], mode, input);
+    rule_lines(input, mode, "MD001")
+}
+
+/// Lines reported by the selected rule.
+pub fn rule_lines(input: &str, mode: Mode, rule: &str) -> Vec<usize> {
+    let output = run("check", &["--enable", rule, "--output-format", "json"], mode, input);
     let stdout = String::from_utf8(output.stdout).expect("stdout is UTF-8");
     let diagnostics: Value = serde_json::from_str(&stdout).unwrap_or_else(|e| panic!("not JSON ({e}):\n{stdout}"));
     diagnostics
         .as_array()
         .unwrap_or_else(|| panic!("diagnostics are not an array:\n{stdout}"))
         .iter()
-        .filter(|d| d["rule"] == "MD001")
+        .filter(|d| d["rule"] == rule)
         .map(|d| d["line"].as_u64().expect("diagnostic has a line") as usize)
         .collect()
 }

@@ -58,3 +58,7 @@ style = "aligned"
 [per-file-flavor]
 "docs/**/*.md" = "mkdocs"
 "tests/fixtures/gh_aw/*.md" = "gh-aw"
+
+[per-file-ignores]
+# MD075's fixture exercises both diagnostics through the isolated CLI.
+"tests/fixtures/exdoc/pipe_rows.md" = ["MD075"]
