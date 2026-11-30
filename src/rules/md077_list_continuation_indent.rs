@@ -672,8 +672,9 @@ impl MD077ListContinuationIndent {
     fn parser_marker_lines(ctx: &NativeListSource<'_, '_>) -> Option<Vec<bool>> {
         use crate::utils::python_markdown_lists::{Source, marker_lines};
         let lines: Vec<&str> = ctx.content.split('\n').collect();
-        // Admonitions require the native indentation view. Do not build a
-        // marker model whose result cannot be used for this document.
+        // Preserve the native indentation fallback for spaced admonitions.
+        // A misplaced compact header is recognized in its own item, so list
+        // markers elsewhere in that document still use the parser's reading.
         if lines.iter().any(|line| {
             let trimmed = line.trim_start();
             trimmed.starts_with("!!! ") || trimmed.starts_with("??? ") || trimmed.starts_with("???+ ")
@@ -1846,13 +1847,21 @@ impl MD077ListContinuationIndent {
                 if Self::is_python_markdown_code(ctx, scope, line) || (scope.tight_only && line.saw_blank) {
                     return ControlFlow::Continue(());
                 }
-                if line.info.in_admonition {
+                if line.info.in_admonition
+                    || (strict_indent && crate::utils::mkdocs_admonitions::is_compact_admonition_start(line.trimmed))
+                {
                     if let Some(floor) = scope.code_column.and_then(|column| column.checked_sub(4))
                         && line.saw_blank
                         && actual < floor
                         && flagged_lines.insert(line.line_num)
                     {
                         warnings.push(Self::block_indent_warning(line.line_num, actual, floor, "Admonition"));
+                        // Reindenting a single body line cannot repair the misplaced header.
+                        let body_len = ctx.lines[line.line_num..]
+                            .iter()
+                            .take_while(|info| info.is_blank || info.visual_indent >= actual + 4)
+                            .count();
+                        flagged_lines.extend(line.line_num + 1..=line.line_num + body_len);
                     }
                     return ControlFlow::Continue(());
                 }
@@ -3285,6 +3294,34 @@ mod tests {
         assert!(check_mkdocs("- parent\n\n    !!! note\n        Nested body.\n").is_empty());
         assert!(check_mkdocs("- parent\n\n!!! note\n    Top-level body.\n").is_empty());
         assert!(check_mkdocs("- parent\n\n    ```md\n  !!! note\n      code sample\n    ```\n").is_empty());
+    }
+
+    #[test]
+    fn compact_admonition_escaping_a_list_warns_without_a_prose_fix() {
+        for marker in ["!!!note", "???note", "???+note"] {
+            let content = format!("- parent\n\n  {marker}\n      First paragraph.\n\n      Second paragraph.\n");
+            let warnings = check_mkdocs(&content);
+            assert_eq!(
+                warnings.iter().map(|w| (w.line, w.fix.is_none())).collect::<Vec<_>>(),
+                [(3, true)],
+                "{marker}"
+            );
+            assert!(warnings[0].message.contains("Admonition"), "{}", warnings[0].message);
+            assert_eq!(fix_mkdocs(&content), content);
+        }
+    }
+
+    #[test]
+    fn compact_admonition_does_not_turn_an_unrelated_paragraph_into_a_list() {
+        let content = "!!!note\n    body\n\npara\n- b\n\n  text\n";
+        assert!(check_mkdocs(content).is_empty());
+        for literal in ["!!!WARNING!!! do not run this", "???"] {
+            let source = format!("- parent\n\n  {literal}\n");
+            let warnings = check_mkdocs(&source);
+            assert_eq!(warnings.len(), 1);
+            assert!(!warnings[0].message.contains("Admonition"));
+            assert_eq!(fix_mkdocs(&source), source);
+        }
     }
 
     #[test]

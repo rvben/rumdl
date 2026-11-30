@@ -4937,6 +4937,28 @@ mod admonition_content_broader_rules {
     }
 
     #[test]
+    fn test_mkdocs_admonition_and_tab_markers_are_literal_inside_container_fences() {
+        for parent in ["!!!note", "!!! note", "=== \"Tab\""] {
+            let content = format!(
+                "# Test\n\n{parent}\n\n    ```text\n    !!!note\n    !!! note\n    === \"Example\"\n    ```\n\n!!!warning\n\n    Body\n"
+            );
+            let ctx = LintContext::new(&content, MarkdownFlavor::MkDocs, None);
+            assert!(ctx.lines[2].is_container_marker, "{parent}: container opener");
+            for i in [5, 6, 7] {
+                let info = &ctx.lines[i];
+                assert!(info.in_code_block, "{parent}: line {} is fenced code", i + 1);
+                assert!(!info.is_container_marker, "{parent}: line {} is literal", i + 1);
+            }
+            assert!(ctx.lines[10].is_container_marker, "{parent}: next admonition opener");
+            assert!(ctx.lines[12].in_admonition, "{parent}: next admonition body");
+            assert!(
+                !ctx.lines[12].in_code_block,
+                "{parent}: next admonition body is Markdown"
+            );
+        }
+    }
+
+    #[test]
     fn test_code_blocks_byte_ranges_exclude_admonition_content() {
         // Verify that the code_blocks byte ranges don't include admonition content
         let content = "# Test\n\n!!! note\n\n    Content here\n\n## Next\n";

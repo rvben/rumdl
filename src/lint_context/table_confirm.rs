@@ -837,11 +837,11 @@ fn opener_body(ev: &Evidence) -> Vec<bool> {
 fn is_valid_opener(line: &str) -> bool {
     static OPENER: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(
-            r#"^[ \t]*(?:(?:!!!|\?\?\?\+?) ?[A-Za-z0-9_-]+(?: +[A-Za-z0-9_-]+)*(?: +"[^"]*")?|=== +"[^"]*") *$"#,
+            r#"^[ \t]*(?:(?:!!!|\?\?\?\+?) [A-Za-z0-9_-]+(?: +[A-Za-z0-9_-]+)*(?: +"[^"]*")?|=== +"[^"]*") *$"#,
         )
         .unwrap()
     });
-    OPENER.is_match(line)
+    crate::utils::mkdocs_admonitions::is_compact_admonition_start(line) || OPENER.is_match(line)
 }
 
 fn is_opener(line: &str) -> bool {

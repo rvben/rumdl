@@ -1305,6 +1305,22 @@ fn mkdocs_a_table_directly_after_the_container_opener_is_confirmed() {
 }
 
 #[test]
+fn mkdocs_table_after_a_nested_admonition_belongs_to_the_outer_body() {
+    for nested in ["!!! b", "!!!b"] {
+        let before = format!("!!! a\n    text\n\n    {nested}\n");
+        let table = format!("{before}      |a|b|\n      |-|-|\n      |x|\n");
+        assert!(mkdocs_has_one_confirmed_table(&table));
+        assert_eq!(
+            mkdocs_fix(&MD056TableColumnCount, &table),
+            table.replace("|x|", "| x |  |")
+        );
+        let code = format!("{before}            |a|b|\n            |-|-|\n            |x|\n");
+        assert!(!mkdocs_has_one_confirmed_table(&code));
+        assert_eq!(mkdocs_fix(&MD056TableColumnCount, &code), code);
+    }
+}
+
+#[test]
 fn mkdocs_a_table_continuing_the_opener_paragraph_is_not_confirmed() {
     for doc in [
         "!!! note\n    text\n    |a|b|\n    |-|-|\n    |x|y|\n",
@@ -1350,7 +1366,6 @@ fn mkdocs_indented_code_after_the_container_opener_is_not_a_table() {
         "???  note\n    |a|b|\n    |-|-|\n",
         "=== Label\n    |a|b|\n    |-|-|\n",
         " !!! note\n     |a|b|\n     |-|-|\n",
-        "!!! a\n    text\n\n    !!! b\n      |a|b|\n      |-|-|\n",
         "!!! a\n     !!! b\n         |a|b|\n         |-|-|\n",
         "!!! note\n    <pre>\n    !!! tip\n        |a|b|\n        |-|-|\n    </pre>\n",
         "<pre>\n\n!!! note\n    |a|b|\n    |-|-|\n</pre>\n",

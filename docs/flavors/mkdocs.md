@@ -36,6 +36,8 @@ Use [module.function][] in your code.
 
 ### Admonitions
 
+The space before the type is optional. For example, `!!!note`, `???tip`, and `???+warning` open admonitions.
+
 MkDocs admonition syntax is recognized:
 
 ```markdown

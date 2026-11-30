@@ -85,6 +85,159 @@ pub enum MarkdownContent {
     Span,
 }
 
+/// Lines hidden from block extensions by Python-Markdown's HTML preprocessor.
+/// CommonMark supplies genuine block starts, excluding tags written as code.
+/// A Python-Markdown element keeps its content mode across blank lines until
+/// its closing tag. A raw parent also keeps its descendants raw.
+pub(crate) fn raw_block_lines(lines: &[&str], fenced: &std::collections::BTreeSet<usize>) -> Vec<bool> {
+    use super::header_id_utils::{HTML_TAG_ATTRIBUTES_PATTERN, HTML_TAG_NAME_PATTERN};
+    use pulldown_cmark::{Event, Parser, Tag};
+    use std::sync::LazyLock;
+
+    static TAG: LazyLock<regex::Regex> = LazyLock::new(|| {
+        let open = format!(r"<({HTML_TAG_NAME_PATTERN}){HTML_TAG_ATTRIBUTES_PATTERN}\s*/?>");
+        regex::Regex::new(&format!(
+            r"(?s:<!--.*?(?:-->|\z))|</({HTML_TAG_NAME_PATTERN})\s*>|{open}"
+        ))
+        .unwrap()
+    });
+
+    static SCRIPT_END: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)</script\s*>").unwrap());
+    static STYLE_END: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)</style\s*>").unwrap());
+
+    let mut raw = vec![false; lines.len()];
+    let source = lines.join("\n");
+    let starts: Vec<_> = std::iter::once(0)
+        .chain(source.match_indices('\n').map(|(at, _)| at + 1))
+        .collect();
+    let line_at = |offset| starts.partition_point(|&start| start <= offset) - 1;
+    let blocks: Vec<_> = Parser::new(&source)
+        .into_offset_iter()
+        .filter_map(|(event, range)| {
+            matches!(event, Event::Start(Tag::HtmlBlock) | Event::InlineHtml(_)).then_some(range)
+        })
+        .collect();
+    // A SuperFence inside a markdown-enabled HTML block is a code sample even
+    // where CommonMark returns one HTML event for the wrapper and its contents.
+    let mut visible = source.into_bytes();
+    for &i in fenced {
+        let end = starts.get(i + 1).copied().map_or(visible.len(), |next| next - 1);
+        visible[starts[i]..end].fill(b' ');
+    }
+    let source = String::from_utf8(visible).unwrap();
+    let mut elements: Vec<(&str, bool)> = Vec::new();
+    let mut raw_from = None;
+    let mut tail_line = None;
+    let mut cursor = 0;
+    let mut blocks = blocks.into_iter().peekable();
+    while cursor < source.len() {
+        // Inside raw HTML the HTML preprocessor reads tags even on lines that
+        // CommonMark calls indented code. Outside it, parser spans exclude code.
+        let limit = if raw_from.is_some() {
+            source.len()
+        } else {
+            while blocks.next_if(|range| range.end <= cursor).is_some() {}
+            let Some(range) = blocks.peek() else { break };
+            cursor = cursor.max(range.start);
+            range.end
+        };
+        let Some(cap) = TAG.captures_at(&source[..limit], cursor) else {
+            cursor = limit;
+            continue;
+        };
+        let tag = cap.get(0).unwrap();
+        let start = tag.start();
+        let first = line_at(start);
+        let end = tag.end();
+        cursor = end;
+        let last = line_at(end - 1);
+        // HTML is extracted before lists are parsed. At most three physical
+        // spaces precede a root tag, unless a block just closed on this line.
+        let prefix = &source[starts[first]..start];
+        let at_margin = tail_line == Some(first) || (prefix.len() <= 3 && prefix.bytes().all(|b| b == b' '));
+        if tag.as_str().starts_with("<!--") {
+            raw[first..=last].fill(true);
+            continue;
+        }
+        if let Some(name) = cap.get(1) {
+            if let Some(open) = elements
+                .iter()
+                .rposition(|(tag, _)| tag.eq_ignore_ascii_case(name.as_str()))
+            {
+                elements.truncate(open);
+                if elements.is_empty() {
+                    tail_line = Some(last);
+                }
+            }
+        } else {
+            let name = cap.get(2).unwrap().as_str();
+            let lower = name.to_ascii_lowercase();
+            if !MARKDOWN_ATTRIBUTE_ELEMENTS.contains(&lower.as_str())
+                && !matches!(
+                    lower.as_str(),
+                    "canvas" | "math" | "option" | "pre" | "script" | "style" | "textarea"
+                )
+                || tag.as_str().ends_with("/>")
+                || (!at_margin && raw_from.is_none())
+            {
+                continue;
+            }
+            // HTMLParser treats script and style contents as character data.
+            // A quoted tag or comment inside one cannot change the element stack.
+            if let Some(closer) = match lower.as_str() {
+                "script" => Some(&*SCRIPT_END),
+                "style" => Some(&*STYLE_END),
+                _ => None,
+            } {
+                let close = closer.find_at(&source, end);
+                cursor = close.map_or(source.len(), |close| close.end());
+                if elements.is_empty() && close.is_some() {
+                    tail_line = Some(line_at(cursor - 1));
+                }
+                raw[first..=line_at(cursor - 1)].fill(true);
+                continue;
+            }
+            let span_by_default = matches!(
+                lower.as_str(),
+                "address"
+                    | "dd"
+                    | "dt"
+                    | "h1"
+                    | "h2"
+                    | "h3"
+                    | "h4"
+                    | "h5"
+                    | "h6"
+                    | "legend"
+                    | "li"
+                    | "p"
+                    | "summary"
+                    | "td"
+                    | "th"
+            );
+            let allow = MARKDOWN_ATTRIBUTE_ELEMENTS.contains(&lower.as_str())
+                && super::html_elements::extract_attribute_with_range(tag.as_str(), "markdown").is_some_and(
+                    |(value, range)| {
+                        let bare =
+                            value.is_empty() && !matches!(tag.as_str().as_bytes().get(range.start), Some(b'\'' | b'"'));
+                        value == "block" || (!span_by_default && (bare || matches!(value.as_str(), "1" | "markdown")))
+                    },
+                );
+            elements.push((name, !allow || raw_from.is_some()));
+            raw[first..=last].fill(true);
+        }
+        if elements.last().is_some_and(|(_, hidden)| *hidden) {
+            raw_from.get_or_insert(first);
+        } else if let Some(start) = raw_from.take() {
+            raw[start..=last].fill(true);
+        }
+    }
+    if let Some(start) = raw_from {
+        raw[start..].fill(true);
+    }
+    raw
+}
+
 /// Whether the line holds nothing but the opening tag of an element that declares
 /// block Markdown content, so the content starts on the next line.
 pub fn opens_markdown_block_alone(line: &str) -> bool {

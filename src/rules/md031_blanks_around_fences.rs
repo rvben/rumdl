@@ -510,7 +510,7 @@ impl Rule for MD031BlanksAroundFences {
                 }
 
                 // Check for MkDocs admonition start
-                if mkdocs_admonitions::is_admonition_start(line) {
+                if ctx.lines[i].is_container_marker && mkdocs_admonitions::is_admonition_start(line) {
                     // Check for blank line before admonition
                     if i > 0
                         && !Self::is_effectively_empty_line(i - 1, lines, ctx)
@@ -611,7 +611,8 @@ impl Rule for MD031BlanksAroundFences {
             return true;
         }
         let has_fences = ctx.likely_has_code() || ctx.has_char('~');
-        let has_mkdocs_admonitions = ctx.flavor == crate::config::MarkdownFlavor::MkDocs && ctx.content.contains("!!!");
+        let has_mkdocs_admonitions = ctx.flavor == crate::config::MarkdownFlavor::MkDocs
+            && (ctx.content.contains("!!!") || ctx.content.contains("???"));
         let has_colon_fences = ctx.flavor.supports_colon_code_fences() && ctx.content.contains(":::");
         let has_myst_directives = ctx.flavor.supports_myst_directives() && ctx.content.contains(":::");
         !has_fences && !has_mkdocs_admonitions && !has_colon_fences && !has_myst_directives

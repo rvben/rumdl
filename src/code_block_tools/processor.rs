@@ -733,6 +733,8 @@ impl<'a> CodeBlockToolProcessor<'a> {
             }
         }
 
+        let admonition_openers = mkdocs_admonitions::opener_lines(&lines, &in_fenced_block);
+
         // Track current MkDocs context indent level
         // We only need to know if we're inside any MkDocs block, so a simple stack suffices.
         let mut context_indent_stack: Vec<usize> = Vec::new();
@@ -758,8 +760,7 @@ impl<'a> CodeBlockToolProcessor<'a> {
             .collect();
 
         for (i, line) in lines.iter().enumerate() {
-            let line_indent = crate::utils::mkdocs_common::get_line_indent(line);
-            let is_admonition = mkdocs_admonitions::is_admonition_start(line);
+            let line_indent = mkdocs_admonitions::indent_columns(line);
             let is_tab = mkdocs_tabs::is_tab_marker(line);
 
             // Pop contexts when the current line is not indented enough to be content.
@@ -785,8 +786,8 @@ impl<'a> CodeBlockToolProcessor<'a> {
             }
 
             // Check for admonition start — push new context
-            if is_admonition && let Some(indent) = mkdocs_admonitions::get_admonition_indent(line) {
-                context_indent_stack.push(indent);
+            if admonition_openers[i] {
+                context_indent_stack.push(line_indent);
                 continue;
             }
 
@@ -3509,6 +3510,15 @@ fn main() {}
 
         assert_eq!(blocks.len(), 1, "Should detect code block inside MkDocs admonition");
         assert_eq!(blocks[0].language, "python");
+    }
+
+    #[test]
+    fn compact_admonition_extracts_fences_only_at_container_margins() {
+        let config = default_config();
+        let processor = CodeBlockToolProcessor::new(&config, MarkdownFlavor::MkDocs);
+        let source = "    !!!note\n\n        ```python\n        literal\n        ```\n\n- item\n\n    ???+tip\n\n        ```python\n        rendered\n        ```\n";
+        let blocks = processor.extract_code_blocks(source);
+        assert_eq!(blocks.iter().map(|block| block.start_line).collect::<Vec<_>>(), [10]);
     }
 
     #[test]

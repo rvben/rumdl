@@ -423,10 +423,11 @@ static SOLE_HTML_TAG: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^</?[A-Za-z][A-Za-z0-9-]*(\s[^<>]*)?/?>$").expect("valid tag pattern"));
 
 fn is_container_opener(line: &str) -> bool {
-    ["!!!", "???", "???+", "==="].iter().any(|marker| {
-        line.strip_prefix(marker)
-            .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
-    })
+    crate::utils::mkdocs_admonitions::is_compact_admonition_start(line)
+        || ["!!!", "???", "???+", "==="].iter().any(|marker| {
+            line.strip_prefix(marker)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+        })
 }
 
 /// Destinations inside MkDocs containers, parsed from the dedented body text.

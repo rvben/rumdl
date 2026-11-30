@@ -1,4 +1,6 @@
 use regex::Regex;
+use std::cell::LazyCell;
+use std::collections::BTreeSet;
 /// MkDocs Admonitions detection utilities
 ///
 /// The Admonitions extension provides specially-styled content blocks for
@@ -27,68 +29,105 @@ static ADMONITION_MARKER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(\s*)
 /// Pattern to validate admonition type characters
 static VALID_TYPE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[a-zA-Z][a-zA-Z0-9_-]*$").unwrap());
 
-// Common admonition types recognized by MkDocs
-// Note: Any word is valid as a custom type, so this list is informational
-// Types: note, abstract, info, tip, success, question, warning, failure, danger, bug, example, quote
+// Python-Markdown and PyMdown allow adjacent type words, separated classes and a quoted title.
+// Tabs are expanded before the extensions match the header.
+static COMPACT_SUFFIX: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"^[\p{L}\p{N}_-]+(?:[ \t]+[\p{L}\p{N}_-]+)*(?:[ \t]+".*")?[ \t]*\z"#).unwrap());
 
-/// Check if a line is an admonition start marker
+fn suffix(line: &str) -> Option<&str> {
+    let text = line.trim_start();
+    text.strip_prefix("!!!")
+        .or_else(|| text.strip_prefix("???+"))
+        .or_else(|| text.strip_prefix("???"))
+}
+
+fn is_compact(suffix: &str) -> bool {
+    COMPACT_SUFFIX.is_match(suffix.trim_end_matches('\r'))
+}
+
+pub(crate) fn is_compact_admonition_start(line: &str) -> bool {
+    suffix(line).is_some_and(is_compact)
+}
+
+/// Check whether a line has an admonition header, independent of its containing block.
 pub fn is_admonition_start(line: &str) -> bool {
-    let prefix = line.trim_start();
-    if !prefix.starts_with("!!!") && !prefix.starts_with("???") {
-        return false;
+    let Some(suffix) = suffix(line) else { return false };
+    if !suffix.starts_with(char::is_whitespace) {
+        return is_compact(suffix);
     }
-    // First check with the basic marker
-    if !ADMONITION_MARKER.is_match(line) {
-        return false;
-    }
-
-    // Extract and validate the type
-    let trimmed = line.trim_start();
-    let after_marker = if let Some(stripped) = trimmed.strip_prefix("!!!") {
-        stripped
-    } else if let Some(stripped) = trimmed.strip_prefix("???+") {
-        stripped
-    } else if let Some(stripped) = trimmed.strip_prefix("???") {
-        stripped
-    } else {
-        return false;
-    };
-
-    let after_marker = after_marker.trim_start();
-    if after_marker.is_empty() {
-        return false;
-    }
-
-    // Extract the type (first word)
-    let type_part = after_marker.split_whitespace().next().unwrap_or("");
-
-    // Validate the type contains only allowed characters
-    if !VALID_TYPE.is_match(type_part) {
-        return false;
-    }
-
-    // Final check with the full regex
-    ADMONITION_START.is_match(line)
+    // Retain lenient spaced headers, including an unfinished title.
+    suffix
+        .split_whitespace()
+        .next()
+        .is_some_and(|kind| VALID_TYPE.is_match(kind))
+        && ADMONITION_START.is_match(line)
 }
 
-/// Check if a line contains any admonition marker
+/// Check if a line contains any admonition marker.
 pub fn is_admonition_marker(line: &str) -> bool {
-    ADMONITION_MARKER.is_match(line)
+    ADMONITION_MARKER.is_match(line) || is_compact_admonition_start(line)
 }
 
-/// Extract the indentation level of an admonition (for tracking nested content)
+pub(crate) fn indent_columns(line: &str) -> usize {
+    crate::lint_context::column_at(line, line.len() - line.trim_start_matches([' ', '\t']).len())
+}
+
+/// Extract the indentation level of an admonition (for tracking nested content).
 pub fn get_admonition_indent(line: &str) -> Option<usize> {
-    if ADMONITION_START.is_match(line) {
-        // Use consistent indentation calculation (tabs = 4 spaces)
-        return Some(super::mkdocs_common::get_line_indent(line));
-    }
-    None
+    (ADMONITION_START.is_match(line) || is_compact_admonition_start(line)).then(|| indent_columns(line))
+}
+
+/// An indented compact header is structural only at the margin of a Markdown container.
+/// Defer the block model until the first candidate with indentation.
+pub(crate) fn opener_lines(lines: &[&str], in_fence: &[bool]) -> Vec<bool> {
+    let fences = LazyCell::new(|| {
+        let mut openers = BTreeSet::new();
+        let mut inside = BTreeSet::new();
+        for (i, &fenced) in in_fence.iter().enumerate() {
+            if fenced {
+                if i == 0 || !in_fence[i - 1] {
+                    openers.insert(i);
+                } else {
+                    inside.insert(i);
+                }
+            }
+        }
+        super::pymdown_blocks::add_nested_fences(lines, &mut openers, &mut inside);
+        (openers, inside)
+    });
+    let raw_html = LazyCell::new(|| {
+        lines
+            .iter()
+            .any(|line| line.trim_start().starts_with('<'))
+            .then(|| super::mkdocs_html_markdown::raw_block_lines(lines, &fences.1))
+    });
+    let nested = LazyCell::new(|| {
+        super::python_markdown_lists::directive_lines(&super::python_markdown_lists::Source {
+            lines,
+            fence_openers: &fences.0,
+            fence_inside: &fences.1,
+        })
+    });
+    lines
+        .iter()
+        .enumerate()
+        .map(|(i, &line)| {
+            let Some(rest) = suffix(line) else { return false };
+            if rest.starts_with(char::is_whitespace) {
+                return is_admonition_start(line);
+            }
+            is_compact(rest)
+                && !raw_html.as_ref().is_some_and(|raw| raw[i])
+                && !fences.1.contains(&i)
+                && (line.starts_with(['!', '?']) || nested.as_ref().is_some_and(|open| open[i]))
+        })
+        .collect()
 }
 
 /// Check if a line is part of admonition content (based on indentation)
 pub fn is_admonition_content(line: &str, base_indent: usize) -> bool {
     // Admonition content must be indented at least 4 spaces more than the marker
-    let line_indent = super::mkdocs_common::get_line_indent(line);
+    let line_indent = indent_columns(line);
 
     // Empty lines within admonitions are allowed
     if line.trim().is_empty() {
@@ -99,59 +138,14 @@ pub fn is_admonition_content(line: &str, base_indent: usize) -> bool {
     line_indent >= base_indent + 4
 }
 
-/// Check if content at a byte position is within an admonition block
-/// Uses a stack-based approach to properly handle nested admonitions.
+/// Whether the byte position belongs to a rendered MkDocs admonition.
 pub fn is_within_admonition(content: &str, position: usize) -> bool {
-    let lines: Vec<&str> = content.lines().collect();
-    let mut byte_pos = 0;
-    // Stack of admonition indent levels (supports nesting)
-    let mut admonition_stack: Vec<usize> = Vec::new();
-
-    for line in lines {
-        let line_end = byte_pos + line.len();
-        let line_indent = super::mkdocs_common::get_line_indent(line);
-
-        // Check if we're starting a new admonition
-        if is_admonition_start(line) {
-            let admon_indent = get_admonition_indent(line).unwrap_or(0);
-
-            // Pop any outer admonitions that this one is not nested within.
-            // An admonition is nested within a parent if its marker appears in
-            // the parent's content area (indented >= parent_indent + 4)
-            while let Some(&parent_indent) = admonition_stack.last() {
-                if admon_indent >= parent_indent + 4 {
-                    // This admonition is nested inside the parent's content
-                    break;
-                }
-                // Not nested within this parent, pop it
-                admonition_stack.pop();
-            }
-
-            // Push this admonition onto the stack
-            admonition_stack.push(admon_indent);
-        } else if !admonition_stack.is_empty() && !line.trim().is_empty() {
-            // Non-empty line - check if we're still within any admonition
-            // Pop admonitions whose content indent requirement is not met
-            while let Some(&admon_indent) = admonition_stack.last() {
-                if line_indent >= admon_indent + 4 {
-                    // Content is properly indented for this admonition
-                    break;
-                }
-                // Content not indented enough, exit this admonition
-                admonition_stack.pop();
-            }
-        }
-
-        // Check if the position is within this line and we're in any admonition
-        if byte_pos <= position && position <= line_end && !admonition_stack.is_empty() {
-            return true;
-        }
-
-        // Account for newline character
-        byte_pos = line_end + 1;
+    if position > content.len() || (position == content.len() && content.ends_with('\n')) {
+        return false;
     }
-
-    false
+    let ctx = crate::lint_context::LintContext::new(content, crate::config::MarkdownFlavor::MkDocs, None);
+    let line = ctx.lines.partition_point(|line| line.byte_offset <= position);
+    ctx.line_info(line).is_some_and(|info| info.in_admonition)
 }
 
 #[cfg(test)]
@@ -175,6 +169,40 @@ mod tests {
                 let source = format!("{prefix}{marker} note");
                 assert!(!ADMONITION_MARKER.is_match(&source), "{source:?}");
                 assert!(!is_admonition_start(&source), "{source:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn compact_admonition_headers_match_complete_type_and_title() {
+        for marker in ["!!!", "???", "???+"] {
+            for suffix in [
+                "note",
+                "1st",
+                "x²",
+                "custom-type inline end",
+                "détail_2 \"A title\"",
+                "warning\t\"\"",
+            ] {
+                let line = format!("    {marker}{suffix}");
+                assert!(is_admonition_start(&line), "{line:?}");
+                assert_eq!(get_admonition_indent(&line), Some(4), "{line:?}");
+                assert!(is_admonition_marker(&line), "{line:?}");
+            }
+            for suffix in [
+                "",
+                "cafe\u{0301}",
+                "क\u{093e}",
+                "a\u{200c}b",
+                "!",
+                "+!",
+                "note!",
+                "note extra!",
+                "note \"unterminated",
+            ] {
+                let line = format!("{marker}{suffix}");
+                assert!(!is_admonition_start(&line), "{line:?}");
+                assert_eq!(get_admonition_indent(&line), None, "{line:?}");
             }
         }
     }
@@ -217,6 +245,21 @@ mod tests {
         // Base indent 4, content must be indented 8+
         assert!(is_admonition_content("        Content", 4));
         assert!(!is_admonition_content("    Not enough", 4));
+    }
+
+    #[test]
+    fn compact_admonition_position_uses_rendered_container_context() {
+        for (source, expected) in [
+            ("    !!!note\n        body", false),
+            ("```\n!!!note\n    body", false),
+            ("!!!note\n    body", true),
+        ] {
+            assert_eq!(
+                is_within_admonition(source, source.find("body").unwrap()),
+                expected,
+                "{source:?}"
+            );
+        }
     }
 
     #[test]

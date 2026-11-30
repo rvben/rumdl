@@ -414,7 +414,9 @@ impl Parser {
     fn run_admonition(&mut self, parent: usize, blocks: &mut VecDeque<Block<'_>>, at: usize) {
         let mut before = blocks.pop_front().unwrap_or_default();
         let body = before.split_off(at + 1);
-        before.pop();
+        if let (Some(header), Some(openers)) = (before.pop(), &mut self.directive_lines) {
+            openers[header.idx] = true;
+        }
         self.parse_chunk(parent, &before);
         let container = self.sub_element(parent, Tag::Admonition);
         self.parse_admonition_body(container, body, blocks);
@@ -825,7 +827,7 @@ fn line_model(source: &Source<'_>) -> Option<LineModel> {
     })
 }
 
-/// PyMdown openers in paragraph text after quote, admonition and list margins are removed.
+/// PyMdown block, admonition and tab openers after container margins are removed.
 pub(crate) fn directive_lines(source: &Source<'_>) -> Option<Vec<bool>> {
     parse_source(source, true)?.directive_lines
 }
