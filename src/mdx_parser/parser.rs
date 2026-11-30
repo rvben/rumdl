@@ -9,6 +9,22 @@ use crate::mdx_parser::tokenizer::Tokenizer;
 use alloc::{string::String, vec, vec::Vec};
 use core::cell::Cell;
 
+/// Sorted, normalized labels from the document containing a parsed fragment.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DocumentLabels<'a> {
+    pub references: &'a [String],
+    pub footnotes: &'a [String],
+}
+
+pub fn sorted_labels<'a>(ids: impl Iterator<Item = &'a str>) -> Vec<String> {
+    let mut labels: Vec<_> = ids
+        .map(crate::mdx_parser::util::normalize_identifier::normalize_identifier)
+        .collect();
+    labels.sort_unstable();
+    labels.dedup();
+    labels
+}
+
 /// Info needed, in all content types, when parsing markdown.
 ///
 /// Importantly, this contains a set of known definitions.
@@ -23,14 +39,28 @@ pub struct ParseState<'a> {
     pub bytes: &'a [u8],
     /// Set of defined definition identifiers.
     pub definitions: Vec<String>,
+    /// Sorted, normalized definitions supplied by the document owning this fragment.
+    pub document_labels: DocumentLabels<'a>,
     /// Set of defined GFM footnote definition identifiers.
     pub gfm_footnote_definitions: Vec<String>,
+}
+
+impl ParseState<'_> {
+    pub fn has_definition(&self, id: &str) -> bool {
+        let compare = |known: &String| known.as_str().cmp(id);
+        self.definitions.binary_search_by(compare).is_ok()
+            || self.document_labels.references.binary_search_by(compare).is_ok()
+    }
 }
 
 /// Turn a string of markdown into events.
 ///
 /// Passes the bytes back so the compiler can access the source.
-pub fn parse<'a>(value: &'a str, options: &'a ParseOptions) -> Result<(Vec<Event>, ParseState<'a>), message::Message> {
+pub fn parse<'a>(
+    value: &'a str,
+    options: &'a ParseOptions,
+    document_labels: DocumentLabels<'a>,
+) -> Result<(Vec<Event>, ParseState<'a>), message::Message> {
     let bytes = value.as_bytes();
 
     let mut parse_state = ParseState {
@@ -40,6 +70,7 @@ pub fn parse<'a>(value: &'a str, options: &'a ParseOptions) -> Result<(Vec<Event
             .mdx_parse_budget_factor
             .map(|factor| Cell::new(factor.saturating_mul(bytes.len()))),
         definitions: vec![],
+        document_labels,
         gfm_footnote_definitions: vec![],
     };
 
@@ -79,5 +110,29 @@ pub fn parse<'a>(value: &'a str, options: &'a ParseOptions) -> Result<(Vec<Event
         }
 
         result = subtokenize(&mut events, &parse_state, None)?;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fragment_borrows_document_definitions() {
+        let definitions: Vec<_> = (0..600).map(|i| format!("REF{i:03}")).collect();
+        let options = ParseOptions::default();
+        let (_, state) = parse(
+            "[ref500] and [local]\n\n[local]: /help",
+            &options,
+            DocumentLabels {
+                references: &definitions,
+                footnotes: &[],
+            },
+        )
+        .unwrap();
+        assert!(core::ptr::eq(state.document_labels.references, definitions.as_slice()));
+        assert_eq!(state.definitions, ["LOCAL"]);
+        assert!(state.has_definition("REF500"));
+        assert!(!state.has_definition("MISSING"));
     }
 }

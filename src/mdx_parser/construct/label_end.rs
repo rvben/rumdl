@@ -260,7 +260,11 @@ pub fn after(tokenizer: &mut Tokenizer) -> State {
     // be defined; without them, text also starts labels at `\[`.
     let may_be_defined = !(parse_state.options.constructs.character_escape
         && has_label_start_after(tokenizer, start.start.0))
-        && (!parse_state.definitions.is_empty() || (is_footnote && !parse_state.gfm_footnote_definitions.is_empty()));
+        && (!parse_state.definitions.is_empty()
+            || !parse_state.document_labels.references.is_empty()
+            || (is_footnote
+                && (!parse_state.gfm_footnote_definitions.is_empty()
+                    || !parse_state.document_labels.footnotes.is_empty())));
 
     let indices = (
         tokenizer.events[start.start.1].point.index,
@@ -276,7 +280,10 @@ pub fn after(tokenizer: &mut Tokenizer) -> State {
 
     // See if this matches a footnote definition.
     if is_footnote {
-        if may_be_defined && parse_state.gfm_footnote_definitions.binary_search(&id).is_ok() {
+        if may_be_defined
+            && (parse_state.gfm_footnote_definitions.binary_search(&id).is_ok()
+                || parse_state.document_labels.footnotes.binary_search(&id).is_ok())
+        {
             return State::Retry(StateName::LabelEndOk);
         }
 
@@ -286,7 +293,7 @@ pub fn after(tokenizer: &mut Tokenizer) -> State {
         id = normalize_identifier(Slice::from_indices(tokenizer.parse_state.bytes, indices.0 - 1, indices.1).as_str());
     }
 
-    let defined = may_be_defined && parse_state.definitions.binary_search(&id).is_ok();
+    let defined = may_be_defined && parse_state.has_definition(&id);
 
     match tokenizer.current {
         // Resource (`[asd](fgh)`)?
@@ -603,9 +610,8 @@ pub fn reference_full_after(tokenizer: &mut Tokenizer) -> State {
 
     if tokenizer
         .parse_state
-        .definitions
-        // We don’t care about virtual spaces, so `as_str` is fine.
-        .binary_search(&normalize_identifier(
+        // The source indices omit virtual spaces.
+        .has_definition(&normalize_identifier(
             Slice::from_position(
                 tokenizer.parse_state.bytes,
                 &Position::from_exit_event(
@@ -619,7 +625,6 @@ pub fn reference_full_after(tokenizer: &mut Tokenizer) -> State {
             )
             .as_str(),
         ))
-        .is_ok()
     {
         State::Ok
     } else {

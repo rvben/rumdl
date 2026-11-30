@@ -15,41 +15,79 @@ use super::types::*;
 static BARE_EMAIL_PATTERN: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}").unwrap());
 
-/// Scan MkDocs container lines for code spans that pulldown-cmark missed.
-///
-/// pulldown-cmark treats 4-space-indented MkDocs content (admonitions, content tabs,
-/// markdown HTML blocks) as indented code blocks, so it never emits `Event::Code` for
-/// backtick spans within those regions. This function dedents contiguous runs of container
-/// lines and reparses them with pulldown-cmark, which correctly handles both single-line
-/// and multi-line code spans including all CommonMark edge cases.
-pub(super) fn scan_mkdocs_container_code_spans(
+/// Visit flavor-specific Markdown bodies with a byte map back to the document.
+/// Pulldown-cmark treats the surrounding container as an HTML or code block.
+fn visit_container_inline_sources(
+    flavor: MarkdownFlavor,
     content: &str,
     lines: &[LineInfo],
-    existing_ranges: &[(usize, usize)],
-) -> Vec<(usize, usize)> {
-    let mut extra_ranges: Vec<(usize, usize)> = Vec::new();
+    markers: &[char],
+    separate_blocks: bool,
+    visit: impl FnMut(&str, &[(usize, usize)]),
+) {
+    match flavor {
+        MarkdownFlavor::MkDocs => visit_mkdocs_inline_sources(content, lines, markers, separate_blocks, visit),
+        MarkdownFlavor::MDX => visit_jsx_inline_sources(content, lines, markers, separate_blocks, visit),
+        _ => {}
+    }
+}
 
+fn visit_mkdocs_inline_sources(
+    content: &str,
+    lines: &[LineInfo],
+    markers: &[char],
+    separate_blocks: bool,
+    mut visit: impl FnMut(&str, &[(usize, usize)]),
+) {
+    let is_header = |line: &LineInfo| {
+        let text = line.content(content);
+        !line.in_code_block && (mkdocs_admonitions::is_admonition_start(text) || mkdocs_tabs::is_tab_marker(text))
+    };
+    // Fences belong to their surrounding list or container. The Markdown
+    // parser skips their contents and resumes at the correct list indentation.
+    let in_run = |line: &LineInfo| line.in_mkdocs_container() && (separate_blocks || !line.in_code_block);
     // Process contiguous runs of MkDocs container lines
+    let mut margins = Vec::new();
     let mut i = 0;
     while i < lines.len() {
         // Find start of a container run
-        if !lines[i].in_mkdocs_container() || lines[i].in_code_block {
+        if !in_run(&lines[i]) {
+            if !lines[i].in_mkdocs_container() && !lines[i].is_blank {
+                margins.clear();
+            }
             i += 1;
             continue;
         }
 
-        // Collect the contiguous run
         let run_start = i;
-        while i < lines.len() && lines[i].in_mkdocs_container() && !lines[i].in_code_block {
+        let header = separate_blocks && is_header(&lines[i]);
+        if separate_blocks && !lines[i].is_blank {
+            margins.truncate(margins.partition_point(|&indent| indent <= lines[i].indent));
+            if header {
+                margins.push(lines[i].indent + 4);
+            }
+        }
+        while i < lines.len() && in_run(&lines[i]) {
+            let line = &lines[i];
+            // Titles are distinct inline contexts. Returning to a less indented
+            // container ends its nested body, whose lines need their own dedent.
+            if separate_blocks
+                && i > run_start
+                && (header
+                    || is_header(line)
+                    || !line.is_blank && margins.last().is_some_and(|&indent| line.indent < indent))
+            {
+                break;
+            }
             i += 1;
         }
         let run_end = i;
 
-        // Quick check: any backticks in this run?
-        let has_backticks = lines[run_start..run_end]
+        // Skip runs without relevant inline syntax.
+        let has_syntax = lines[run_start..run_end]
             .iter()
-            .any(|li| li.content(content).contains('`'));
-        if !has_backticks {
+            .any(|li| li.content(content).contains(markers));
+        if !has_syntax {
             continue;
         }
 
@@ -65,13 +103,11 @@ pub(super) fn scan_mkdocs_container_code_spans(
                 if li.is_blank || li.indent == 0 {
                     return false;
                 }
-                let line_text = li.content(content);
-                // Exclude container openers from min_indent calculation
-                !(mkdocs_admonitions::is_admonition_start(line_text) || mkdocs_tabs::is_tab_marker(line_text))
+                !is_header(li)
             })
             .map(|li| li.indent)
             .min()
-            .unwrap_or(0);
+            .unwrap_or(if header { lines[run_start].indent } else { 0 });
 
         // Build dedented string and line map for offset translation.
         // Each entry: (byte offset in dedented string, byte offset in original document)
@@ -89,47 +125,17 @@ pub(super) fn scan_mkdocs_container_code_spans(
             dedented.push('\n');
         }
 
-        // Parse the dedented string with pulldown-cmark
-        let parser = Parser::new(&dedented).into_offset_iter();
-        for (event, range) in parser {
-            if let Event::Code(_) = event {
-                let orig_start = dedented_to_original(range.start, &line_map);
-                let orig_end = dedented_to_original(range.end, &line_map);
-
-                // Skip ranges already detected by the initial pulldown-cmark pass
-                let overlaps = existing_ranges.iter().any(|&(s, e)| s < orig_end && e > orig_start);
-                if !overlaps {
-                    extra_ranges.push((orig_start, orig_end));
-                }
-            }
-        }
+        visit(&dedented, &line_map);
     }
-
-    if extra_ranges.is_empty() {
-        return Vec::new();
-    }
-
-    extra_ranges.sort_unstable_by_key(|&(start, _)| start);
-    extra_ranges
 }
 
-/// Scan JSX block content lines for code spans that pulldown-cmark missed.
-///
-/// When pulldown-cmark processes MDX content, it sees `<ComponentName ...>` and starts
-/// an HTML block. Inside HTML blocks pulldown-cmark does not parse inline content, so
-/// backtick code spans within JSX component bodies are invisible to the initial parse.
-///
-/// This function extracts the content lines of each `in_jsx_block` run (skipping the
-/// opening and closing tag lines that would re-trigger HTML block parsing), re-parses
-/// each run with pulldown-cmark in isolation, and translates the resulting code-span
-/// byte offsets back to the original document.
-pub(super) fn scan_jsx_block_code_spans(
+fn visit_jsx_inline_sources(
     content: &str,
     lines: &[LineInfo],
-    existing_ranges: &[(usize, usize)],
-) -> Vec<(usize, usize)> {
-    let mut extra_ranges: Vec<(usize, usize)> = Vec::new();
-
+    markers: &[char],
+    separate_blocks: bool,
+    mut visit: impl FnMut(&str, &[(usize, usize)]),
+) {
     let mut i = 0;
     while i < lines.len() {
         if !lines[i].in_jsx_block || lines[i].in_code_block {
@@ -144,11 +150,11 @@ pub(super) fn scan_jsx_block_code_spans(
         }
         let run_end = i;
 
-        // Quick exit: no backticks anywhere in this run.
-        let has_backticks = lines[run_start..run_end]
+        // Skip runs without relevant inline syntax.
+        let has_syntax = lines[run_start..run_end]
             .iter()
-            .any(|li| li.content(content).contains('`'));
-        if !has_backticks {
+            .any(|li| li.content(content).contains(markers));
+        if !has_syntax {
             continue;
         }
 
@@ -161,6 +167,9 @@ pub(super) fn scan_jsx_block_code_spans(
 
         for li in &lines[run_start..run_end] {
             if li.in_code_block {
+                if separate_blocks {
+                    extracted.push('\n');
+                }
                 continue;
             }
             let line_content = li.content(content);
@@ -174,6 +183,9 @@ pub(super) fn scan_jsx_block_code_spans(
                 let after_bracket = trimmed.strip_prefix('<').unwrap_or("");
                 let tag_start = after_bracket.strip_prefix('/').unwrap_or(after_bracket);
                 if tag_start.as_bytes().first().is_some_and(u8::is_ascii_uppercase) {
+                    if separate_blocks {
+                        extracted.push('\n');
+                    }
                     continue;
                 }
             }
@@ -189,31 +201,127 @@ pub(super) fn scan_jsx_block_code_spans(
             extracted.push('\n');
         }
 
-        if extracted.is_empty() || !extracted.contains('`') {
+        if !extracted.contains(markers) {
             continue;
         }
 
-        // Parse the isolated content — no preceding JSX tag means no HTML block context.
-        let parser = Parser::new(&extracted).into_offset_iter();
-        for (event, range) in parser {
-            if let Event::Code(_) = event {
-                let orig_start = dedented_to_original(range.start, &line_map);
-                let orig_end = dedented_to_original(range.end, &line_map);
+        visit(&extracted, &line_map);
+    }
+}
 
-                let overlaps = existing_ranges.iter().any(|&(s, e)| s < orig_end && e > orig_start);
-                if !overlaps {
-                    extra_ranges.push((orig_start, orig_end));
+pub(super) fn container_code_spans(
+    flavor: MarkdownFlavor,
+    content: &str,
+    lines: &[LineInfo],
+    existing_ranges: &[(usize, usize)],
+) -> Vec<(usize, usize)> {
+    let mut extra_ranges = Vec::new();
+    visit_container_inline_sources(flavor, content, lines, &['`'], false, |source, line_map| {
+        for (event, range) in Parser::new(source).into_offset_iter() {
+            if let Event::Code(_) = event {
+                let start = dedented_to_original(range.start, line_map);
+                let end = dedented_to_original(range.end, line_map);
+                if !existing_ranges.iter().any(|&(s, e)| s < end && e > start) {
+                    extra_ranges.push((start, end));
                 }
             }
         }
-    }
-
-    if extra_ranges.is_empty() {
-        return Vec::new();
-    }
-
+    });
     extra_ranges.sort_unstable_by_key(|&(start, _)| start);
     extra_ranges
+}
+
+pub(super) fn sentence_emphasis(
+    flavor: MarkdownFlavor,
+    content: &str,
+    lines: &[LineInfo],
+    spans: &[SourceEmphasisSpan],
+    definitions: &[ReferenceDef],
+    footnotes: &[String],
+) -> crate::utils::sentence_utils::SentenceEmphasis {
+    use crate::utils::sentence_utils::SentenceEmphasis;
+    // A document parse can pair a title delimiter with a body delimiter, or
+    // pair one inside a body with text outside it. Only the body projection
+    // owns spans that intersect such a region.
+    let projected: Vec<_> = match flavor {
+        MarkdownFlavor::MkDocs | MarkdownFlavor::MDX => {
+            let in_container = |line: &LineInfo| {
+                if flavor == MarkdownFlavor::MkDocs {
+                    line.in_mkdocs_container()
+                } else {
+                    line.in_jsx_block
+                }
+            };
+            lines
+                .chunk_by(|a, b| in_container(a) == in_container(b))
+                .filter(|run| in_container(&run[0]))
+                .map(|run| {
+                    let last = &run[run.len() - 1];
+                    run[0].byte_offset..last.byte_offset + last.byte_len
+                })
+                .collect()
+        }
+        _ => Vec::new(),
+    };
+    let in_document = |start, end| {
+        let next = projected.partition_point(|r| r.end <= start);
+        projected.get(next).is_none_or(|r| r.start >= end)
+    };
+    let mut index = SentenceEmphasis::default();
+    if content.contains('~') {
+        // The document emphasis cache excludes strikethrough and subscript.
+        index.add_source(content, |i| i, in_document);
+    } else {
+        for span in spans {
+            if in_document(span.byte_offset, span.byte_end) {
+                index.add_span(span.byte_offset, span.byte_end, if span.is_strong { 2 } else { 1 });
+            }
+        }
+    }
+    // If the full MDX parse failed, an independent JSX body may still be
+    // valid. Its native tree preserves inline children across soft breaks
+    // and distinguishes consecutive components from a single paragraph.
+    let mut native_bodies = Vec::new();
+    if flavor == MarkdownFlavor::MDX {
+        let document_labels = std::cell::OnceCell::new();
+        for range in &projected {
+            let fragment = &content[range.clone()];
+            if !fragment.contains("  ") || !fragment.contains(['*', '_', '~']) {
+                continue;
+            }
+            // A reference label belongs to the whole document. Keep its
+            // definition available when parsing just this body so a delimiter
+            // inside a resolved link cannot close surrounding emphasis.
+            let labels = if fragment.contains('[') && !(definitions.is_empty() && footnotes.is_empty()) {
+                let (references, footnotes) = document_labels.get_or_init(|| {
+                    (
+                        crate::mdx_parser::sorted_labels(definitions.iter().map(|def| def.id.as_str())),
+                        crate::mdx_parser::sorted_labels(footnotes.iter().map(String::as_str)),
+                    )
+                });
+                crate::mdx_parser::DocumentLabels { references, footnotes }
+            } else {
+                crate::mdx_parser::DocumentLabels::default()
+            };
+            if let Some(mdx) = super::mdx::MdxContext::parse_with_definitions(fragment, &[], labels) {
+                for &(start, end, width) in &mdx.sentence_delimiters {
+                    index.add_span(range.start + start, range.start + end, width);
+                }
+                native_bodies.push(range.clone());
+            }
+        }
+    }
+    visit_container_inline_sources(flavor, content, lines, &['*', '_', '~'], true, |source, line_map| {
+        let Some(&(_, start)) = line_map.first() else {
+            return;
+        };
+        let next = native_bodies.partition_point(|r| r.end <= start);
+        if native_bodies.get(next).is_some_and(|r| r.contains(&start)) {
+            return;
+        }
+        index.add_source(source, |i| dedented_to_original(i, line_map), |_, _| true);
+    });
+    index
 }
 
 /// Convert a byte offset in the dedented string back to the original document offset.

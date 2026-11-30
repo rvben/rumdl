@@ -40,7 +40,7 @@ use crate::inline_config::InlineConfig;
 use crate::rules::front_matter_utils::FrontMatterUtils;
 use crate::utils::code_block_utils::{CodeBlockDetail, CodeBlockUtils};
 use crate::utils::range_utils::byte_to_char_count;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
@@ -406,15 +406,17 @@ pub struct LintContext<'a> {
     document_anchors_cache: OnceLock<anchors::DocumentAnchors>,
     link_destinations_cache: OnceLock<link_destinations::LinkDestinations>,
     html_comment_links_cache: OnceLock<Vec<comment_links::CommentLink>>,
-    links: Vec<ParsedLink<'a>>,                                   // Pre-parsed links
-    rendered_link_ends_cache: OnceLock<Vec<usize>>,               // Prefix maxima for containment queries
-    parsed_link_ranges: Vec<(usize, usize)>,                      // Native links, without undefined-reference fallbacks
-    images: Vec<ParsedImage<'a>>,                                 // Pre-parsed images
-    unresolved_links: Vec<ParsedLink<'a>>, // Reference candidates with no definition (literal text)
-    unresolved_images: Vec<ParsedImage<'a>>, // Image reference candidates with no definition (literal text)
-    broken_links: Vec<BrokenLinkInfo>,     // Broken/undefined references
-    footnote_refs: Vec<FootnoteRef>,       // Pre-parsed footnote references
-    reference_defs: Vec<ReferenceDef>,     // Reference definitions
+    links: Vec<ParsedLink<'a>>,                     // Pre-parsed links
+    rendered_link_ends_cache: OnceLock<Vec<usize>>, // Prefix maxima for containment queries
+    parsed_link_ranges: Vec<(usize, usize)>,        // Native links, without undefined-reference fallbacks
+    images: Vec<ParsedImage<'a>>,                   // Pre-parsed images
+    unresolved_links: Vec<ParsedLink<'a>>,          // Reference candidates with no definition (literal text)
+    unresolved_images: Vec<ParsedImage<'a>>,        // Image reference candidates with no definition (literal text)
+    broken_links: Vec<BrokenLinkInfo>,              // Broken/undefined references
+    footnote_definition_labels: Vec<String>,
+    resolved_footnote_labels: OnceLock<HashSet<String>>,
+    footnote_refs: Vec<FootnoteRef>,   // Pre-parsed footnote references
+    reference_defs: Vec<ReferenceDef>, // Reference definitions
     reference_defs_map: OnceLock<HashMap<String, usize>>, // Lowercase ID -> index in reference_defs of the definition links resolve to
     definition_candidates: Vec<link_parser::DefinitionCandidate>, // Definitions links may resolve to, in source order
     body_definitions: OnceLock<Vec<usize>>, // Indices into definition_candidates of the body definitions, first per label
@@ -433,6 +435,7 @@ pub struct LintContext<'a> {
     html_tags_cache: OnceLock<Arc<Vec<HtmlTag>>>,                 // Lazy-loaded HTML tags
     jsx_component_tags_cache: OnceLock<Arc<Vec<HtmlTag>>>, // Lazy-loaded JSX component tags (shares the html_tags parse)
     source_emphasis: Vec<SourceEmphasisSpan>,
+    mdx_sentence_delimiters: Option<Vec<(usize, usize, usize)>>,
     emphasis_spans_cache: OnceLock<Arc<Vec<EmphasisSpan>>>, // Lazy-loaded emphasis spans
     bare_urls_cache: OnceLock<Arc<Vec<BareUrl>>>,           // Lazy-loaded bare URLs
     has_mixed_list_nesting_cache: OnceLock<bool>, // Cached result for mixed ordered/unordered list nesting detection
@@ -932,7 +935,7 @@ impl<'a> LintContext<'a> {
             flavor_detection::detect_markdown_html_blocks(&mut lines, &containers)
         );
 
-        let mdx_context = if flavor == MarkdownFlavor::MDX {
+        let mut mdx_context = if flavor == MarkdownFlavor::MDX {
             mdx::MdxContext::parse(content, &lines)
         } else {
             None
@@ -1002,10 +1005,11 @@ impl<'a> LintContext<'a> {
         // footnotes, but the code block detector may still mark 4-space-indented
         // footnote continuation lines as indented code blocks.
 
+        let mut footnote_definition_labels = Vec::new();
         let footnote_code_blocks = profile_section!(
             "Footnote definitions",
             profile,
-            detect_footnote_definitions(content, &mut lines, &line_offsets)
+            detect_footnote_definitions(content, &mut lines, &line_offsets, &mut footnote_definition_labels)
         );
 
         // Filter code_blocks to remove false positives from footnote continuation content.
@@ -1447,7 +1451,7 @@ impl<'a> LintContext<'a> {
             let extra = profile_section!(
                 "MkDocs code spans",
                 profile,
-                element_parsers::scan_mkdocs_container_code_spans(content, &lines, &code_span_ranges,)
+                element_parsers::container_code_spans(flavor, content, &lines, &code_span_ranges)
             );
             if !extra.is_empty() {
                 inline_code_ranges.extend(extra);
@@ -1463,7 +1467,7 @@ impl<'a> LintContext<'a> {
             let extra = profile_section!(
                 "MDX JSX code spans",
                 profile,
-                element_parsers::scan_jsx_block_code_spans(content, &lines, &code_span_ranges)
+                element_parsers::container_code_spans(flavor, content, &lines, &code_span_ranges)
             );
             if !extra.is_empty() {
                 inline_code_ranges.extend(extra);
@@ -1969,6 +1973,8 @@ impl<'a> LintContext<'a> {
                 broken_links,
                 footnote_refs,
                 reference_defs,
+                footnote_definition_labels,
+                resolved_footnote_labels: OnceLock::new(),
                 reference_defs_map: OnceLock::new(),
                 definition_candidates,
                 body_definitions: OnceLock::new(),
@@ -1991,6 +1997,9 @@ impl<'a> LintContext<'a> {
                 html_tags_cache: OnceLock::new(),
                 jsx_component_tags_cache: OnceLock::new(),
                 source_emphasis: emphasis_spans,
+                mdx_sentence_delimiters: mdx_context
+                    .as_mut()
+                    .map(|mdx| std::mem::take(&mut mdx.sentence_delimiters)),
                 emphasis_spans_cache: OnceLock::new(),
                 bare_urls_cache: OnceLock::new(),
                 has_mixed_list_nesting_cache: OnceLock::new(),
@@ -2352,6 +2361,26 @@ impl<'a> LintContext<'a> {
             .expect("HTML parse populates jsx_component_tags_cache")
     }
 
+    pub(crate) fn sentence_emphasis(&self) -> crate::utils::sentence_utils::SentenceEmphasis {
+        if let Some(spans) = &self.mdx_sentence_delimiters {
+            // JSX children can span tag lines and soft breaks. The native MDX
+            // tree gives their exact delimiter positions in the source.
+            let mut index = crate::utils::sentence_utils::SentenceEmphasis::default();
+            for &(start, end, width) in spans {
+                index.add_span(start, end, width);
+            }
+            return index;
+        }
+        element_parsers::sentence_emphasis(
+            self.flavor,
+            self.content,
+            &self.lines,
+            self.source_emphasis_spans(),
+            self.reference_definitions(),
+            &self.footnote_definition_labels,
+        )
+    }
+
     pub(crate) fn source_emphasis_spans(&self) -> &[SourceEmphasisSpan] {
         &self.source_emphasis
     }
@@ -2668,6 +2697,19 @@ impl<'a> LintContext<'a> {
     /// Parsed footnote references in document order.
     pub fn footnote_references(&self) -> &[FootnoteRef] {
         &self.footnote_refs
+    }
+
+    /// Case-folded labels of footnotes the document parser resolved. Its event
+    /// labels already have Markdown whitespace normalized.
+    pub(crate) fn spacing_footnote_labels(&self, sentence_double_space: bool) -> Option<&HashSet<String>> {
+        (sentence_double_space && !self.footnote_definition_labels.is_empty()).then(|| {
+            self.resolved_footnote_labels.get_or_init(|| {
+                self.footnote_definition_labels
+                    .iter()
+                    .map(|id| unicase::UniCase::new(id).to_folded_case())
+                    .collect()
+            })
+        })
     }
 
     /// Parsed reference definitions in document order.
@@ -3622,6 +3664,7 @@ fn detect_footnote_definitions(
     content: &str,
     lines: &mut [types::LineInfo],
     line_offsets: &[usize],
+    labels: &mut Vec<String>,
 ) -> Vec<(usize, usize)> {
     use pulldown_cmark::{CodeBlockKind, Event, Parser, Tag, TagEnd};
 
@@ -3641,7 +3684,8 @@ fn detect_footnote_definitions(
 
     for (event, range) in parser {
         match event {
-            Event::Start(Tag::FootnoteDefinition(_)) => {
+            Event::Start(Tag::FootnoteDefinition(id)) => {
+                labels.push(id.into_string());
                 in_footnote = true;
                 footnote_ranges.push((range.start, range.end));
             }

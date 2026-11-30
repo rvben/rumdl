@@ -19,6 +19,7 @@ pub(super) struct MdxContext {
     root: Node,
     pub code_blocks: Vec<(usize, usize)>,
     pub code_spans: Vec<(usize, usize)>,
+    pub(super) sentence_delimiters: Vec<(usize, usize, usize)>,
     pub expressions: Vec<(usize, usize)>,
     pub comments: Vec<(usize, usize)>,
     text: Vec<(usize, usize)>,
@@ -249,6 +250,14 @@ impl MdxContext {
     }
 
     pub(super) fn parse(content: &str, lines: &[LineInfo]) -> Option<Self> {
+        Self::parse_with_definitions(content, lines, markdown::DocumentLabels::default())
+    }
+
+    pub(super) fn parse_with_definitions(
+        content: &str,
+        lines: &[LineInfo],
+        definitions: markdown::DocumentLabels<'_>,
+    ) -> Option<Self> {
         // Front matter is metadata, not MDX. Mask it without changing source
         // offsets or line endings.
         let mut input = content.as_bytes().to_vec();
@@ -264,7 +273,7 @@ impl MdxContext {
         let options = mdx_parse_options();
         let source = std::str::from_utf8(&input).expect("masked UTF-8");
         let (root, attribute_ranges) =
-            match parse_without_crashing(|| markdown::to_mdast_with_attribute_ranges(source, &options)) {
+            match parse_without_crashing(|| markdown::to_mdast_with_attribute_ranges(source, &options, definitions)) {
                 Ok(parsed) => parsed,
                 Err(error) => {
                     log::debug!("MDX syntax unavailable; retaining recovery context: {error}");
@@ -275,6 +284,7 @@ impl MdxContext {
             root,
             code_blocks: Vec::new(),
             code_spans: Vec::new(),
+            sentence_delimiters: Vec::new(),
             expressions: attribute_ranges,
             comments: Vec::new(),
             text: Vec::new(),
@@ -282,12 +292,21 @@ impl MdxContext {
             esm: Vec::new(),
             tables: Vec::new(),
         };
+        let has_multiple_spaces = content.contains("  ");
         for node in nodes(&ctx.root) {
             let Some(pos) = node.position() else { continue };
             let range = (pos.start.offset, pos.end.offset);
             match node {
                 Node::Code(_) => ctx.code_blocks.push(range),
                 Node::InlineCode(_) => ctx.code_spans.push(range),
+                Node::Emphasis(_) | Node::Strong(_) | Node::Delete(_) if has_multiple_spaces => {
+                    let width = match node {
+                        Node::Strong(_) => 2,
+                        Node::Delete(_) if content[range.0..range.1].starts_with("~~") => 2,
+                        _ => 1,
+                    };
+                    ctx.sentence_delimiters.push((range.0, range.1, width));
+                }
                 Node::Text(_) => ctx.text.push(range),
                 Node::MdxjsEsm(_) => ctx.esm.push(range),
                 Node::Table(_) => ctx.tables.push(range),

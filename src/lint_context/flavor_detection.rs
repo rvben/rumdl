@@ -700,7 +700,10 @@ pub(super) fn detect_container_lines(
         // Admonition markers are recognized even on lines the parser called code:
         // a nested admonition sits at a 4-space indent, which is exactly what the
         // parser mistook for an indented code block.
-        if mkdocs_admonitions::is_admonition_start(line) {
+        let inside_fence = (admonition_fence.in_fenced_code
+            && mkdocs_admonitions::is_admonition_content(line, admonition_indent))
+            || (tab_fence.in_fenced_code && mkdocs_tabs::is_tab_content(line, tab_indent));
+        if !inside_fence && mkdocs_admonitions::is_admonition_start(line) {
             in_admonition = true;
             admonition_indent = mkdocs_admonitions::get_admonition_indent(line).unwrap_or(0);
             containers.in_admonition[i] = true;
@@ -724,7 +727,7 @@ pub(super) fn detect_container_lines(
             }
         }
 
-        if mkdocs_tabs::is_tab_marker(line) {
+        if !inside_fence && mkdocs_tabs::is_tab_marker(line) {
             in_tab = true;
             tab_indent = mkdocs_tabs::get_tab_indent(line).unwrap_or(0);
             containers.in_content_tab[i] = true;

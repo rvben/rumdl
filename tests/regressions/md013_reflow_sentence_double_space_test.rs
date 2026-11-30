@@ -22,6 +22,10 @@ const ON: &[&str] = &["MD013.reflow=true", "MD013.reflow-sentence-double-space=t
 /// settings, then assert that `check` with the same settings is clean and
 /// that formatting again changes nothing. Returns the formatted file.
 fn fmt(dir: &Path, content: &str, settings: &[&str]) -> String {
+    fmt_with_rules(dir, content, settings, "MD013,MD064")
+}
+
+fn fmt_with_rules(dir: &Path, content: &str, settings: &[&str], rules: &str) -> String {
     let file_path = dir.join("example.md");
     fs::write(&file_path, content).unwrap();
 
@@ -32,7 +36,7 @@ fn fmt(dir: &Path, content: &str, settings: &[&str]) -> String {
             .arg("--no-config")
             .arg("--no-cache")
             .arg("--enable")
-            .arg("MD013,MD064")
+            .arg(rules)
             .arg("-c")
             .arg("MD064.allow-sentence-double-space=true");
         for setting in settings {
@@ -222,4 +226,312 @@ fn test_emphasis_that_ends_no_sentence_still_takes_one_space() {
         past the limit of eighty columns.
     "};
     assert_eq!(fmt(dir.path(), input, ON), expected);
+}
+
+#[test]
+fn sentence_spacing_uses_parsed_delimiters_on_one_line_and_across_breaks() {
+    let dir = TempDir::new().unwrap();
+    let settings = [ON, &["MD013.line-length=45"]].concat();
+    for (first, second, expected) in [
+        (
+            "Use log.*",
+            "to match backups.",
+            "Use log.* to match backups. The paragraph\nmust wrap because of the configured narrow\nline length.\n",
+        ),
+        (
+            "Ask John **A.**",
+            "Smith for a copy.",
+            "Ask John **A.** Smith for a copy. The\nparagraph must wrap because of the configured\nnarrow line length.\n",
+        ),
+        (
+            "**Built\nto last.**",
+            "The next sentence.",
+            "**Built to last.**  The next sentence. The\nparagraph must wrap because of the configured\nnarrow line length.\n",
+        ),
+    ] {
+        for gap in ["  ", "\n"] {
+            let input =
+                format!("{first}{gap}{second} The paragraph must wrap because of the configured narrow line length.\n");
+            let output = fmt_with_rules(dir.path(), &input, &settings, "MD013");
+            assert_eq!(output, expected, "{input}");
+            let spans = |s: &str| {
+                pulldown_cmark::Parser::new(s)
+                    .filter_map(|e| match e {
+                        pulldown_cmark::Event::End(
+                            tag @ (pulldown_cmark::TagEnd::Strong | pulldown_cmark::TagEnd::Emphasis),
+                        ) => Some(tag),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(spans(&input), spans(&output));
+        }
+    }
+}
+
+#[test]
+fn sentence_spacing_md064_checks_literal_markers_and_formatted_initials() {
+    let dir = TempDir::new().unwrap();
+    let input = "Use log.*  to match. Ask John **A.**   Smith. **Built\nto last.**   Next.\n";
+    let expected = "Use log.* to match. Ask John **A.** Smith. **Built\nto last.**  Next.\n";
+    assert_eq!(fmt_with_rules(dir.path(), input, &[], "MD064"), expected);
+}
+
+#[test]
+fn sentence_spacing_in_container_bodies() {
+    let dir = TempDir::new().unwrap();
+    for (flavor, before, after) in [("mkdocs", "!!! note\n\n", ""), ("mdx", "<Callout>\n", "</Callout>\n")] {
+        let input = format!("{before}    **Built\n    to last.**   Next. Use log.*  to match.\n{after}");
+        let expected = format!("{before}    **Built\n    to last.**  Next. Use log.* to match.\n{after}");
+        let setting = format!("global.flavor=\"{flavor}\"");
+        assert_eq!(fmt_with_rules(dir.path(), &input, &[&setting], "MD064"), expected);
+    }
+}
+
+#[test]
+fn sentence_spacing_across_a_wrap_preserves_emphasis_and_cjk_boundaries() {
+    let dir = TempDir::new().unwrap();
+    let long = "**This sentence is very long and wraps on the output lines until it ends.**  Next. The paragraph must wrap because of the configured narrow line length.\n";
+    let settings = [ON, &["MD013.line-length=45"]].concat();
+    let expected = "**This sentence is very long and wraps on the\noutput lines until it ends.**  Next. The\nparagraph must wrap because of the configured\nnarrow line length.\n";
+    assert_eq!(fmt_with_rules(dir.path(), long, &settings, "MD013"), expected);
+    for mode in ["normalize", "sentence-pack"] {
+        let mode = format!("MD013.reflow-mode=\"{mode}\"");
+        let settings = [ON, &["MD013.cjk-soft-break=\"join\"", &mode]].concat();
+        let output = fmt_with_rules(dir.path(), "**完了。**\n次の文です。\n", &settings, "MD013");
+        assert_eq!(output, "**完了。** 次の文です。\n");
+        assert!(
+            pulldown_cmark::Parser::new(&output)
+                .any(|e| matches!(e, pulldown_cmark::Event::End(pulldown_cmark::TagEnd::Strong)))
+        );
+    }
+}
+
+#[test]
+fn sentence_spacing_in_mdx_does_not_pair_delimiters_across_a_fence() {
+    let dir = TempDir::new().unwrap();
+    let input = "<Callout>\n    **unfinished\n\n    ```text\n    literal\n    ```\n\n    Done.**   Next. Two  words.\n</Callout>\n";
+    let expected = input.replace("Done.**   Next. Two  words.", "Done.** Next. Two words.");
+    assert_eq!(
+        fmt_with_rules(dir.path(), input, &["global.flavor=\"mdx\""], "MD064"),
+        expected
+    );
+}
+
+#[test]
+fn sentence_spacing_packs_markup_with_the_same_spelling_more_than_once() {
+    let dir = TempDir::new().unwrap();
+    let input = "**Done.**\nNext. Ask John **A.**\nSmith. **Done.**\nNext.\n";
+    let settings = [ON, &["MD013.reflow-mode=\"sentence-pack\""]].concat();
+    assert_eq!(
+        fmt_with_rules(dir.path(), input, &settings, "MD013"),
+        "**Done.**  Next.  Ask John **A.** Smith.  **Done.**  Next.\n"
+    );
+}
+
+#[test]
+fn sentence_spacing_limits_mkdocs_emphasis_to_its_container() {
+    let dir = TempDir::new().unwrap();
+    let settings = ["global.flavor=\"mkdocs\""];
+    for (input, expected) in [
+        (
+            "!!! note \"~Use\"\n    log.~  to match backups.\n",
+            "!!! note \"~Use\"\n    log.~ to match backups.\n",
+        ),
+        (
+            "!!! note \"*Use\"\n    log.*  to match backups.\n",
+            "!!! note \"*Use\"\n    log.* to match backups.\n",
+        ),
+        (
+            "=== \"*Use\"\n    log.*  to match backups.\n",
+            "=== \"*Use\"\n    log.* to match backups.\n",
+        ),
+        (
+            "!!! note \"Use\"\n    *unfinished\nOutside.*  follows.\n",
+            "!!! note \"Use\"\n    *unfinished\nOutside.* follows.\n",
+        ),
+        (
+            "!!! note \"**Done.**   Next\"\n    **Built\n    to last.**   Next.\n",
+            "!!! note \"**Done.**  Next\"\n    **Built\n    to last.**  Next.\n",
+        ),
+        (
+            "!!! note \"Top\"\n    !!! tip \"Nested\"\n        **Inner.**   Next.\n    Shallow item.\n",
+            "!!! note \"Top\"\n    !!! tip \"Nested\"\n        **Inner.**  Next.\n    Shallow item.\n",
+        ),
+    ] {
+        assert_eq!(fmt_with_rules(dir.path(), input, &settings, "MD064"), expected);
+    }
+}
+
+#[test]
+fn sentence_spacing_respects_markdown_beside_jsx_tags() {
+    let dir = TempDir::new().unwrap();
+    let input = "<Callout>**Done.**   Next. Two  words.</Callout>\n\n<Callout>\n<Inner/> **Done.**   Next. Use log.*  to match.\n</Callout>\n";
+    let expected = "<Callout>**Done.**  Next. Two words.</Callout>\n\n<Callout>\n<Inner/> **Done.**  Next. Use log.* to match.\n</Callout>\n";
+    assert_eq!(
+        fmt_with_rules(dir.path(), input, &["global.flavor=\"mdx\""], "MD064"),
+        expected
+    );
+}
+
+#[test]
+fn sentence_spacing_follows_inline_jsx_across_a_soft_break() {
+    let dir = TempDir::new().unwrap();
+    let input = "<Callout>**Built\nto last.**   Next.</Callout>\n";
+    let expected = "<Callout>**Built\nto last.**  Next.</Callout>\n";
+    assert_eq!(
+        fmt_with_rules(dir.path(), input, &["global.flavor=\"mdx\""], "MD064"),
+        expected
+    );
+}
+
+#[test]
+fn sentence_spacing_uses_reference_definitions_during_wrapping() {
+    let dir = TempDir::new().unwrap();
+    for (mode, expected) in [
+        (
+            "default",
+            "*Use [log.*] and finish.*  Next. The\nparagraph must wrap at the configured line\nlength.\n\n[log.*]: /help\n",
+        ),
+        (
+            "sentence-pack",
+            "*Use [log.*] and finish.*  Next.\nThe paragraph must wrap at the configured line length.\n\n[log.*]: /help\n",
+        ),
+    ] {
+        let mode = format!("MD013.reflow-mode=\"{mode}\"");
+        let settings = [ON, &["MD013.line-length=45", &mode]].concat();
+        for gap in ["  ", "\n"] {
+            let input = format!(
+                "*Use [log.*] and finish.*{gap}Next. The paragraph must wrap at the configured line length.\n\n[log.*]: /help\n"
+            );
+            assert_eq!(fmt_with_rules(dir.path(), &input, &settings, "MD013"), expected);
+        }
+    }
+}
+
+#[test]
+fn sentence_spacing_respects_delimiters_in_inline_extensions() {
+    let dir = TempDir::new().unwrap();
+    for mode in ["default", "normalize", "sentence-pack"] {
+        let mode = format!("MD013.reflow-mode=\"{mode}\"");
+        let settings = [ON, &["MD013.line-length=45", &mode]].concat();
+        for (item, definitions, expected_gap) in [
+            ("$log.*$", "", "  "),
+            ("[[log.*]]", "", "  "),
+            ("[^log.*]", "\n[^log.*]: A footnote.\n", "  "),
+            ("$`$ [^log.*] $`$", "\n[^log.*]: A footnote.\n", "  "),
+            ("[^log.*]", "", " "),
+            (
+                "[^a\u{00a0}b.*]",
+                "\nA real reference [^a b.*].\n\n[^a b.*]: Footnote.\n",
+                " ",
+            ),
+            ("[a\u{00a0}b.*]", "\n[a b.*]: /help\n", " "),
+            ("~log.*~", "", " "),
+        ] {
+            for gap in ["  ", "\n"] {
+                let input = format!(
+                    "*Use {item} and finish.*{gap}Next. The paragraph must wrap at the configured line length.\n{definitions}"
+                );
+                let output = fmt_with_rules(dir.path(), &input, &settings, "MD013");
+                assert!(
+                    output.contains(&format!("finish.*{expected_gap}Next.")),
+                    "{input:?}: {output:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn sentence_spacing_preserves_inline_jsx_in_recovery() {
+    let dir = TempDir::new().unwrap();
+    for (input, expected) in [
+        (
+            "<Callout>\n*Use [log.*] and finish.*   Next.\n</Callout>\n\n> [log.*]:\n> /help\n\n<Unclosed>\n",
+            "<Callout>\n*Use [log.*] and finish.*  Next.\n</Callout>\n\n> [log.*]:\n> /help\n\n<Unclosed>\n",
+        ),
+        (
+            "<Callout>\n*Use [a\\] log.*] and finish.*   Next.\n</Callout>\n\n> [A\\] LOG.*]:\n> /help\n\n<Unclosed>\n",
+            "<Callout>\n*Use [a\\] log.*] and finish.*  Next.\n</Callout>\n\n> [A\\] LOG.*]:\n> /help\n\n<Unclosed>\n",
+        ),
+        (
+            "<Callout>\n*Use [log.*] and finish.*   Next.\n</Callout>\n\n[log.*]: /help\n\n<Unclosed>\n",
+            "<Callout>\n*Use [log.*] and finish.*  Next.\n</Callout>\n\n[log.*]: /help\n\n<Unclosed>\n",
+        ),
+        (
+            "<Callout>\n*Use [^log.*] and finish.*   Next.\n</Callout>\n\n[^log.*]: A footnote.\n\n<Unclosed>\n",
+            "<Callout>\n*Use [^log.*] and finish.*  Next.\n</Callout>\n\n[^log.*]: A footnote.\n\n<Unclosed>\n",
+        ),
+        (
+            "<Callout>\n*Use [log.*][STRASSE] and finish.*   Next.\n</Callout>\n\n[Straße]: /help\n\n<Unclosed>\n",
+            "<Callout>\n*Use [log.*][STRASSE] and finish.*  Next.\n</Callout>\n\n[Straße]: /help\n\n<Unclosed>\n",
+        ),
+        (
+            "<Tabs>\n<Tab>**Start</Tab>\ndone.**   Next.\n</Tabs>\n\n<Unclosed>\n",
+            "<Tabs>\n<Tab>**Start</Tab>\ndone.** Next.\n</Tabs>\n\n<Unclosed>\n",
+        ),
+        (
+            "<Tabs>\n<Tab>\n**Start\n</Tab><Tab>\ndone.**   Next.\n</Tab>\n</Tabs>\n\n<Unclosed>\n",
+            "<Tabs>\n<Tab>\n**Start\n</Tab><Tab>\ndone.** Next.\n</Tab>\n</Tabs>\n\n<Unclosed>\n",
+        ),
+        (
+            "<Tabs>\n<Tab>\n**Start\n</Tab><Tab>more\ndone.**   Next.\n</Tab>\n</Tabs>\n\n<Unclosed>\n",
+            "<Tabs>\n<Tab>\n**Start\n</Tab><Tab>more\ndone.** Next.\n</Tab>\n</Tabs>\n\n<Unclosed>\n",
+        ),
+        (
+            "<Callout>\n<Inner/> **Done.**   Next. Use log.*  here.\n</Callout>\n\n<Unclosed>\n",
+            "<Callout>\n<Inner/> **Done.**  Next. Use log.* here.\n</Callout>\n\n<Unclosed>\n",
+        ),
+        (
+            "<Callout>**Built\nto last.**   Next.</Callout>\n\n<Unclosed>\n",
+            "<Callout>**Built\nto last.**  Next.</Callout>\n\n<Unclosed>\n",
+        ),
+    ] {
+        assert_eq!(
+            fmt_with_rules(dir.path(), input, &["global.flavor=\"mdx\""], "MD064"),
+            expected
+        );
+    }
+}
+
+#[test]
+fn sentence_spacing_keeps_a_marked_sentence_ending_in_a_symbol() {
+    let dir = TempDir::new().unwrap();
+    for mode in ["normalize", "sentence-pack"] {
+        let mode = format!("MD013.reflow-mode=\"{mode}\"");
+        let settings = [ON, &[mode.as_str()]].concat();
+        assert_eq!(
+            fmt_with_rules(dir.path(), "**Use C++.**\nNext sentence.\n", &settings, "MD013"),
+            "**Use C++.**  Next sentence.\n"
+        );
+    }
+}
+
+#[test]
+fn sentence_spacing_keeps_mkdocs_continuation_indent() {
+    let dir = TempDir::new().unwrap();
+    let input = "!!! note\n      **Built\n    to last.**   Next. Two  words.\n";
+    let expected = "!!! note\n      **Built\n    to last.**  Next. Two words.\n";
+    assert_eq!(
+        fmt_with_rules(dir.path(), input, &["global.flavor=\"mkdocs\""], "MD064"),
+        expected
+    );
+}
+
+#[test]
+fn sentence_spacing_resumes_list_prose_after_a_mkdocs_fence() {
+    let dir = TempDir::new().unwrap();
+    for header in ["!!! note", "=== \"Tab\""] {
+        let source = format!(
+            "{header}\n    - item\n\n        ```text\n        !!! tip\n        **In code.**   Keep.\n        ```\n\n        **Done.**   Next.\n\n    Outer **para.**   More.\n"
+        );
+        let expected = source
+            .replace("Done.**   Next.", "Done.**  Next.")
+            .replace("para.**   More.", "para.**  More.");
+        assert_eq!(
+            fmt_with_rules(dir.path(), &source, &["global.flavor=\"mkdocs\""], "MD064"),
+            expected
+        );
+    }
 }

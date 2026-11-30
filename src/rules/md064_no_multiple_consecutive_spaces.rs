@@ -29,7 +29,7 @@ use crate::filtered_lines::FilteredLinesExt;
 use crate::rule::{Fix, LintError, LintResult, LintWarning, Rule, RuleCategory, Severity};
 use crate::rule_config_serde::RuleConfig;
 use crate::utils::blockquote::parse_blockquote_prefix;
-use crate::utils::sentence_utils::is_after_sentence_ending;
+use crate::utils::sentence_utils::{SentenceEmphasis, get_abbreviations};
 use crate::utils::skip_context::is_table_line;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -402,6 +402,10 @@ impl Rule for MD064NoMultipleConsecutiveSpaces {
         // Config is already correct - engine applies inline overrides before calling check()
         let mut warnings = Vec::new();
         let code_spans = ctx.source_code_spans();
+        let sentence_spacing = self
+            .config
+            .allow_sentence_double_space
+            .then(|| (std::cell::OnceCell::new(), get_abbreviations(&None)));
 
         // Pre-compute lines belonging to column-aligned list blocks. The
         // alignment whitespace there is intentional, and per-line fixes would
@@ -500,15 +504,16 @@ impl Rule for MD064NoMultipleConsecutiveSpaces {
 
                 // Allow exactly 2 spaces after sentence-ending punctuation if configured
                 // This supports the traditional typewriter convention of two spaces after sentences
-                if self.config.allow_sentence_double_space
-                    && space_count == 2
-                    && is_after_sentence_ending(line.content, match_start)
-                {
+                let abs_byte_start = line_start_byte + match_start;
+                let after_sentence = sentence_spacing.as_ref().is_some_and(|(emphasis, abbreviations)| {
+                    SentenceEmphasis::for_prefix(&content[..abs_byte_start], || {
+                        emphasis.get_or_init(|| ctx.sentence_emphasis())
+                    })
+                    .allows_double_space(content, abs_byte_start, abbreviations)
+                });
+                if space_count == 2 && after_sentence {
                     continue;
                 }
-
-                // Calculate absolute byte position
-                let abs_byte_start = line_start_byte + match_start;
 
                 // Skip if inside an inline code span
                 if self.is_in_code_span(code_spans, abs_byte_start) {
@@ -526,12 +531,11 @@ impl Rule for MD064NoMultipleConsecutiveSpaces {
 
                 // Determine the replacement: if allow_sentence_double_space is enabled
                 // and this is after a sentence ending, collapse to 2 spaces, otherwise to 1
-                let replacement =
-                    if self.config.allow_sentence_double_space && is_after_sentence_ending(line.content, match_start) {
-                        "  ".to_string() // Collapse to two spaces after sentence
-                    } else {
-                        " ".to_string() // Collapse to single space
-                    };
+                let replacement = if after_sentence {
+                    "  ".to_string() // Collapse to two spaces after sentence
+                } else {
+                    " ".to_string() // Collapse to single space
+                };
 
                 warnings.push(LintWarning {
                     rule_name: Some(self.name().to_string()),

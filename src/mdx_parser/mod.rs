@@ -34,6 +34,7 @@ pub mod unist;
 mod util;
 
 pub use configuration::{Constructs, ParseOptions};
+pub(crate) use parser::{DocumentLabels, sorted_labels};
 pub(crate) use util::character_reference::{decode_named, decode_numeric};
 pub use util::mdx::{
     EsmParse as MdxEsmParse, ExpressionKind as MdxExpressionKind, ExpressionParse as MdxExpressionParse,
@@ -41,7 +42,7 @@ pub use util::mdx::{
 };
 
 pub fn to_mdast(value: &str, options: &ParseOptions) -> Result<mdast::Node, message::Message> {
-    let (events, parse_state) = parser::parse(value, options)?;
+    let (events, parse_state) = parser::parse(value, options, DocumentLabels::default())?;
     to_mdast::compile(&events, parse_state.bytes)
 }
 
@@ -63,7 +64,7 @@ pub fn to_html(value: &str) -> alloc::string::String {
 
 #[cfg(test)]
 pub fn to_html_with_options(value: &str, options: &Options) -> Result<alloc::string::String, message::Message> {
-    let (events, parse_state) = parser::parse(value, &options.parse)?;
+    let (events, parse_state) = parser::parse(value, &options.parse, DocumentLabels::default())?;
     Ok(to_html::compile(&events, parse_state.bytes, &options.compile))
 }
 
@@ -79,10 +80,11 @@ mod pending_regressions;
 pub fn to_mdast_with_attribute_ranges(
     value: &str,
     options: &ParseOptions,
+    document_labels: DocumentLabels<'_>,
 ) -> Result<(mdast::Node, alloc::vec::Vec<(usize, usize)>), message::Message> {
     use event::{Kind, Name};
 
-    let (events, parse_state) = parser::parse(value, options)?;
+    let (events, parse_state) = parser::parse(value, options, document_labels)?;
     let root = to_mdast::compile(&events, parse_state.bytes)?;
     let mut ranges = alloc::vec::Vec::new();
     let mut start = 0;

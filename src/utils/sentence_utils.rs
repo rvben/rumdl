@@ -10,7 +10,8 @@
 //! - Closing quote detection (straight and curly)
 //! - Both forward-looking (reflow) and backward-looking (MD064) sentence detection
 
-use std::collections::HashSet;
+use pulldown_cmark::{Event, Parser, TagEnd};
+use std::collections::{HashMap, HashSet};
 
 /// Default abbreviations that should NOT be treated as sentence endings.
 ///
@@ -90,7 +91,7 @@ pub fn text_ends_with_abbreviation(text: &str, abbreviations: &HashSet<String>) 
     let without_period = text.trim_end_matches('.');
 
     // Get the last word by splitting on whitespace
-    let last_word = without_period.split_whitespace().last().unwrap_or("");
+    let last_word = without_period.split_whitespace().next_back().unwrap_or("");
 
     if last_word.is_empty() {
         return false;
@@ -188,18 +189,147 @@ pub fn is_cjk_char(c: char) -> bool {
     )
 }
 
-/// Check if a character is an emphasis, strong or strikethrough delimiter
-///
-/// A sentence can end inside such a span, as in `**Done.**`, so the
-/// delimiters can close it like a quote or a bracket.
+/// Whether a character can appear in an emphasis or strikethrough delimiter.
 pub fn is_closing_emphasis(c: char) -> bool {
     matches!(c, '*' | '_' | '~')
 }
 
-/// Check if a character is closing punctuation that can follow sentence-ending punctuation
-/// This includes closing quotes, parentheses, brackets, and emphasis delimiters
-fn is_trailing_close_punctuation(c: char) -> bool {
-    is_closing_quote(c) || is_ascii_closing_bracket(c) || is_closing_emphasis(c)
+/// Markdown delimiter runs indexed by their exclusive end byte, in source coordinates.
+#[derive(Default)]
+pub(crate) struct SentenceEmphasis {
+    openers: HashMap<usize, usize>,
+    closers: HashMap<usize, usize>,
+}
+
+impl SentenceEmphasis {
+    /// Most gaps follow ordinary text. Only a delimiter after the punctuation,
+    /// or directly before a capital initial, can change their classification.
+    pub(crate) fn needs_index(prefix: &str) -> bool {
+        let bare = prefix.trim_end_matches(|c| is_closing_quote(c) || is_closing_bracket(c));
+        bare.ends_with(is_closing_emphasis)
+            || bare.strip_suffix('.').is_some_and(|word| {
+                word.as_bytes().last().is_some_and(u8::is_ascii_uppercase)
+                    && word[..word.len() - 1].ends_with(is_closing_emphasis)
+            })
+    }
+
+    pub(crate) fn for_prefix<'a>(prefix: &str, load: impl FnOnce() -> &'a Self) -> &'a Self {
+        static EMPTY: std::sync::LazyLock<SentenceEmphasis> = std::sync::LazyLock::new(SentenceEmphasis::default);
+        if Self::needs_index(prefix) { load() } else { &EMPTY }
+    }
+
+    pub(crate) fn add_span(&mut self, start: usize, end: usize, width: usize) {
+        self.openers.insert(start + width, start);
+        self.closers.insert(end, end - width);
+    }
+
+    pub(crate) fn parse(text: &str) -> Self {
+        let mut index = Self::default();
+        index.add_source(text, |i| i, |_, _| true);
+        index
+    }
+
+    pub(crate) fn add_source(
+        &mut self,
+        text: &str,
+        original: impl Fn(usize) -> usize,
+        accept: impl Fn(usize, usize) -> bool,
+    ) {
+        if text.contains(is_closing_emphasis) {
+            let options = crate::utils::parser_options::rumdl_parser_options_for(text);
+            self.add_parsed_source(text, Parser::new_ext(text, options), original, accept);
+        }
+    }
+
+    pub(crate) fn add_parsed_source<'a>(
+        &mut self,
+        text: &'a str,
+        parser: Parser<'a, impl pulldown_cmark::BrokenLinkCallback<'a>>,
+        original: impl Fn(usize) -> usize,
+        accept: impl Fn(usize, usize) -> bool,
+    ) {
+        for (event, range) in parser.into_offset_iter() {
+            let width = match event {
+                Event::End(TagEnd::Emphasis) => 1,
+                Event::End(TagEnd::Strong) => 2,
+                Event::End(TagEnd::Strikethrough) if text[range.clone()].starts_with("~~") => 2,
+                // With the subscript extension enabled, a matched single tilde is a subscript.
+                Event::End(TagEnd::Strikethrough | TagEnd::Subscript) => 1,
+                _ => continue,
+            };
+            let (start, end) = (original(range.start), original(range.end));
+            if accept(start, end) {
+                self.add_span(start, end, width);
+            }
+        }
+    }
+
+    /// Return the prefix ending at the visible punctuation and whether a parsed
+    /// emphasis closer was consumed. Stacked closers can interleave with quotes.
+    fn trim_closers<'a>(&self, mut prefix: &'a str, bracket: fn(char) -> bool) -> (&'a str, bool) {
+        let mut emphasis = false;
+        loop {
+            prefix = prefix.trim_end_matches(|c| is_closing_quote(c) || bracket(c));
+            let Some(&start) = self.closers.get(&prefix.len()) else {
+                return (prefix, emphasis);
+            };
+            emphasis = true;
+            prefix = &prefix[..start];
+        }
+    }
+
+    /// Ordinary Latin joins already come from the sentence splitter. When
+    /// punctuation is inside markup, also check its visible token for an initial
+    /// or abbreviation before adding a second space.
+    pub(crate) fn latin_join(&self, source: &str, gap: usize, abbreviations: &HashSet<String>) -> bool {
+        let (bare, marked) = self.trim_closers(&source[..gap], is_closing_bracket);
+        bare.ends_with(['.', '!', '?']) && (!marked || !self.ends_in_short_form(bare, &source[gap..], abbreviations))
+    }
+
+    pub(crate) fn allows_double_space(&self, source: &str, gap: usize, abbreviations: &HashSet<String>) -> bool {
+        let Some(prefix) = source.get(..gap) else { return false };
+        let (bare, _) = self.trim_closers(prefix, is_ascii_closing_bracket);
+        self.is_sentence_end(bare, &source[gap..], abbreviations)
+    }
+
+    fn is_sentence_end(&self, bare: &str, following: &str, abbreviations: &HashSet<String>) -> bool {
+        let Some(last) = bare.chars().next_back() else {
+            return false;
+        };
+        if matches!(last, '!' | '?') || is_cjk_sentence_ending(last) || bare.ends_with("...") {
+            return true;
+        }
+        let Some(word) = bare.strip_suffix('.') else {
+            return false;
+        };
+        if self.ends_in_short_form(bare, following, abbreviations) {
+            return false;
+        }
+        let Some(prev) = word.chars().next_back() else {
+            return false;
+        };
+        prev.is_alphanumeric()
+            || is_closing_quote(prev)
+            || matches!(prev, ')' | ']' | '`' | '*' | '_' | '~' | '=' | '^')
+            || is_cjk_char(prev)
+    }
+
+    fn ends_in_short_form(&self, bare: &str, following: &str, abbreviations: &HashSet<String>) -> bool {
+        let Some(word) = bare.strip_suffix('.') else {
+            return false;
+        };
+        if text_ends_with_abbreviation(bare, abbreviations) || text_ends_with_numbered_abbreviation(bare, following) {
+            return true;
+        }
+        if !word.as_bytes().last().is_some_and(u8::is_ascii_uppercase) {
+            return false;
+        }
+        let mut preceding = &word[..word.len() - 1];
+        while let Some(&start) = self.openers.get(&preceding.len()) {
+            preceding = &preceding[..start];
+        }
+        preceding.is_empty() || preceding.ends_with(char::is_whitespace)
+    }
 }
 
 /// Check if multiple spaces occur immediately after sentence-ending punctuation.
@@ -221,117 +351,15 @@ fn is_trailing_close_punctuation(c: char) -> bool {
 /// - Abbreviations: `Dr.`, `Mr.`, `Prof.`, etc. (when detectable)
 /// - Single letters followed by period: `A.` (likely initials or list markers)
 pub fn is_after_sentence_ending(text: &str, match_start: usize) -> bool {
-    is_after_sentence_ending_with_abbreviations(text, match_start, &get_abbreviations(&None))
-}
-
-/// Check if multiple spaces occur immediately after sentence-ending punctuation,
-/// with a custom abbreviations set.
-///
-/// Note: `match_start` is a byte position (from regex). This function handles
-/// multi-byte UTF-8 characters correctly by working with character iterators.
-pub(crate) fn is_after_sentence_ending_with_abbreviations(
-    text: &str,
-    match_start: usize,
-    abbreviations: &HashSet<String>,
-) -> bool {
-    if match_start == 0 || match_start > text.len() {
+    let Some(prefix) = text.get(..match_start) else {
         return false;
-    }
-
-    // Safely get the portion of the text before the spaces
-    // match_start is a byte position, so we need to ensure it's a valid char boundary
-    let Some(before) = text.get(..match_start) else {
-        return false; // Invalid byte position
     };
-
-    // Collect chars for iteration (we need random access for some checks)
-    let chars: Vec<char> = before.chars().collect();
-    if chars.is_empty() {
-        return false;
-    }
-
-    let mut idx = chars.len() - 1;
-
-    // Skip through any trailing closing punctuation (quotes, parens, brackets)
-    // These can appear after the sentence-ending punctuation
-    // e.g., `sentence."  Next` or `sentence.)  Next` or `sentence.")`
-    while idx > 0 && is_trailing_close_punctuation(chars[idx]) {
-        idx -= 1;
-    }
-
-    // Now check if we're at sentence-ending punctuation
-    let current = chars[idx];
-
-    // Check for CJK sentence-ending punctuation
-    if is_cjk_sentence_ending(current) {
-        return true;
-    }
-
-    // Direct sentence-ending punctuation (! and ?)
-    if current == '!' || current == '?' {
-        return true;
-    }
-
-    // Period - need more careful handling
-    if current == '.' {
-        // Check for ellipsis (...) - always a valid sentence ending
-        if idx >= 2 && chars[idx - 1] == '.' && chars[idx - 2] == '.' {
-            return true;
-        }
-
-        // Build the text before the period by collecting chars up to idx
-        // (not including the period itself)
-        let text_before_period: String = chars[..idx].iter().collect();
-
-        // Check if this is an abbreviation
-        let before_period = format!("{text_before_period}.");
-        if text_ends_with_abbreviation(&before_period, abbreviations)
-            || text_ends_with_numbered_abbreviation(&before_period, &text[match_start..])
-        {
-            return false;
-        }
-
-        // Check what comes before the period
-        if idx > 0 {
-            let prev = chars[idx - 1];
-
-            // Single letter before period - likely initial or list marker, not sentence
-            // e.g., "A." "B." but allow "a." at end of sentence
-            if prev.is_ascii_uppercase() {
-                // Check if it's preceded by whitespace or start of text (isolated initial)
-                if idx >= 2 {
-                    if chars[idx - 2].is_whitespace() {
-                        // "word A." - isolated initial, not sentence ending
-                        return false;
-                    }
-                } else {
-                    // "A." at start - not a sentence ending
-                    return false;
-                }
-            }
-
-            // If previous char is alphanumeric, closing quote/paren, or markdown inline delimiters, treat as sentence end
-            // Markdown inline elements that can end before punctuation:
-            // - `)` `]` - links, images, footnote refs
-            // - `` ` `` - inline code
-            // - `*` `_` - emphasis/bold
-            // - `~` - strikethrough
-            // - `=` - highlight (extended markdown)
-            // - `^` - superscript (extended markdown)
-            if prev.is_alphanumeric()
-                || is_closing_quote(prev)
-                || matches!(prev, ')' | ']' | '`' | '*' | '_' | '~' | '=' | '^')
-                || is_cjk_char(prev)
-            {
-                return true;
-            }
-        }
-
-        // Period at start or after non-word char - not a sentence ending
-        return false;
-    }
-
-    false
+    let index = std::cell::OnceCell::new();
+    SentenceEmphasis::for_prefix(prefix, || index.get_or_init(|| SentenceEmphasis::parse(text))).allows_double_space(
+        text,
+        match_start,
+        &get_abbreviations(&None),
+    )
 }
 
 #[cfg(test)]
@@ -672,6 +700,28 @@ mod tests {
         assert!(!ends_sentence("**bold**  word"));
         assert!(!ends_sentence("Ask **Dr.**  Smith"));
         assert!(!ends_sentence("**  Next"));
+    }
+
+    #[test]
+    fn sentence_spacing_formatting_and_literal_controls() {
+        for (text, expected) in [
+            ("Use log.*  to match", false),
+            ("Ask John **A.**  Smith", false),
+            ("Ask John _A._  Smith", false),
+            ("Built **to last.**  Next", true),
+            ("Built **to\nlast.**  Next", true),
+            ("***Done.***  Next", true),
+            ("~~Wrong!~~  Next", true),
+            ("~Wrong!~  Next", true),
+            ("**日本語。**  次", true),
+            ("Ask **Dr.**  Smith", false),
+        ] {
+            assert_eq!(
+                is_after_sentence_ending(text, text.find("  ").unwrap()),
+                expected,
+                "{text}"
+            );
+        }
     }
 
     #[test]
