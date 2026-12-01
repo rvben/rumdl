@@ -148,6 +148,15 @@ fn compact_admonitions_report_body_diagnostics_only_in_rendered_markdown() {
     }
     let after_inline_close = "<div>\n\ntext </div>\n\n!!!note\n\n    [](missing.md)\n";
     assert_eq!(check(after_inline_close, "mkdocs"), [("MD057".into(), 7)]);
+    for literal in [
+        "<div>\n\n- raw item\n</div>\n\n    !!!note\n        [missing](missing.md)\n",
+        "<![CDATA[\n\n!!!note\n    [missing](missing.md)\n\n]]>\n",
+        "<?instruction\n\n!!!note\n    [missing](missing.md)\n\n?>\n",
+    ] {
+        assert!(check(literal, "mkdocs").is_empty(), "{literal}");
+    }
+    let after_inline_comment = "- item <!-- note -->\n\n    !!!note\n        [missing](missing.md)\n";
+    assert_eq!(check(after_inline_comment, "mkdocs"), [("MD057".into(), 4)]);
     let fenced = format!("# Home\n\n```markdown\n{}```\n", body("", "", "!!!note"));
     assert!(check(&fenced, "mkdocs").is_empty());
 }
@@ -184,6 +193,92 @@ fn compact_admonition_spacing_fixes_preserve_literal_code() {
             assert_eq!(fs::read_to_string(&path).unwrap(), expected, "{marker}");
         }
     }
+}
+
+#[test]
+fn reflow_preserves_adjacent_mkdocs_admonitions() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("doc.md");
+    for space in ["", " "] {
+        let source = format!(
+            "!!!{space}note\n    First paragraph is a reasonably long line.\n!!!{space}warning\n    Second paragraph is also fairly long.\n"
+        );
+        let expected = format!(
+            "!!!{space}note\n    First paragraph is a reasonably\n    long line.\n!!!{space}warning\n    Second paragraph is also fairly\n    long.\n"
+        );
+        fs::write(&path, source).unwrap();
+        for _ in 0..2 {
+            let (ok, stdout, stderr) = run_rumdl(
+                dir.path(),
+                &[
+                    "check",
+                    "--fix",
+                    "--no-cache",
+                    "--isolated",
+                    "--flavor",
+                    "mkdocs",
+                    "--enable",
+                    "MD013",
+                    "-c",
+                    "MD013.reflow=true",
+                    "-c",
+                    "MD013.reflow-mode=\"normalize\"",
+                    "-c",
+                    "MD013.line-length=35",
+                    "doc.md",
+                ],
+            );
+            assert!(ok, "{stdout}: {stderr}");
+            assert_eq!(fs::read_to_string(&path).unwrap(), expected);
+        }
+    }
+}
+
+#[test]
+fn mkdocs_fence_spacing_preserves_spaced_details_inside_indented_code() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("doc.md");
+    let source = "    sample\n    ??? details\n    literal text\n\nLead\n??? details\n    Body\nTail\n";
+    let expected = "    sample\n    ??? details\n    literal text\n\nLead\n\n??? details\n    Body\n\nTail\n";
+    fs::write(&path, source).unwrap();
+    for _ in 0..2 {
+        let (ok, stdout, stderr) = run_rumdl(
+            dir.path(),
+            &[
+                "check",
+                "--fix",
+                "--no-cache",
+                "--isolated",
+                "--flavor",
+                "mkdocs",
+                "--enable",
+                "MD031",
+                "doc.md",
+            ],
+        );
+        assert!(ok, "{stdout}: {stderr}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), expected);
+    }
+
+    let nested = "!!!note\n    ???tip\n        Child\n    Parent\nTail\n";
+    let spaced = "!!!note\n\n    ???tip\n        Child\n\n    Parent\n\nTail\n";
+    fs::write(&path, nested).unwrap();
+    let (ok, stdout, stderr) = run_rumdl(
+        dir.path(),
+        &[
+            "check",
+            "--fix",
+            "--no-cache",
+            "--isolated",
+            "--flavor",
+            "mkdocs",
+            "--enable",
+            "MD031",
+            "doc.md",
+        ],
+    );
+    assert!(ok, "{stdout}: {stderr}");
+    assert_eq!(fs::read_to_string(&path).unwrap(), spaced);
 }
 
 #[test]

@@ -1848,7 +1848,7 @@ impl MD077ListContinuationIndent {
                     return ControlFlow::Continue(());
                 }
                 if line.info.in_admonition
-                    || (strict_indent && crate::utils::mkdocs_admonitions::is_compact_admonition_start(line.trimmed))
+                    || (strict_indent && crate::utils::mkdocs_admonitions::is_admonition_start(line.trimmed))
                 {
                     if let Some(floor) = scope.code_column.and_then(|column| column.checked_sub(4))
                         && line.saw_blank

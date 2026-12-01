@@ -188,11 +188,11 @@ fn mkdocs_flavor_resolves_images_in_admonitions_and_exposes_the_unused_asset() {
 #[test]
 fn compact_admonition_resolves_images_only_in_rendered_content() {
     let dir = tempfile::tempdir().unwrap();
-    assets(dir.path(), &["body.png", "sample.png", "unused.png"]);
+    assets(dir.path(), &["body.png", "sample.png", "title.png", "unused.png"]);
     put(
         dir.path(),
         "docs/index.md",
-        "    !!!note\n\n        ![](./sample.png)\n\n???+tip\n\n    ![](./body.png)\n",
+        "    !!!note\n\n        ![](./sample.png)\n\n???+tip\n\n    ![](./body.png)\n\n    ???note \"Title ![](./title.png)\"\n\n        Body.\n",
     );
     let value = json_report(&scan(dir.path(), &["--flavor", "mkdocs"]), 1);
     assert_eq!(lists(&value), (json!(["docs/unused.png"]), json!(["docs/sample.png"])));

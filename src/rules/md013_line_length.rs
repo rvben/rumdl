@@ -6,7 +6,6 @@ use crate::rule::{LintError, LintResult, LintWarning, Rule, RuleCategory, Severi
 use crate::utils::mkdocs_admonitions;
 use crate::utils::mkdocs_attr_list::is_standalone_attr_list;
 use crate::utils::mkdocs_snippets::is_snippet_block_delimiter;
-use crate::utils::mkdocs_tabs;
 use crate::utils::range_utils::calculate_excess_range;
 use crate::utils::regex_cache::{IMAGE_REF_PATTERN, LINK_REF_PATTERN, URL_PATTERN};
 use crate::utils::table_utils::TableUtils;
@@ -2803,8 +2802,7 @@ impl MD013LineLength {
                 .is_some_and(super::super::lint_context::types::LineInfo::in_mkdocs_container)
             {
                 // Skip admonition/tab marker lines — only reflow their indented content
-                let current_line = lines[i];
-                if mkdocs_admonitions::is_admonition_start(current_line) || mkdocs_tabs::is_tab_marker(current_line) {
+                if ctx.lines[i].is_container_marker {
                     i += 1;
                     continue;
                 }
@@ -2827,7 +2825,9 @@ impl MD013LineLength {
                     let line_info = ctx.line_info(current_line_num);
 
                     // Stop if we leave the MkDocs container
-                    if !line_info.is_some_and(super::super::lint_context::types::LineInfo::in_mkdocs_container) {
+                    if !line_info.is_some_and(|info| {
+                        info.in_mkdocs_container() && !info.is_container_marker && !info.in_code_block
+                    }) {
                         break;
                     }
 
@@ -2835,6 +2835,10 @@ impl MD013LineLength {
 
                     // Stop at paragraph boundaries within the container
                     if line.trim().is_empty() {
+                        break;
+                    }
+
+                    if column_at(line, line.len() - line.trim_start_matches([' ', '\t']).len()) != base_indent_len {
                         break;
                     }
 
@@ -3173,7 +3177,7 @@ impl MD013LineLength {
                         // structure (including embedded code blocks) is preserved.
                         if line_info.in_admonition {
                             let raw_content = line_info.content(ctx.content);
-                            if mkdocs_admonitions::is_admonition_start(raw_content) {
+                            if line_info.is_container_marker && mkdocs_admonitions::is_admonition_start(raw_content) {
                                 let header_text = raw_content[indent..].trim_end_matches([' ', '\t']).to_string();
                                 list_item_lines.push(LineType::AdmonitionHeader(header_text, indent));
                             } else {
@@ -4477,7 +4481,7 @@ impl MD013LineLength {
                         if info.in_code_block || info.in_html_block {
                             return false;
                         }
-                        if info.in_admonition && mkdocs_admonitions::is_admonition_start(line) {
+                        if info.in_admonition && info.is_container_marker {
                             return false;
                         }
                         if is_fence_marker(line) || is_semantic_line(line) {

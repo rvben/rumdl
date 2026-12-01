@@ -77,7 +77,7 @@ pub fn get_admonition_indent(line: &str) -> Option<usize> {
     (ADMONITION_START.is_match(line) || is_compact_admonition_start(line)).then(|| indent_columns(line))
 }
 
-/// An indented compact header is structural only at the margin of a Markdown container.
+/// An indented header is structural only at the margin of a Markdown container.
 /// Defer the block model until the first candidate with indentation.
 pub(crate) fn opener_lines(lines: &[&str], in_fence: &[bool]) -> Vec<bool> {
     let fences = LazyCell::new(|| {
@@ -102,8 +102,24 @@ pub(crate) fn opener_lines(lines: &[&str], in_fence: &[bool]) -> Vec<bool> {
             .then(|| super::mkdocs_html_markdown::raw_block_lines(lines, &fences.1))
     });
     let nested = LazyCell::new(|| {
+        // Raw HTML is stashed before Python-Markdown parses lists. A list
+        // marker inside it cannot own an indented block after the closing tag.
+        let visible: Vec<_> = lines
+            .iter()
+            .enumerate()
+            .map(|(i, &line)| {
+                let Some(raw) = raw_html.as_ref() else { return line };
+                if !raw[i] {
+                    line
+                } else if i > 0 && raw[i - 1] {
+                    ""
+                } else {
+                    "\u{2}html\u{3}"
+                }
+            })
+            .collect();
         super::python_markdown_lists::directive_lines(&super::python_markdown_lists::Source {
-            lines,
+            lines: &visible,
             fence_openers: &fences.0,
             fence_inside: &fences.1,
         })
@@ -112,11 +128,7 @@ pub(crate) fn opener_lines(lines: &[&str], in_fence: &[bool]) -> Vec<bool> {
         .iter()
         .enumerate()
         .map(|(i, &line)| {
-            let Some(rest) = suffix(line) else { return false };
-            if rest.starts_with(char::is_whitespace) {
-                return is_admonition_start(line);
-            }
-            is_compact(rest)
+            is_admonition_start(line)
                 && !raw_html.as_ref().is_some_and(|raw| raw[i])
                 && !fences.1.contains(&i)
                 && (line.starts_with(['!', '?']) || nested.as_ref().is_some_and(|open| open[i]))

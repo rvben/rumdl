@@ -97,7 +97,7 @@ pub(crate) fn raw_block_lines(lines: &[&str], fenced: &std::collections::BTreeSe
     static TAG: LazyLock<regex::Regex> = LazyLock::new(|| {
         let open = format!(r"<({HTML_TAG_NAME_PATTERN}){HTML_TAG_ATTRIBUTES_PATTERN}\s*/?>");
         regex::Regex::new(&format!(
-            r"(?s:<!--.*?(?:-->|\z))|</({HTML_TAG_NAME_PATTERN})\s*>|{open}"
+            r"(?s:<!--.*?(?:-->|\z)|<!\[CDATA\[.*?\]\]>|<\?.*?\?>)|</({HTML_TAG_NAME_PATTERN})\s*>|{open}"
         ))
         .unwrap()
     });
@@ -155,7 +155,7 @@ pub(crate) fn raw_block_lines(lines: &[&str], fenced: &std::collections::BTreeSe
         // spaces precede a root tag, unless a block just closed on this line.
         let prefix = &source[starts[first]..start];
         let at_margin = tail_line == Some(first) || (prefix.len() <= 3 && prefix.bytes().all(|b| b == b' '));
-        if tag.as_str().starts_with("<!--") {
+        if tag.as_str().starts_with("<!--") || tag.as_str().starts_with("<![CDATA[") || tag.as_str().starts_with("<?") {
             raw[first..=last].fill(true);
             continue;
         }

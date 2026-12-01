@@ -444,10 +444,18 @@ fn container_destinations(content: &str, ctx: &LintContext<'_>, result: &mut Vec
             text.push('\n');
         }
         previous = Some(index);
-        // Openers carry no destinations and a wrapper tag such as
-        // `<div markdown="1">` would turn the lines after it into an HTML block.
-        if is_container_opener(trimmed) || SOLE_HTML_TAG.is_match(trimmed) {
+        // A wrapper tag such as `<div markdown="1">` would turn the
+        // lines after it into an HTML block.
+        if SOLE_HTML_TAG.is_match(trimmed) {
             text.push('\n');
+            continue;
+        }
+        // Rendered container titles allow inline Markdown. Separate them
+        // from the body but keep the paragraph in scope for references.
+        if line.is_container_marker && is_container_opener(trimmed) {
+            text.push('\n');
+            text.push_str(trimmed);
+            text.push_str("\n\n");
             continue;
         }
         // A one-line definition is parsed alone, so the line above it (for

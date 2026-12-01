@@ -483,8 +483,7 @@ impl Rule for MD031BlanksAroundFences {
             fences.sort_unstable_by_key(|&(start, _, _)| start);
             let mut fences = fences.into_iter().peekable();
             let mut fenced_through = None;
-            let mut in_admonition = false;
-            let mut admonition_indent = 0;
+            let mut admonition_indents = Vec::new();
             let mut i = 0;
 
             while i < lines.len() {
@@ -509,8 +508,18 @@ impl Rule for MD031BlanksAroundFences {
                     continue;
                 }
 
+                let previous_depth = admonition_indents.len();
+                while admonition_indents
+                    .last()
+                    .is_some_and(|&indent| !mkdocs_admonitions::is_admonition_content(line, indent))
+                {
+                    admonition_indents.pop();
+                }
+
                 // Check for MkDocs admonition start
-                if ctx.lines[i].is_container_marker && mkdocs_admonitions::is_admonition_start(line) {
+                if let Some(indent) =
+                    mkdocs_admonitions::get_admonition_indent(line).filter(|_| ctx.lines[i].is_container_marker)
+                {
                     // Check for blank line before admonition
                     if i > 0
                         && !Self::is_effectively_empty_line(i - 1, lines, ctx)
@@ -536,19 +545,13 @@ impl Rule for MD031BlanksAroundFences {
                         });
                     }
 
-                    in_admonition = true;
-                    admonition_indent = mkdocs_admonitions::get_admonition_indent(line).unwrap_or(0);
+                    admonition_indents.push(indent);
                     i += 1;
                     continue;
                 }
 
                 // Check if we're exiting an admonition
-                if in_admonition
-                    && !line.trim().is_empty()
-                    && !mkdocs_admonitions::is_admonition_content(line, admonition_indent)
-                {
-                    in_admonition = false;
-
+                if admonition_indents.len() < previous_depth {
                     // Check for blank line after admonition
                     // We need a blank line between the admonition content and the current line
                     // Check if the previous line (i-1) is a blank line separator
@@ -571,8 +574,6 @@ impl Rule for MD031BlanksAroundFences {
                             )),
                         });
                     }
-
-                    admonition_indent = 0;
                 }
 
                 i += 1;
