@@ -157,24 +157,12 @@ impl MD040FencedCodeLanguage {
                     "Language '{original_label}' is not in the allowed list: {allowed}"
                 ));
             };
-            if !self
-                .config
-                .allowed_languages
-                .iter()
-                .any(|a| a.eq_ignore_ascii_case(canonical))
-            {
+            if !self.config.permits(canonical) {
                 return Some(format!(
                     "Language '{original_label}' ({canonical}) is not in the allowed list: {allowed}"
                 ));
             }
-        } else if !self.config.disallowed_languages.is_empty()
-            && canonical.is_some_and(|canonical| {
-                self.config
-                    .disallowed_languages
-                    .iter()
-                    .any(|d| d.eq_ignore_ascii_case(canonical))
-            })
-        {
+        } else if canonical.is_some_and(|canonical| !self.config.permits(canonical)) {
             let canonical = canonical.unwrap_or("unknown");
             return Some(format!("Language '{original_label}' ({canonical}) is disallowed"));
         }

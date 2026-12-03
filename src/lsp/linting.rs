@@ -17,6 +17,28 @@ use super::server::RumdlLanguageServer;
 use super::types::{IndexState, warning_to_code_actions_with_md013_config, warnings_to_diagnostics};
 use crate::rules::md013_line_length::MD013Config;
 
+/// `config` with the document's own `rumdl-configure-file` overrides applied.
+///
+/// The directives are found the way linting finds them, in the text after any
+/// BOM and by the document's flavor: one in a MkDocs admonition counts, one in
+/// a code block does not.
+pub(super) fn with_inline_overrides(
+    config: crate::config::Config,
+    text: &str,
+    path: Option<&std::path::Path>,
+) -> crate::config::Config {
+    if !text.contains("configure-file") {
+        return config;
+    }
+    let flavor = match path {
+        Some(path) => config.get_flavor_for_file(path),
+        None => config.markdown_flavor(),
+    };
+    let text = crate::utils::bom::strip_bom(text);
+    let ctx = crate::lint_context::LintContext::new(text, flavor, path.map(std::path::Path::to_path_buf));
+    config.merge_with_inline_config(ctx.inline_config())
+}
+
 impl RumdlLanguageServer {
     /// The configuration governing a document: the one discovered for its path,
     /// or the server's own when the document names no file.

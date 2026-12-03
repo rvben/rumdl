@@ -2786,6 +2786,168 @@ async fn test_completion_empty_prefix_returns_all() {
     assert!(items.len() <= 100, "Should be limited to 100 items");
 }
 
+/// Fence completion reads MD040 from the configuration diagnostics use: under
+/// `editorOnly` the discovered config does not narrow it, and editor rule
+/// settings do.
+#[tokio::test]
+async fn completion_follows_the_md040_settings_diagnostics_use() {
+    use crate::lsp::types::{ConfigurationPreference, LspRuleSettings};
+
+    let temp_dir = tempfile::tempdir().unwrap();
+    let root = temp_dir.path().resolve_like_server();
+    let test_file = root.join("test.md");
+    std::fs::write(&test_file, "```\ncode\n```").unwrap();
+    std::fs::write(root.join(".rumdl.toml"), "[MD040]\nallowed-languages = [\"Python\"]\n").unwrap();
+    let uri = Url::from_file_path(&test_file).unwrap();
+    let offered = |items: &[CompletionItem], language: &str| {
+        items.iter().any(|item| {
+            item.detail
+                .as_deref()
+                .is_some_and(|d| d.starts_with(&format!("{language} (")))
+        })
+    };
+
+    let server = create_test_server();
+    server.workspace_roots.write().await.push(root.clone());
+    // A prefix per language, so the result cap cannot decide the answer.
+    let offers = async |language: &str| {
+        let prefix = language[..2].to_lowercase();
+        let position = Position { line: 0, character: 5 };
+        offered(
+            &server.get_language_completions(&uri, &prefix, 3, position).await,
+            language,
+        )
+    };
+    assert!(offers("Python").await && !offers("JavaScript").await, "control");
+
+    server.config.write().await.configuration_preference = ConfigurationPreference::EditorOnly;
+    assert!(
+        offers("JavaScript").await,
+        "editorOnly ignores the discovered allowlist"
+    );
+
+    let mut settings = LspRuleSettings::default();
+    settings
+        .rules
+        .insert("MD040".to_string(), serde_json::json!({ "allowedLanguages": ["Rust"] }));
+    server.config.write().await.settings = Some(settings);
+    assert!(
+        offers("Rust").await && !offers("JavaScript").await,
+        "editor settings apply"
+    );
+}
+
+/// Fence completion offers what MD040 accepts: a non-empty allowlist decides
+/// alone, also when the denylist comes from the editor and the allowlist from
+/// the project's config.
+#[tokio::test]
+async fn completion_gives_the_md040_allowlist_precedence() {
+    use crate::lsp::types::LspRuleSettings;
+
+    let temp_dir = tempfile::tempdir().unwrap();
+    let root = temp_dir.path().resolve_like_server();
+    let test_file = root.join("test.md");
+    std::fs::write(&test_file, "```python\ncode\n```\n").unwrap();
+    std::fs::write(root.join(".rumdl.toml"), "[MD040]\nallowed-languages = [\"Python\"]\n").unwrap();
+    let uri = Url::from_file_path(&test_file).unwrap();
+
+    let server = create_test_server();
+    server.workspace_roots.write().await.push(root.clone());
+    let offers_python = async || {
+        let position = Position { line: 0, character: 5 };
+        server
+            .get_language_completions(&uri, "py", 3, position)
+            .await
+            .iter()
+            .any(|item| item.detail.as_deref().is_some_and(|d| d.starts_with("Python (")))
+    };
+    let md040_warnings = async || {
+        server
+            .lint_document(&uri, "```python\ncode\n```\n", true)
+            .await
+            .unwrap()
+            .iter()
+            .filter(|d| matches!(&d.code, Some(NumberOrString::String(code)) if code == "MD040"))
+            .count()
+    };
+    assert!(offers_python().await, "control");
+
+    let mut settings = LspRuleSettings::default();
+    settings.rules.insert(
+        "MD040".to_string(),
+        serde_json::json!({ "disallowedLanguages": ["Python"] }),
+    );
+    server.config.write().await.settings = Some(settings);
+    assert_eq!(md040_warnings().await, 0, "MD040 accepts Python");
+    assert!(offers_python().await, "so completion offers it");
+}
+
+/// Fence completion applies the document's own `rumdl-configure-file` MD040
+/// overrides, as its diagnostics do, found by the document's flavor: in a
+/// MkDocs page a directive in an admonition body counts.
+#[tokio::test]
+async fn completion_follows_the_documents_inline_md040_overrides() {
+    use crate::lsp::types::LspRuleSettings;
+
+    let directive = "<!-- rumdl-configure-file { \"MD040\": { \"allowed_languages\": [\"Python\"] } } -->";
+    let cases = [
+        ("top level", "", format!("{directive}\n")),
+        (
+            "MkDocs admonition",
+            "[global]\nflavor = \"mkdocs\"\n",
+            format!("# Page\n\n!!! note\n\n    {directive}\n"),
+        ),
+        (
+            "MkDocs admonition after a BOM",
+            "[global]\nflavor = \"mkdocs\"\n",
+            format!("\u{feff}!!! note\n\n    {directive}\n"),
+        ),
+    ];
+    for (case, project_config, preamble) in cases {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let root = temp_dir.path().resolve_like_server();
+        let test_file = root.join("test.md");
+        let fence = |language: &str| format!("{preamble}\n```{language}\ncode\n```\n");
+        std::fs::write(&test_file, fence("")).unwrap();
+        std::fs::write(root.join(".rumdl.toml"), project_config).unwrap();
+        let uri = Url::from_file_path(&test_file).unwrap();
+
+        let server = create_test_server();
+        server.workspace_roots.write().await.push(root.clone());
+        let mut settings = LspRuleSettings::default();
+        settings
+            .rules
+            .insert("MD040".to_string(), serde_json::json!({ "allowedLanguages": ["Rust"] }));
+        server.config.write().await.settings = Some(settings);
+
+        let md040_warnings = async |language: &str| {
+            server
+                .lint_document(&uri, &fence(language), true)
+                .await
+                .unwrap()
+                .iter()
+                .filter(|d| matches!(&d.code, Some(NumberOrString::String(code)) if code == "MD040"))
+                .count()
+        };
+        let offers = async |language: &str| {
+            let prefix = language[..2].to_lowercase();
+            let position = Position { line: 0, character: 5 };
+            server
+                .get_language_completions(&uri, &prefix, 3, position)
+                .await
+                .iter()
+                .any(|item| {
+                    item.detail
+                        .as_deref()
+                        .is_some_and(|d| d.starts_with(&format!("{language} (")))
+                })
+        };
+        assert_eq!(md040_warnings("python").await, 0, "{case}: the buffer allows Python");
+        assert_eq!(md040_warnings("rust").await, 1, "{case}: and not Rust");
+        assert!(offers("Python").await && !offers("Rust").await, "{case}");
+    }
+}
+
 #[tokio::test]
 async fn test_completion_respects_md040_allowed_languages() {
     use std::fs;

@@ -61,6 +61,20 @@ pub struct MD040Config {
 }
 
 impl MD040Config {
+    /// Whether `allowed-languages` and `disallowed-languages` permit `language`,
+    /// a Linguist canonical name or a declared custom language. A non-empty
+    /// allowlist decides alone; the denylist applies only without one.
+    pub fn permits(&self, language: &str) -> bool {
+        if self.allowed_languages.is_empty() {
+            !self
+                .disallowed_languages
+                .iter()
+                .any(|d| d.eq_ignore_ascii_case(language))
+        } else {
+            self.allowed_languages.iter().any(|a| a.eq_ignore_ascii_case(language))
+        }
+    }
+
     /// The spelling `custom-languages` declares for `label`, if it declares one.
     pub fn custom_language(&self, label: &str) -> Option<&str> {
         self.custom_languages
