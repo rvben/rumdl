@@ -110,16 +110,13 @@ impl RumdlLanguageServer {
         }
 
         // Resolve configuration for this specific file
-        let file_path = super::resolve_uri(uri);
-        let file_config = if let Some(ref path) = file_path {
-            self.resolve_config_for_file(path).await
-        } else {
-            // Fallback to global config for non-file URIs
-            (*self.rumdl_config.read().await).clone()
-        };
+        let (file_path, file_config) = self.document_config(uri).await;
 
         // Merge LSP settings with file config based on configuration_preference
         let rumdl_config = self.merge_lsp_settings(file_config, &lsp_config);
+        if let Some(path) = &file_path {
+            self.report_site_config_problem(&rumdl_config, path).await;
+        }
 
         let all_rules = rules::all_rules(&rumdl_config);
         // Use the standard filter_rules function which respects config's disabled rules
@@ -290,17 +287,35 @@ impl RumdlLanguageServer {
             return false;
         }
         let lsp_config = self.config.read().await.clone();
-        let file_path = super::resolve_uri(uri);
-        let file_config = if let Some(path) = &file_path {
-            self.resolve_config_for_file(path).await
-        } else {
-            (*self.rumdl_config.read().await).clone()
-        };
+        let (_, file_config) = self.document_config(uri).await;
         let config = self.merge_lsp_settings(file_config, &lsp_config);
         let all_rules = rules::all_rules(&config);
         let selected = rules::filter_rules(&all_rules, &config.global);
         let selected = self.apply_lsp_config_overrides(selected, &lsp_config);
         crate::merge_conflict::detect_for_rules(text, &selected, &config, super::match_path(uri).as_deref()).is_some()
+    }
+
+    /// Tell the client, once per configuration load, that the MkDocs or
+    /// Zensical config of the document's site could not be read, so the page
+    /// is linted as standard Markdown. The CLI reports the same problem as a
+    /// config warning; an editor has no exit code, so it goes to the log.
+    pub(super) async fn report_site_config_problem(&self, config: &crate::config::Config, path: &std::path::Path) {
+        if !config.detects_docs_projects() {
+            return;
+        }
+        let Some(problem) = config.resolve_flavor(path).site_problem else {
+            return;
+        };
+        let message = format!("rumdl: {problem}");
+        let newly_seen = self
+            .reported_site_problems
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(message.clone());
+        if newly_seen {
+            log::warn!("{message}");
+            self.client.log_message(MessageType::WARNING, message).await;
+        }
     }
 
     /// Apply all available fixes to a document
@@ -315,13 +330,7 @@ impl RumdlLanguageServer {
         drop(config_guard);
 
         // Resolve configuration for this specific file
-        let file_path = super::resolve_uri(uri);
-        let file_config = if let Some(ref path) = file_path {
-            self.resolve_config_for_file(path).await
-        } else {
-            // Fallback to global config for non-file URIs
-            (*self.rumdl_config.read().await).clone()
-        };
+        let (file_path, file_config) = self.document_config(uri).await;
 
         // Merge LSP settings with file config based on configuration_preference
         let rumdl_config = self.merge_lsp_settings(file_config, &lsp_config);
@@ -565,13 +574,7 @@ impl RumdlLanguageServer {
         drop(config_guard);
 
         // Resolve configuration for this specific file
-        let file_path = super::resolve_uri(uri);
-        let file_config = if let Some(ref path) = file_path {
-            self.resolve_config_for_file(path).await
-        } else {
-            // Fallback to global config for non-file URIs
-            (*self.rumdl_config.read().await).clone()
-        };
+        let (file_path, file_config) = self.document_config(uri).await;
 
         // Merge LSP settings with file config based on configuration_preference
         let rumdl_config = self.merge_lsp_settings(file_config, &lsp_config);

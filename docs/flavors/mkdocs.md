@@ -10,6 +10,14 @@ or common extension syntax as ordinary Markdown errors. The flavor changes how
 relevant rules interpret MkDocs constructs; it does not disable linting for the
 rest of the document.
 
+A project with a `mkdocs.yml` or `zensical.toml` needs no configuration: rumdl
+lints the Markdown files under its `docs_dir` with the `mkdocs` flavor and
+everything else, such as the `README.md`, as standard Markdown. See
+[MkDocs and Zensical sites](../flavors.md#mkdocs-and-zensical-sites) for how
+the site config is found and when detection is off.
+
+To choose the flavor yourself, set it in the rumdl config:
+
 ```toml title=".rumdl.toml"
 [global]
 flavor = "mkdocs"
@@ -193,6 +201,7 @@ MkDocs extensions for special formatting:
 | MD030 | Check list marker spacing        | Skip inside markdown-enabled HTML       |
 | MD031 | Require blanks around all fences | Respect admonition/tab/mkdocstrings     |
 | MD033 | Flag all inline HTML             | Allow `markdown` attribute on elements  |
+| MD007 | Nest list items 2 spaces deep    | Nest list items 4 spaces deep           |
 | MD035 | Check horizontal rule style      | Skip inside markdown-enabled HTML       |
 | MD038 | Flag spaces in code spans        | Handle keys/caret/mark syntax           |
 | MD040 | Require language on code blocks  | Allow `title=` without language         |
@@ -206,6 +215,9 @@ MkDocs extensions for special formatting:
 | MD077 | Content column W+N indent        | Enforce min 4-space continuation indent |
 
 ## Configuration
+
+Pages of a site with a `mkdocs.yml` or `zensical.toml` get the flavor without
+configuration. To set it for every file:
 
 ```toml
 [global]

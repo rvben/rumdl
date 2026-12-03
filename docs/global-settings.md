@@ -1029,6 +1029,8 @@ The aliases `"azure-devops"`, `"azure"`, and `"ado"` map to `"azure_devops"`.
 
 **Behavior**:
 
+- Without this setting, rumdl picks a flavor per file: pages of an MkDocs or Zensical site get `mkdocs`, and some file names imply one
+- Setting `flavor`, even to `"standard"`, turns the site detection off (see [Auto-Detection](flavors.md#auto-detection))
 - The `standard` flavor is based on CommonMark 0.31.2 with widely-adopted GFM extensions enabled by default
 - Each flavor adjusts specific rule behavior where that system differs from standard Markdown
 - See [Flavors Overview](flavors.md) for detailed rule adjustments per flavor

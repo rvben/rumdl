@@ -15516,3 +15516,382 @@ async fn md048_quick_fix_leaves_unpaired_and_exempt_fences_as_they_were() {
         "Before.\n\n````text\n```\ncode\n"
     );
 }
+
+/// A list nested four spaces deep: what MkDocs requires, and an MD007 warning
+/// in standard Markdown, which indents nested items by two.
+const MKDOCS_NESTED_LIST: &str = "# Title\n\n- item\n    - nested\n";
+
+fn site_config_event(path: &std::path::Path, typ: FileChangeType) -> DidChangeWatchedFilesParams {
+    DidChangeWatchedFilesParams {
+        changes: vec![FileEvent {
+            uri: Url::from_file_path(path).unwrap(),
+            typ,
+        }],
+    }
+}
+
+async fn md007_count(server: &RumdlLanguageServer, page: &std::path::Path) -> usize {
+    let uri = Url::from_file_path(page).unwrap();
+    server
+        .lint_document(&uri, MKDOCS_NESTED_LIST, false)
+        .await
+        .unwrap()
+        .iter()
+        .filter(|d| matches!(&d.code, Some(NumberOrString::String(code)) if code == "MD007"))
+        .count()
+}
+
+/// A server initialized on `project` the way `initialize` does it, with the
+/// user config isolated from the machine running the test.
+async fn site_server(project: &std::path::Path) -> RumdlLanguageServer {
+    let isolated = project.join(".isolated");
+    std::fs::create_dir_all(&isolated).unwrap();
+    let server = create_test_server();
+    server.workspace_roots.write().await.push(project.to_path_buf());
+    server
+        .load_configuration_impl(false, Some(&isolated), Some(&isolated))
+        .await;
+    server
+}
+
+fn site_project() -> (tempfile::TempDir, PathBuf) {
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path().resolve_like_server();
+    std::fs::create_dir(project.join("docs")).unwrap();
+    std::fs::write(project.join("docs/index.md"), MKDOCS_NESTED_LIST).unwrap();
+    std::fs::write(project.join("README.md"), MKDOCS_NESTED_LIST).unwrap();
+    (temp, project)
+}
+
+/// The editor lints a page of an MkDocs site the way the CLI does: with the
+/// flavor its `mkdocs.yml` implies, while a file outside the docs directory
+/// stays standard.
+#[tokio::test]
+async fn a_page_of_an_mkdocs_site_is_linted_with_the_mkdocs_flavor() {
+    let (_temp, project) = site_project();
+    std::fs::write(project.join("mkdocs.yml"), "site_name: x\n").unwrap();
+    let server = site_server(&project).await;
+
+    assert_eq!(md007_count(&server, &project.join("docs/index.md")).await, 0);
+    assert_eq!(
+        md007_count(&server, &project.join("README.md")).await,
+        1,
+        "a file outside the docs directory is not a page of the site"
+    );
+}
+
+/// Creating the site config turns its pages into MkDocs pages without a
+/// restart, and deleting it turns them back.
+#[tokio::test]
+async fn creating_and_deleting_mkdocs_yml_switches_the_flavor_of_its_pages() {
+    use tower_lsp::LanguageServer;
+
+    let (_temp, project) = site_project();
+    let page = project.join("docs/index.md");
+    let site_config = project.join("mkdocs.yml");
+    let server = site_server(&project).await;
+
+    assert_eq!(md007_count(&server, &page).await, 1, "no site config, so standard");
+
+    std::fs::write(&site_config, "site_name: x\n").unwrap();
+    server
+        .did_change_watched_files(site_config_event(&site_config, FileChangeType::CREATED))
+        .await;
+    assert_eq!(
+        md007_count(&server, &page).await,
+        0,
+        "the new site config makes it a page"
+    );
+
+    std::fs::remove_file(&site_config).unwrap();
+    server
+        .did_change_watched_files(site_config_event(&site_config, FileChangeType::DELETED))
+        .await;
+    assert_eq!(md007_count(&server, &page).await, 1, "the site config is gone");
+}
+
+/// A page opened through a directory symlink in the docs directory that leads
+/// out of the site tree is a page, as MkDocs builds it: the server identifies
+/// the document by its resolved directory, but detects the site by the path
+/// the editor named. Fixing it leaves the four-space nesting alone. The path
+/// the editor named counts for that document only.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_page_opened_through_a_directory_symlink_out_of_the_site_is_a_page() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().resolve_like_server();
+    let project = root.join("site");
+    std::fs::create_dir_all(project.join("docs")).unwrap();
+    std::fs::write(project.join("mkdocs.yml"), "site_name: x\n").unwrap();
+    std::fs::create_dir(root.join("shared")).unwrap();
+    std::fs::write(root.join("shared/page.md"), MKDOCS_NESTED_LIST).unwrap();
+    std::os::unix::fs::symlink("../../shared", project.join("docs/shared")).unwrap();
+    let server = site_server(&project).await;
+
+    assert_eq!(
+        md007_count(&server, &root.join("shared/page.md")).await,
+        1,
+        "the control: named by its own path, the file is no page"
+    );
+    let page = project.join("docs/shared/page.md");
+    assert_eq!(md007_count(&server, &page).await, 0, "a page of the site");
+    let uri = Url::from_file_path(&page).unwrap();
+    let fixed = server.apply_all_fixes(&uri, MKDOCS_NESTED_LIST).await.unwrap();
+    assert!(
+        fixed.as_deref().is_none_or(|text| text == MKDOCS_NESTED_LIST),
+        "{fixed:?}"
+    );
+    assert_eq!(
+        md007_count(&server, &root.join("shared/page.md")).await,
+        1,
+        "opened through the docs directory before, the file is still no page by its own path"
+    );
+    assert_eq!(
+        server.resolve_flavor_for_uri(&uri).await,
+        crate::config::MarkdownFlavor::MkDocs,
+        "its symbols parse the page as it is linted"
+    );
+    assert_eq!(
+        server
+            .resolve_flavor_for_uri(&Url::from_file_path(root.join("shared/page.md")).unwrap())
+            .await,
+        crate::config::MarkdownFlavor::Standard,
+        "and the file by its own path as it is linted"
+    );
+}
+
+/// On a case-insensitive filesystem the client can report the site config
+/// under another spelling of its name, which still reloads.
+#[tokio::test]
+async fn a_site_config_event_in_another_case_reloads() {
+    use tower_lsp::LanguageServer;
+
+    let (_temp, project) = site_project();
+    let page = project.join("docs/index.md");
+    let server = site_server(&project).await;
+    assert_eq!(md007_count(&server, &page).await, 1, "no site config, so standard");
+
+    std::fs::write(project.join("mkdocs.yml"), "site_name: x\n").unwrap();
+    server
+        .did_change_watched_files(site_config_event(&project.join("MKDOCS.yml"), FileChangeType::CREATED))
+        .await;
+    assert_eq!(
+        md007_count(&server, &page).await,
+        0,
+        "the event names the site config, so it reloads"
+    );
+}
+
+/// A file `mkdocs.yml` inherits from is part of the site config: editing it
+/// can move the docs directory, so it reloads like the config itself. Any
+/// other YAML file in the workspace does not.
+#[tokio::test]
+async fn an_edit_to_an_inherited_site_config_reloads_and_an_unrelated_yaml_does_not() {
+    use tower_lsp::LanguageServer;
+
+    let (_temp, project) = site_project();
+    std::fs::create_dir(project.join("pages")).unwrap();
+    std::fs::write(project.join("pages/index.md"), MKDOCS_NESTED_LIST).unwrap();
+    let base = project.join("base.yml");
+    std::fs::write(&base, "docs_dir: docs\n").unwrap();
+    std::fs::write(project.join("mkdocs.yml"), "INHERIT: base.yml\nsite_name: x\n").unwrap();
+    let unrelated = project.join("unrelated.yml");
+    std::fs::write(&unrelated, "key: value\n").unwrap();
+    let server = site_server(&project).await;
+
+    assert_eq!(md007_count(&server, &project.join("docs/index.md")).await, 0);
+    assert_eq!(md007_count(&server, &project.join("pages/index.md")).await, 1);
+
+    std::fs::write(&unrelated, "key: other\n").unwrap();
+    server
+        .did_change_watched_files(site_config_event(&unrelated, FileChangeType::CHANGED))
+        .await;
+    assert!(
+        !server.config_cache.read().await.is_empty(),
+        "a YAML file no site config reads cannot invalidate anything"
+    );
+
+    std::fs::write(&base, "docs_dir: pages\n").unwrap();
+    server
+        .did_change_watched_files(site_config_event(&base, FileChangeType::CHANGED))
+        .await;
+    assert_eq!(md007_count(&server, &project.join("pages/index.md")).await, 0);
+    assert_eq!(
+        md007_count(&server, &project.join("docs/index.md")).await,
+        1,
+        "the docs directory moved away"
+    );
+}
+
+/// A client can report only the directory when one holding an inherited site
+/// config is renamed or removed; that reloads too, and the removal of a
+/// directory holding no site config does not.
+#[tokio::test]
+async fn removing_the_directory_of_an_inherited_site_config_reloads() {
+    use tower_lsp::LanguageServer;
+
+    let (_temp, project) = site_project();
+    std::fs::create_dir(project.join("pages")).unwrap();
+    std::fs::write(project.join("pages/index.md"), MKDOCS_NESTED_LIST).unwrap();
+    std::fs::create_dir(project.join("shared")).unwrap();
+    std::fs::write(project.join("shared/base.yml"), "docs_dir: pages\n").unwrap();
+    std::fs::write(project.join("mkdocs.yml"), "INHERIT: shared/base.yml\n").unwrap();
+    std::fs::create_dir(project.join("other")).unwrap();
+    let server = site_server(&project).await;
+    assert_eq!(md007_count(&server, &project.join("pages/index.md")).await, 0);
+
+    std::fs::remove_dir(project.join("other")).unwrap();
+    server
+        .did_change_watched_files(site_config_event(&project.join("other"), FileChangeType::DELETED))
+        .await;
+    assert!(
+        !server.config_cache.read().await.is_empty(),
+        "a directory no site config reads from cannot invalidate anything"
+    );
+
+    std::fs::rename(project.join("shared"), project.join("moved")).unwrap();
+    server
+        .did_change_watched_files(site_config_event(&project.join("shared"), FileChangeType::DELETED))
+        .await;
+    assert_eq!(
+        md007_count(&server, &project.join("pages/index.md")).await,
+        1,
+        "the inherited config is gone, so the site config cannot be read"
+    );
+}
+
+/// A project that reads `.editorconfig` layers it onto each file's config;
+/// the site files that layered config reads must still count as config, or
+/// an edit to an inherited one leaves diagnostics stale.
+#[tokio::test]
+async fn an_inherited_site_config_read_under_editorconfig_settings_reloads() {
+    use tower_lsp::LanguageServer;
+
+    let (_temp, project) = site_project();
+    std::fs::write(project.join(".rumdl.toml"), "[global]\neditorconfig = true\n").unwrap();
+    std::fs::write(
+        project.join(".editorconfig"),
+        "root = true\n[*.md]\nmax_line_length = 120\n",
+    )
+    .unwrap();
+    let base = project.join("base.yml");
+    std::fs::write(&base, "docs_dir: docs\n").unwrap();
+    std::fs::write(project.join("mkdocs.yml"), "INHERIT: base.yml\nsite_name: x\n").unwrap();
+    let server = site_server(&project).await;
+
+    assert_eq!(md007_count(&server, &project.join("docs/index.md")).await, 0);
+    assert!(!server.config_cache.read().await.is_empty());
+    assert!(server.reads_site_config(&base.resolve_like_server()).await);
+
+    server
+        .did_change_watched_files(site_config_event(&base, FileChangeType::CHANGED))
+        .await;
+    assert!(
+        server.config_cache.read().await.is_empty(),
+        "an edit to the inherited site config is a config change"
+    );
+}
+
+/// A file is a page while a symlink in the docs directory leads to it, so
+/// removing that link, or pointing it elsewhere in place, is a config change:
+/// the file stops being a page without a reload of the window.
+#[cfg(unix)]
+#[tokio::test]
+async fn removing_or_replacing_a_docs_symlink_reloads() {
+    let (_temp, project) = site_project();
+    std::fs::write(project.join("mkdocs.yml"), "site_name: x\n").unwrap();
+    std::fs::write(project.join("CHANGELOG.md"), MKDOCS_NESTED_LIST).unwrap();
+    let alias = project.join("docs/alias.md");
+    std::os::unix::fs::symlink(project.join("README.md"), &alias).unwrap();
+    let server = site_server(&project).await;
+    let readme = project.join("README.md");
+    assert_eq!(
+        md007_count(&server, &readme).await,
+        0,
+        "the link makes README.md a page"
+    );
+
+    std::fs::remove_file(&alias).unwrap();
+    server
+        .did_change_watched_files(site_config_event(&alias, FileChangeType::DELETED))
+        .await;
+    assert_eq!(md007_count(&server, &readme).await, 1, "the link is gone");
+
+    std::os::unix::fs::symlink(project.join("README.md"), &alias).unwrap();
+    server.config_cache.write().await.clear();
+    server.reload_configuration().await;
+    assert_eq!(md007_count(&server, &readme).await, 0, "the control: a page again");
+
+    let replacement = project.join("docs/alias.tmp");
+    std::os::unix::fs::symlink(project.join("CHANGELOG.md"), &replacement).unwrap();
+    std::fs::rename(&replacement, &alias).unwrap();
+    server
+        .did_change_watched_files(site_config_event(&alias, FileChangeType::CHANGED))
+        .await;
+    assert_eq!(md007_count(&server, &readme).await, 1, "the link leads elsewhere");
+}
+
+/// A site config written before its docs directory exists takes effect once
+/// the directory appears. Editors report no event for a new directory, so the
+/// server cannot wait for one.
+#[tokio::test]
+async fn a_docs_directory_created_after_its_site_config_is_found() {
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path().resolve_like_server();
+    std::fs::write(project.join("mkdocs.yml"), "site_name: x\n").unwrap();
+    std::fs::write(project.join("README.md"), MKDOCS_NESTED_LIST).unwrap();
+    let server = site_server(&project).await;
+    assert_eq!(md007_count(&server, &project.join("README.md")).await, 1);
+
+    std::fs::create_dir(project.join("docs")).unwrap();
+    std::fs::write(project.join("docs/index.md"), MKDOCS_NESTED_LIST).unwrap();
+
+    assert_eq!(md007_count(&server, &project.join("docs/index.md")).await, 0);
+}
+
+/// A site config rumdl cannot read leaves its pages standard, which the user
+/// has to hear about once, not on every keystroke, and again after a reload.
+#[tokio::test]
+async fn an_unreadable_site_config_is_reported_once_per_configuration_load() {
+    let (_temp, project) = site_project();
+    std::fs::write(project.join("mkdocs.yml"), "site_name: [unclosed\n").unwrap();
+    let page = project.join("docs/index.md");
+    let server = site_server(&project).await;
+
+    assert_eq!(
+        md007_count(&server, &page).await,
+        1,
+        "an unreadable config means standard"
+    );
+    md007_count(&server, &page).await;
+    let reported: Vec<String> = server.reported_site_problems.lock().unwrap().iter().cloned().collect();
+    assert_eq!(reported.len(), 1, "{reported:?}");
+    assert!(reported[0].contains("mkdocs.yml"), "{reported:?}");
+    assert!(reported[0].contains("standard Markdown"), "{reported:?}");
+
+    server.reload_configuration().await;
+    assert!(
+        server.reported_site_problems.lock().unwrap().is_empty(),
+        "a reload reports every problem again"
+    );
+}
+
+/// The client only sends the events it was asked for, so the registered
+/// globs have to cover every site config name and the YAML files a
+/// `mkdocs.yml` can inherit from, at any depth.
+#[test]
+fn the_watched_config_globs_cover_site_configs_and_inherited_yaml() {
+    let mut builder = globset::GlobSetBuilder::new();
+    for glob in super::WATCHED_CONFIG_GLOBS {
+        builder.add(globset::Glob::new(glob).unwrap());
+    }
+    let globs = builder.build().unwrap();
+    for name in crate::utils::docs_project::SITE_CONFIG_FILES {
+        assert!(globs.is_match(name), "{name}");
+        assert!(globs.is_match(format!("sub/site/{name}")), "{name}");
+    }
+    for inherited in ["base.yml", "config/shared.yaml"] {
+        assert!(globs.is_match(inherited), "{inherited}");
+    }
+    assert!(!globs.is_match("notes.txt"), "the negative control must not match");
+}

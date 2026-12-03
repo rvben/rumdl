@@ -49,7 +49,102 @@ Override flavor for specific file patterns:
 
 ### Auto-Detection
 
-When no flavor is configured, rumdl auto-detects from the file name:
+When no flavor is configured, rumdl picks one for each file.
+
+#### MkDocs and Zensical sites
+
+A Markdown file under the docs directory of an MkDocs or Zensical site is
+linted with the `mkdocs` flavor, because both build their pages with
+Python-Markdown. rumdl finds the site config by walking up from the file, no
+further than the root of the outermost repository around it or the home
+directory, to the nearest `zensical.toml`, `mkdocs.yml` or `mkdocs.yaml` (in
+that order of preference within one directory), so a submodule or a nested
+checkout in the docs directory is part of the site, as it is to MkDocs. It
+reads the site config's `docs_dir` (default `docs`):
+
+- `mkdocs.yml` follows `INHERIT` and `!ENV` the way MkDocs does. A `docs_dir`
+  may be absolute or outside the config's directory, but not the config's
+  directory itself; an empty or null value means `docs`, and one that is not a
+  string is rejected. Unquoted values are typed by the YAML 1.1 rules MkDocs
+  reads them with, so `5`, `yes`, `1.5` or `2024-01-01` count as not a
+  string, while `08`, `1e3` and `'5'` are directory names; the same holds for
+  `!ENV` values and defaults, and for a value tagged `!`, quoted or not, as
+  PyYAML reads it. An `INHERIT` may also be written
+  `!relative $config_dir/<path>`, which names a file relative to the
+  directory of `mkdocs.yml` itself, also in an inherited file. An `INHERIT`
+  that is null, not a string, any other `!relative` form, or an `!ENV` with
+  no value and no default is rejected too.
+- `zensical.toml` reads `docs_dir` from `[project]` (or the top level), and it
+  must be a relative path inside the config's directory, without `..`, the
+  way Zensical requires.
+- Files outside the docs directory, such as a `README.md` next to
+  `mkdocs.yml`, keep the flavor they would otherwise get. So do files with a
+  name the site does not build as a page, for which an unreadable site config
+  is no warning: MkDocs builds `.md`, `.markdown`, `.mdown`, `.mkdn` and
+  `.mkd` files, Zensical only `.md` ones.
+- A page the site leaves out of the build, through `exclude_docs` or the
+  files MkDocs excludes by default, is still linted with the `mkdocs` flavor:
+  such files are usually drafts or snippets that other pages include, and
+  are written for the site all the same.
+
+A site config rumdl cannot read, or whose `docs_dir` its tool would reject, is
+a config warning (`--deny-config-warnings` makes it fail the run), and its
+pages are linted as standard Markdown. A site config that is a symlink to
+nothing is one, unless another of the three names in its directory is a file,
+which both tools then use. The warning quotes only what that site
+config wrote itself: a value from an environment variable and the contents of
+an inherited file show as `<withheld>` or are left out, as for a file reached
+through `extends`. `--verbose` names the site config that chose a file's
+flavor. A `docs_dir` that does not exist is no warning, though MkDocs rejects
+it: no file is a page of it, so it decides no flavor until the directory
+appears.
+
+Detection is off when the flavor is chosen explicitly: a `flavor` setting in
+the rumdl config (also `flavor = "standard"`), `--flavor`, `--no-config` or
+`--isolated`. The language server follows the same rules (its `editorOnly`
+configuration preference counts as `--no-config` unless the server was given a
+config with `--config` or `configPath`) and picks up a new, edited or deleted
+site config without a restart.
+
+A page is only recognized from inside the site config's directory tree, so a
+`docs_dir` such as `../shared` is not detected; use `per-file-flavor` for it.
+A file reached through a symlink inside the docs directory is a page, as it is
+to MkDocs, under either of its paths: a `README.md` that `docs/index.md` links
+to is linted as a page also when rumdl reaches it as `README.md`. This holds
+for a symlink target inside the site config's directory tree, also below a
+nearer site config that does not build it or builds nothing, but not past the
+outermost repository root;
+a target outside that tree is a page when rumdl is given (or the editor
+opens) its path in the docs directory. That path counts for the whole run it
+is given to, also for the file named there by its own path, and in the editor
+for the document opened by it only. The target's file
+name does not count:
+a `docs/index.md` that links to `source.txt` is a page. Zensical enters
+no directory symlink below its docs directory, so in a `zensical.toml` site
+only a symlink to a file leads to a page. A symlink removed from the docs
+directory or pointed elsewhere is noticed at once, and so is a symlink on the
+way to the docs directory (in the language server, only a symlink to a
+Markdown file; after changing a directory symlink, reload the window); one
+added to the docs directory is noticed at the next configuration change.
+
+The language server notices edits to an `INHERIT` parent whose name ends in
+`.yml` or `.yaml`, and the removal or renaming of a directory holding one when
+the editor reports it; after editing one named otherwise, or pointing a
+directory symlink on its path elsewhere, reload the window. Editors report
+changes only inside the open workspace folders, so a site config read from
+outside them, such as the site of a page opened through a symlink, is not
+watched either: reload the window after changing one.
+`rumdl check --watch` notices a site config created, edited or deleted in any
+directory the lookup reads, and an `INHERIT` parent wherever it lives, also
+one that does not exist yet, a directory removed with it, or a symlink to it
+or on its path that is pointed elsewhere. Watch mode leaves the home directory alone, and
+the directories of a lookup that reaches the filesystem root outside any
+repository, since watching those would report every change below them; a
+site config created there is read after the next configuration change.
+
+#### File names
+
+Otherwise rumdl detects the flavor from the file name:
 
 | File name          | Detected Flavor |
 | ------------------ | --------------- |
@@ -62,6 +157,7 @@ When no flavor is configured, rumdl auto-detects from the file name:
 `.feature.md` is a compound suffix rather than an extension: it is matched case-insensitively against the whole file name, ahead of the plain `.md` row. `.feature.markdown` is not matched.
 
 A `per-file-flavor` pattern, or an explicit non-standard `[global] flavor`, still wins over any auto-detected flavor.
+A page of an MkDocs or Zensical site is `mkdocs` whatever its file name.
 
 ## Specification Versions
 

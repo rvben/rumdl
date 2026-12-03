@@ -53,7 +53,7 @@ pub fn apply_cli_overrides(sourced: &mut rumdl_config::SourcedConfig, args: &Che
 /// discarding any loaded tool definitions or unrelated settings.
 pub fn apply_runtime_cli_overrides(config: &mut rumdl_config::Config, args: &CheckArgs) {
     if let Some(flavor) = args.flavor {
-        config.global.flavor = flavor.into();
+        config.set_explicit_flavor(flavor.into());
     }
 
     if let Some(respect_gitignore) = args.respect_gitignore {

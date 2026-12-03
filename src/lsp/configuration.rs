@@ -268,6 +268,12 @@ impl RumdlLanguageServer {
         user_config_dir: Option<&Path>,
         home_dir: Option<&Path>,
     ) {
+        // A reload can fix a site config or break another, so every problem is
+        // worth reporting again.
+        self.reported_site_problems
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
         let explicit_config_path = match self.cli_config_path.as_deref() {
             Some(path) => Some(path.to_string()),
             None => self.config.read().await.config_path.clone(),
@@ -355,6 +361,24 @@ impl RumdlLanguageServer {
             .any(|entry| entry.sourced.is_some())
     }
 
+    /// Whether `path`, resolved, is a MkDocs/Zensical config file some
+    /// configuration read to decide a flavor, or a directory holding one.
+    /// Covers the `INHERIT` parents, whose names say nothing (site configs
+    /// themselves are known by name), and a client that reports only the
+    /// directory when one is removed or renamed.
+    pub(crate) async fn reads_site_config(&self, path: &Path) -> bool {
+        let holds =
+            |sources: std::collections::BTreeSet<PathBuf>| sources.iter().any(|source| source.starts_with(path));
+        if holds(self.rumdl_config.read().await.site_config_sources()) {
+            return true;
+        }
+        self.config_cache
+            .read()
+            .await
+            .values()
+            .any(|entry| holds(entry.config.site_config_sources()))
+    }
+
     /// Load the workspace-level configuration, the way the CLI would inside `start_dir`.
     ///
     /// `start_dir` is the workspace root. Without one the walk falls back to the
@@ -397,6 +421,24 @@ impl RumdlLanguageServer {
         self.config_resolver
             .resolve_config_for_file_impl(file_path, user_config_dir, home_dir_override)
             .await
+    }
+
+    /// The path the server identifies the document `uri` by, and the
+    /// configuration discovered for it; the server's own configuration when
+    /// the document names no file.
+    ///
+    /// The identifying path has its directory resolved, which loses a docs
+    /// directory a directory symlink leads through. Site detection is told the
+    /// path the editor named, so the page is still a page of that site.
+    pub(crate) async fn document_config(&self, uri: &Url) -> (Option<PathBuf>, Config) {
+        let Some(path) = super::resolve_uri(uri) else {
+            return (None, self.rumdl_config.read().await.clone());
+        };
+        let mut config = self.resolve_config_for_file(&path).await;
+        if let Ok(named) = uri.to_file_path() {
+            config.name_file(&path, &named);
+        }
+        (Some(path), config)
     }
 }
 
@@ -709,7 +751,9 @@ fn with_editorconfig(config: Config, sourced: Option<&SourcedConfig<ConfigValida
 
     let mut sourced = sourced.clone();
     editorconfig::apply(&mut sourced, &resolution.settings, resolution.origin.as_deref());
-    sourced.into()
+    let mut layered: Config = sourced.into();
+    layered.share_site_detection(&config);
+    layered
 }
 
 #[cfg(test)]

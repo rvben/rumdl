@@ -445,6 +445,18 @@ smoke-wasi: build-wasi
 	echo "$$out" | grep -q 'MD009' || { echo "WASI smoke FAILED: expected MD009 in output"; exit 1; }; \
 	test $$code -eq 1 || { echo "WASI smoke FAILED: expected exit 1 (violation found), got $$code"; exit 1; }
 	@echo "WASI smoke OK: the wasm CLI linted a file, found the trailing-space violation, and exited 1."
+	@site=$$(mktemp -d) && trap 'rm -rf "$$site"' EXIT && mkdir "$$site/docs" && \
+	printf 'site_name: smoke\n' > "$$site/mkdocs.yml" && \
+	printf '# Page\n\n- item\n\n    - nested\n' > "$$site/docs/index.md" && \
+	cp "$$site/docs/index.md" "$$site/README.md" && \
+	out=$$(wasmtime run -W threads=y,shared-memory=y -S threads=y --dir "$$site::/site" \
+		target/wasm32-wasip1-threads/debug/rumdl.wasm check --no-cache /site/docs/index.md /site/README.md 2>&1); \
+	code=$$?; \
+	echo "$$out"; \
+	echo "$$out" | grep -q 'README.md:5:1: \[MD007\]' || { echo "WASI smoke FAILED: expected MD007 in README.md, outside the docs directory"; exit 1; }; \
+	! echo "$$out" | grep -q 'index.md' || { echo "WASI smoke FAILED: docs/index.md of an MkDocs site was not linted as mkdocs"; exit 1; }; \
+	test $$code -eq 1 || { echo "WASI smoke FAILED: expected exit 1 (violation found), got $$code"; exit 1; }
+	@echo "WASI smoke OK: the wasm CLI linted an MkDocs page with the mkdocs flavor."
 
 clean:
 	cargo clean

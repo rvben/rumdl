@@ -142,6 +142,23 @@ pub struct Config {
     #[schemars(skip)]
     pub(super) per_file_flavor_cache: Arc<OnceLock<PerFileFlavorCache>>,
 
+    /// MkDocs and Zensical sites found above the linted files, when this
+    /// configuration lets a site decide the flavor of the pages it builds:
+    /// loaded from the project (not `--no-config`/`--isolated`) and with no
+    /// `flavor` set anywhere. `None` turns detection off; `Config::default()`
+    /// and a directly deserialized `Config` never detect. Clones share it.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub(super) docs_projects: Option<Arc<crate::utils::docs_project::DocsProjects>>,
+
+    /// Per file this configuration lints by its resolved path, the paths it
+    /// was given the file by (see [`Self::name_file`]). Kept with the
+    /// configuration rather than the shared site cache, so a path counts only
+    /// for the run or the document it was given for. Clones copy it.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub(super) given_as: std::collections::HashMap<PathBuf, Vec<PathBuf>>,
+
     /// Lazily-computed canonical form of `project_root`.
     ///
     /// `normalize_match_path` needs the canonical project root to strip
@@ -181,6 +198,71 @@ impl PartialEq for Config {
             && self.code_block_tools == other.code_block_tools
             && self.rules == other.rules
             && self.project_root == other.project_root
+    }
+}
+
+/// A file's flavor and what chose it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FlavorResolution {
+    pub flavor: MarkdownFlavor,
+    pub source: FlavorSource,
+    /// The nearest MkDocs/Zensical site config, when it was consulted for this
+    /// file and could not be used.
+    pub site_problem: Option<SiteConfigProblem>,
+}
+
+impl FlavorResolution {
+    fn new(flavor: MarkdownFlavor, source: FlavorSource) -> Self {
+        Self {
+            flavor,
+            source,
+            site_problem: None,
+        }
+    }
+}
+
+/// What chose a file's flavor. See [`Config::resolve_flavor`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FlavorSource {
+    /// A `per-file-flavor` pattern, as written.
+    PerFilePattern(String),
+    /// The configured `flavor`.
+    Configured,
+    /// The file is a page of the site this MkDocs/Zensical config file configures.
+    DocsProject(PathBuf),
+    /// The file name.
+    FileName,
+    /// Nothing chose: `standard`.
+    Default,
+}
+
+impl std::fmt::Display for FlavorSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::PerFilePattern(pattern) => write!(f, "per-file-flavor pattern `{pattern}`"),
+            Self::Configured => f.write_str("configured flavor"),
+            Self::DocsProject(config_file) => write!(f, "page of the site configured by {}", config_file.display()),
+            Self::FileName => f.write_str("file name"),
+            Self::Default => f.write_str("default"),
+        }
+    }
+}
+
+/// A MkDocs/Zensical site config that could not decide a flavor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SiteConfigProblem {
+    pub config_file: PathBuf,
+    pub message: String,
+}
+
+impl std::fmt::Display for SiteConfigProblem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{}: {}, so its pages are linted as standard Markdown. Fix it, or set `flavor` in the rumdl config to choose the flavor yourself",
+            self.config_file.display(),
+            self.message
+        )
     }
 }
 
@@ -350,11 +432,21 @@ impl Config {
         ignored_rules
     }
 
-    /// Get the MarkdownFlavor for a specific file based on per-file-flavor configuration.
-    /// Returns the first matching pattern's flavor, or falls back to global flavor,
-    /// or auto-detects from extension, or defaults to Standard.
+    /// The Markdown flavor of a file. See [`Self::resolve_flavor`] for the order.
     pub fn get_flavor_for_file(&self, file_path: &Path) -> MarkdownFlavor {
-        // If no per-file patterns, use fallback logic
+        self.resolve_flavor(file_path).flavor
+    }
+
+    /// Resolve a file's Markdown flavor and what chose it, in this order:
+    ///
+    /// 1. The first matching `per-file-flavor` pattern.
+    /// 2. The configured `flavor`, when it is not `standard`.
+    /// 3. The MkDocs/Zensical site above the file, when it builds the file as a
+    ///    page (see [`crate::utils::docs_project`]). Off when `flavor` is set,
+    ///    even to `standard`, and under `--no-config`/`--isolated`.
+    /// 4. The file name (`.mdx`, `.qmd`, `.Rmd`, `.kramdown`, `.feature.md`).
+    /// 5. `standard`.
+    pub fn resolve_flavor(&self, file_path: &Path) -> FlavorResolution {
         if self.per_file_flavor.is_empty() {
             return self.resolve_flavor_fallback(file_path);
         }
@@ -378,22 +470,104 @@ impl Config {
                 || absolute.as_ref().is_some_and(|abs| matcher.is_match(abs))
                 || aliases.iter().any(|alias| matcher.is_match(alias))
             {
-                return *flavor;
+                return FlavorResolution::new(*flavor, FlavorSource::PerFilePattern(matcher.glob().glob().to_string()));
             }
         }
 
-        // No pattern matched, use fallback
         self.resolve_flavor_fallback(file_path)
     }
 
-    /// Fallback flavor resolution: global flavor → auto-detect → Standard
-    fn resolve_flavor_fallback(&self, file_path: &Path) -> MarkdownFlavor {
-        // If global flavor is explicitly set to non-Standard, use it
+    /// Steps 2 to 5 of [`Self::resolve_flavor`].
+    fn resolve_flavor_fallback(&self, file_path: &Path) -> FlavorResolution {
         if self.global.flavor != MarkdownFlavor::Standard {
-            return self.global.flavor;
+            return FlavorResolution::new(self.global.flavor, FlavorSource::Configured);
         }
-        // Auto-detect from extension
-        MarkdownFlavor::from_path(file_path)
+        let mut site_problem = None;
+        if let Some(projects) = &self.docs_projects {
+            let given = self.given_as.get(file_path).map_or(&[][..], Vec::as_slice);
+            let lookup = projects.for_file_given(file_path, given);
+            match lookup.site {
+                crate::utils::docs_project::SiteLookup::Project(project) if lookup.is_page => {
+                    return FlavorResolution::new(
+                        MarkdownFlavor::MkDocs,
+                        FlavorSource::DocsProject(project.config_file.clone()),
+                    );
+                }
+                crate::utils::docs_project::SiteLookup::Invalid { config_file, message } => {
+                    site_problem = Some(SiteConfigProblem { config_file, message });
+                }
+                _ => {}
+            }
+        }
+        let flavor = MarkdownFlavor::from_path(file_path);
+        let source = if flavor == MarkdownFlavor::Standard {
+            FlavorSource::Default
+        } else {
+            FlavorSource::FileName
+        };
+        FlavorResolution {
+            flavor,
+            source,
+            site_problem,
+        }
+    }
+
+    /// Whether a MkDocs/Zensical site can decide the flavor of its pages.
+    pub fn detects_docs_projects(&self) -> bool {
+        self.docs_projects.is_some()
+    }
+
+    /// Let MkDocs/Zensical sites decide the flavor of their pages. The loader
+    /// turns this on for a project configuration; this is for embedders that
+    /// build a `Config` themselves.
+    pub fn enable_docs_project_detection(&mut self) {
+        self.docs_projects = Some(Arc::default());
+    }
+
+    /// Detect sites with `base`'s detector when both configs detect them: a
+    /// config layered over `base` (such as with `.editorconfig` settings)
+    /// looks at the same sites, so it shares the cache and records the site
+    /// configs it reads where `base`'s [`Self::site_config_sources`] see them.
+    pub fn share_site_detection(&mut self, base: &Config) {
+        if let (Some(_), Some(shared)) = (&self.docs_projects, &base.docs_projects) {
+            self.docs_projects = Some(Arc::clone(shared));
+        }
+    }
+
+    /// Tell site detection that a run names `file` by its resolved path but
+    /// was given it as `given`, a path through a symlink: MkDocs builds the
+    /// file as a page when `given` lies in a docs directory, wherever `file`
+    /// lies. Only this configuration and its later clones count `given`.
+    pub fn name_file(&mut self, file: &Path, given: &Path) {
+        if self.docs_projects.is_none() {
+            return;
+        }
+        let given = std::path::absolute(given).unwrap_or_else(|_| given.to_path_buf());
+        let given = crate::workspace_index::normalize_relative_path(&given);
+        if given == file {
+            return;
+        }
+        let paths = self.given_as.entry(file.to_path_buf()).or_default();
+        if !paths.contains(&given) {
+            paths.push(given);
+        }
+    }
+
+    /// Set the flavor explicitly, as `--flavor` does: it applies to every file
+    /// no `per-file-flavor` pattern matches, and a site no longer decides.
+    pub fn set_explicit_flavor(&mut self, flavor: MarkdownFlavor) {
+        self.global.flavor = flavor;
+        self.docs_projects = None;
+    }
+
+    /// The MkDocs/Zensical config files flavor resolution has read so far,
+    /// `INHERIT` parents included, canonical. A long-lived configuration (a
+    /// language server, watch mode) is reloaded when one of them changes; a
+    /// site config that appears is caught by its file name instead.
+    pub fn site_config_sources(&self) -> std::collections::BTreeSet<PathBuf> {
+        self.docs_projects
+            .as_ref()
+            .map_or_default(|projects| projects.sources())
     }
 
     /// Canonicalize every rule-name list inside this `Config`.

@@ -525,6 +525,7 @@ fn config_with_editorconfig(
     editorconfig::apply(&mut sourced, settings, origin);
     let mut config: rumdl_config::Config = sourced.into();
     crate::apply_runtime_cli_overrides(&mut config, args);
+    config.share_site_detection(base_config);
     config
 }
 
@@ -535,6 +536,50 @@ fn config_with_editorconfig(
 /// without cloning a rule set that is only being consulted.
 fn rule_runs_for(rule: &str, relevant_rules: &HashSet<String>, config: &rumdl_config::Config, path: &Path) -> bool {
     relevant_rules.contains(rule) && !config.get_ignored_rules_for_file(path).contains(rule)
+}
+
+/// Report the MkDocs/Zensical site configs that could not decide the flavor of
+/// the files checked, and answer whether there were any.
+///
+/// A site config rumdl cannot read, or whose `docs_dir` it cannot accept, leaves
+/// its pages linted as standard Markdown, which for a Python-Markdown site means
+/// list fixes that change how pages render. That is a configuration problem the
+/// user has to see: once per site config, counted under `--silent` too, so
+/// `--deny-config-warnings` fails the run either way.
+pub fn report_site_config_problems(groups: &[ConfigGroup], args: &crate::CheckArgs) -> bool {
+    report_site_config_problems_for(
+        groups
+            .iter()
+            .flat_map(|group| group.files.iter().map(|file| (&group.config, Path::new(file)))),
+        args,
+    )
+}
+
+/// `path` as output names files: relative to the working directory when inside it.
+fn display_path(path: &Path) -> String {
+    crate::file_processor::discovered_display_path(&path.to_string_lossy(), None)
+}
+
+/// [`report_site_config_problems`] over any set of files and their configs.
+pub fn report_site_config_problems_for<'a>(
+    files: impl IntoIterator<Item = (&'a rumdl_config::Config, &'a Path)>,
+    args: &crate::CheckArgs,
+) -> bool {
+    let reported: BTreeSet<String> = files
+        .into_iter()
+        .filter(|(config, _)| config.detects_docs_projects())
+        .filter_map(|(config, file)| config.resolve_flavor(file).site_problem)
+        .map(|mut problem| {
+            problem.config_file = display_path(&problem.config_file).into();
+            problem.to_string()
+        })
+        .collect();
+    if !args.silent {
+        for message in &reported {
+            eprintln!("{} {}", rumdl_lib::utils::warning_label("config warning"), message);
+        }
+    }
+    !reported.is_empty()
 }
 
 /// Report the `.editorconfig` properties rumdl read but does not act on, and
@@ -589,6 +634,22 @@ pub struct StdinConfig {
 /// rumdl configs are deliberately not discovered here: that is the caller's
 /// decision, unchanged by this.
 pub fn resolve_stdin_config(root: &RootConfig<'_>, args: &crate::CheckArgs) -> StdinConfig {
+    let mut resolved = resolve_stdin_editorconfig(root, args);
+    // Per-file settings look the piped text up by its resolved path. The name
+    // it was given counts too: through a symlink it can lie in an MkDocs docs
+    // directory the resolved path is outside of, which makes it a page there.
+    // The site that would build it decides its flavor here as on disk, so a
+    // site config that cannot decide it is reported here too.
+    if let Some(name) = args.stdin_filename.as_deref() {
+        let name = Path::new(name);
+        let path = rumdl_lib::discovery::resolve_for_matching(name);
+        resolved.config.name_file(&path, name);
+        resolved.config_warning |= report_site_config_problems_for([(&resolved.config, path.as_path())], args);
+    }
+    resolved
+}
+
+fn resolve_stdin_editorconfig(root: &RootConfig<'_>, args: &crate::CheckArgs) -> StdinConfig {
     let file = args
         .stdin_filename
         .as_deref()

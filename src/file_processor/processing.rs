@@ -1303,7 +1303,22 @@ pub fn process_file_with_index(
         // carries a `\\?\` verbatim prefix and a long name while the cwd may be
         // an 8.3 short name. It also normalizes separators to `/`.
         let display_path = discovered_display_path(file_path, None);
-        println!("Processing file: {display_path}");
+        let mut header = format!("Processing file: {display_path}");
+        // Say what chose a flavor other than the default, so a file linted
+        // under an unexpected one shows which setting or site to look at.
+        let resolution = config.resolve_flavor(Path::new(file_path));
+        let source = match resolution.source {
+            rumdl_config::FlavorSource::DocsProject(site) => {
+                rumdl_config::FlavorSource::DocsProject(discovered_display_path(&site.to_string_lossy(), None).into())
+            }
+            source => source,
+        };
+        if source != rumdl_config::FlavorSource::Default {
+            header.push_str(&format!("\n  Flavor: {} ({source})", resolution.flavor));
+        }
+        // One write, so files processed in parallel cannot print between the
+        // header and the flavor line that belongs to it.
+        println!("{header}");
     }
 
     let empty_result = ProcessFileResult {
