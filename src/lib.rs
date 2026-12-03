@@ -343,7 +343,7 @@ fn build_index(
 ) -> crate::workspace_index::FileIndex {
     // Compute content hash for change detection
     let content_hash = compute_content_hash(content);
-    let mut file_index = crate::workspace_index::FileIndex::with_hash(content_hash);
+    let mut file_index = crate::workspace_index::FileIndex::for_content(content_hash, flavor);
 
     // A conflicted document indexes as nothing, so a link into it reports its
     // fragment as missing rather than resolving against half-merged headings.
@@ -616,7 +616,7 @@ pub(crate) fn analyze_scanned_document(
     let content = scan.content();
     // Compute content hash for change detection
     let content_hash = compute_content_hash(content);
-    let file_index = crate::workspace_index::FileIndex::with_hash(content_hash);
+    let file_index = crate::workspace_index::FileIndex::for_content(content_hash, flavor);
 
     let conflict = config.map_or_else(
         || scan.detect_for_rules(rules, &crate::config::Config::default(), paths.config_path),
@@ -668,7 +668,7 @@ pub(crate) fn analyze_scanned_document(
         let mut on_stable = |ctx: &crate::lint_context::LintContext<'_>,
                              checks: &mut fix_coordinator::RawRuleChecks| {
             if ctx.content != content {
-                let index = crate::workspace_index::FileIndex::with_hash(compute_content_hash(ctx.content));
+                let index = crate::workspace_index::FileIndex::for_content(compute_content_hash(ctx.content), flavor);
                 remaining_warnings = Some(
                     check_document_context(
                         ctx,

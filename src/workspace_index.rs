@@ -407,12 +407,15 @@ const CACHE_MAGIC: &[u8; 4] = b"RWSI";
 /// encoding is positional, so an entry written with them would be decoded
 /// with every later field shifted.
 ///
+/// Version 19 records the flavor each file was indexed as, so an entry built
+/// under one flavor is not reused for a file now linted under another.
+///
 /// Version 18 adds `LinkOrigin::HtmlComment`, recorded for inline links written
 /// inside HTML comments. The origin is encoded by position, and an older entry
 /// has none of these links, so it would answer a run with `html-comments` on
 /// as if the document had no commented links.
 #[cfg(feature = "postcard")]
-const CACHE_FORMAT_VERSION: u32 = 18;
+const CACHE_FORMAT_VERSION: u32 = 19;
 
 /// Cache file name within the version directory
 #[cfg(feature = "postcard")]
@@ -466,6 +469,10 @@ pub struct FileIndex {
     pub md057_link_targets: Vec<Md057LinkTarget>,
     /// Content hash for change detection
     pub content_hash: String,
+    /// The flavor the file was indexed as. Headings and links depend on it
+    /// (a heading inside an MkDocs admonition is code in standard Markdown),
+    /// so an entry only stands in for a file of the same content and flavor.
+    pub flavor: crate::config::MarkdownFlavor,
     /// O(1) anchor lookup: lowercased anchor → heading index
     /// Includes both auto-generated and custom anchors
     anchor_to_heading: HashMap<String, usize>,
@@ -1109,6 +1116,20 @@ impl FileIndex {
         }
     }
 
+    /// Create a file index for content with the given hash, indexed as `flavor`.
+    pub fn for_content(content_hash: String, flavor: crate::config::MarkdownFlavor) -> Self {
+        Self {
+            flavor,
+            ..Self::with_hash(content_hash)
+        }
+    }
+
+    /// Whether this entry was built from content with `hash` indexed as
+    /// `flavor`, and so can stand in for indexing it again.
+    pub fn indexes(&self, hash: &str, flavor: crate::config::MarkdownFlavor) -> bool {
+        self.content_hash == hash && self.flavor == flavor
+    }
+
     /// Whether the data extracted from the file differs, ignoring the hash of
     /// the text it came from.
     ///
@@ -1134,6 +1155,8 @@ impl FileIndex {
             root_relative_links,
             md057_link_targets,
             content_hash: _,
+            // A flavor change that extracts the same data changes no answer.
+            flavor: _,
             anchor_to_heading,
             anchor_to_heading_exact,
             html_anchors,

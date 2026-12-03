@@ -1221,7 +1221,7 @@ cache = false  # Disable caching
 **Usage Notes**:
 
 - Caching significantly speeds up repeated linting of unchanged files
-- Cache is automatically invalidated when file content changes
+- Cache is automatically invalidated when file content, configuration, or the file's flavor changes
 - Disable caching during development when debugging rule changes
 - Use `--no-cache` CLI flag for one-time cache bypass without changing config
 
@@ -1257,7 +1257,7 @@ path resolves against the project root.
 
 - Cache files are stored in this directory
 - Directory is created automatically if it doesn't exist
-- Each file's cache entry is based on its content hash
+- Each file's cache entry is based on its content hash and the flavor it is linted as
 
 **Usage Notes**:
 

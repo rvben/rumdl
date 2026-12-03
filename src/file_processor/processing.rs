@@ -1499,28 +1499,26 @@ pub fn process_file_with_index(
         });
         if let (Some(cache), Some((config_hash, rules_hash))) = (&cache, &format_hashes) {
             let file_hash = LintCache::hash_content(content);
-            let stable = cache.format_is_stable(file_path, &file_hash, config_hash, rules_hash);
+            let flavor = config.get_flavor_for_file(Path::new(file_path));
+            let stable = cache.format_is_stable(file_path, &file_hash, flavor, config_hash, rules_hash);
             // A preceding check may already have done all this work. A complete
             // empty report also takes the existing formatter's no-work gate.
             // Filesystem-dependent fixes were excluded above; report-only
-            // findings cannot change the bytes this request consumes.
+            // findings cannot change the bytes this request consumes. The
+            // cache key already holds this file's flavor; per-file ignores
+            // vary by path, so another file's report counts only without them.
             let accepts_source = |source: Option<&str>| {
-                source.is_some_and(|source| {
-                    source == file_path
-                        || (config.per_file_ignores.is_empty()
-                            && config.per_file_flavor.is_empty()
-                            && config.get_flavor_for_file(Path::new(source))
-                                == config.get_flavor_for_file(Path::new(file_path)))
-                })
+                source.is_some_and(|source| source == file_path || config.per_file_ignores.is_empty())
             };
             let checked_clean = !stable
-                && (cache.has_empty_lint_report(&file_hash, config_hash, rules_hash, accepts_source) || {
+                && (cache.has_empty_lint_report(&file_hash, flavor, config_hash, rules_hash, accepts_source) || {
                     let check_hash = match cache_hashes {
                         Some(hashes) => hashes.check_rules_hash.as_deref().map(Cow::Borrowed),
                         None => CacheHashes::hash_check_rule_sets(rule_sets, config).map(Cow::Owned),
                     };
-                    check_hash
-                        .is_some_and(|hash| cache.has_empty_lint_report(&file_hash, config_hash, &hash, accepts_source))
+                    check_hash.is_some_and(|hash| {
+                        cache.has_empty_lint_report(&file_hash, flavor, config_hash, &hash, accepts_source)
+                    })
                 });
             if stable || checked_clean {
                 return ProcessFileResult {
@@ -1560,7 +1558,13 @@ pub fn process_file_with_index(
             && result.converged
             && !formatting_has_filesystem_fixes(rules, config, &fixed)
         {
-            cache.set_format_stable(file_path, &LintCache::hash_content(&fixed), config_hash, rules_hash);
+            cache.set_format_stable(
+                file_path,
+                &LintCache::hash_content(&fixed),
+                config.get_flavor_for_file(Path::new(file_path)),
+                config_hash,
+                rules_hash,
+            );
         }
         return ProcessFileResult {
             content: conflict_scan.into_content().into_owned(),
@@ -1623,7 +1627,7 @@ pub fn process_file_with_index(
         let cached_file_index = workspace_index
             .as_deref()
             .and_then(|index| index.get_file(&canonical_path))
-            .filter(|cached| cached.content_hash == file_hash);
+            .filter(|cached| cached.indexes(&file_hash, flavor));
         let dependency_fingerprint = md057_rule.map(|rule| {
             cached_file_index
                 .map(|file_index| rule.cache_dependency_fingerprint(Path::new(file_path), flavor, file_index))
@@ -1637,6 +1641,7 @@ pub fn process_file_with_index(
             "cache: lookup total",
             cache_arc.get_with_reason_for_hash_and_dependencies(
                 &file_hash,
+                flavor,
                 &config_hash,
                 &rules_hash,
                 dependency_state,
@@ -1847,16 +1852,13 @@ pub fn process_file_with_index(
         && !tool_failed
     {
         rumdl_lib::time_section!("cache: store total", {
-            let dependency_fingerprint = md057_rule.map(|rule| {
-                rule.cache_dependency_fingerprint(
-                    Path::new(file_path),
-                    config.get_flavor_for_file(Path::new(file_path)),
-                    &file_index,
-                )
-            });
+            let flavor = config.get_flavor_for_file(Path::new(file_path));
+            let dependency_fingerprint =
+                md057_rule.map(|rule| rule.cache_dependency_fingerprint(Path::new(file_path), flavor, &file_index));
             cache_arc.set_report_for_path(
                 file_path,
                 &file_hash,
+                flavor,
                 &config_hash,
                 &rules_hash,
                 all_warnings.clone(),
