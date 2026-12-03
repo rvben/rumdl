@@ -567,9 +567,9 @@ disable = ["MD013", "MD033", "MD041"]
 - Rule IDs are case-insensitive but conventionally uppercase
 - `disable = ["all"]` disables every rule; only rules listed in `enable` (if set) are active
 - Commonly disabled rules include:
-  - `MD013`: Line length (for projects with longer lines)
-  - `MD033`: Inline HTML (for projects that use HTML in Markdown)
-  - `MD041`: First line heading (for files that don't start with headings)
+    - `MD013`: Line length (for projects with longer lines)
+    - `MD033`: Inline HTML (for projects that use HTML in Markdown)
+    - `MD041`: First line heading (for files that don't start with headings)
 - Disabling always wins over enabling: if a rule appears in both `enable` and `disable`, it is disabled
 - CLI `--disable` replaces the config file's `disable` list; use [`extend-disable`](#extend-disable) in the config file for values that shouldn't be overridden by CLI
 
@@ -689,10 +689,10 @@ Alternatively, use separate entries (more verbose but equivalent):
 - Rule IDs are case-insensitive but conventionally uppercase
 - More specific patterns take precedence over general ones
 - Useful for handling special files like:
-  - `README.md` files (often contain badges, HTML, custom formatting)
-  - Generated documentation (API docs, changelogs)
-  - Table of contents files (`SUMMARY.md`, `TOC.md`)
-  - Legacy or third-party documentation
+    - `README.md` files (often contain badges, HTML, custom formatting)
+    - Generated documentation (API docs, changelogs)
+    - Table of contents files (`SUMMARY.md`, `TOC.md`)
+    - Legacy or third-party documentation
 - Combines with global `enable`/`disable` settings
 
 **Behavior**:
