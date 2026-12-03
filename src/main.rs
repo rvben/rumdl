@@ -451,12 +451,9 @@ fn main() -> Result<(), Box<dyn Error>> {
             }
             #[cfg(feature = "native")]
             Commands::Server { port, stdio, verbose } => {
-                let config_path = if cli.no_config || cli.isolated {
-                    None
-                } else {
-                    config_path.clone()
-                };
-                commands::server::handle_server(port, stdio, verbose, config_path);
+                let no_config = cli.no_config || cli.isolated;
+                let config_path = if no_config { None } else { config_path.clone() };
+                commands::server::handle_server(port, stdio, verbose, config_path, no_config);
             }
             Commands::Import {
                 file,

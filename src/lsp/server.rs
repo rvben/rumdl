@@ -103,6 +103,8 @@ pub(crate) struct ConfigResolver {
     pub(super) workspace_roots: Arc<RwLock<Vec<PathBuf>>>,
     pub(super) config_cache: Arc<RwLock<HashMap<PathBuf, ConfigCacheEntry>>>,
     pub(super) cli_config_path: Option<String>,
+    /// Set by `rumdl server --no-config` or `--isolated`.
+    pub(super) no_config: bool,
 }
 
 /// Main LSP server for rumdl
@@ -173,6 +175,12 @@ pub struct RumdlLanguageServer {
     /// it outranks both client-supplied `configPath` and per-file discovery, mirroring
     /// the CLI semantics where an explicit `--config` is standalone.
     pub(crate) cli_config_path: Option<String>,
+    /// Whether the server was started with `rumdl server --no-config` (or
+    /// `--isolated`): no config file applies, neither a discovered one nor a
+    /// `configPath` from the client, and documents are linted with the built-in
+    /// defaults and the editor's settings, as `rumdl check --no-config` lints
+    /// them. Immutable for the same reason as `cli_config_path`.
+    pub(crate) no_config: bool,
     /// The MkDocs/Zensical site config problems already logged to the client,
     /// so a document linted on every keystroke reports its site once. Cleared
     /// when the configuration reloads.
@@ -202,6 +210,19 @@ pub(super) const WATCHED_CONFIG_GLOBS: &[&str] = &[
 
 impl RumdlLanguageServer {
     pub fn new(client: Client, cli_config_path: Option<&str>) -> Self {
+        Self::with_config_files(client, cli_config_path, true)
+    }
+
+    /// A server that reads no config file, as `rumdl server --no-config`
+    /// starts it: neither a discovered config nor a `configPath` from the
+    /// client applies, and documents are linted with the built-in defaults and
+    /// the editor's settings.
+    pub fn without_config_files(client: Client) -> Self {
+        Self::with_config_files(client, None, false)
+    }
+
+    fn with_config_files(client: Client, cli_config_path: Option<&str>, read_config_files: bool) -> Self {
+        let no_config = !read_config_files;
         let initial_config = RumdlLspConfig::default();
         let cli_config_path = cli_config_path.map(str::to_string);
 
@@ -222,6 +243,7 @@ impl RumdlLanguageServer {
             workspace_roots: workspace_roots.clone(),
             config_cache: config_cache.clone(),
             cli_config_path: cli_config_path.clone(),
+            no_config,
         };
 
         // Create channels for index worker communication
@@ -244,6 +266,7 @@ impl RumdlLanguageServer {
             client_supports_pull_diagnostics: Arc::new(RwLock::new(false)),
             client_supports_hierarchical_symbols: Arc::new(RwLock::new(false)),
             cli_config_path,
+            no_config,
             reported_site_problems: Arc::default(),
         };
 
@@ -1243,7 +1266,10 @@ impl LanguageServer for RumdlLanguageServer {
 
                 // Handle config file changes. A MkDocs/Zensical site config
                 // decides the flavor of its pages, so it counts as one too.
-                let is_config = !config_changed
+                // A server started with `--no-config` reads none of them, so
+                // their changes cannot change a result.
+                let is_config = !self.no_config
+                    && !config_changed
                     && match file_name {
                         Some(name) => {
                             CONFIG_FILES.contains(&name)

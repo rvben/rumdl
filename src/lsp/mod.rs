@@ -125,13 +125,24 @@ pub(crate) fn resolve_uri_spelling(uri: &tower_lsp::lsp_types::Url) -> tower_lsp
         .unwrap_or_else(|| uri.clone())
 }
 
+/// The server for one connection: one that reads no config file when
+/// `no_config` is set, which outranks `config_path`.
+fn new_server(client: tower_lsp::Client, config_path: Option<&str>, no_config: bool) -> RumdlLanguageServer {
+    if no_config {
+        RumdlLanguageServer::without_config_files(client)
+    } else {
+        RumdlLanguageServer::new(client, config_path)
+    }
+}
+
 /// Start the Language Server Protocol server
-/// This is the main entry point for `rumdl server`
-pub async fn start_server(config_path: Option<&str>) -> Result<()> {
+/// This is the main entry point for `rumdl server`. `no_config` is
+/// `rumdl server --no-config`: no config file is read, `config_path` included.
+pub async fn start_server(config_path: Option<&str>, no_config: bool) -> Result<()> {
     let stdin = tokio::io::stdin();
     let stdout = tokio::io::stdout();
 
-    let (service, socket) = LspService::new(|client| RumdlLanguageServer::new(client, config_path));
+    let (service, socket) = LspService::new(|client| new_server(client, config_path, no_config));
 
     log::info!("Starting rumdl Language Server Protocol server");
 
@@ -141,7 +152,7 @@ pub async fn start_server(config_path: Option<&str>) -> Result<()> {
 }
 
 /// Start the LSP server over TCP (useful for debugging)
-pub async fn start_tcp_server(port: u16, config_path: Option<&str>) -> Result<()> {
+pub async fn start_tcp_server(port: u16, config_path: Option<&str>, no_config: bool) -> Result<()> {
     let listener = TcpListener::bind(format!("127.0.0.1:{port}")).await?;
     log::info!("rumdl LSP server listening on 127.0.0.1:{port}");
 
@@ -152,7 +163,7 @@ pub async fn start_tcp_server(port: u16, config_path: Option<&str>) -> Result<()
         let (stream, _) = listener.accept().await?;
         let config_path_clone = config_path_owned.clone();
         let (service, socket) =
-            LspService::new(move |client| RumdlLanguageServer::new(client, config_path_clone.as_deref()));
+            LspService::new(move |client| new_server(client, config_path_clone.as_deref(), no_config));
 
         tokio::spawn(async move {
             let (read, write) = tokio::io::split(stream);
@@ -194,7 +205,12 @@ mod tests {
         // Start the server in a background task
         let server_handle = tokio::spawn(async move {
             // Server should start without panicking
-            match tokio::time::timeout(std::time::Duration::from_millis(100), start_tcp_server(port, None)).await {
+            match tokio::time::timeout(
+                std::time::Duration::from_millis(100),
+                start_tcp_server(port, None, false),
+            )
+            .await
+            {
                 Ok(Ok(())) => {} // Server started and stopped normally
                 Ok(Err(_)) => {} // Server had an error (expected in test)
                 Err(_) => {}     // Timeout (expected - server runs forever)
@@ -227,7 +243,8 @@ mod tests {
     async fn test_tcp_server_invalid_port() {
         // Port 0 is technically valid (OS assigns), but let's test a privileged port
         // that we likely can't bind to without root
-        let result = tokio::time::timeout(std::time::Duration::from_millis(100), start_tcp_server(80, None)).await;
+        let result =
+            tokio::time::timeout(std::time::Duration::from_millis(100), start_tcp_server(80, None, false)).await;
 
         match result {
             Ok(Err(_)) => {
@@ -264,7 +281,11 @@ mod tests {
 
         // Start the server
         let server_handle = tokio::spawn(async move {
-            let _ = tokio::time::timeout(std::time::Duration::from_millis(500), start_tcp_server(port, None)).await;
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_millis(500),
+                start_tcp_server(port, None, false),
+            )
+            .await;
         });
 
         // Give server time to start

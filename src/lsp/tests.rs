@@ -15580,6 +15580,79 @@ async fn a_page_of_an_mkdocs_site_is_linted_with_the_mkdocs_flavor() {
     );
 }
 
+/// `rumdl server --no-config` reads no config file: not the site config that
+/// would choose the flavor, not a discovered rumdl config, and not a
+/// `configPath` the client sends, as `rumdl check --no-config` reads none.
+#[tokio::test]
+async fn a_server_started_without_config_files_reads_none() {
+    let (_temp, project) = site_project();
+    std::fs::write(project.join("mkdocs.yml"), "site_name: x\n").unwrap();
+    std::fs::write(project.join(".rumdl.toml"), "[global]\ndisable = [\"MD041\"]\n").unwrap();
+    let given = project.join("given.toml");
+    std::fs::write(&given, "[global]\nflavor = \"mkdocs\"\n").unwrap();
+    let page = project.join("docs/index.md");
+
+    let discovering = site_server(&project).await;
+    assert_eq!(
+        md007_count(&discovering, &page).await,
+        0,
+        "control: the site is detected"
+    );
+
+    let (service, _socket) = LspService::new(RumdlLanguageServer::without_config_files);
+    let server = service.inner().clone();
+    server.workspace_roots.write().await.push(project.clone());
+    for client_config_path in [None, Some(given.to_str().unwrap().to_string())] {
+        let case = format!("configPath {client_config_path:?}");
+        server.config.write().await.config_path = client_config_path;
+        server.config_cache.write().await.clear();
+        server.load_configuration(false).await;
+        assert_eq!(md007_count(&server, &page).await, 1, "{case}");
+        let effective = server.config_resolver.resolve_effective_config_for_file(&page).await;
+        assert!(!effective.global.disable.contains(&"MD041".to_string()), "{case}");
+        assert_eq!(
+            effective.get_flavor_for_file(&page),
+            crate::config::MarkdownFlavor::Standard,
+            "{case}"
+        );
+    }
+}
+
+/// A server that reads no config file throws nothing away when one changes:
+/// the change cannot alter a result, so it re-lints and rescans nothing.
+#[tokio::test]
+async fn a_server_without_config_files_ignores_their_changes() {
+    use tower_lsp::LanguageServer;
+
+    let (_temp, project) = site_project();
+    std::fs::write(project.join("mkdocs.yml"), "site_name: x\n").unwrap();
+    std::fs::write(project.join(".rumdl.toml"), "[global]\n").unwrap();
+    let changed = |name: &str| DidChangeWatchedFilesParams {
+        changes: vec![FileEvent {
+            uri: Url::from_file_path(project.join(name)).unwrap(),
+            typ: FileChangeType::CHANGED,
+        }],
+    };
+
+    let (service, _socket) = LspService::new(RumdlLanguageServer::without_config_files);
+    let without = service.inner().clone();
+    without.workspace_roots.write().await.push(project.clone());
+    let discovering = site_server(&project).await;
+    for name in [".rumdl.toml", "mkdocs.yml"] {
+        for (server, reads) in [(&discovering, true), (&without, false)] {
+            // A reload replaces the loaded config, sentinel and all.
+            let sentinel = "reload-sentinel".to_string();
+            server.rumdl_config.write().await.global.disable = vec![sentinel.clone()];
+            server.did_change_watched_files(changed(name)).await;
+            assert_eq!(
+                !server.rumdl_config.read().await.global.disable.contains(&sentinel),
+                reads,
+                "{name}: reloaded only by a server that reads it"
+            );
+        }
+    }
+}
+
 /// Creating the site config turns its pages into MkDocs pages without a
 /// restart, and deleting it turns them back.
 #[tokio::test]

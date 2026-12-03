@@ -242,6 +242,11 @@ Or use built-in defaults only:
 rumdl server --no-config
 ```
 
+The server then reads no config file at all, as `rumdl check --no-config`
+does: no discovered config, no `configPath` from the editor, and no MkDocs or
+Zensical site config choosing a flavor. Editor rule settings still apply.
+`--isolated` does the same.
+
 ### LSP settings
 
 Beyond the config file, editors can pass settings to the server as LSP
