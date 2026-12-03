@@ -43,22 +43,36 @@ enum ResolvedProjectConfig {
 ///
 /// This is intentionally independent of the language-server transport so both
 /// request handling and workspace indexing apply the same precedence policy.
-fn merge_lsp_settings(mut file_config: Config, lsp_config: &RumdlLspConfig) -> Config {
-    let Some(settings) = &lsp_config.settings else {
-        return file_config;
-    };
-
-    match lsp_config.configuration_preference {
-        ConfigurationPreference::EditorFirst => apply_lsp_settings_to_config(&mut file_config, settings),
-        ConfigurationPreference::FilesystemFirst => apply_lsp_settings_if_absent(&mut file_config, settings),
-        ConfigurationPreference::EditorOnly => {
-            let mut default_config = Config::default();
-            apply_lsp_settings_to_config(&mut default_config, settings);
-            return default_config;
+///
+/// `editorOnly` ignores the discovered configuration, also when the editor
+/// sends no settings: editor settings then apply over the defaults, as with
+/// `--no-config`. A config the server was given (`rumdl server --config`, or the
+/// client's `configPath`, which is an editor setting itself) is no discovered
+/// one: `file_config` is that config, and editor settings apply over it.
+/// `explicit_config` says whether one was given.
+fn merge_lsp_settings(mut file_config: Config, lsp_config: &RumdlLspConfig, explicit_config: bool) -> Config {
+    match (lsp_config.configuration_preference, &lsp_config.settings) {
+        (ConfigurationPreference::EditorOnly, settings) => {
+            let mut base = if explicit_config {
+                file_config
+            } else {
+                Config::default()
+            };
+            if let Some(settings) = settings {
+                apply_lsp_settings_to_config(&mut base, settings);
+            }
+            base
+        }
+        (_, None) => file_config,
+        (ConfigurationPreference::EditorFirst, Some(settings)) => {
+            apply_lsp_settings_to_config(&mut file_config, settings);
+            file_config
+        }
+        (ConfigurationPreference::FilesystemFirst, Some(settings)) => {
+            apply_lsp_settings_if_absent(&mut file_config, settings);
+            file_config
         }
     }
-
-    file_config
 }
 
 fn apply_lsp_settings_to_config(config: &mut Config, settings: &LspRuleSettings) {
@@ -241,7 +255,8 @@ impl RumdlLanguageServer {
     /// via LSP initialization options. The `configuration_preference` controls
     /// whether editor settings override filesystem configs or vice versa.
     pub(super) fn merge_lsp_settings(&self, file_config: Config, lsp_config: &RumdlLspConfig) -> Config {
-        merge_lsp_settings(file_config, lsp_config)
+        let explicit_config = self.cli_config_path.is_some() || lsp_config.config_path.is_some();
+        merge_lsp_settings(file_config, lsp_config, explicit_config)
     }
 
     /// Load or reload rumdl configuration from files.
@@ -455,7 +470,8 @@ impl ConfigResolver {
     pub(crate) async fn resolve_effective_config_for_file(&self, file_path: &Path) -> Config {
         let file_config = self.resolve_config_for_file(file_path).await;
         let lsp_config = self.config.read().await.clone();
-        merge_lsp_settings(file_config, &lsp_config)
+        let explicit_config = self.cli_config_path.is_some() || lsp_config.config_path.is_some();
+        merge_lsp_settings(file_config, &lsp_config, explicit_config)
     }
 
     /// Resolve configuration for a specific file
@@ -754,6 +770,65 @@ fn with_editorconfig(config: Config, sourced: Option<&SourcedConfig<ConfigValida
     let mut layered: Config = sourced.into();
     layered.share_site_detection(&config);
     layered
+}
+
+#[cfg(test)]
+mod preference_tests {
+    use super::*;
+
+    /// A filesystem configuration that differs from the defaults.
+    fn file_config() -> Config {
+        let mut config = Config::default();
+        config.global.line_length = crate::types::LineLength::new(40);
+        config.global.disable.push("MD013".to_string());
+        config
+    }
+
+    #[test]
+    fn editor_only_ignores_the_filesystem_config_without_editor_settings() {
+        let lsp_config = RumdlLspConfig {
+            configuration_preference: ConfigurationPreference::EditorOnly,
+            settings: None,
+            ..Default::default()
+        };
+        let merged = merge_lsp_settings(file_config(), &lsp_config, false);
+        assert_eq!(
+            merged.global.line_length.get(),
+            Config::default().global.line_length.get()
+        );
+        assert!(merged.global.disable.is_empty(), "{:?}", merged.global.disable);
+    }
+
+    #[test]
+    fn editor_only_applies_editor_settings_over_the_defaults() {
+        let lsp_config = RumdlLspConfig {
+            configuration_preference: ConfigurationPreference::EditorOnly,
+            settings: Some(LspRuleSettings {
+                line_length: Some(100),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let merged = merge_lsp_settings(file_config(), &lsp_config, false);
+        assert_eq!(merged.global.line_length.get(), 100);
+        assert!(merged.global.disable.is_empty(), "{:?}", merged.global.disable);
+    }
+
+    #[test]
+    fn the_other_preferences_keep_the_filesystem_config_without_editor_settings() {
+        for preference in [
+            ConfigurationPreference::EditorFirst,
+            ConfigurationPreference::FilesystemFirst,
+        ] {
+            let lsp_config = RumdlLspConfig {
+                configuration_preference: preference,
+                settings: None,
+                ..Default::default()
+            };
+            let merged = merge_lsp_settings(file_config(), &lsp_config, false);
+            assert_eq!(merged.global.line_length.get(), 40, "{preference:?}");
+        }
+    }
 }
 
 #[cfg(test)]

@@ -421,11 +421,16 @@ impl RumdlLanguageServer {
             .unwrap_or_else(|| uri.clone())
     }
 
-    /// Resolve the Markdown flavor for a document from the configuration its
-    /// diagnostics use, so its symbols parse as it is linted, also when the
-    /// editor opened it through a symlink into an MkDocs docs directory.
+    /// Resolve the Markdown flavor for a document from the same effective
+    /// configuration, editor settings included, that its diagnostics use, so
+    /// its symbols parse as it is linted. That is also the flavor its workspace
+    /// index entry has, unless the editor opened it through a symlink into an
+    /// MkDocs docs directory its own path is outside of: the entry is the
+    /// file's, by its own path.
     pub(super) async fn resolve_flavor_for_uri(&self, uri: &Url) -> crate::config::MarkdownFlavor {
         let (path, config) = self.document_config(uri).await;
+        let lsp_config = self.config.read().await.clone();
+        let config = self.merge_lsp_settings(config, &lsp_config);
         match path {
             Some(path) => config.get_flavor_for_file(&path),
             None => config.markdown_flavor(),

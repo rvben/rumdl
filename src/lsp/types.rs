@@ -83,7 +83,8 @@ pub enum ConfigurationPreference {
     EditorFirst,
     /// Config files take priority over editor settings
     FilesystemFirst,
-    /// Ignore config files, use only editor settings
+    /// Ignore discovered config files: editor settings apply over the defaults,
+    /// or over the config the server was given (`--config`, `configPath`)
     EditorOnly,
 }
 

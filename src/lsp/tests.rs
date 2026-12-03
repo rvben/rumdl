@@ -15895,3 +15895,164 @@ fn the_watched_config_globs_cover_site_configs_and_inherited_yaml() {
     }
     assert!(!globs.is_match("notes.txt"), "the negative control must not match");
 }
+
+/// A document's symbols are parsed with the flavor its workspace index entry
+/// uses, so the outline and workspace search agree. Under `editorOnly` without
+/// editor settings, that is the defaults' flavor, not the filesystem config's.
+#[tokio::test]
+async fn test_document_flavor_follows_the_configuration_preference() {
+    use crate::lsp::types::ConfigurationPreference;
+    use std::fs;
+    use tempfile::tempdir;
+
+    let temp = tempdir().unwrap();
+    let root = temp.path().resolve_like_server();
+    let user_config_dir = root.join("userconfig");
+    let home_dir = root.join("fakehome");
+    fs::create_dir_all(&user_config_dir).unwrap();
+    fs::create_dir_all(&home_dir).unwrap();
+    fs::write(root.join(".rumdl.toml"), "[global]\nflavor = \"mkdocs\"\n").unwrap();
+    let doc_path = root.join("guide.md");
+    fs::write(&doc_path, "# Guide\n").unwrap();
+    let uri = Url::from_file_path(&doc_path).unwrap();
+
+    for (preference, expected) in [
+        (
+            ConfigurationPreference::EditorOnly,
+            crate::config::MarkdownFlavor::Standard,
+        ),
+        (
+            ConfigurationPreference::FilesystemFirst,
+            crate::config::MarkdownFlavor::MkDocs,
+        ),
+    ] {
+        let server = create_test_server();
+        *server.workspace_roots.write().await = vec![root.clone()];
+        server.config.write().await.configuration_preference = preference;
+        server
+            .load_configuration_impl(false, Some(&user_config_dir), Some(&home_dir))
+            .await;
+
+        let indexed = server
+            .config_resolver
+            .resolve_effective_config_for_file(&doc_path)
+            .await
+            .get_flavor_for_file(&doc_path);
+        assert_eq!(indexed, expected, "{preference:?}: the index's flavor");
+        assert_eq!(
+            server.resolve_flavor_for_uri(&uri).await,
+            expected,
+            "{preference:?}: the document's flavor"
+        );
+    }
+}
+
+/// Under `editorOnly` without editor settings an MkDocs site chooses no
+/// flavor either, as under `--no-config`: diagnostics and symbols both take
+/// its page as standard Markdown.
+#[tokio::test]
+async fn editor_only_without_settings_turns_site_detection_off() {
+    use crate::config::MarkdownFlavor;
+    use crate::lsp::types::ConfigurationPreference;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().resolve_like_server();
+    let isolated = root.join(".isolated");
+    std::fs::create_dir_all(&isolated).unwrap();
+    std::fs::create_dir(root.join("docs")).unwrap();
+    std::fs::write(root.join("mkdocs.yml"), "site_name: x\n").unwrap();
+    let page = root.join("docs/page.md");
+    std::fs::write(&page, MKDOCS_NESTED_LIST).unwrap();
+    let uri = Url::from_file_path(&page).unwrap();
+
+    for (preference, flavor) in [
+        (ConfigurationPreference::EditorOnly, MarkdownFlavor::Standard),
+        (ConfigurationPreference::FilesystemFirst, MarkdownFlavor::MkDocs),
+    ] {
+        let server = create_test_server();
+        server.workspace_roots.write().await.push(root.clone());
+        server.config.write().await.configuration_preference = preference;
+        server
+            .load_configuration_impl(false, Some(&isolated), Some(&isolated))
+            .await;
+        assert_eq!(
+            md007_count(&server, &page).await,
+            usize::from(flavor == MarkdownFlavor::Standard),
+            "{preference:?}: diagnostics"
+        );
+        assert_eq!(
+            server.resolve_flavor_for_uri(&uri).await,
+            flavor,
+            "{preference:?}: symbols"
+        );
+    }
+}
+
+/// `editorOnly` drops the discovered configuration, not one the server was
+/// given: a `rumdl server --config` ruleset, or the client's `configPath`,
+/// stays the base whether or not the editor sends rule settings.
+#[tokio::test]
+async fn test_editor_only_keeps_a_given_config() {
+    use crate::lsp::types::{ConfigurationPreference, LspRuleSettings};
+    use std::fs;
+    use tempfile::tempdir;
+
+    let temp = tempdir().unwrap();
+    let root = temp.path().resolve_like_server();
+    let project = root.join("project");
+    fs::create_dir(&project).unwrap();
+    fs::write(project.join(".rumdl.toml"), "[MD013]\nline-length = 50\n").unwrap();
+    let given = root.join("given.toml");
+    fs::write(&given, "[global]\nflavor = \"mkdocs\"\n\n[MD013]\nline-length = 200\n").unwrap();
+    let doc_path = project.join("doc.md");
+    fs::write(&doc_path, "# Doc\n").unwrap();
+    let given = given.to_str().unwrap().to_string();
+
+    for via_cli in [true, false] {
+        for settings in [
+            None,
+            Some(LspRuleSettings {
+                disable: Some(vec!["MD041".to_string()]),
+                ..Default::default()
+            }),
+        ] {
+            let server = if via_cli {
+                create_test_server_with_cli_config(&given)
+            } else {
+                let server = create_test_server();
+                server.config.write().await.config_path = Some(given.clone());
+                server
+            };
+            *server.workspace_roots.write().await = vec![project.clone()];
+            {
+                let mut config = server.config.write().await;
+                config.configuration_preference = ConfigurationPreference::EditorOnly;
+                config.settings = settings.clone();
+            }
+            server.load_configuration(false).await;
+
+            let effective = server
+                .config_resolver
+                .resolve_effective_config_for_file(&doc_path)
+                .await;
+            let case = format!("via_cli={via_cli} settings={}", settings.is_some());
+            let md013: crate::rules::md013_line_length::MD013Config =
+                crate::rule_config_serde::load_rule_config(&effective);
+            assert_eq!(md013.line_length.get(), 200, "{case}");
+            assert_eq!(
+                effective.get_flavor_for_file(&doc_path),
+                crate::config::MarkdownFlavor::MkDocs,
+                "{case}"
+            );
+            let uri = Url::from_file_path(&doc_path).unwrap();
+            assert_eq!(
+                server.resolve_flavor_for_uri(&uri).await,
+                crate::config::MarkdownFlavor::MkDocs,
+                "{case}"
+            );
+            if settings.is_some() {
+                assert!(effective.global.disable.contains(&"MD041".to_string()), "{case}");
+            }
+        }
+    }
+}
