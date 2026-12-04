@@ -1,6 +1,6 @@
 //! Core file processing, fix application, and fixability checks.
 
-use crate::cache::{DependencyFingerprint, LintCache};
+use crate::cache::LintCache;
 use crate::formatter;
 use colored::*;
 use rumdl_lib::config as rumdl_config;
@@ -1660,21 +1660,11 @@ pub fn process_file_with_index(
             .as_deref()
             .and_then(|index| index.get_file(&canonical_path))
             .filter(|cached| cached.content_hash == file_hash);
-        let dependency_fingerprint =
+        let dependency =
             combined_dependency_fingerprint(&dependency_rules, Path::new(file_path), flavor, cached_file_index);
-        let dependency_state = match &dependency_fingerprint {
-            CacheDependency::NotRequired => DependencyFingerprint::NotRequired,
-            CacheDependency::Unavailable => DependencyFingerprint::Unavailable,
-            CacheDependency::Fingerprint(fingerprint) => DependencyFingerprint::Current(fingerprint),
-        };
         match rumdl_lib::time_function!(
             "cache: lookup total",
-            cache_arc.get_with_reason_for_hash_and_dependencies(
-                &file_hash,
-                &config_hash,
-                &rules_hash,
-                dependency_state,
-            )
+            cache_arc.get_with_reason_for_hash_and_dependencies(&file_hash, &config_hash, &rules_hash, &dependency)
         ) {
             Ok(cached_warnings) => {
                 // Building a processor resolves project paths, so it is only
