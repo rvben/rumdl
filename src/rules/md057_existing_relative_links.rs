@@ -1851,6 +1851,21 @@ impl Rule for MD057ExistingRelativeLinks {
         Box::new(Self::from_config_struct(rule_config))
     }
 
+    #[cfg(feature = "blake3")]
+    fn cache_dependency_fingerprint(
+        &self,
+        source_file: &Path,
+        flavor: crate::config::MarkdownFlavor,
+        file_index: Option<&FileIndex>,
+    ) -> crate::rule::CacheDependency {
+        match file_index {
+            Some(file_index) => crate::rule::CacheDependency::Fingerprint(
+                MD057ExistingRelativeLinks::cache_dependency_fingerprint(self, source_file, flavor, file_index),
+            ),
+            None => crate::rule::CacheDependency::Unavailable,
+        }
+    }
+
     fn cross_file_scope(&self) -> CrossFileScope {
         CrossFileScope::Workspace
     }
@@ -4443,6 +4458,50 @@ See the [docs][ref].
         std::fs::write(temp_dir.path().join("there.md"), "# There\n").unwrap();
         let (present, _) = fingerprint_anchor_resolutions(temp_dir.path(), content);
         assert_ne!(missing, present, "creating a link target must change the fingerprint");
+    }
+
+    #[cfg(feature = "blake3")]
+    #[test]
+    fn the_rule_trait_gives_the_md057_dependency_fingerprint_unchanged() {
+        use crate::rule::CacheDependency;
+
+        let temp_dir = tempdir().unwrap();
+        let source_file = temp_dir.path().join("doc.md");
+        let content = "[a](there.md) [b](missing.md)\n";
+        std::fs::write(&source_file, content).unwrap();
+        std::fs::write(temp_dir.path().join("there.md"), "# There\n").unwrap();
+        let rule = MD057ExistingRelativeLinks::default();
+        let ctx = crate::lint_context::LintContext::new(
+            content,
+            crate::config::MarkdownFlavor::Standard,
+            Some(source_file.clone()),
+        );
+        let mut file_index = FileIndex::new();
+        rule.contribute_to_index(&ctx, &mut file_index);
+        let flavor = crate::config::MarkdownFlavor::Standard;
+        let inherent = rule.cache_dependency_fingerprint(&source_file, flavor, &file_index);
+        let dynamic: &dyn Rule = &rule;
+
+        assert_eq!(
+            dynamic.cache_dependency_fingerprint(&source_file, flavor, Some(&file_index)),
+            CacheDependency::Fingerprint(inherent)
+        );
+        assert_eq!(
+            dynamic.cache_dependency_fingerprint(&source_file, flavor, None),
+            CacheDependency::Unavailable,
+            "without the content-matched index entry the dependencies cannot be observed"
+        );
+    }
+
+    #[test]
+    fn a_rule_without_file_dependencies_needs_no_dependency_fingerprint() {
+        let rule = crate::rules::MD001HeadingIncrement::default();
+        let dynamic: &dyn Rule = &rule;
+
+        assert_eq!(
+            dynamic.cache_dependency_fingerprint(Path::new("doc.md"), crate::config::MarkdownFlavor::Standard, None),
+            crate::rule::CacheDependency::NotRequired
+        );
     }
 
     // --- Bug #631: duplicate warnings for broken relative links ---
