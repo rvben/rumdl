@@ -53,7 +53,7 @@ impl LinkCandidate<'_> {
 
 /// Whether a destination names a file: it is not empty, not fragment-only and
 /// not external.
-fn names_file(url: &str, flavor: MarkdownFlavor) -> bool {
+pub(super) fn names_file(url: &str, flavor: MarkdownFlavor) -> bool {
     !url.is_empty() && !url.starts_with('#') && !is_non_file_destination(url, flavor)
 }
 
@@ -67,12 +67,15 @@ fn is_rustdoc_reference(url: &str) -> bool {
 /// reports them: body links, images, reference definitions, HTML-comment
 /// links, frontmatter values.
 ///
-/// The filter removes destinations that name no file: empty, fragment-only
-/// and external destinations. MD051 checks fragment-only destinations. It also
-/// removes rustdoc intra-doc references from body links and comment links,
-/// and these images: images in frontmatter or in a PyMdown block, wiki embeds
-/// (they name a vault entry, not a path relative to the document), and images
-/// in a template shortcode tag (the template resolves them).
+/// The filter removes destinations that name no file: fragment-only and
+/// external destinations, and empty destinations from the body and from HTML
+/// comments. MD051 checks fragment-only destinations. Frontmatter values get
+/// no empty test, because [`frontmatter_values::link_destinations`] gives no
+/// empty value. The filter also removes rustdoc intra-doc references from body
+/// links and comment links, and these images: images in frontmatter or in a
+/// PyMdown block, wiki embeds (they name a vault entry, not a path relative to
+/// the document), and images in a template shortcode tag (the template
+/// resolves them).
 pub(crate) fn link_candidates<'c>(ctx: &'c LintContext<'_>) -> Vec<LinkCandidate<'c>> {
     let flavor = ctx.flavor;
     let mut candidates = Vec::new();
@@ -166,14 +169,19 @@ impl MD057Config {
         match &candidate.kind {
             CandidateKind::Body(_) | CandidateKind::Image(_) | CandidateKind::Reference(_) => true,
             CandidateKind::HtmlComment(_) => self.html_comments,
-            CandidateKind::FrontMatter(link) => {
-                self.check_frontmatter
-                    && !link.field.as_ref().is_some_and(|field| {
-                        self.ignore_frontmatter_fields
-                            .iter()
-                            .any(|ignored| ignored.to_lowercase() == *field)
-                    })
-            }
+            CandidateKind::FrontMatter(link) => self.admits_frontmatter_field(link.field.as_deref()),
         }
+    }
+
+    /// Whether the configuration toggles let a rule check a frontmatter value
+    /// in `field`, the lowercased top-level key that holds the value. `None`
+    /// is a value with no known key.
+    pub(super) fn admits_frontmatter_field(&self, field: Option<&str>) -> bool {
+        self.check_frontmatter
+            && !field.is_some_and(|field| {
+                self.ignore_frontmatter_fields
+                    .iter()
+                    .any(|ignored| ignored.to_lowercase() == field)
+            })
     }
 }

@@ -1446,19 +1446,10 @@ impl MD057ExistingRelativeLinks {
         // document whose targets are all absolute never touches the filesystem
         // to resolve it.
         let anchor = LazyCell::new(|| self.document_anchor(flavor, Some(source_file), explicit_base, &project_root));
-        let ignored_frontmatter_fields: HashSet<String> = self
-            .config
-            .ignore_frontmatter_fields
-            .iter()
-            .map(|field| field.to_lowercase())
-            .collect();
 
         for dependency in &file_index.md057_link_targets {
             if let crate::workspace_index::LinkOrigin::FrontMatter { field } = &dependency.origin
-                && (!self.config.check_frontmatter
-                    || field
-                        .as_ref()
-                        .is_some_and(|field| ignored_frontmatter_fields.contains(field)))
+                && !self.config.admits_frontmatter_field(field.as_deref())
             {
                 continue;
             }
@@ -1470,7 +1461,7 @@ impl MD057ExistingRelativeLinks {
             let from_comment = matches!(dependency.origin, crate::workspace_index::LinkOrigin::HtmlComment);
 
             let url = dependency.target.as_str();
-            if link_resolver::is_non_file_destination(url, flavor) || url.starts_with('#') {
+            if !link_candidates::names_file(url, flavor) {
                 continue;
             }
 
