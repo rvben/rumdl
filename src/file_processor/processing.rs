@@ -1284,7 +1284,7 @@ fn formatting_has_filesystem_fixes(rules: &[Box<dyn Rule>], config: &rumdl_confi
 /// whole state `Unavailable`. One fingerprint passes through unchanged, so a
 /// cache entry from one rule keeps the value that the rule gave before. Two or
 /// more fingerprints are hashed together with the names of their rules.
-fn combined_dependency_fingerprint(
+fn combined_cache_dependency(
     rules: &[&dyn Rule],
     source_file: &Path,
     flavor: rumdl_config::MarkdownFlavor,
@@ -1660,8 +1660,7 @@ pub fn process_file_with_index(
             .as_deref()
             .and_then(|index| index.get_file(&canonical_path))
             .filter(|cached| cached.content_hash == file_hash);
-        let dependency =
-            combined_dependency_fingerprint(&dependency_rules, Path::new(file_path), flavor, cached_file_index);
+        let dependency = combined_cache_dependency(&dependency_rules, Path::new(file_path), flavor, cached_file_index);
         match rumdl_lib::time_function!(
             "cache: lookup total",
             cache_arc.get_with_reason_for_hash_and_dependencies(&file_hash, &config_hash, &rules_hash, &dependency)
@@ -1871,7 +1870,7 @@ pub fn process_file_with_index(
         && !tool_failed
     {
         rumdl_lib::time_section!("cache: store total", {
-            let dependency_fingerprint = match combined_dependency_fingerprint(
+            let dependency_fingerprint = match combined_cache_dependency(
                 &dependency_rules,
                 Path::new(file_path),
                 config.get_flavor_for_file(Path::new(file_path)),
@@ -2652,11 +2651,14 @@ mod tests {
 
     /// A rule that gives a fixed dependency answer to the lint cache.
     #[derive(Clone)]
-    struct FixedDependency(&'static str, CacheDependency);
+    struct FixedDependency {
+        name: &'static str,
+        dependency: CacheDependency,
+    }
 
     impl Rule for FixedDependency {
         fn name(&self) -> &'static str {
-            self.0
+            self.name
         }
 
         fn description(&self) -> &'static str {
@@ -2681,7 +2683,7 @@ mod tests {
             _flavor: rumdl_config::MarkdownFlavor,
             _file_index: Option<&rumdl_lib::workspace_index::FileIndex>,
         ) -> CacheDependency {
-            self.1.clone()
+            self.dependency.clone()
         }
     }
 
@@ -2692,11 +2694,14 @@ mod tests {
     #[test]
     fn one_dependency_fingerprint_passes_through_unchanged() {
         let md001 = rumdl_lib::rules::MD001HeadingIncrement::default();
-        let observed = FixedDependency("MD901", fingerprint("a"));
+        let observed = FixedDependency {
+            name: "MD901",
+            dependency: fingerprint("a"),
+        };
         let rules: [&dyn Rule; 2] = [&md001, &observed];
 
         assert_eq!(
-            combined_dependency_fingerprint(
+            combined_cache_dependency(
                 &rules,
                 Path::new("doc.md"),
                 rumdl_config::MarkdownFlavor::Standard,
@@ -2710,11 +2715,14 @@ mod tests {
     #[test]
     fn rules_without_file_dependencies_need_no_dependency_fingerprint() {
         let md001 = rumdl_lib::rules::MD001HeadingIncrement::default();
-        let quiet = FixedDependency("MD901", CacheDependency::NotRequired);
+        let quiet = FixedDependency {
+            name: "MD901",
+            dependency: CacheDependency::NotRequired,
+        };
         let rules: [&dyn Rule; 2] = [&md001, &quiet];
 
         assert_eq!(
-            combined_dependency_fingerprint(
+            combined_cache_dependency(
                 &rules,
                 Path::new("doc.md"),
                 rumdl_config::MarkdownFlavor::Standard,
@@ -2726,12 +2734,18 @@ mod tests {
 
     #[test]
     fn one_unavailable_dependency_makes_the_whole_dependency_state_unavailable() {
-        let observed = FixedDependency("MD901", fingerprint("a"));
-        let unobserved = FixedDependency("MD902", CacheDependency::Unavailable);
+        let observed = FixedDependency {
+            name: "MD901",
+            dependency: fingerprint("a"),
+        };
+        let unobserved = FixedDependency {
+            name: "MD902",
+            dependency: CacheDependency::Unavailable,
+        };
         let rules: [&dyn Rule; 2] = [&observed, &unobserved];
 
         assert_eq!(
-            combined_dependency_fingerprint(
+            combined_cache_dependency(
                 &rules,
                 Path::new("doc.md"),
                 rumdl_config::MarkdownFlavor::Standard,
@@ -2744,10 +2758,16 @@ mod tests {
     #[test]
     fn two_dependency_fingerprints_combine_into_one_that_follows_each_of_them() {
         let combine = |first: &str, second: &str| {
-            let first = FixedDependency("MD901", fingerprint(first));
-            let second = FixedDependency("MD902", fingerprint(second));
+            let first = FixedDependency {
+                name: "MD901",
+                dependency: fingerprint(first),
+            };
+            let second = FixedDependency {
+                name: "MD902",
+                dependency: fingerprint(second),
+            };
             let rules: [&dyn Rule; 2] = [&first, &second];
-            combined_dependency_fingerprint(
+            combined_cache_dependency(
                 &rules,
                 Path::new("doc.md"),
                 rumdl_config::MarkdownFlavor::Standard,

@@ -1428,7 +1428,7 @@ impl MD057ExistingRelativeLinks {
     /// The caller supplies path inputs from a content-matched workspace-index
     /// entry. Resolution stays here so cache validation follows the same config,
     /// project-root, search-path, and flavor rules as `check`.
-    pub fn cache_dependency_fingerprint(
+    fn link_target_fingerprint(
         &self,
         source_file: &Path,
         flavor: crate::config::MarkdownFlavor,
@@ -1855,9 +1855,9 @@ impl Rule for MD057ExistingRelativeLinks {
         file_index: Option<&FileIndex>,
     ) -> crate::rule::CacheDependency {
         match file_index {
-            Some(file_index) => crate::rule::CacheDependency::Fingerprint(
-                MD057ExistingRelativeLinks::cache_dependency_fingerprint(self, source_file, flavor, file_index),
-            ),
+            Some(file_index) => {
+                crate::rule::CacheDependency::Fingerprint(self.link_target_fingerprint(source_file, flavor, file_index))
+            }
             None => crate::rule::CacheDependency::Unavailable,
         }
     }
@@ -4431,7 +4431,7 @@ See the [docs][ref].
         reset_file_existence_cache();
         let before = ANCHOR_RESOLUTIONS.with(std::cell::Cell::get);
         let fingerprint =
-            rule.cache_dependency_fingerprint(&source_file, crate::config::MarkdownFlavor::Standard, &file_index);
+            rule.link_target_fingerprint(&source_file, crate::config::MarkdownFlavor::Standard, &file_index);
         (fingerprint, ANCHOR_RESOLUTIONS.with(std::cell::Cell::get) - before)
     }
 
@@ -4475,15 +4475,14 @@ See the [docs][ref].
         let mut file_index = FileIndex::new();
         rule.contribute_to_index(&ctx, &mut file_index);
         let flavor = crate::config::MarkdownFlavor::Standard;
-        let inherent = rule.cache_dependency_fingerprint(&source_file, flavor, &file_index);
-        let dynamic: &dyn Rule = &rule;
+        let link_target_fingerprint = rule.link_target_fingerprint(&source_file, flavor, &file_index);
 
         assert_eq!(
-            dynamic.cache_dependency_fingerprint(&source_file, flavor, Some(&file_index)),
-            CacheDependency::Fingerprint(inherent)
+            rule.cache_dependency_fingerprint(&source_file, flavor, Some(&file_index)),
+            CacheDependency::Fingerprint(link_target_fingerprint)
         );
         assert_eq!(
-            dynamic.cache_dependency_fingerprint(&source_file, flavor, None),
+            rule.cache_dependency_fingerprint(&source_file, flavor, None),
             CacheDependency::Unavailable,
             "without the content-matched index entry the dependencies cannot be observed"
         );
@@ -4492,10 +4491,9 @@ See the [docs][ref].
     #[test]
     fn a_rule_without_file_dependencies_needs_no_dependency_fingerprint() {
         let rule = crate::rules::MD001HeadingIncrement::default();
-        let dynamic: &dyn Rule = &rule;
 
         assert_eq!(
-            dynamic.cache_dependency_fingerprint(Path::new("doc.md"), crate::config::MarkdownFlavor::Standard, None),
+            rule.cache_dependency_fingerprint(Path::new("doc.md"), crate::config::MarkdownFlavor::Standard, None),
             crate::rule::CacheDependency::NotRequired
         );
     }
