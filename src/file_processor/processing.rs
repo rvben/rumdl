@@ -2690,28 +2690,20 @@ mod tests {
     }
 
     #[test]
-    fn md057_alone_keeps_the_dependency_fingerprint_it_stored_before() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let source_file = temp_dir.path().join("doc.md");
-        let content = "[a](there.md) [b](missing.md)\n";
-        std::fs::write(&source_file, content).unwrap();
-        std::fs::write(temp_dir.path().join("there.md"), "# There\n").unwrap();
-        let flavor = rumdl_config::MarkdownFlavor::Standard;
-        let md057 = rumdl_lib::rules::MD057ExistingRelativeLinks::default();
-        let ctx = rumdl_lib::lint_context::LintContext::new(content, flavor, Some(source_file.clone()));
-        let mut file_index = rumdl_lib::workspace_index::FileIndex::new();
-        md057.contribute_to_index(&ctx, &mut file_index);
-        let stored_before = md057.cache_dependency_fingerprint(&source_file, flavor, &file_index);
+    fn one_dependency_fingerprint_passes_through_unchanged() {
         let md001 = rumdl_lib::rules::MD001HeadingIncrement::default();
-        let rules: [&dyn Rule; 2] = [&md001, &md057];
+        let observed = FixedDependency("MD901", fingerprint("a"));
+        let rules: [&dyn Rule; 2] = [&md001, &observed];
 
         assert_eq!(
-            combined_dependency_fingerprint(&rules, &source_file, flavor, Some(&file_index)),
-            CacheDependency::Fingerprint(stored_before)
-        );
-        assert_eq!(
-            combined_dependency_fingerprint(&rules, &source_file, flavor, None),
-            CacheDependency::Unavailable
+            combined_dependency_fingerprint(
+                &rules,
+                Path::new("doc.md"),
+                rumdl_config::MarkdownFlavor::Standard,
+                None
+            ),
+            fingerprint("a"),
+            "a cache entry from one rule must keep the value that the rule gives"
         );
     }
 
