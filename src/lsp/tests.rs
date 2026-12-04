@@ -13872,6 +13872,63 @@ async fn test_reflow_action_honours_inline_configure_file() {
     );
 }
 
+/// The reflow action finds `rumdl-configure-file` directives by the document's
+/// flavor, as linting does: in a MkDocs page one in an admonition body counts,
+/// also in an admonition that opens the document after a BOM.
+#[tokio::test]
+async fn test_reflow_action_honours_inline_configure_file_in_mkdocs_admonition() {
+    let directive = "<!-- rumdl-configure-file {\"MD013\": {\"line-length\": 40, \"reflow-mode\": \"normalize\"}} -->";
+    let paragraph = "This is a long paragraph with enough words to exceed forty columns easily.";
+    let cases = [
+        (
+            "after a heading",
+            format!("# T\n\n!!! note\n\n    {directive}\n\n{paragraph}\n"),
+            6,
+        ),
+        (
+            "after a BOM",
+            format!("\u{feff}!!! note\n\n    {directive}\n\n{paragraph}\n"),
+            4,
+        ),
+    ];
+    for (case, text, paragraph_line) in cases {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let root = temp_dir.path().resolve_like_server();
+        std::fs::write(root.join(".rumdl.toml"), "[global]\nflavor = \"mkdocs\"\n").unwrap();
+        let test_file = root.join("page.md");
+        std::fs::write(&test_file, &text).unwrap();
+        let uri = Url::from_file_path(&test_file).unwrap();
+
+        let server = create_test_server();
+        server.workspace_roots.write().await.push(root.clone());
+        let cursor = Position {
+            line: paragraph_line,
+            character: 0,
+        };
+        let actions = server
+            .get_code_actions(
+                &uri,
+                &text,
+                Range {
+                    start: cursor,
+                    end: cursor,
+                },
+            )
+            .await
+            .unwrap();
+        let action = actions
+            .into_iter()
+            .find(|a| a.title == "Reflow paragraph")
+            .unwrap_or_else(|| panic!("{case}: MD013 must offer the reflow action on the over-long line"));
+        let edits = action.edit.unwrap().changes.unwrap().remove(&uri).unwrap();
+        assert_eq!(edits.len(), 1, "{case}");
+        assert_eq!(
+            edits[0].new_text, "This is a long paragraph with enough\nwords to exceed forty columns easily.\n",
+            "{case}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn test_merge_conflict_blocks_formatting_options_and_code_actions() {
     let server = create_test_server();
