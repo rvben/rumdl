@@ -189,7 +189,6 @@ impl MD044ProperNames {
         let ignore_fields = config
             .ignore_frontmatter_fields
             .iter()
-            .flatten()
             .map(|f| f.to_lowercase())
             .collect();
         Self {
@@ -3132,7 +3131,7 @@ Visit [github documentation](https://github.com/docs) for details.
     fn rule_ignoring(names: &[&str], ignore: &[&str]) -> MD044ProperNames {
         MD044ProperNames::from_config_struct(MD044Config {
             names: names.iter().map(ToString::to_string).collect(),
-            ignore_frontmatter_fields: Some(ignore.iter().map(ToString::to_string).collect()),
+            ignore_frontmatter_fields: ignore.iter().map(ToString::to_string).collect(),
             ..Default::default()
         })
     }

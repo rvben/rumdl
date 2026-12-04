@@ -326,6 +326,27 @@ fn config_export_preserves_first_match_flavor_order() {
 }
 
 #[test]
+fn frontmatter_exclusions_have_an_empty_list_default_and_a_string_array_schema() {
+    let rules = all_rules();
+    let schema = rumdl_lib::config::config_schema_json();
+    let key = "ignore-frontmatter-fields";
+    for rule_name in ["MD044", "MD051", "MD057"] {
+        let rule = rules.iter().find(|rule| rule.name() == rule_name).unwrap();
+        let (_, defaults) = rule.default_config_section().unwrap();
+        assert_eq!(
+            defaults.get(key).and_then(toml::Value::as_array).map(Vec::is_empty),
+            Some(true),
+            "{rule_name} should display an empty exclusion list"
+        );
+
+        let property = &schema["$defs"][rule_name]["properties"][key];
+        assert_eq!(property["type"], "array", "{rule_name}");
+        assert_eq!(property["items"]["type"], "string", "{rule_name}");
+        assert_eq!(property["default"], serde_json::json!([]), "{rule_name}");
+    }
+}
+
+#[test]
 fn md013_frontmatter_defaults_and_schema_use_the_canonical_name() {
     let rules = all_rules();
     let registry = RuleRegistry::from_rules(&rules);

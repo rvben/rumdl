@@ -411,8 +411,8 @@ impl MD060TableFormat {
             *last = header_width;
         }
 
-        // GFM requires delimiter rows to have at least 3 dashes per column.
-        // To ensure visual alignment, all columns must be at least width 3.
+        // Aligned output uses at least three dashes per delimiter cell.
+        // Pad the corresponding content columns to match.
         let mut final_widths: Vec<usize> = column_widths.iter().map(|&w| w.max(3)).collect();
 
         // Adjust column widths to accommodate alignment indicators (colons) in delimiter row
@@ -658,13 +658,11 @@ impl MD060TableFormat {
             return false;
         }
 
-        // Check delimiter row has valid minimum widths (3 chars: at least one dash + optional colons)
-        // Delimiter row is always at index 1
+        // The delimiter row is at index 1. Each cell needs at least one dash.
         if let Some(delimiter_row) = parsed.get(1) {
             if !Self::is_delimiter_row(delimiter_row) {
                 return false;
             }
-            // Check each delimiter cell has at least one dash (minimum valid is "---" or ":--" etc)
             for cell in delimiter_row {
                 let trimmed = cell.trim();
                 let dash_count = trimmed.chars().filter(|&c| c == '-').count();
@@ -1626,7 +1624,7 @@ mod tests {
         let fixed = rule.fix(&ctx).unwrap();
         let lines: Vec<&str> = fixed.lines().collect();
 
-        // Should have at least 3 dashes per column (GFM requirement)
+        // Aligned output uses at least three dashes per delimiter cell.
         assert!(lines[1].contains("---"), "Should have minimum 3 dashes");
         // All rows should have equal length
         assert_eq!(lines[0].len(), lines[1].len());
@@ -1693,8 +1691,7 @@ mod tests {
     fn test_md060_minimum_column_width() {
         let rule = MD060TableFormat::new(true, "aligned".to_string());
 
-        // Test with very short column content to ensure minimum width of 3
-        // GFM requires at least 3 dashes in delimiter rows
+        // A single dash is valid input. Aligned formatting uses at least three.
         let content = "| ID | Name |\n|-|-|\n| 1 | A |";
         let ctx = LintContext::new(content, crate::config::MarkdownFlavor::Standard, None);
 

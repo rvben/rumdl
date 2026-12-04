@@ -29,10 +29,9 @@ pub struct MD044Config {
     pub whole_words: bool,
 
     /// Top-level frontmatter keys whose values are not checked. Matched
-    /// case-insensitively. `None` checks every field. A parent key excludes
-    /// its whole subtree.
+    /// case-insensitively. A parent key excludes its whole subtree.
     #[serde(default, rename = "ignore-frontmatter-fields", alias = "ignore_frontmatter_fields")]
-    pub ignore_frontmatter_fields: Option<Vec<String>>,
+    pub ignore_frontmatter_fields: Vec<String>,
 }
 
 impl Default for MD044Config {
@@ -43,7 +42,7 @@ impl Default for MD044Config {
             html_elements: default_html_elements(),
             html_comments: default_html_comments(),
             whole_words: false,
-            ignore_frontmatter_fields: None,
+            ignore_frontmatter_fields: Vec::new(),
         }
     }
 }
@@ -121,21 +120,19 @@ mod tests {
     #[test]
     fn test_ignore_frontmatter_fields_kebab_and_snake() {
         let kebab: MD044Config = toml::from_str(r#"ignore-frontmatter-fields = ["link"]"#).unwrap();
-        assert_eq!(
-            kebab.ignore_frontmatter_fields.as_deref(),
-            Some(&["link".to_string()][..])
-        );
+        assert_eq!(kebab.ignore_frontmatter_fields, ["link"]);
 
         let snake: MD044Config = toml::from_str(r#"ignore_frontmatter_fields = ["link"]"#).unwrap();
-        assert_eq!(
-            snake.ignore_frontmatter_fields.as_deref(),
-            Some(&["link".to_string()][..])
-        );
+        assert_eq!(snake.ignore_frontmatter_fields, ["link"]);
     }
 
     #[test]
-    fn test_ignore_frontmatter_fields_defaults_to_none() {
-        assert!(MD044Config::default().ignore_frontmatter_fields.is_none());
+    fn test_ignore_frontmatter_fields_defaults_to_empty() {
+        let omitted: MD044Config = toml::from_str("").unwrap();
+        let empty: MD044Config = toml::from_str("ignore-frontmatter-fields = []").unwrap();
+        assert_eq!(omitted, empty);
+        assert_eq!(omitted, MD044Config::default());
+        assert!(omitted.ignore_frontmatter_fields.is_empty());
     }
 
     #[test]
