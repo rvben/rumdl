@@ -261,8 +261,8 @@ impl RumdlLanguageServer {
 
     /// Load or reload rumdl configuration from files.
     ///
-    /// A server started with `--no-config` loads the defaults and reads no
-    /// file. Otherwise it resolves the explicit config path with this precedence:
+    /// A server that reads no config file (`--no-config`, or `editorOnly`
+    /// without a given config) loads the defaults. Otherwise it resolves the explicit config path with this precedence:
     /// 1. `cli_config_path` -- supplied via `rumdl server --config`. Highest priority
     ///    so users distributing a canonical ruleset (e.g. a Claude Code plugin)
     ///    cannot have it overridden by editor settings.
@@ -290,8 +290,8 @@ impl RumdlLanguageServer {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
-        if self.no_config {
-            log::info!("Using the built-in defaults (--no-config): no config file is read");
+        if self.config_resolver.reads_no_config_file().await {
+            log::info!("Using the built-in defaults (--no-config or editorOnly): no config file is read");
             *self.rumdl_sourced.write().await = None;
             *self.rumdl_config.write().await = crate::config::Config::default();
             return;
@@ -465,6 +465,21 @@ impl RumdlLanguageServer {
 }
 
 impl ConfigResolver {
+    /// Whether the server reads no config file: under `rumdl server
+    /// --no-config`, and under the `editorOnly` preference unless the server was
+    /// given a config (`--config` or the client's `configPath`), which
+    /// `editorOnly` keeps. No discovered config then selects, excludes or
+    /// interprets a file; documents get the defaults and the editor's settings.
+    pub(crate) async fn reads_no_config_file(&self) -> bool {
+        if self.no_config {
+            return true;
+        }
+        let lsp_config = self.config.read().await;
+        lsp_config.configuration_preference == ConfigurationPreference::EditorOnly
+            && self.cli_config_path.is_none()
+            && lsp_config.config_path.is_none()
+    }
+
     /// The root configuration used to select files during a workspace scan.
     pub(crate) async fn workspace_config(&self) -> Config {
         self.rumdl_config.read().await.clone()
@@ -494,8 +509,8 @@ impl ConfigResolver {
     /// This mirrors the CLI's "explicit config is standalone" rule (see
     /// `src/config/loading.rs::load_with_discovery_impl`) and ensures that a distributed
     /// ruleset is not silently overridden by `.rumdl.toml` files in the user's project.
-    /// Under `rumdl server --no-config` the loaded configuration is the defaults,
-    /// which apply the same way.
+    /// When no config file is read (see `reads_no_config_file`), every file
+    /// resolves to the defaults.
     pub(crate) async fn resolve_config_for_file(&self, file_path: &std::path::Path) -> Config {
         self.resolve_config_for_file_impl(file_path, None, None).await
     }
@@ -509,9 +524,12 @@ impl ConfigResolver {
         user_config_dir: Option<&std::path::Path>,
         home_dir_override: Option<&std::path::Path>,
     ) -> Config {
-        if self.no_config || self.cli_config_path.is_some() || self.config.read().await.config_path.is_some() {
+        if self.reads_no_config_file().await {
+            return Config::default();
+        }
+        if self.cli_config_path.is_some() || self.config.read().await.config_path.is_some() {
             log::debug!(
-                "Explicit config path or --no-config set; bypassing per-file discovery for {}",
+                "Explicit config path set; bypassing per-file discovery for {}",
                 file_path.display()
             );
             let config = self.rumdl_config.read().await.clone();

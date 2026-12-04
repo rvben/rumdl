@@ -471,6 +471,50 @@ async fn test_untitled_buffer_per_file_ignore_switches_off_the_conflict_guard() 
     assert_eq!(original, formatted, "the guard blocks formatting a conflicted buffer");
 }
 
+/// Under `editorOnly` a discovered config selects no files either: its
+/// `exclude` neither hides a document from diagnostics nor a file from the
+/// workspace scan, as under `--no-config`.
+#[tokio::test]
+async fn editor_only_selects_files_without_the_discovered_config() {
+    use crate::lsp::types::ConfigurationPreference;
+
+    let temp_dir = tempfile::tempdir().unwrap();
+    let root = temp_dir.path().resolve_like_server();
+    let excluded = root.join("excluded.md");
+    std::fs::write(&excluded, "no heading here\n").unwrap();
+    std::fs::write(root.join(".rumdl.toml"), "[global]\nexclude = [\"excluded.md\"]\n").unwrap();
+    let uri = Url::from_file_path(&excluded).unwrap();
+
+    let server = create_test_server();
+    server.workspace_roots.write().await.push(root.clone());
+    server.load_configuration(false).await;
+    let scan_excludes = async || {
+        !server
+            .config_resolver
+            .workspace_config()
+            .await
+            .global
+            .exclude
+            .is_empty()
+    };
+    assert!(server.should_exclude_uri(&uri).await, "control");
+    assert!(scan_excludes().await, "control");
+
+    server.config.write().await.configuration_preference = ConfigurationPreference::EditorOnly;
+    server.config_cache.write().await.clear();
+    server.load_configuration(false).await;
+    assert!(!server.should_exclude_uri(&uri).await);
+    assert!(!scan_excludes().await);
+    assert!(
+        !server
+            .lint_document(&uri, "no heading here\n", false)
+            .await
+            .unwrap()
+            .is_empty(),
+        "the document is linted"
+    );
+}
+
 /// `exclude` patterns match an untitled buffer by its URI too.
 #[tokio::test]
 async fn test_exclude_matches_an_untitled_buffer_by_uri() {

@@ -103,7 +103,11 @@ pub(crate) struct ConfigResolver {
     pub(super) workspace_roots: Arc<RwLock<Vec<PathBuf>>>,
     pub(super) config_cache: Arc<RwLock<HashMap<PathBuf, ConfigCacheEntry>>>,
     pub(super) cli_config_path: Option<String>,
-    /// Set by `rumdl server --no-config` or `--isolated`.
+    /// Whether the server was started with `rumdl server --no-config` (or
+    /// `--isolated`): no config file applies, neither a discovered one nor a
+    /// `configPath` from the client, and documents are linted with the built-in
+    /// defaults and the editor's settings, as `rumdl check --no-config` lints
+    /// them. Immutable, like `cli_config_path`.
     pub(super) no_config: bool,
 }
 
@@ -175,12 +179,6 @@ pub struct RumdlLanguageServer {
     /// it outranks both client-supplied `configPath` and per-file discovery, mirroring
     /// the CLI semantics where an explicit `--config` is standalone.
     pub(crate) cli_config_path: Option<String>,
-    /// Whether the server was started with `rumdl server --no-config` (or
-    /// `--isolated`): no config file applies, neither a discovered one nor a
-    /// `configPath` from the client, and documents are linted with the built-in
-    /// defaults and the editor's settings, as `rumdl check --no-config` lints
-    /// them. Immutable for the same reason as `cli_config_path`.
-    pub(crate) no_config: bool,
     /// The MkDocs/Zensical site config problems already logged to the client,
     /// so a document linted on every keystroke reports its site once. Cleared
     /// when the configuration reloads.
@@ -266,7 +264,6 @@ impl RumdlLanguageServer {
             client_supports_pull_diagnostics: Arc::new(RwLock::new(false)),
             client_supports_hierarchical_symbols: Arc::new(RwLock::new(false)),
             cli_config_path,
-            no_config,
             reported_site_problems: Arc::default(),
         };
 
@@ -1256,6 +1253,7 @@ impl LanguageServer for RumdlLanguageServer {
         // An `.editorconfig` supplies settings only while a config opts into
         // reading it, so it is a config file here only in a workspace that did.
         let reads_editorconfig = self.reads_editorconfig().await;
+        let reads_no_config_file = self.config_resolver.reads_no_config_file().await;
 
         for change in &params.changes {
             // Resolved like every other path the server records, so a watch event
@@ -1266,9 +1264,9 @@ impl LanguageServer for RumdlLanguageServer {
 
                 // Handle config file changes. A MkDocs/Zensical site config
                 // decides the flavor of its pages, so it counts as one too.
-                // A server started with `--no-config` reads none of them, so
-                // their changes cannot change a result.
-                let is_config = !self.no_config
+                // A server that reads no config file cannot have a result
+                // changed by one.
+                let is_config = !reads_no_config_file
                     && !config_changed
                     && match file_name {
                         Some(name) => {
