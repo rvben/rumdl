@@ -33,7 +33,7 @@ pub(crate) use link_candidates::contribute_link_targets;
 use link_candidates::{CandidateKind, link_candidates};
 #[cfg(test)]
 use link_resolver::is_external_url;
-pub use link_resolver::{DocumentLinks, LinkResolution, LinkResolver};
+pub use link_resolver::{DocumentLinks, LinkResolution, LinkResolver, TargetOrigin};
 pub use md057_config::{AbsoluteLinksOption, MD057Config};
 
 thread_local! {
@@ -565,12 +565,12 @@ impl MD057ExistingRelativeLinks {
     }
 
     /// The first additional search path holding a link target, as the file it
-    /// resolves to there.
+    /// resolves to there and where it was found.
     fn resolve_in_search_paths(
         decoded_path: &str,
         search_paths: &[PathBuf],
         policy: Option<&crate::lint_context::LinkTargetPolicy>,
-    ) -> Option<PathBuf> {
+    ) -> Option<(PathBuf, TargetOrigin)> {
         search_paths
             .iter()
             .find_map(|dir| Self::resolve_target(dir, &dir.join(decoded_path), policy))
@@ -580,18 +580,21 @@ impl MD057ExistingRelativeLinks {
     /// written relative to. That directory is the anchor for the spelling
     /// check: the components below it are the link author's, the ones above it
     /// belong to wherever the project happens to sit.
+    ///
+    /// The supplied document set comes first, then the disk. The result tells
+    /// which of the two holds the target.
     fn resolve_target(
         anchor: &Path,
         path: &Path,
         policy: Option<&crate::lint_context::LinkTargetPolicy>,
-    ) -> Option<PathBuf> {
+    ) -> Option<(PathBuf, TargetOrigin)> {
         if let Some(supplied) = policy.and_then(|policy| policy.resolve_supplied(path)) {
-            return Some(supplied);
+            return Some((supplied, TargetOrigin::Supplied));
         }
         if policy.is_some_and(|policy| !policy.allow_disk_fallback()) {
             return None;
         }
-        resolve_existing_target(anchor, path)
+        resolve_existing_target(anchor, path).map(|target| (target, TargetOrigin::Disk))
     }
 
     fn missing_relative_message(url: &str, policy: Option<&crate::lint_context::LinkTargetPolicy>) -> String {
@@ -660,7 +663,7 @@ impl MD057ExistingRelativeLinks {
         // First hit wins, as it does for the existence check: a target next to
         // the document is the one the link addresses, and a search path only
         // answers for a link that resolves nowhere else.
-        let resolved = std::iter::once(base_path)
+        let (resolved, _) = std::iter::once(base_path)
             .chain(search_paths.iter().map(PathBuf::as_path))
             .find_map(|dir| {
                 Self::resolve_target(dir, &Self::resolve_link_path_with_base(&decoded_path, dir), policy)
@@ -1113,7 +1116,8 @@ impl MD057ExistingRelativeLinks {
         Self::resolve_relative(url, base_path, search_paths, policy).is_some()
     }
 
-    /// The file or directory a relative destination resolves to.
+    /// The file or directory a relative destination resolves to, and where it
+    /// was found.
     ///
     /// The destination is stripped of its query and fragment, percent-decoded,
     /// then resolved against `base_path`, with two fallbacks: an `.html`/`.htm`
@@ -1124,7 +1128,7 @@ impl MD057ExistingRelativeLinks {
         base_path: &Path,
         search_paths: &[PathBuf],
         policy: Option<&crate::lint_context::LinkTargetPolicy>,
-    ) -> Option<PathBuf> {
+    ) -> Option<(PathBuf, TargetOrigin)> {
         let decoded_path = link_path_part(url);
         let resolved_path = Self::resolve_link_path_with_base(&decoded_path, base_path);
 
@@ -1224,7 +1228,7 @@ impl MD057ExistingRelativeLinks {
         };
 
         match resolution {
-            Resolution::Found(_) => None,
+            Resolution::Found(..) => None,
             Resolution::DirectoryWithoutIndex { resolved } => Some(format!(
                 "Absolute link '{url}' resolves to directory '{}' which has no index.md",
                 resolved.display()
@@ -1278,7 +1282,7 @@ impl MD057ExistingRelativeLinks {
     }
 
     /// The target of an absolute link under the first configured root that
-    /// holds it, then under the project root.
+    /// holds it, then under the project root, and where it was found.
     ///
     /// Filesystem mode: an existing directory is a valid target, so
     /// `require_index_for_dirs = false` aligns with relative-link behavior. (#632)
@@ -1287,7 +1291,7 @@ impl MD057ExistingRelativeLinks {
         roots: &[String],
         project_root: &Path,
         policy: Option<&crate::lint_context::LinkTargetPolicy>,
-    ) -> Option<PathBuf> {
+    ) -> Option<(PathBuf, TargetOrigin)> {
         let decoded = Self::prepare_absolute_url(url);
         roots
             .iter()
@@ -1295,7 +1299,7 @@ impl MD057ExistingRelativeLinks {
             .chain(std::iter::once(project_root.to_path_buf()))
             .find_map(
                 |root| match Self::resolve_under_root_with_opts(&root, &decoded, false, policy) {
-                    Resolution::Found(target) => Some(target),
+                    Resolution::Found(target, origin) => Some((target, origin)),
                     _ => None,
                 },
             )
@@ -1360,24 +1364,24 @@ impl MD057ExistingRelativeLinks {
 
         if resolved.is_dir() && exists_exact_case(root_path, &resolved) {
             if !require_index_for_dirs {
-                return Resolution::Found(resolved);
+                return Resolution::Found(resolved, TargetOrigin::Disk);
             }
             let index = resolved.join("index.md");
             return if exists_exact_case(root_path, &index) {
-                Resolution::Found(index)
+                Resolution::Found(index, TargetOrigin::Disk)
             } else {
                 Resolution::DirectoryWithoutIndex { resolved }
             };
         }
 
         if let Some(target) = resolve_existing_target(root_path, &resolved) {
-            return Resolution::Found(target);
+            return Resolution::Found(target, TargetOrigin::Disk);
         }
 
         // For .html/.htm links, accept a matching markdown source in the same
         // directory: supports doc sites that compile .md to .html.
         if let Some(source) = html_markdown_sources(&resolved).find(|source| exists_exact_case(root_path, source)) {
-            return Resolution::Found(source);
+            return Resolution::Found(source, TargetOrigin::Disk);
         }
 
         Resolution::NotFound { resolved }
@@ -1396,14 +1400,14 @@ impl MD057ExistingRelativeLinks {
         let Some(supplied) = policy.resolve_supplied(resolved) else {
             return html_markdown_sources(resolved)
                 .find(|source| policy.contains(source))
-                .map(Resolution::Found);
+                .map(|source| Resolution::Found(source, TargetOrigin::Supplied));
         };
         if policy.contains(&supplied) || !require_index_for_dirs {
-            return Some(Resolution::Found(supplied));
+            return Some(Resolution::Found(supplied, TargetOrigin::Supplied));
         }
         let index = supplied.join("index.md");
         if policy.contains(&index) {
-            Some(Resolution::Found(index))
+            Some(Resolution::Found(index, TargetOrigin::Supplied))
         } else if policy.allow_disk_fallback() {
             None
         } else {
@@ -1682,9 +1686,10 @@ impl MD057ExistingRelativeLinks {
 
 /// Outcome of trying to resolve an absolute link under a single root directory.
 /// Carries the resolved path on the failure variants so callers can build
-/// specific error messages without recomputing it.
+/// specific error messages without recomputing it. A found target also carries
+/// where it was found.
 enum Resolution {
-    Found(PathBuf),
+    Found(PathBuf, TargetOrigin),
     DirectoryWithoutIndex { resolved: PathBuf },
     NotFound { resolved: PathBuf },
 }
