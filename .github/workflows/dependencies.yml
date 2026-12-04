@@ -5,7 +5,8 @@ name: dependencies
 # rolling pull request rather than pushed to main.
 on:
   schedule:
-    - cron: "0 6 * * 1"
+    # Oxc usually publishes on Monday.
+    - cron: "0 6 * * 2"
   workflow_dispatch:
 
 permissions:
@@ -207,8 +208,9 @@ jobs:
 
           {
             echo "Weekly dependency refresh by [upd](https://github.com/rvben/upd) \`${UPD_VERSION}\`,"
-            echo "skipping releases younger than 7 days. The three Oxc crates can"
-            echo "cross breaking version boundaries. Other updates are capped at minor."
+            echo "with breaking updates and no age filter for the Oxc parser family."
+            echo "This can also update dependencies required by the new Oxc release."
+            echo "Other direct dependencies are capped at minor with a 7-day cooldown."
             echo
             echo '```'
             cat /tmp/upd.txt
