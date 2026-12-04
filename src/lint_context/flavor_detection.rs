@@ -331,6 +331,7 @@ pub(super) fn detect_jsx_and_mdx_comments(
     lines: &mut [LineInfo],
     flavor: MarkdownFlavor,
     code_blocks: &[(usize, usize)],
+    body_start: usize,
 ) -> (ByteRanges, ByteRanges) {
     // Only process MDX files
     if !flavor.supports_jsx() {
@@ -341,12 +342,12 @@ pub(super) fn detect_jsx_and_mdx_comments(
     let mut mdx_comment_ranges: Vec<(usize, usize)> = Vec::new();
 
     // Quick check - if no braces, no JSX expressions or MDX comments
-    if !content.contains('{') {
+    if !content[body_start..].contains('{') {
         return (jsx_expression_ranges, mdx_comment_ranges);
     }
 
     let bytes = content.as_bytes();
-    let mut i = 0;
+    let mut i = body_start;
 
     while i < bytes.len() {
         if bytes[i] == b'{' {
@@ -360,11 +361,14 @@ pub(super) fn detect_jsx_and_mdx_comments(
 
             // Check if it's an MDX comment: {/* ... */}
             if i + 2 < bytes.len() && &bytes[i + 1..i + 3] == b"/*" {
-                // Find the closing */}
+                // Find the end of the comment and the expression's closing brace.
                 let mut j = i + 3;
                 while j + 2 < bytes.len() {
-                    if &bytes[j..j + 2] == b"*/" && j + 2 < bytes.len() && bytes[j + 2] == b'}' {
-                        let end = j + 3;
+                    if &bytes[j..j + 2] == b"*/"
+                        && let after_comment = bytes[j + 2..].trim_ascii_start()
+                        && after_comment.starts_with(b"}")
+                    {
+                        let end = bytes.len() - after_comment.len() + 1;
                         mdx_comment_ranges.push((start, end));
 
                         // Mark lines as in MDX comment

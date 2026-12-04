@@ -1134,6 +1134,7 @@ impl<'a> FormatProof<'a> {
                 None => text,
             };
             if crate::rules::MD026NoTrailingPunctuation::default_source_has_trailing_punctuation(punctuation_candidate)
+                || crate::rules::MD026NoTrailingPunctuation::has_possible_trailing_comment(punctuation_candidate)
             {
                 facts.reject(&[26]);
             }
@@ -1728,6 +1729,7 @@ mod tests {
             "# Heading. <a id=\"id\"></a>\n",
             "# Heading. ## {#id}\n",
             "# Heading! {: #id .class}\n",
+            "# Heading. <!-- note -->\n",
         ] {
             assert_proofs(source);
             assert!(!NativeFormatPolicy::new(26).proven(&FormatProof::analyze(source, MarkdownFlavor::Standard)));

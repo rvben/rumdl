@@ -303,7 +303,7 @@ pub(super) fn sentence_emphasis(
             } else {
                 crate::mdx_parser::DocumentLabels::default()
             };
-            if let Some(mdx) = super::mdx::MdxContext::parse_with_definitions(fragment, &[], labels) {
+            if let Some(mdx) = super::mdx::MdxContext::parse_with_definitions(fragment, 0, labels) {
                 for &(start, end, width) in &mdx.sentence_delimiters {
                     index.add_span(range.start + start, range.start + end, width);
                 }

@@ -4627,12 +4627,12 @@ const BREAK_WORDS: &[&str] = &[
 
 /// Check if a character is clause punctuation for semantic line breaks
 fn is_clause_punctuation(c: char) -> bool {
-    matches!(c, ',' | ';' | ':' | '\u{2014}') // comma, semicolon, colon, em dash
+    matches!(c, ',' | ';' | ':' | '\u{2014}' | '、')
 }
 
 /// Whether a clause-punctuation char at `chars[i]` is a legitimate break point.
 ///
-/// A real clause boundary is followed by breakable whitespace (or ends the
+/// Most clause boundaries are followed by breakable whitespace (or end the
 /// text). Two reasons, and they agree: `,;:` with no following space sit
 /// *inside* a token (`16:9`, `key:value`, a MyST role like `{cite:p}`), and a
 /// line break renders as a space, so breaking where the source has none inserts
@@ -4640,11 +4640,21 @@ fn is_clause_punctuation(c: char) -> bool {
 /// `cost—\nbenefit` as two. Significant whitespace is not a boundary either: a
 /// non-breaking space exists to forbid the break, and any other is content, so
 /// the scan keeps looking for an earlier one.
-fn clause_break_allowed_after(chars: &[char], i: usize) -> bool {
-    match chars.get(i + 1) {
-        None => true,
-        Some(next) => is_breakable_whitespace(*next),
+fn clause_break_allowed_after(chars: &[char], i: usize, cjk_soft_break: CjkSoftBreak) -> bool {
+    let tail = &chars[i + 1..];
+    let Some(&next) = tail.first() else {
+        return true;
+    };
+    let has_space = is_breakable_whitespace(next);
+    if chars[i] != '、' || cjk_soft_break != CjkSoftBreak::Join {
+        return has_space;
     }
+
+    // The soft break must render with the same spacing as the original.
+    tail.iter()
+        .copied()
+        .find(|&c| !is_breakable_whitespace(c))
+        .is_some_and(|c| has_space != joins_cjk_soft_break(c))
 }
 
 /// Find the closing `)` that balances the `(` at the start of `slice`.
@@ -5000,6 +5010,7 @@ fn split_at_clause_punctuation(
     line_length: usize,
     element_spans: &[ElementSpan],
     length_mode: ReflowLengthMode,
+    cjk_soft_break: CjkSoftBreak,
 ) -> Option<(String, String)> {
     let chars: Vec<char> = text.chars().collect();
     let min_first_len = ((line_length as f64) * MIN_SPLIT_RATIO) as usize;
@@ -5065,7 +5076,7 @@ fn split_at_clause_punctuation(
 
         if paren_depth == 0
             && is_clause_punctuation(chars[i])
-            && clause_break_allowed_after(&chars, i)
+            && clause_break_allowed_after(&chars, i, cjk_soft_break)
             && !is_inside_element(byte_after, element_spans)
         {
             best_pos = Some(i);
@@ -5081,15 +5092,19 @@ fn split_at_clause_punctuation(
         return None;
     }
 
-    // Split after the punctuation character
-    let rest: String = chars[pos + 1..].iter().collect();
-    let rest = rest.trim_start().to_string();
-
+    let tail = &text[first.len()..];
+    let rest = tail.trim_start();
     if rest.is_empty() {
         return None;
     }
 
-    Some((first, rest))
+    // At an unspaced ideographic comma, the scan requires Join and a next
+    // character that the renderer joins across the line break.
+    if (chars[pos] == '、' && rest.len() == tail.len()) || replaces_whitespace(text, &first, rest, element_spans) {
+        Some((first, rest.to_string()))
+    } else {
+        None
+    }
 }
 
 /// Compute plain-text paren-depth at each byte offset in `text`.
@@ -5308,15 +5323,18 @@ fn cascade_split_line(text: &str, options: &ReflowOptions, footnotes: Option<&Ha
         // leading whitespace), so `remaining.len() - rest.len()` is the number of
         // bytes consumed, and the new absolute offset is `start + consumed`.
         //
-        // Every candidate must stand in for whitespace the text already has: a
-        // line break renders as a space, so one placed between two characters
-        // that were adjacent changes the rendered paragraph. A strategy that
-        // proposes such a split is skipped and the next one gets a turn.
+        // A split replaces authored whitespace, or uses a CJK clause boundary
+        // where the soft line break disappears in the rendered paragraph.
         let at_whitespace = |candidate: Option<(String, String)>| {
-            candidate.filter(|(first, rest)| replaces_whitespace(remaining, first, rest, &spans))
+            candidate.filter(|(first, rest)| {
+                replaces_whitespace(remaining, first, rest, &spans)
+                    && !soft_break_drops_cjk_space(first, rest, options.cjk_soft_break)
+            })
         };
         let split = at_whitespace(split_at_parenthetical(remaining, line_length, &spans, length_mode))
-            .or_else(|| at_whitespace(split_at_clause_punctuation(remaining, line_length, &spans, length_mode)))
+            .or_else(|| {
+                split_at_clause_punctuation(remaining, line_length, &spans, length_mode, options.cjk_soft_break)
+            })
             .or_else(|| {
                 at_whitespace(split_at_break_word(
                     remaining,
@@ -5480,6 +5498,21 @@ fn reflow_elements_semantic(
     merged
 }
 
+/// A soft line break under Join cannot replace a visible space between CJK characters.
+fn soft_break_drops_cjk_space(before: &str, after: &str, cjk: CjkSoftBreak) -> bool {
+    cjk == CjkSoftBreak::Join
+        && before
+            .trim_end_matches(is_breakable_whitespace)
+            .chars()
+            .next_back()
+            .is_some_and(joins_cjk_soft_break)
+        && after
+            .trim_start_matches(is_breakable_whitespace)
+            .chars()
+            .next()
+            .is_some_and(joins_cjk_soft_break)
+}
+
 /// Find the last space in `line` that is safe to split at.
 /// Safe spaces are those NOT inside rendered non-Text elements, whose
 /// suffix would not open a block construct when placed at line start, and
@@ -5501,6 +5534,7 @@ fn rfind_safe_space(
             && !is_inside_element_filtered(pos, element_spans, options, relax_soft_spans)
             && !starts_block_construct(&line[pos + 1..])
             && !ends_with_unescaped_backslash(line[..pos].trim_end_matches(is_breakable_whitespace))
+            && !soft_break_drops_cjk_space(&line[..pos], &line[pos + 1..], options.cjk_soft_break)
     })
 }
 
@@ -5717,6 +5751,7 @@ fn reflow_elements(elements: &[Element], options: &ReflowOptions, footnotes: Opt
                         }
                     } else if !starts_block_construct(word)
                         && !ends_with_unescaped_backslash(current_line.trim_end_matches(is_breakable_whitespace))
+                        && !soft_break_drops_cjk_space(&current_line, word, options.cjk_soft_break)
                     {
                         // Start a new line
                         lines.push(current_line.trim_matches(is_breakable_whitespace).to_string());
@@ -5737,9 +5772,8 @@ fn reflow_elements(elements: &[Element], options: &ReflowOptions, footnotes: Opt
                     )
                     .is_some()
                     {
-                        // The overflowing word would open a block construct at line
-                        // start, or the line would end in a backslash, which makes
-                        // the break a hard one. Broke one word earlier instead:
+                        // The current gap cannot become a soft line break.
+                        // Break one word earlier when possible:
                         // "... and then" + "- clause" becomes "... and" +
                         // "then - clause".
                     } else {

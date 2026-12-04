@@ -26,6 +26,52 @@ fn run_with(command: &str, dir: &Path, overrides: &[&str]) -> std::process::Outp
 }
 
 #[test]
+fn semantic_reflow_can_break_at_an_ideographic_comma_without_adding_space() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join(".rumdl.toml"),
+        "[MD013]\nreflow = true\nreflow-mode = \"semantic-line-breaks\"\nline-length = 36\n",
+    )
+    .unwrap();
+    let path = dir.path().join("doc.md");
+    let first = "この文章には説明が含まれており、";
+    let rest = "後半には追加の情報が続きます。";
+    for (mode, separator, break_line) in [
+        ("join", "", true),
+        ("space", "", false),
+        ("space", " ", true),
+        ("join", " ", false),
+        ("join", "\u{a0}", false),
+    ] {
+        let input = format!("{first}{separator}{rest}\n");
+        fs::write(&path, &input).unwrap();
+        let setting = format!("MD013.cjk-soft-break=\"{mode}\"");
+        let expected = if break_line {
+            format!("{first}\n{rest}\n")
+        } else {
+            input
+        };
+        for _ in 0..2 {
+            let output = run_with("fmt", dir.path(), &[&setting]);
+            assert!(output.status.success(), "{mode}: {output:?}");
+            assert_eq!(fs::read_to_string(&path).unwrap(), expected, "{mode}: {separator:?}");
+        }
+    }
+    let input = format!("{first}{rest}\n");
+    fs::write(&path, &input).unwrap();
+    let output = run_with(
+        "fmt",
+        dir.path(),
+        &[
+            "MD013.cjk-soft-break=\"join\"",
+            "MD013.reflow-mode=\"sentence-per-line\"",
+        ],
+    );
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(fs::read_to_string(path).unwrap(), input);
+}
+
+#[test]
 fn custom_break_words_extend_the_semantic_reflow_defaults() {
     let dir = tempfile::tempdir().unwrap();
     fs::write(

@@ -651,7 +651,7 @@ mod tests {
             for newline in ["\n", "\r\n"] {
                 let content = source.replace('\n', newline);
                 let ctx = LintContext::new(&content, MarkdownFlavor::MDX, None);
-                let mdx = super::super::mdx::MdxContext::parse(&content, &ctx.lines)
+                let mdx = super::super::mdx::MdxContext::parse_for_test(&content, &ctx)
                     .unwrap_or_else(|| panic!("invalid MDX fixture: {content:?}"));
                 let mut expected = ParsedDocument::parse(&content, &ctx.line_offsets).pending_links.finish(
                     &ctx.lines,
@@ -700,7 +700,7 @@ mod tests {
     fn malformed_mdx_keeps_primary_image_fallback() {
         let content = "![visible](image.png)\n\n# <Open> #\n";
         let ctx = LintContext::new(content, MarkdownFlavor::MDX, None);
-        assert!(super::super::mdx::MdxContext::parse(content, &ctx.lines).is_none());
+        assert!(super::super::mdx::MdxContext::parse_for_test(content, &ctx).is_none());
         assert_eq!(ctx.images().len(), 1);
         assert_eq!(ctx.images()[0].alt_text, "visible");
         assert_eq!(ctx.images()[0].url, "image.png");

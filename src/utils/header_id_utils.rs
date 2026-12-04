@@ -85,6 +85,10 @@ static HEADER_ID_PATTERN: LazyLock<Regex> =
 /// Pattern to validate that an ID contains only valid characters
 static ID_VALIDATE_PATTERN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[a-zA-Z0-9_\-:]+$").unwrap());
 
+pub(crate) fn is_valid_custom_id(id: &str) -> bool {
+    ID_VALIDATE_PATTERN.is_match(id)
+}
+
 /// Pattern for standalone attr-list lines (Jekyll/kramdown style on line after heading)
 /// Matches lines that are just attr-list syntax: {#id}, {: #id .class }, etc.
 static STANDALONE_ATTR_LIST_PATTERN: LazyLock<Regex> =
@@ -180,8 +184,7 @@ fn custom_id_at_end(line: &str) -> Option<(usize, String)> {
         }
     };
 
-    (!potential_id.is_empty() && ID_VALIDATE_PATTERN.is_match(potential_id))
-        .then(|| (attr_list_start, potential_id.to_string()))
+    is_valid_custom_id(potential_id).then(|| (attr_list_start, potential_id.to_string()))
 }
 
 /// Where the display text of `line` ends: before its trailing whitespace, the
@@ -650,20 +653,20 @@ pub fn extract_standalone_attr_list_id(line: &str) -> Option<String> {
             if is_simple_format {
                 // Simple format: entire content after # should be the ID
                 let potential_id = after_hash;
-                if ID_VALIDATE_PATTERN.is_match(potential_id) && !potential_id.is_empty() {
+                if is_valid_custom_id(potential_id) {
                     return Some(potential_id.to_string());
                 }
             } else {
                 // Complex format: find proper delimiters (space for next attribute, dot for class)
                 if let Some(delimiter_pos) = after_hash.find(|c: char| c.is_whitespace() || c == '.' || c == '=') {
                     let potential_id = &after_hash[..delimiter_pos];
-                    if ID_VALIDATE_PATTERN.is_match(potential_id) && !potential_id.is_empty() {
+                    if is_valid_custom_id(potential_id) {
                         return Some(potential_id.to_string());
                     }
                 } else {
                     // No delimiter found in complex format, ID goes to end
                     let potential_id = after_hash;
-                    if ID_VALIDATE_PATTERN.is_match(potential_id) && !potential_id.is_empty() {
+                    if is_valid_custom_id(potential_id) {
                         return Some(potential_id.to_string());
                     }
                 }

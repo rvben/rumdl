@@ -6,6 +6,14 @@ use super::blockquote::{parse_blockquote_prefix, strip_blockquote_prefix};
 use crate::config::MarkdownFlavor;
 use std::collections::HashMap;
 
+/// How an MDX line participates in pipe-table detection.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MdxTableLine {
+    Markdown,
+    Flow,
+    Literal,
+}
+
 /// How many blockquotes `line` is nested in.
 fn blockquote_depth(line: &str) -> usize {
     parse_blockquote_prefix(line).map_or(0, |parsed| parsed.nesting_level)
@@ -505,6 +513,74 @@ impl TableUtils {
         )
     }
 
+    /// Which MDX lines interrupt a table. Flow syntax can open a list item,
+    /// while literal JavaScript and comment bodies cannot open containers.
+    pub(crate) fn mdx_table_lines(
+        source: &str,
+        texts: &[&str],
+        lines: &[crate::lint_context::LineInfo],
+        offsets: &[usize],
+        list_items: &[(usize, usize, usize)],
+        comments: &[(usize, usize)],
+        recovered_expressions: Option<&[(usize, usize)]>,
+    ) -> Vec<MdxTableLine> {
+        let mut kinds: Vec<_> = lines
+            .iter()
+            .map(|line| {
+                if recovered_expressions.is_none() && line.in_esm_block {
+                    MdxTableLine::Literal
+                } else if line.is_mdx_flow {
+                    MdxTableLine::Flow
+                } else {
+                    MdxTableLine::Markdown
+                }
+            })
+            .collect();
+        let touched_lines = |start, end| {
+            let first = offsets.partition_point(|&offset| offset <= start).saturating_sub(1);
+            let past = offsets.partition_point(|&offset| offset < end);
+            first..past
+        };
+        for &(start, end) in comments {
+            let range = touched_lines(start, end);
+            if range.len() > 1 {
+                kinds[range.start + 1..range.end].fill(MdxTableLine::Literal);
+            }
+        }
+        if let Some(expressions) = recovered_expressions {
+            let expression_ranges = expressions.iter().map(|&range| (range, false));
+            let comment_ranges = comments
+                .iter()
+                .filter(|&&(start, end)| super::mdx_comments::is_comment_only_expression(&source[start..end]))
+                .map(|&range| (range, true));
+            for ((start, end), is_comment) in expression_ranges.chain(comment_ranges) {
+                let range = touched_lines(start, end);
+                // The fallback brace scanner can match a brace inside a JavaScript
+                // regex to a later line. Only recovered comments can span lines.
+                if range.is_empty() || (range.len() > 1 && !is_comment) {
+                    continue;
+                }
+                let first = range.start;
+                let last = range.end - 1;
+                let prefix = header_container_prefix_len(texts[first], offsets[first], list_items);
+                let body = texts[first][prefix..].trim_start_matches([' ', '\t']);
+                let body_start = offsets[first] + texts[first].len() - body.len();
+                let end_column = (end - offsets[last]).min(texts[last].len());
+                let suffix = &texts[last][end_column..];
+                // In recovery there is no native flow tree. A complete line
+                // occupied by an expression can end a table, while a cell's
+                // expression with pipe separators or text remains inline.
+                if body_start == start && suffix.trim_matches([' ', '\t']).is_empty() {
+                    if kinds[first] != MdxTableLine::Literal {
+                        kinds[first] = MdxTableLine::Flow;
+                    }
+                    kinds[first + 1..range.end].fill(MdxTableLine::Literal);
+                }
+            }
+        }
+        kinds
+    }
+
     /// Context construction already has these source lines and byte offsets.
     /// Share them rather than splitting and walking the source again. The public
     /// entry point above retains the same behavior for independent callers.
@@ -518,20 +594,15 @@ impl TableUtils {
         code_blocks: &[(usize, usize)],
         code_spans: &[(usize, usize)],
         html_comment_ranges: &[crate::utils::skip_context::ByteRange],
-        mdx_comment_ranges: &[(usize, usize)],
+        mdx_lines: &[MdxTableLine],
         flavor: crate::config::MarkdownFlavor,
         lazy_text: &[bool],
         list_items: &[(usize, usize, usize)],
         flavor_row_lines: &[bool],
     ) -> Vec<TableBlock> {
         let is_lazy_text = |line: usize| lazy_text.get(line).copied().unwrap_or(false);
-        // A line starting in a JSX comment from an earlier line cannot be a row.
-        // A single-line comment in a cell can still appear in a real table.
-        let inside_mdx_comment = |line: usize| {
-            line_positions.get(line).is_some_and(|&start| {
-                crate::utils::code_block_utils::CodeBlockUtils::is_strictly_inside(mdx_comment_ranges, start)
-            })
-        };
+        let mdx_kind = |line: usize| mdx_lines.get(line).copied().unwrap_or(MdxTableLine::Markdown);
+        let mdx_boundary = |line| mdx_kind(line) != MdxTableLine::Markdown;
         let mut tables = Vec::new();
         let mut i = 0;
 
@@ -567,7 +638,7 @@ impl TableUtils {
                 idx > 0 && line_start < html_comment_ranges[idx - 1].end
             };
 
-            if in_code || in_html_comment || inside_mdx_comment(i) {
+            if in_code || in_html_comment || mdx_kind(i) == MdxTableLine::Literal {
                 i += 1;
                 continue;
             }
@@ -665,7 +736,7 @@ impl TableUtils {
 
             // A row indented too far to start a block is text the paragraph above
             // it continues, so it is neither a header row nor a delimiter row.
-            if is_lazy_text(i) || is_lazy_text(i + 1) || inside_mdx_comment(i + 1) {
+            if mdx_boundary(i) || mdx_boundary(i + 1) || is_lazy_text(i) || is_lazy_text(i + 1) {
                 i += 1;
                 continue;
             }
@@ -726,7 +797,7 @@ impl TableUtils {
                         .filter(|&byte| byte == b'>')
                         .count();
                     let mut j = i + 2;
-                    while j < lines.len() && !inside_mdx_comment(j) {
+                    while j < lines.len() && !mdx_boundary(j) {
                         let line = lines[j];
                         // Strip blockquote prefix for checking
                         let raw_content = strip_blockquote_prefix(line);

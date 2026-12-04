@@ -802,3 +802,32 @@ Regular **markdown** with *emphasis*.
     assert!(!ctx.lines[table_line].in_mdx_comment);
     assert!(!ctx.lines[table_line].in_esm_block);
 }
+
+#[test]
+fn mdx_flow_expressions_end_table_bodies() {
+    let source = concat!(
+        "| A | B |\n",
+        "| --- | --- |\n",
+        "a | b {/* inline comment */}\n",
+        "{/* | x | y | */}\n",
+        "| C | D |\n",
+        "| --- | --- |\n",
+        "c | d\n",
+        "{\"x | y\"}\n",
+    );
+    let ctx = LintContext::new(source, MarkdownFlavor::MDX, None);
+    assert_eq!(ctx.table_blocks.len(), 2);
+    let first = &ctx.table_blocks[0];
+    let second = &ctx.table_blocks[1];
+    assert!(first.parser_confirmed && second.parser_confirmed);
+    assert_eq!(first.content_lines, [2], "standalone comment should end first table");
+    assert_eq!(
+        second.content_lines,
+        [6],
+        "standalone expression should end second table"
+    );
+
+    let flow_header = "{\"| not | a header |\"}\n| --- | --- |\n";
+    let ctx = LintContext::new(flow_header, MarkdownFlavor::MDX, None);
+    assert!(ctx.table_blocks.is_empty(), "a flow expression cannot open a table");
+}

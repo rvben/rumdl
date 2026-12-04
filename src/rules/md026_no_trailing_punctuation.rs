@@ -53,6 +53,12 @@ impl MD026NoTrailingPunctuation {
             .is_some_and(|character| DEFAULT_PUNCTUATION.contains(character))
     }
 
+    /// A comment-shaped suffix requires parsing before the last visible
+    /// character can be determined.
+    pub(crate) fn has_possible_trailing_comment(text: &str) -> bool {
+        text.ends_with("-->") && text.contains("<!--")
+    }
+
     pub fn new(punctuation: Option<String>) -> Self {
         let explicit = punctuation.is_some();
         Self::build(
@@ -190,6 +196,77 @@ impl MD026NoTrailingPunctuation {
             }
         }
     }
+}
+
+/// Inline HTML comments the Markdown parser recognizes in headings. Literal
+/// lookalikes in code, escaped text, or HTML attributes do not produce events.
+fn heading_comment_ranges(ctx: &crate::lint_context::LintContext) -> Vec<Range<usize>> {
+    use pulldown_cmark::{Event, Parser, Tag, TagEnd};
+
+    let start = ctx
+        .line_offsets
+        .get(ctx.front_matter_end_line())
+        .copied()
+        .unwrap_or(ctx.content.len());
+    let body = &ctx.content[start..];
+    let mut comments = Vec::new();
+    let mut in_heading = false;
+    let mut images = 0usize;
+    for (event, range) in
+        Parser::new_ext(body, crate::utils::parser_options::rumdl_parser_options_for(body)).into_offset_iter()
+    {
+        match event {
+            Event::Start(Tag::Heading { .. }) => in_heading = true,
+            Event::End(TagEnd::Heading(_)) => in_heading = false,
+            Event::Start(Tag::Image { .. }) => images += 1,
+            Event::End(TagEnd::Image) => images = images.saturating_sub(1),
+            Event::InlineHtml(html) if in_heading && images == 0 && html.starts_with("<!--") => {
+                let range = start + range.start..start + range.end;
+                if !ctx.is_inside_template_code(range.start) {
+                    comments.push(range);
+                }
+            }
+            _ => {}
+        }
+    }
+    comments
+}
+
+/// Remove a suffix of comments and whitespace from both readings of a
+/// heading. Require the exact comment bytes in the display text so the
+/// remaining source range still maps the lint warning and edit.
+fn without_trailing_comments<'a>(
+    source: &str,
+    text: &'a str,
+    range: Range<usize>,
+    text_line_start: usize,
+    comments: &[Range<usize>],
+) -> (&'a str, Range<usize>) {
+    let tail_start = range.start.max(text_line_start);
+    let mut end = range.end;
+    let mut display = text;
+    let last = comments.partition_point(|comment| comment.end <= end);
+    for comment in comments[..last].iter().rev() {
+        if comment.end != end || comment.start < tail_start {
+            break;
+        }
+        let Some(remaining) = display.strip_suffix(&source[comment.clone()]) else {
+            break;
+        };
+        display = remaining.trim_end();
+        end = tail_start + source[tail_start..comment.start].trim_end().len();
+    }
+    if end == range.end {
+        return (text, range);
+    }
+    // An existing invisible anchor may separate the punctuation and comment.
+    end = tail_start + crate::utils::header_id_utils::heading_text_end(&source[tail_start..end]);
+    if end == tail_start && tail_start > range.start {
+        // A Setext continuation can be made entirely of a comment. A
+        // container prefix on that line is not the previous line's suffix.
+        return (text, range);
+    }
+    (display, range.start..end)
 }
 
 /// The bytes of `source` before `end` that `removed`, a suffix of a heading's
@@ -521,6 +598,7 @@ impl Rule for MD026NoTrailingPunctuation {
         // blockquotes. A Setext heading is recorded on the last line of its
         // text, and the parsed form locates where that text ends.
         let mut windows = None;
+        let mut comments = None;
         for parsed in ctx.headings() {
             let heading = parsed.heading;
             let is_setext = parsed.is_setext();
@@ -537,11 +615,31 @@ impl Rule for MD026NoTrailingPunctuation {
                 continue;
             }
 
-            // LintContext already strips Kramdown IDs from heading.text
-            // So we just check the heading text directly for trailing punctuation
-            // This correctly flags "# Heading." even if it has {#id}
-            let text_to_check = heading.text.as_str();
-
+            let text = heading.text.as_str();
+            let mut range = None;
+            let mut text_to_check = text;
+            if Self::has_possible_trailing_comment(text) {
+                let source_range = parsed.text_byte_range(content);
+                if let Some(line) = parsed
+                    .text_line_infos
+                    .iter()
+                    .rev()
+                    .find(|line| line.byte_offset < source_range.end)
+                {
+                    let text_line_start =
+                        line.byte_offset + line.blockquote.as_ref().map_or(line.indent, |quote| quote.prefix.len());
+                    let text_line_start = text_line_start.min(source_range.end);
+                    let (without_comments, source_range) = without_trailing_comments(
+                        content,
+                        text,
+                        source_range,
+                        text_line_start,
+                        comments.get_or_insert_with(|| heading_comment_ranges(ctx)),
+                    );
+                    text_to_check = without_comments;
+                    range = Some(source_range);
+                }
+            }
             let Some(run) = self.trailing_punctuation_run(text_to_check, &re) else {
                 continue;
             };
@@ -551,7 +649,7 @@ impl Rule for MD026NoTrailingPunctuation {
             // Setext heading that ends on, unless an anchor element written
             // inside the run keeps the two apart. Then the whole text is
             // reported, and the punctuation is left in place.
-            let range = parsed.text_byte_range(ctx.content);
+            let range = range.unwrap_or_else(|| parsed.text_byte_range(content));
             let run_text = &text_to_check[run.clone()];
             let run_start = range
                 .end
@@ -576,6 +674,14 @@ impl Rule for MD026NoTrailingPunctuation {
                 let fixed = self.remove_trailing_punctuation(text_to_check, &re);
                 let removed = text_to_check.trim().strip_prefix(fixed.as_str()).unwrap_or(run_text);
                 let mut delete = removed_source_range(ctx.content, range.end, removed).unwrap_or(start..range.end);
+                // Removing escaped punctuation also removes its escape. In
+                // particular, it must not escape an adjacent comment opener.
+                if text_to_check.len() != text.len()
+                    && content.as_bytes()[delete.start].is_ascii_punctuation()
+                    && Self::is_backslash_escaped(content, delete.start)
+                {
+                    delete.start -= 1;
+                }
                 if !is_setext {
                     // Spaces and tabs between the text and the end of the line go
                     // with the punctuation; a closing sequence or attribute list
@@ -809,6 +915,99 @@ mod tests {
             assert!(warnings[0].fix.is_some(), "{content:?} must be fixable");
             assert_eq!(fix_of(content), expected, "{content:?}");
             assert!(check_of(&fix_of(content)).is_empty(), "{content:?} not clean after fix");
+        }
+    }
+
+    #[test]
+    fn trailing_inline_comments_do_not_hide_heading_punctuation() {
+        for (content, expected) in [
+            (
+                "# a. <!-- first --><!-- second -->\n",
+                "# a <!-- first --><!-- second -->\n",
+            ),
+            (
+                "# a. <!-- first --> <!-- second -->\r\n",
+                "# a <!-- first --> <!-- second -->\r\n",
+            ),
+            ("# a. <!-- note --> ## {#id}\n", "# a <!-- note --> ## {#id}\n"),
+            (
+                "# a. <!-- note --> <a id=\"target\"></a>\n",
+                "# a <!-- note --> <a id=\"target\"></a>\n",
+            ),
+            (
+                "First\nlast! <!-- declaration -->\n=====\n",
+                "First\nlast <!-- declaration -->\n=====\n",
+            ),
+            ("> - ## café! <!-- note -->\n", "> - ## café <!-- note -->\n"),
+            (
+                "---\nname: text\n---\n\n# a. <!-- note -->\n",
+                "---\nname: text\n---\n\n# a <!-- note -->\n",
+            ),
+        ] {
+            let findings = check_of(content);
+            assert_eq!(findings.len(), 1, "{content:?}");
+            let fix = findings[0].fix.as_ref().expect("punctuation should be fixable");
+            assert!(matches!(&content[fix.range.clone()], "." | "!"), "{content:?}");
+            assert_eq!(fix_of(content), expected, "{content:?}");
+            assert_eq!(fix_of(expected), expected, "{expected:?}");
+        }
+    }
+
+    #[test]
+    fn escaped_punctuation_cannot_escape_the_preserved_comment() {
+        for (content, expected) in [
+            ("# a\\.<!-- note -->\n", "# a<!-- note -->\n"),
+            ("# a\\\\.<!-- note -->\n", "# a\\\\<!-- note -->\n"),
+            ("# a\\\\\\. <!-- note -->\n", "# a\\\\ <!-- note -->\n"),
+        ] {
+            assert_eq!(fix_of(content), expected, "{content:?}");
+            assert!(check_of(expected).is_empty(), "{expected:?}");
+        }
+    }
+
+    #[test]
+    fn removing_punctuation_cannot_turn_a_setext_heading_line_into_a_comment_block() {
+        for content in [
+            "Heading\n. <!-- note -->\n===\n",
+            "Heading\n.<!-- note -->\n---\n",
+            "> Heading\n> ! <!-- note -->\n> ===\n",
+        ] {
+            let findings = check_of(content);
+            assert_eq!(findings.len(), 1, "{content:?}");
+            assert!(findings[0].fix.is_none(), "{content:?}");
+            assert_eq!(fix_of(content), content);
+        }
+    }
+
+    #[test]
+    fn custom_multibyte_punctuation_is_mapped_before_the_comment() {
+        let content = "# 見出し！<!-- note -->\n";
+        let rule = MD026NoTrailingPunctuation::new(Some("！".to_string()));
+        let ctx = LintContext::new(content, crate::config::MarkdownFlavor::Standard, None);
+        let findings = rule.check(&ctx).unwrap();
+        assert_eq!(findings.len(), 1);
+        assert_eq!((findings[0].column, findings[0].end_column), (6, 7));
+        assert_eq!(rule.fix(&ctx).unwrap(), "# 見出し<!-- note -->\n");
+    }
+
+    #[test]
+    fn only_real_trailing_comments_are_invisible() {
+        for content in [
+            "# a. \\<!-- literal -->\n",
+            "# a. `<!-- literal -->`\n",
+            "# a. <span data-note=\"<!-- literal -->\">\n",
+            "# a. <!-- unclosed\n",
+            "# a. <!-- note --> visible\n",
+            "# a <!-- hidden punctuation.! -->\n",
+            "# <!-- comment-only -->\n",
+            "# *a. <!-- note -->*\n",
+            "# a. {#id} <!-- note -->\n",
+            "Heading!\n<!-- own block -->\n====\n",
+            "Heading!\n    <!-- inline continuation -->\n====\n",
+            "> Heading!\n>     <!-- inline continuation -->\n> ====\n",
+        ] {
+            assert!(check_of(content).is_empty(), "{content:?}");
+            assert_eq!(fix_of(content), content);
         }
     }
 

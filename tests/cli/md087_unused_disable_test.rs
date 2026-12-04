@@ -55,6 +55,43 @@ fn a_comment_that_suppresses_a_finding_is_silent() {
     assert!(md087_lines(&stdout).is_empty(), "full output:\n{stdout}");
 }
 
+#[test]
+fn heading_punctuation_can_be_suppressed_by_a_trailing_comment() {
+    let source = "# Used. <!-- rumdl-disable-line MD026 -->\n\n\
+                  ## Unused <!-- rumdl-disable-line MD026 -->\n";
+    let (dir, stdout) = run(source, &["check", "--enable", "MD026,MD087"]);
+    assert_eq!(
+        md087_lines(&stdout),
+        ["test.md:3:11: [MD087] Unused disable-line comment: MD026"],
+        "{stdout}"
+    );
+    assert!(!stdout.contains("[MD026]"), "{stdout}");
+    assert_eq!(fs::read_to_string(dir.path().join("test.md")).unwrap(), source);
+
+    let (dir, stdout) = run(source, &["fmt", "--enable", "MD026,MD087"]);
+    assert_eq!(md087_lines(&stdout).len(), 1, "{stdout}");
+    assert_eq!(fs::read_to_string(dir.path().join("test.md")).unwrap(), source);
+}
+
+#[test]
+fn heading_punctuation_fix_keeps_the_trailing_comment() {
+    let render = |markdown: &str| {
+        let mut html = String::new();
+        pulldown_cmark::html::push_html(&mut html, pulldown_cmark::Parser::new(markdown));
+        html
+    };
+    for ending in ["\n", " ##\n"] {
+        let source = format!("# Renée. <!-- keep this comment -->{ending}");
+        let expected = source.replace("Renée.", "Renée");
+        let (dir, report) = run(&source, &["fmt", "--enable", "MD026"]);
+        let fixed = fs::read_to_string(dir.path().join("test.md")).unwrap();
+        assert_eq!(fixed, expected, "{report}");
+        assert_eq!(render(&fixed), render(&source).replace("Renée.", "Renée"));
+        let (_, second) = run(&expected, &["check", "--enable", "MD026"]);
+        assert!(second.contains("No issues found"), "{second}");
+    }
+}
+
 /// `fmt` reports the warnings that survive the fix pass. It computes them by
 /// re-linting the fixed content, which has to go through the same entry point as
 /// the first pass or a rule reporting from the run's report is dropped: the

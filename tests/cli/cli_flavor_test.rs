@@ -824,6 +824,45 @@ Regular paragraph.
 }
 
 #[test]
+fn mdx_custom_heading_id_preserves_jsx_in_lists_during_formatting() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("example.mdx");
+    let heading = "## Heading {#custom-id}\n\n";
+    let item = "*   First item\n\n    <Tip>\n    Some tip text:\n\n    - Nested item\n    </Tip>\n";
+    let formatted_item = "* First item\n\n  <Tip>\n  Some tip text:\n\n  - Nested item\n  </Tip>\n";
+    let prose = "\nA paragraph\nthat can reflow.\n";
+    for (rule, expected) in [
+        ("MD030", format!("{heading}{formatted_item}{prose}")),
+        ("MD013", format!("{heading}{item}\nA paragraph that can reflow.\n")),
+    ] {
+        fs::write(&path, format!("{heading}{item}{prose}")).unwrap();
+        for pass in 1..=2 {
+            let (success, stdout, stderr) = run_rumdl(
+                dir.path(),
+                &[
+                    "fmt",
+                    "--no-cache",
+                    "--isolated",
+                    "--flavor",
+                    "mdx",
+                    "--enable",
+                    rule,
+                    "--config",
+                    "MD013.line-length = 0",
+                    "--config",
+                    "MD013.reflow = true",
+                    "--config",
+                    "MD013.reflow-mode = 'normalize'",
+                    "example.mdx",
+                ],
+            );
+            assert!(success, "{rule} pass {pass}: {stdout} {stderr}");
+            assert_eq!(fs::read_to_string(&path).unwrap(), expected, "{rule} pass {pass}");
+        }
+    }
+}
+
+#[test]
 fn test_flavor_quarto_support() {
     let temp_dir = tempdir().unwrap();
 

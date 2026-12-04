@@ -7,6 +7,7 @@
 use super::line_computation::spanned_lines;
 use super::{FootnoteRef, HtmlTag, LineInfo, ParsedImage, ParsedLink, ReferenceDef, SourcePositions};
 use crate::mdx_parser as markdown;
+use crate::utils::code_block_utils::{CodeBlockDetail, Enclosure};
 use markdown::mdast::{AttributeContent, AttributeValue, Node, ReferenceKind};
 use pulldown_cmark::LinkType;
 use std::borrow::Cow;
@@ -18,6 +19,7 @@ use std::sync::Once;
 pub(super) struct MdxContext {
     root: Node,
     pub code_blocks: Vec<(usize, usize)>,
+    code_block_details: Vec<CodeBlockDetail>,
     pub code_spans: Vec<(usize, usize)>,
     pub(super) sentence_delimiters: Vec<(usize, usize, usize)>,
     pub expressions: Vec<(usize, usize)>,
@@ -249,40 +251,51 @@ impl MdxContext {
         (html, components)
     }
 
-    pub(super) fn parse(content: &str, lines: &[LineInfo]) -> Option<Self> {
-        Self::parse_with_definitions(content, lines, markdown::DocumentLabels::default())
+    pub(super) fn parse(content: &str, body_start: usize) -> Option<Self> {
+        Self::parse_with_definitions(content, body_start, markdown::DocumentLabels::default())
+    }
+
+    #[cfg(test)]
+    pub(super) fn parse_for_test(content: &str, ctx: &super::LintContext<'_>) -> Option<Self> {
+        let body_start = ctx
+            .line_offsets
+            .get(ctx.front_matter_end_line())
+            .copied()
+            .unwrap_or(content.len());
+        Self::parse(content, body_start)
     }
 
     pub(super) fn parse_with_definitions(
         content: &str,
-        lines: &[LineInfo],
+        body_start: usize,
         definitions: markdown::DocumentLabels<'_>,
     ) -> Option<Self> {
         // Front matter is metadata, not MDX. Mask it without changing source
         // offsets or line endings.
         let mut input = content.as_bytes().to_vec();
-        for line in lines {
-            if line.in_front_matter {
-                for byte in &mut input[line.byte_offset..line.byte_offset + line.byte_len] {
-                    if !matches!(*byte, b'\n' | b'\r') {
-                        *byte = b' ';
-                    }
-                }
+        for byte in &mut input[..body_start] {
+            if !matches!(*byte, b'\n' | b'\r') {
+                *byte = b' ';
             }
         }
         let options = mdx_parse_options();
         let source = std::str::from_utf8(&input).expect("masked UTF-8");
-        let (root, attribute_ranges) =
-            match parse_without_crashing(|| markdown::to_mdast_with_attribute_ranges(source, &options, definitions)) {
-                Ok(parsed) => parsed,
-                Err(error) => {
-                    log::debug!("MDX syntax unavailable; retaining recovery context: {error}");
-                    return None;
-                }
-            };
+        let markdown::ParsedMdx {
+            root,
+            attribute_ranges,
+            fences,
+        } = match parse_without_crashing(|| markdown::parse_with_source_facts(source, &options, definitions)) {
+            Ok(parsed) => parsed,
+            Err(error) => {
+                log::debug!("MDX syntax unavailable; retaining recovery context: {error}");
+                return None;
+            }
+        };
+        let mut fences = fences.into_iter().peekable();
         let mut ctx = Self {
             root,
             code_blocks: Vec::new(),
+            code_block_details: Vec::new(),
             code_spans: Vec::new(),
             sentence_delimiters: Vec::new(),
             expressions: attribute_ranges,
@@ -297,7 +310,35 @@ impl MdxContext {
             let Some(pos) = node.position() else { continue };
             let range = (pos.start.offset, pos.end.offset);
             match node {
-                Node::Code(_) => ctx.code_blocks.push(range),
+                Node::Code(code) => {
+                    ctx.code_blocks.push(range);
+                    if let Some((_, closed)) = fences.next_if(|&(start, _)| start == range.0) {
+                        let (start, mut end) = range;
+                        // An unclosed fence owns the line ending before EOF
+                        // or the next container, just as CommonMark does.
+                        if !closed {
+                            if content[end..].starts_with("\r\n") {
+                                end += 2;
+                            } else if content[end..].starts_with(['\n', '\r']) {
+                                end += 1;
+                            }
+                        }
+                        let mut info_string = code.lang.clone().unwrap_or_default();
+                        if let Some(meta) = &code.meta {
+                            info_string.push(' ');
+                            info_string.push_str(meta);
+                        }
+                        ctx.code_block_details.push(CodeBlockDetail {
+                            start,
+                            end,
+                            is_fenced: true,
+                            info_string,
+                            content_column: None,
+                            closed,
+                            enclosing: Vec::new(),
+                        });
+                    }
+                }
                 Node::InlineCode(_) => ctx.code_spans.push(range),
                 Node::Emphasis(_) | Node::Strong(_) | Node::Delete(_) if has_multiple_spaces => {
                     let width = match node {
@@ -332,6 +373,39 @@ impl MdxContext {
         }
         ctx.expressions.sort_unstable();
         Some(ctx)
+    }
+
+    pub(super) fn javascript_ranges(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+        self.expressions.iter().chain(&self.comments).chain(&self.esm).copied()
+    }
+
+    pub(super) fn take_code_block_details(
+        &mut self,
+        content: &str,
+        shared: Vec<CodeBlockDetail>,
+    ) -> Vec<CodeBlockDetail> {
+        let mut native = std::mem::take(&mut self.code_block_details);
+        let mut shared = shared.into_iter().peekable();
+        for detail in &mut native {
+            while shared.next_if(|old| old.start < detail.start).is_some() {}
+            // Reuse modeled quote and list prefixes only for a block both
+            // parsers agree on. Prefix-sensitive consumers treat the others
+            // as opaque rather than guessing how to rewrite their markers.
+            let previous = shared.next_if(|old| {
+                let suffix = &content[old.end.min(detail.end)..old.end.max(detail.end)];
+                old.is_fenced
+                    && old.start == detail.start
+                    && old.closed == detail.closed
+                    && (suffix.is_empty()
+                        || (detail.closed && suffix.bytes().all(|byte| matches!(byte, b' ' | b'\t' | b'\r' | b'\n'))))
+            });
+            if let Some(previous) = previous {
+                *detail = previous;
+            } else {
+                detail.enclosing.push(Enclosure::Opaque { end: detail.end });
+            }
+        }
+        native
     }
 
     pub(super) fn apply_lines(&self, lines: &mut [LineInfo]) {
@@ -624,6 +698,16 @@ fn jsx_tag_end(content: &str, start: usize, limit: usize, expressions: &[(usize,
 /// expression. Counting braces cannot distinguish strings, regex literals,
 /// comments, templates, or JSX nested in an expression.
 fn parse_expression(value: &str, kind: &markdown::MdxExpressionKind) -> markdown::MdxSignal {
+    // Mintlify-style heading IDs are opaque markup in Markdown prose. Keeping
+    // them as brace nodes preserves their source range and the surrounding MDX.
+    if matches!(kind, markdown::MdxExpressionKind::Expression)
+        && value
+            .strip_prefix('#')
+            .is_some_and(crate::utils::header_id_utils::is_valid_custom_id)
+    {
+        return markdown::MdxSignal::Ok;
+    }
+
     let allocator = oxc_allocator::Allocator::default();
     let source_type = oxc_span::SourceType::jsx();
     let empty = oxc_parser::Parser::new(&allocator, value, source_type).parse();
@@ -744,10 +828,64 @@ mod tests {
     fn context(content: &str) -> LintContext<'_> {
         let ctx = LintContext::new(content, MarkdownFlavor::MDX, None);
         assert!(
-            MdxContext::parse(content, &ctx.lines).is_some(),
+            MdxContext::parse_for_test(content, &ctx).is_some(),
             "MDX parse failed: {content}"
         );
         ctx
+    }
+
+    #[test]
+    fn custom_ids_keep_native_mdx_structure() {
+        for prefix in ["## Heading {#custom-id}", "Text {#custom_id:1}", "{#custom-id}"] {
+            let content = format!("{prefix}\n\n* item\n\n  <Tip>\n  Text\n  </Tip>\n");
+            let mdx = MdxContext::parse(&content, 0).unwrap();
+            let anchor = content.find("{#").unwrap();
+            assert!(mdx.expressions.contains(&(anchor, prefix.len())));
+            let component = content.find("<Tip>").unwrap();
+            let component_end = content.find("</Tip>").unwrap() + "</Tip>".len();
+            assert!(mdx.jsx.contains(&(component, component_end)));
+            assert!(structure_signature(&content).is_some());
+        }
+    }
+
+    #[test]
+    fn custom_ids_do_not_validate_javascript_attributes_or_malformed_expressions() {
+        for content in [
+            "<Tip id={#custom-id} />\n",
+            "<Tip {#custom-id} />\n",
+            "Text {#}\n",
+            "Text {#custom-id + value}\n",
+            "Text {#custom-id\n}\n",
+        ] {
+            assert!(MdxContext::parse(content, 0).is_none(), "{content:?}");
+        }
+    }
+
+    #[test]
+    fn mdx_jsx_fence_details_agree_with_the_native_code_node() {
+        for (marker, newline, prefix) in [("```", "\n", ""), ("~~~~", "\r\n", "> ")] {
+            let lines = [
+                "<Accordion>".to_owned(),
+                format!("  {marker}python"),
+                String::new(),
+                "  x = 1".to_owned(),
+                format!("  {marker}"),
+                "</Accordion>".to_owned(),
+            ];
+            let mut content = String::new();
+            for line in lines {
+                content.push_str(prefix);
+                content.push_str(&line);
+                content.push_str(newline);
+            }
+            let ctx = context(&content);
+            let detail = &ctx.code_block_details[0];
+            assert_eq!(ctx.code_block_details.len(), 1, "{content:?}");
+            assert_eq!(detail.start, content.find(marker).unwrap(), "{content:?}");
+            assert_eq!(detail.end, content.rfind(marker).unwrap() + marker.len(), "{content:?}");
+            assert_eq!(detail.info_string, "python", "{content:?}");
+            assert!(detail.closed && detail.is_fenced, "{content:?}");
+        }
     }
 
     #[test]
@@ -765,7 +903,7 @@ mod tests {
             for newline in ["\n", "\r\n"] {
                 let content = source.replace('\n', newline);
                 let ctx = context(&content);
-                let mdx = MdxContext::parse(&content, &ctx.lines).unwrap();
+                let mdx = MdxContext::parse_for_test(&content, &ctx).unwrap();
                 assert_eq!(
                     mdx.expressions,
                     vec![(content.find('{').unwrap(), content.rfind('}').unwrap() + 1)],
@@ -779,7 +917,7 @@ mod tests {
         }
         let content = "{before}\n\n<A b={after} />\n\n{tail}";
         let ctx = context(content);
-        let mdx = MdxContext::parse(content, &ctx.lines).unwrap();
+        let mdx = MdxContext::parse_for_test(content, &ctx).unwrap();
         let slices: Vec<_> = mdx
             .expressions
             .iter()
@@ -799,7 +937,7 @@ mod tests {
         for newline in ["\n", "\r\n"] {
             let content = source.replace('\n', newline);
             let ctx = context(&content);
-            let mdx = MdxContext::parse(&content, &ctx.lines).unwrap();
+            let mdx = MdxContext::parse_for_test(&content, &ctx).unwrap();
             let (links, images) = mdx.links_and_images(&content, &ctx.lines);
             assert_eq!(links.len(), 5);
             assert_eq!(images.len(), 5);
@@ -880,7 +1018,7 @@ mod tests {
             for newline in ["\n", "\r\n"] {
                 let content = source.replace('\n', newline);
                 let ctx = LintContext::new(&content, MarkdownFlavor::MDX, None);
-                let actual = MdxContext::parse(&content, &ctx.lines);
+                let actual = MdxContext::parse_for_test(&content, &ctx);
                 let expected = parse_without_crashing(|| upstream::to_mdast(&content, &options)).ok();
                 assert_eq!(
                     actual.as_ref().map(|mdx| format!("{:?}", mdx.root)),
@@ -899,7 +1037,7 @@ mod tests {
             "<span>\\</span>\r\ntext\r\n===",
         ] {
             let ctx = LintContext::new(content, MarkdownFlavor::MDX, None);
-            assert!(MdxContext::parse(content, &ctx.lines).is_none());
+            assert!(MdxContext::parse_for_test(content, &ctx).is_none());
             assert_eq!(ctx.content, content);
         }
     }
@@ -921,7 +1059,7 @@ mod tests {
         ] {
             let ctx = LintContext::new(content, MarkdownFlavor::MDX, None);
             assert!(
-                MdxContext::parse(content, &ctx.lines).is_none(),
+                MdxContext::parse_for_test(content, &ctx).is_none(),
                 "expected recovery context for {content:?}"
             );
             assert_eq!(ctx.content, content);
@@ -958,7 +1096,7 @@ mod tests {
         ] {
             let ctx = LintContext::new(content, MarkdownFlavor::MDX, None);
             assert!(
-                MdxContext::parse(content, &ctx.lines).is_some(),
+                MdxContext::parse_for_test(content, &ctx).is_some(),
                 "expected an MDX parse for {content:?}"
             );
         }

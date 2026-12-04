@@ -759,6 +759,15 @@ impl MD046CodeBlockStyle {
             if !d.is_fenced || Self::block_is_literal(ctx, d, ambiguity_limit) {
                 return false;
             }
+            // CommonMark skips Markdown examples in opaque MDX containers.
+            // Their native fence metadata does not signify a CommonMark collision.
+            if ctx.flavor == crate::config::MarkdownFlavor::MDX
+                && d.enclosing
+                    .iter()
+                    .any(|e| matches!(e, crate::utils::code_block_utils::Enclosure::Opaque { .. }))
+            {
+                return false;
+            }
             let lang = d.info_string.to_lowercase();
             lang.starts_with("markdown") || lang.starts_with("md")
         });

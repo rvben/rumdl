@@ -667,6 +667,9 @@ impl<'a> LintContext<'a> {
         // via front_matter_end_line().
         #[allow(clippy::disallowed_methods)]
         let front_matter_end = FrontMatterUtils::get_front_matter_end_line(content);
+        // The delimiter line is 1-indexed, so indexing the offsets at that
+        // number gives the first body byte (or byte zero without front matter).
+        let body_start = line_offsets.get(front_matter_end).copied().unwrap_or(content.len());
 
         // Complete proof facts take precedence over a guard handoff. Both
         // must address these exact bytes, even for internal release callers.
@@ -700,7 +703,21 @@ impl<'a> LintContext<'a> {
         let rejected_definition_ranges = parse_result.rejected_definition_ranges;
         let list_items = parse_result.list_items;
         let mut code_span_ranges = parse_result.code_spans;
-        let code_block_details = parse_result.code_block_details;
+        let mut mdx_context = if flavor == MarkdownFlavor::MDX {
+            mdx::MdxContext::parse(content, body_start)
+        } else {
+            None
+        };
+        // Native MDX sees fenced code in JSX children where CommonMark sees
+        // raw HTML. Establish code ownership before classifying comments and
+        // containers, so all of the byte ranges and per-fence metadata agree.
+        let code_block_details = if let Some(mdx) = &mut mdx_context {
+            code_blocks.clone_from(&mdx.code_blocks);
+            code_span_ranges.clone_from(&mdx.code_spans);
+            mdx.take_code_block_details(content, parse_result.code_block_details)
+        } else {
+            parse_result.code_block_details
+        };
         let strong_spans = parse_result.strong_spans;
         let line_to_list = parse_result.line_to_list;
         let list_start_values = parse_result.list_start_values;
@@ -734,8 +751,8 @@ impl<'a> LintContext<'a> {
             let comment_code_ranges: Vec<(usize, usize)> = code_block_details
                 .iter()
                 .map(|detail| (detail.start, detail.end))
+                .chain(mdx_context.iter().flat_map(mdx::MdxContext::javascript_ranges))
                 .collect();
-            let body_start = line_offsets.get(front_matter_end).copied().unwrap_or(content.len());
             let comments = crate::utils::skip_context::scan_html_comments(
                 content,
                 &code_span_ranges,
@@ -825,13 +842,10 @@ impl<'a> LintContext<'a> {
                     })
                     .collect()
             })
+            .chain(mdx_context.iter().flat_map(mdx::MdxContext::javascript_ranges))
             .collect();
-        // Front matter is data, not markdown: a `<!--` in a YAML value would
-        // otherwise pair with a `-->` in the body and hide everything between
-        // them from every rule. `front_matter_end` is the 1-indexed closing
-        // delimiter line, so the body starts at the line after it, and a
-        // document without front matter starts at byte 0.
-        let body_start = line_offsets.get(front_matter_end).copied().unwrap_or(content.len());
+        // Start after front matter so a comment-shaped YAML value cannot pair
+        // with a delimiter in the Markdown body.
         let html_comment_scan = profile_section!(
             "HTML comment ranges",
             profile,
@@ -922,7 +936,7 @@ impl<'a> LintContext<'a> {
         let (jsx_expression_ranges, mdx_comment_ranges) = profile_section!(
             "JSX/MDX detection",
             profile,
-            flavor_detection::detect_jsx_and_mdx_comments(content, &mut lines, flavor, &code_blocks)
+            flavor_detection::detect_jsx_and_mdx_comments(content, &mut lines, flavor, &code_blocks, body_start)
         );
 
         // Detect `<div markdown>`-style HTML blocks (grid cards, etc.) regardless of flavor.
@@ -935,16 +949,9 @@ impl<'a> LintContext<'a> {
             flavor_detection::detect_markdown_html_blocks(&mut lines, &containers)
         );
 
-        let mut mdx_context = if flavor == MarkdownFlavor::MDX {
-            mdx::MdxContext::parse(content, &lines)
-        } else {
-            None
-        };
         let mdx_esm_ranges = mdx_context.as_ref().map_or_else(Vec::new, |mdx| mdx.esm.clone());
         let (jsx_expression_ranges, mdx_comment_ranges) = if let Some(mdx) = &mdx_context {
             mdx.apply_lines(&mut lines);
-            code_blocks.clone_from(&mdx.code_blocks);
-            code_span_ranges.clone_from(&mdx.code_spans);
             (mdx.expressions.clone(), mdx.comments.clone())
         } else {
             (jsx_expression_ranges, mdx_comment_ranges)
@@ -1083,10 +1090,9 @@ impl<'a> LintContext<'a> {
             code_blocks = new_code_blocks;
         }
 
-        // Filter code_blocks for MDX JSX blocks (same pattern as MkDocs above).
-        // detect_jsx_blocks already corrected LineInfo.in_code_block for indented content
-        // inside JSX component blocks, but code_blocks byte ranges need updating too.
-        if flavor.supports_jsx() {
+        // JSX recovery also needs to reflect its line corrections in the code
+        // ranges. The native parse already has the exact ranges.
+        if flavor.supports_jsx() && mdx_context.is_none() {
             let mut new_code_blocks = Vec::with_capacity(code_blocks.len());
             for &(start, end) in &code_blocks {
                 let start_line = line_offsets
@@ -1658,13 +1664,26 @@ impl<'a> LintContext<'a> {
                 if char_frequency.pipe_count == 0 {
                     Vec::new()
                 } else {
+                    let mdx_table_lines = if flavor == MarkdownFlavor::MDX {
+                        crate::utils::table_utils::TableUtils::mdx_table_lines(
+                            content,
+                            &content_lines,
+                            &lines,
+                            &line_offsets,
+                            &list_items,
+                            &mdx_comment_ranges,
+                            mdx_context.is_none().then_some(jsx_expression_ranges.as_slice()),
+                        )
+                    } else {
+                        Vec::new()
+                    };
                     crate::utils::table_utils::TableUtils::find_table_blocks_with_layout(
                         &content_lines,
                         &line_offsets,
                         &code_blocks,
                         &inline_code_ranges,
                         &html_comment_ranges,
-                        &mdx_comment_ranges,
+                        &mdx_table_lines,
                         flavor,
                         &lazy_text,
                         &list_items,

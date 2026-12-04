@@ -75,31 +75,51 @@ mod mdx_parse_budget_tests;
 #[cfg(test)]
 mod pending_regressions;
 
-/// Parse the AST and preserve exact source ranges for JSX attribute expressions.
-/// Their collected values and stops can omit indentation and contain virtual spaces.
-pub fn to_mdast_with_attribute_ranges(
+pub(crate) struct ParsedMdx {
+    pub root: mdast::Node,
+    pub attribute_ranges: alloc::vec::Vec<(usize, usize)>,
+    /// Fenced code opener offsets paired with whether a closer was tokenized.
+    pub fences: alloc::vec::Vec<(usize, bool)>,
+}
+
+/// Preserve source facts the AST does not encode. Attribute values can omit
+/// indentation, and a code node alone does not say whether its fence closed.
+pub(crate) fn parse_with_source_facts(
     value: &str,
     options: &ParseOptions,
     document_labels: DocumentLabels<'_>,
-) -> Result<(mdast::Node, alloc::vec::Vec<(usize, usize)>), message::Message> {
+) -> Result<ParsedMdx, message::Message> {
     use event::{Kind, Name};
 
     let (events, parse_state) = parser::parse(value, options, document_labels)?;
     let root = to_mdast::compile(&events, parse_state.bytes)?;
-    let mut ranges = alloc::vec::Vec::new();
-    let mut start = 0;
+    let mut attribute_ranges = alloc::vec::Vec::new();
+    let mut fences = alloc::vec::Vec::new();
+    let mut attribute_start = 0;
+    let mut fence_start = 0;
+    let mut fence_count = 0;
     for event in &events {
-        if matches!(
-            event.name,
-            Name::MdxJsxTagAttributeExpression | Name::MdxJsxTagAttributeValueExpression
-        ) {
+        match (&event.kind, &event.name) {
             // Attribute-expression bodies are opaque JavaScript, so these tokens
             // never nest even when the JavaScript itself contains JSX.
-            match event.kind {
-                Kind::Enter => start = event.point.index,
-                Kind::Exit => ranges.push((start, event.point.index)),
+            (Kind::Enter, Name::MdxJsxTagAttributeExpression | Name::MdxJsxTagAttributeValueExpression) => {
+                attribute_start = event.point.index;
             }
+            (Kind::Exit, Name::MdxJsxTagAttributeExpression | Name::MdxJsxTagAttributeValueExpression) => {
+                attribute_ranges.push((attribute_start, event.point.index));
+            }
+            (Kind::Enter, Name::CodeFenced) => {
+                fence_start = event.point.index;
+                fence_count = 0;
+            }
+            (Kind::Enter, Name::CodeFencedFence) => fence_count += 1,
+            (Kind::Exit, Name::CodeFenced) => fences.push((fence_start, fence_count == 2)),
+            _ => {}
         }
     }
-    Ok((root, ranges))
+    Ok(ParsedMdx {
+        root,
+        attribute_ranges,
+        fences,
+    })
 }

@@ -39,6 +39,12 @@ example, `{'[example](url)'}` is a JavaScript string, so Markdown link rules do
 not check it. Strings, comments, regular expressions, and nested JSX are taken
 into account when locating the end of an expression.
 
+## Custom heading IDs
+
+rumdl preserves simple custom heading IDs such as `## Setup {#setup-guide}`
+in Mintlify documents. JSX and Markdown after the heading continue to be
+parsed and formatted.
+
 ## Supported Patterns
 
 ### JSX Components
@@ -84,6 +90,9 @@ The value is {computedValue}.
 
 <Component prop={expression} />
 ```
+
+A standalone expression or comment ends a pipe table even without a blank line.
+A comment inside a table cell remains part of that cell.
 
 **Affected rules**: MD037 (no space in emphasis), MD039 (no space in links), MD044 (proper names), MD049 (emphasis style)
 
