@@ -238,6 +238,16 @@ docker-push: docker-builder
 		done; \
 	done
 
+# Oxc's 0.x releases are classified as breaking by upd. Propose its parser
+# family together in the rolling PR, with the same cooldown and CI checks.
+.PHONY: update-deps
+update-deps:
+	upd --apply --max-bump minor --min-age 7d --lock --no-color --format text Cargo.toml fuzz/Cargo.toml
+	upd --apply --only-bump major --strict-bump --package oxc_parser,oxc_allocator,oxc_span \
+		--min-age 7d --lock --no-color --format text Cargo.toml
+	# The fuzz workspace resolves Oxc through its path dependency on rumdl.
+	cargo update --workspace --manifest-path fuzz/Cargo.toml
+
 test:
 	cargo nextest run --profile dev
 

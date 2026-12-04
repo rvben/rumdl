@@ -100,8 +100,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          upd --apply --max-bump minor --min-age 7d --lock --no-color \
-            --format text Cargo.toml fuzz/Cargo.toml 2>&1 | tee /tmp/upd.txt
+          make update-deps 2>&1 | tee /tmp/upd.txt
           {
             echo "### Dependency updates"
             echo '```'
@@ -208,7 +207,8 @@ jobs:
 
           {
             echo "Weekly dependency refresh by [upd](https://github.com/rvben/upd) \`${UPD_VERSION}\`,"
-            echo "capped at minor and skipping releases younger than 7 days."
+            echo "skipping releases younger than 7 days. The three Oxc crates can"
+            echo "cross breaking version boundaries. Other updates are capped at minor."
             echo
             echo '```'
             cat /tmp/upd.txt
