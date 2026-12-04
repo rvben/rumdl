@@ -60,10 +60,10 @@
     {
       "file": ".github/workflows/release.yml",
       "rule": "superfluous-actions",
-      "fingerprint": "b890989659d7787b",
-      "context": "6c4726436ddcc046",
+      "fingerprint": "5a313e023888439e",
+      "context": "d4be58954dcbadc4",
       "occurrence": 0,
-      "message": "action \"softprops/action-gh-release@v2\" is superfluous: the runner already has the tools to do this. use `gh release create` in a script step"
+      "message": "action \"softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65\" is superfluous: the runner already has the tools to do this. use `gh release create` in a script step"
     },
     {
       "file": ".github/workflows/test-action.yml",
