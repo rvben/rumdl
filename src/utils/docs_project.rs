@@ -1810,12 +1810,18 @@ mod tests {
             let temp = repo();
             let root = temp.path();
             write(root, "mkdocs.yml", &content);
-            fs::create_dir(root.join(value)).unwrap();
-            let lookup = DocsProjects::default().for_dir(&canonical(root));
+            // Some YAML strings are not valid directory names on every OS.
+            // Inspect the parsed value before resolving it against the filesystem.
+            let (parsed, _) = mkdocs_docs_dir(&root.join("mkdocs.yml"), root, None, 0, false, &mut HashSet::new())
+                .unwrap()
+                .unwrap();
             if string {
-                assert_eq!(project(lookup).docs_dir, canonical(&root.join(value)), "{content}");
+                assert!(
+                    matches!(parsed, DocsDirValue::Path(ref path) if path == value),
+                    "{content}"
+                );
             } else {
-                assert!(invalid_message(lookup).contains("must be a string"), "{content}");
+                assert!(matches!(parsed, DocsDirValue::NotAString), "{content}");
             }
         }
     }
