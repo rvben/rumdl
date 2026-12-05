@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.11](https://github.com/rvben/rumdl/compare/v0.3.10...v0.3.11) - 2026-12-05
+
+### Added
+
+- **check-assets**: accept a single directory and an --exclude flag ([4f6dd60](https://github.com/rvben/rumdl/commit/4f6dd608bee6661c69702558d892a8dad879b8ca))
+- **MD097**: flag inline formatting in pipe table headers ([f2ac1e5](https://github.com/rvben/rumdl/commit/f2ac1e50bce9e8d073abf8ea58408e53c937ebaa))
+
+### Fixed
+
+- **config**: align MD044 defaults and clarify rule documentation ([f1c771e](https://github.com/rvben/rumdl/commit/f1c771e22d52c12972d459be736f7db57daf057e))
+- Preserve JSX blocks, code fences, and table-adjacent MDX comments during formatting ([9a352cd](https://github.com/rvben/rumdl/commit/9a352cd0e11bd2ee51ba01fa3342f2d21e4aa762))
+- **MD026**: check trailing heading punctuation before inline HTML comments ([9a352cd](https://github.com/rvben/rumdl/commit/9a352cd0e11bd2ee51ba01fa3342f2d21e4aa762))
+- **MD013**: recognize Japanese commas as semantic line-break points ([9a352cd](https://github.com/rvben/rumdl/commit/9a352cd0e11bd2ee51ba01fa3342f2d21e4aa762))
+- **mkdocs**: preserve admonition boundaries during autofix ([7b3d918](https://github.com/rvben/rumdl/commit/7b3d918b5a746ed1ac12003bcc39a2eb09601de9))
+- **mkdocs**: lint rendered bodies of compact admonitions ([e72e590](https://github.com/rvben/rumdl/commit/e72e5903bb4a21907ba2bd0e82599e6189b28ee2))
+- **MD013,MD064**: agree on sentence spacing after symbols ([4938d97](https://github.com/rvben/rumdl/commit/4938d97e3116d10a217f2f02eb279534785e072f))
+- **MD013,MD064**: use parsed delimiters for sentence spacing ([b07e59f](https://github.com/rvben/rumdl/commit/b07e59f49c4600c89fe7c418fb810f095f05c854))
+- **exdoc**: keep shared runtimes available during cleanup ([4ce7cac](https://github.com/rvben/rumdl/commit/4ce7cacb63d0961b03571ca6c84247cd6b9f37ad))
+- recognize sentences that end inside emphasis ([aad6b9b](https://github.com/rvben/rumdl/commit/aad6b9b2e8e0c5a244cbb1c6544df2ba72defddf))
+- **ci**: reuse the SchemaStore pull request across releases ([b545380](https://github.com/rvben/rumdl/commit/b5453805129ab3961209f14566114da0193a236c))
+
 ## [0.3.10](https://github.com/rvben/rumdl/compare/v0.3.9...v0.3.10) - 2026-11-29
 
 ### Fixed
