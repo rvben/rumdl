@@ -5279,17 +5279,21 @@ fn a_start_directory_that_is_the_profile_keeps_its_own_config() {
 }
 
 #[test]
-#[cfg(windows)]
-fn per_file_keys_read_windows_separators_after_config_loading() {
+fn per_file_keys_read_platform_separators_after_config_loading() {
     let temp = tempdir().unwrap();
     let path = temp.path().join(".rumdl.toml");
+    let pattern = if cfg!(windows) { r"docs\*.md" } else { "docs/*.md" };
     fs::write(
         &path,
-        r#"[per-file-ignores]
-'docs\*.md' = ["MD013"]
+        format!(
+            r#"[global]
+flavor = "standard"
+[per-file-ignores]
+'{pattern}' = ["MD013"]
 [per-file-flavor]
-'docs\*.md' = "mkdocs"
-"#,
+'{pattern}' = "mkdocs"
+"#
+        ),
     )
     .unwrap();
     let sourced = SourcedConfig::load_with_discovery(Some(path.to_str().unwrap()), None, true).unwrap();
@@ -5302,10 +5306,11 @@ fn per_file_keys_read_windows_separators_after_config_loading() {
             .get_ignored_rules_for_file(std::path::Path::new("other/x.md"))
             .contains("MD013")
     );
-    assert_eq!(
-        config.get_flavor_for_file(std::path::Path::new("docs/sub/x.md")),
-        MarkdownFlavor::Standard
-    );
+    let nested = std::path::Path::new("docs/sub/x.md");
+    // Ignore globs can cross separators; flavor globs cannot.
+    assert!(config.get_ignored_rules_for_file(nested).contains("MD013"));
+    assert!(!config.detects_docs_projects());
+    assert_eq!(config.get_flavor_for_file(nested), MarkdownFlavor::Standard);
 }
 
 /// A config layered over another shares its site detection, so the site
@@ -5314,7 +5319,7 @@ fn per_file_keys_read_windows_separators_after_config_loading() {
 #[test]
 fn a_layered_config_shares_the_site_detection_of_its_base() {
     let temp_dir = tempdir().unwrap();
-    let root = temp_dir.path().canonicalize().unwrap();
+    let root = crate::discovery::canonicalize_for_matching(temp_dir.path()).unwrap();
     fs::create_dir(root.join(".git")).unwrap();
     fs::create_dir(root.join("pages")).unwrap();
     fs::write(root.join("base.yml"), "docs_dir: pages\n").unwrap();

@@ -1315,7 +1315,7 @@ mod tests {
     }
 
     fn canonical(path: &Path) -> PathBuf {
-        path.canonicalize().unwrap()
+        crate::discovery::canonicalize_for_matching(path).unwrap()
     }
 
     fn builds(root: &Path, file: &str) -> bool {
@@ -1678,7 +1678,7 @@ mod tests {
     #[test]
     fn the_watched_search_dirs_end_at_the_repository_and_need_a_bound() {
         let temp = repo();
-        let root = canonical(temp.path());
+        let root = temp.path().canonicalize().unwrap();
         fs::create_dir_all(root.join("docs/guide")).unwrap();
         assert_eq!(
             site_search_dirs(&root.join("docs/guide")),
@@ -1688,11 +1688,20 @@ mod tests {
         // Outside any repository and the home directory, the lookup climbs
         // to the filesystem root through system directories.
         let unbounded = tempfile::tempdir().unwrap();
-        let unbounded = canonical(unbounded.path());
-        if crate::config::user_paths::process_home_path().is_none_or(|home| !unbounded.starts_with(home))
-            && unbounded.ancestors().all(|dir| !dir.join(".git").exists())
-        {
-            assert!(site_search_dirs(&unbounded).is_empty());
+        let unbounded = unbounded.path().canonicalize().unwrap();
+        if unbounded.ancestors().all(|dir| !dir.join(".git").exists()) {
+            if let Some(home) = canonical_home().filter(|home| unbounded.starts_with(home)) {
+                let expected: Vec<_> = unbounded
+                    .ancestors()
+                    .take_while(|dir| *dir != home)
+                    .map(Path::to_path_buf)
+                    .collect();
+                assert!(!expected.is_empty());
+                assert_eq!(site_search_dirs(&unbounded), expected);
+                assert!(too_broad_to_watch(&home));
+            } else {
+                assert!(site_search_dirs(&unbounded).is_empty());
+            }
         }
         assert!(too_broad_to_watch(Path::new("/")));
         assert!(!too_broad_to_watch(&root));
