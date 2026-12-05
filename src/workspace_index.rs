@@ -1385,11 +1385,6 @@ impl FileIndex {
         }
     }
 
-    /// Add one filesystem destination used by MD057.
-    pub fn add_md057_link_target(&mut self, target: Md057LinkTarget) {
-        self.md057_link_targets.push(target);
-    }
-
     /// Check if the content hash matches
     pub fn hash_matches(&self, hash: &str) -> bool {
         self.content_hash == hash

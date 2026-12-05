@@ -1,11 +1,11 @@
 //! Core file processing, fix application, and fixability checks.
 
-use crate::cache::{DependencyFingerprint, LintCache};
+use crate::cache::LintCache;
 use crate::formatter;
 use colored::*;
 use rumdl_lib::config as rumdl_config;
 use rumdl_lib::doc_comment_lint::is_rust_source;
-use rumdl_lib::rule::{FixCapability, LintWarning, Rule};
+use rumdl_lib::rule::{CacheDependency, FixCapability, LintWarning, Rule};
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
@@ -1277,6 +1277,44 @@ fn formatting_has_filesystem_fixes(rules: &[Box<dyn Rule>], config: &rumdl_confi
     })
 }
 
+/// The dependency state of the rules that apply to a file, as one value for
+/// the lint cache.
+///
+/// The rules give their states in rule order. One `Unavailable` state makes the
+/// whole state `Unavailable`. One fingerprint passes through unchanged, so a
+/// cache entry from one rule keeps the value that the rule gave before. Two or
+/// more fingerprints are hashed together with the names of their rules.
+fn combined_cache_dependency(
+    rules: &[&dyn Rule],
+    source_file: &Path,
+    flavor: rumdl_config::MarkdownFlavor,
+    file_index: Option<&rumdl_lib::workspace_index::FileIndex>,
+) -> CacheDependency {
+    let mut fingerprints = Vec::new();
+    for rule in rules {
+        match rule.cache_dependency_fingerprint(source_file, flavor, file_index) {
+            CacheDependency::NotRequired => {}
+            CacheDependency::Unavailable => return CacheDependency::Unavailable,
+            CacheDependency::Fingerprint(fingerprint) => fingerprints.push((rule.name(), fingerprint)),
+        }
+    }
+    if fingerprints.len() <= 1 {
+        return fingerprints
+            .pop()
+            .map_or(CacheDependency::NotRequired, |(_, fingerprint)| {
+                CacheDependency::Fingerprint(fingerprint)
+            });
+    }
+    let mut hasher = blake3::Hasher::new();
+    for (name, fingerprint) in &fingerprints {
+        for part in [name.as_bytes(), fingerprint.as_bytes()] {
+            hasher.update(&(part.len() as u64).to_le_bytes());
+            hasher.update(part);
+        }
+    }
+    CacheDependency::Fingerprint(hasher.finalize().to_hex().to_string())
+}
+
 /// Process a file and return both warnings and FileIndex for cross-file aggregation
 #[allow(clippy::too_many_arguments)]
 pub fn process_file_with_index(
@@ -1605,14 +1643,12 @@ pub fn process_file_with_index(
         (None, None) => (Cow::Owned(String::new()), Cow::Owned(String::new())),
     };
     let file_hash = LintCache::hash_content(content);
-    let md057_rule = if ignored_rules_for_file.contains("MD057") {
-        None
-    } else {
-        rule_sets.document.iter().find_map(|rule| {
-            rule.as_any()
-                .downcast_ref::<rumdl_lib::rules::MD057ExistingRelativeLinks>()
-        })
-    };
+    let dependency_rules: Vec<&dyn Rule> = rule_sets
+        .document
+        .iter()
+        .filter(|rule| !ignored_rules_for_file.contains(rule.name()))
+        .map(AsRef::as_ref)
+        .collect();
 
     // Try to get from cache first (lock briefly for cache read)
     // Note: Cache only stores single-file warnings; cross-file checks must run fresh
@@ -1624,23 +1660,10 @@ pub fn process_file_with_index(
             .as_deref()
             .and_then(|index| index.get_file(&canonical_path))
             .filter(|cached| cached.content_hash == file_hash);
-        let dependency_fingerprint = md057_rule.map(|rule| {
-            cached_file_index
-                .map(|file_index| rule.cache_dependency_fingerprint(Path::new(file_path), flavor, file_index))
-        });
-        let dependency_state = match dependency_fingerprint.as_ref() {
-            None => DependencyFingerprint::NotRequired,
-            Some(None) => DependencyFingerprint::Unavailable,
-            Some(Some(fingerprint)) => DependencyFingerprint::Current(fingerprint),
-        };
+        let dependency = combined_cache_dependency(&dependency_rules, Path::new(file_path), flavor, cached_file_index);
         match rumdl_lib::time_function!(
             "cache: lookup total",
-            cache_arc.get_with_reason_for_hash_and_dependencies(
-                &file_hash,
-                &config_hash,
-                &rules_hash,
-                dependency_state,
-            )
+            cache_arc.get_with_reason_for_hash_and_dependencies(&file_hash, &config_hash, &rules_hash, &dependency)
         ) {
             Ok(cached_warnings) => {
                 // Building a processor resolves project paths, so it is only
@@ -1847,13 +1870,15 @@ pub fn process_file_with_index(
         && !tool_failed
     {
         rumdl_lib::time_section!("cache: store total", {
-            let dependency_fingerprint = md057_rule.map(|rule| {
-                rule.cache_dependency_fingerprint(
-                    Path::new(file_path),
-                    config.get_flavor_for_file(Path::new(file_path)),
-                    &file_index,
-                )
-            });
+            let dependency_fingerprint = match combined_cache_dependency(
+                &dependency_rules,
+                Path::new(file_path),
+                config.get_flavor_for_file(Path::new(file_path)),
+                Some(&file_index),
+            ) {
+                CacheDependency::Fingerprint(fingerprint) => Some(fingerprint),
+                CacheDependency::NotRequired | CacheDependency::Unavailable => None,
+            };
             cache_arc.set_report_for_path(
                 file_path,
                 &file_hash,
@@ -2622,5 +2647,148 @@ mod tests {
             result,
             "test.md: No format tools configured for language 'ruby' at line 5"
         );
+    }
+
+    /// A rule that gives a fixed dependency answer to the lint cache.
+    #[derive(Clone)]
+    struct FixedDependency {
+        name: &'static str,
+        dependency: CacheDependency,
+    }
+
+    impl Rule for FixedDependency {
+        fn name(&self) -> &'static str {
+            self.name
+        }
+
+        fn description(&self) -> &'static str {
+            "gives a fixed dependency answer"
+        }
+
+        fn check(&self, _ctx: &rumdl_lib::lint_context::LintContext) -> rumdl_lib::rule::LintResult {
+            Ok(Vec::new())
+        }
+
+        fn fix(&self, ctx: &rumdl_lib::lint_context::LintContext) -> Result<String, rumdl_lib::rule::LintError> {
+            Ok(ctx.content.to_string())
+        }
+
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+
+        fn cache_dependency_fingerprint(
+            &self,
+            _source_file: &Path,
+            _flavor: rumdl_config::MarkdownFlavor,
+            _file_index: Option<&rumdl_lib::workspace_index::FileIndex>,
+        ) -> CacheDependency {
+            self.dependency.clone()
+        }
+    }
+
+    fn fingerprint(value: &str) -> CacheDependency {
+        CacheDependency::Fingerprint(value.to_string())
+    }
+
+    #[test]
+    fn one_dependency_fingerprint_passes_through_unchanged() {
+        let md001 = rumdl_lib::rules::MD001HeadingIncrement::default();
+        let observed = FixedDependency {
+            name: "MD901",
+            dependency: fingerprint("a"),
+        };
+        let rules: [&dyn Rule; 2] = [&md001, &observed];
+
+        assert_eq!(
+            combined_cache_dependency(
+                &rules,
+                Path::new("doc.md"),
+                rumdl_config::MarkdownFlavor::Standard,
+                None
+            ),
+            fingerprint("a"),
+            "a cache entry from one rule must keep the value that the rule gives"
+        );
+    }
+
+    #[test]
+    fn rules_without_file_dependencies_need_no_dependency_fingerprint() {
+        let md001 = rumdl_lib::rules::MD001HeadingIncrement::default();
+        let quiet = FixedDependency {
+            name: "MD901",
+            dependency: CacheDependency::NotRequired,
+        };
+        let rules: [&dyn Rule; 2] = [&md001, &quiet];
+
+        assert_eq!(
+            combined_cache_dependency(
+                &rules,
+                Path::new("doc.md"),
+                rumdl_config::MarkdownFlavor::Standard,
+                None
+            ),
+            CacheDependency::NotRequired
+        );
+    }
+
+    #[test]
+    fn one_unavailable_dependency_makes_the_whole_dependency_state_unavailable() {
+        let observed = FixedDependency {
+            name: "MD901",
+            dependency: fingerprint("a"),
+        };
+        let unobserved = FixedDependency {
+            name: "MD902",
+            dependency: CacheDependency::Unavailable,
+        };
+        let rules: [&dyn Rule; 2] = [&observed, &unobserved];
+
+        assert_eq!(
+            combined_cache_dependency(
+                &rules,
+                Path::new("doc.md"),
+                rumdl_config::MarkdownFlavor::Standard,
+                None
+            ),
+            CacheDependency::Unavailable
+        );
+    }
+
+    #[test]
+    fn two_dependency_fingerprints_combine_into_one_that_follows_each_of_them() {
+        let combine = |first: &str, second: &str| {
+            let first = FixedDependency {
+                name: "MD901",
+                dependency: fingerprint(first),
+            };
+            let second = FixedDependency {
+                name: "MD902",
+                dependency: fingerprint(second),
+            };
+            let rules: [&dyn Rule; 2] = [&first, &second];
+            combined_cache_dependency(
+                &rules,
+                Path::new("doc.md"),
+                rumdl_config::MarkdownFlavor::Standard,
+                None,
+            )
+        };
+
+        let combined = combine("a", "b");
+        assert!(matches!(combined, CacheDependency::Fingerprint(_)), "{combined:?}");
+        assert_ne!(combined, fingerprint("a"));
+        assert_ne!(combined, fingerprint("b"));
+        assert_ne!(
+            combined,
+            combine("a", "c"),
+            "a change in the second rule must change the result"
+        );
+        assert_ne!(
+            combined,
+            combine("c", "b"),
+            "a change in the first rule must change the result"
+        );
+        assert_ne!(combine("ab", ""), combine("a", "b"), "the parts must stay separate");
     }
 }
