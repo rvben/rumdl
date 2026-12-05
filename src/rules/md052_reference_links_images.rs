@@ -1381,6 +1381,40 @@ Multiple `[one]` and `[two]` in code ignored, but [three] is not.
     }
 
     #[test]
+    fn standalone_jinja_control_tags_do_not_hide_definitions() {
+        let rule = MD052ReferenceLinkImages::new();
+        for source in [
+            "See [the docs][uv].\n\n{% if include_pip -%}\n[pip]: <https://pip.pypa.io/>\n{% endif -%}\n[uv]: <https://docs.astral.sh/uv/>\n",
+            "See [the docs][uv].\r\n\r\n{% if value %}\r\n[uv]:\r\n  /docs\r\n{% endif %}\r\n",
+            "See [the docs][uv].\n\n{% if value %}\n[uv]: /docs\n{% endif %}\n",
+        ] {
+            let ctx = LintContext::new(source, crate::config::MarkdownFlavor::Standard, None);
+            assert!(rule.check(&ctx).unwrap().is_empty(), "{source}");
+            assert!(ctx.reference_definition("uv").is_some());
+        }
+        for source in [
+            "See [the docs][uv].\n\n{% if value %}\n[other]: /docs\n{% endif %}\n",
+            "See [the docs][uv].\n\nText {% if value %}\n[uv]: /docs\n",
+            "See [the docs][uv].\n\n{{ value }}\n[uv]: /docs\n",
+            "See [the docs][uv].\n\n{% if value %}\n[uv]: /docs trailing prose\n{% endif %}\n",
+            "See [the docs][uv].\n\n```markdown\n{% if value %}\n[uv]: /docs\n```\n",
+            "See [the docs][uv].\n\n{% raw %}\n{% if value %}\n[uv]: /docs\n{% endraw %}\n",
+            "See [the docs][uv].\n\n{%- raw %}\n{% if value %}\n[uv]: /docs\n{% endraw %}\n",
+            "See [the docs][uv].\n\n[title]: /docs \"First\n{% if value %}\n[uv]: /bad\nlast\"\n",
+            "See [the docs][uv].\n\n[title]: /docs\n[title]: /other \"First\n{% if value %}\n[uv]: /bad\nlast\"\n",
+            "See [the docs][uv].\n{% if value -%}\n[uv]: /docs\n{% endif %}\n",
+            "See [the docs][uv].\n\n{%- if value %}\n[uv]: /docs\n{% endif %}\n",
+            "See [the docs][uv].\n\n{%}\n[uv]: /docs\n",
+            "See [the docs][uv].\n{% if a %}\n\n{% else -%}\n[uv]: /docs\n{% endif %}\n",
+            "See [the docs][uv]. {% if a -%}\n\n{% endif %}\n[uv]: /docs\n",
+        ] {
+            let ctx = LintContext::new(source, crate::config::MarkdownFlavor::Standard, None);
+            assert_eq!(rule.check(&ctx).unwrap().len(), 1, "{source}");
+            assert!(ctx.reference_definition("uv").is_none(), "{source}");
+        }
+    }
+
+    #[test]
     fn mkdocs_reference_definitions_ignore_prose_and_literal_regions() {
         let rule = MD052ReferenceLinkImages::new();
         for content in [

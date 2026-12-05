@@ -1418,6 +1418,90 @@ fn wrapped_reference_definition(
     })
 }
 
+/// Mask standalone Jinja control statements for a reference-definition
+/// validation pass, without moving source offsets. Model the more restrictive
+/// trim-blocks rendering (no extra blank line at a tag). Expressions, inline
+/// statements and left-trimming statements keep their original text.
+fn mask_jinja_control_lines(content: &str, lines: &[LineInfo]) -> Option<String> {
+    if !content.contains("{%") {
+        return None;
+    }
+    // Only mask tags in actual prose paragraphs. A standalone-looking tag
+    // in a multiline reference title (including a duplicate definition) is
+    // not paragraph text, and masking it could manufacture a new definition.
+    let paragraphs: Vec<_> = pulldown_cmark::Parser::new_ext(content, rumdl_parser_options_for(content))
+        .into_offset_iter()
+        .filter_map(|(event, span)| matches!(event, Event::Start(Tag::Paragraph)).then_some(span))
+        .collect();
+    let mut masked = None;
+    let mut raw = false;
+    for (start, end) in crate::utils::jinja_utils::find_jinja_ranges(content) {
+        let tag = &content[start..end];
+        if !tag.starts_with("{%") {
+            continue;
+        }
+        let Some(body) = tag.strip_prefix("{%").and_then(|tag| tag.strip_suffix("%}")) else {
+            continue;
+        };
+        let left_trim = body.starts_with('-');
+        let body = body.trim_matches(['+', '-', ' ', '\t', '\r', '\n']);
+        if raw {
+            if body == "endraw" {
+                raw = false;
+            }
+            continue;
+        }
+        if body == "raw" {
+            raw = true;
+            continue;
+        }
+        if left_trim || !matches!(body.split_whitespace().next(), Some("if" | "endif" | "for" | "endfor")) {
+            continue;
+        }
+        let paragraph_index = paragraphs.partition_point(|range| range.start <= start);
+        if paragraph_index == 0 || end > paragraphs[paragraph_index - 1].end {
+            continue;
+        }
+        let index = lines.partition_point(|line| line.byte_offset <= start);
+        let Some(line) = index.checked_sub(1).and_then(|i| lines.get(i)) else {
+            continue;
+        };
+        if end > line.byte_offset + line.byte_len
+            || line.content(content).trim() != tag
+            || line.in_code_block
+            || line.in_code_span_continuation
+            || line.in_front_matter
+            || line.in_html_block
+            || line.in_html_comment
+            || line.in_math_block
+        {
+            continue;
+        }
+        // A preceding unmasked tag can trim away the very blank line that
+        // would otherwise separate this block from prose.
+        let before = content[..start].trim_end();
+        if before.ends_with("-%}") || before.ends_with("-}}") || before.ends_with("-#}") {
+            continue;
+        }
+        let buffer = masked.get_or_insert_with(|| content.as_bytes().to_vec());
+        buffer[start..end].fill(b' ');
+        // Keep the tag line's ending as the preceding line's ending. This
+        // removes the extra blank line without moving the following content.
+        if let Some(previous) = index.checked_sub(2).and_then(|i| lines.get(i)) {
+            buffer[previous.byte_offset + previous.byte_len..line.byte_offset].fill(b' ');
+        }
+        if tag.ends_with("-%}") {
+            // A right-trim marker removes any following blank lines as well.
+            let mut previous = line;
+            for next in lines[index..].iter().take_while(|next| next.is_blank) {
+                buffer[previous.byte_offset + previous.byte_len..next.byte_offset].fill(b' ');
+                previous = next;
+            }
+        }
+    }
+    masked.map(|bytes| String::from_utf8(bytes).expect("replacing complete tags with spaces preserves UTF-8"))
+}
+
 /// The link reference definitions of a document: the lines written as one
 /// that the Markdown parser reads as one, plus those the flavor reads where
 /// the parser sees text.
@@ -1620,8 +1704,24 @@ pub(super) fn parse_reference_defs(
 
     if !unlisted.is_empty() {
         let starts: Vec<usize> = unlisted.iter().map(|&(_, start, _)| start).collect();
+        let mut definitions = parser_definitions_at(content, &starts);
+        if definitions.iter().any(Option::is_none)
+            && let Some(masked) = mask_jinja_control_lines(content, lines)
+        {
+            let missing: Vec<_> = starts
+                .iter()
+                .zip(&definitions)
+                .filter_map(|(&start, def)| def.is_none().then_some(start))
+                .collect();
+            let mut recovered = parser_definitions_at(&masked, &missing).into_iter();
+            for definition in &mut definitions {
+                if definition.is_none() {
+                    *definition = recovered.next().flatten();
+                }
+            }
+        }
         let mut read = vec![true; refs.len()];
-        for (&(index, _, wrapped), definition) in unlisted.iter().zip(parser_definitions_at(content, &starts)) {
+        for (&(index, _, wrapped), definition) in unlisted.iter().zip(definitions) {
             match definition {
                 Some(definition) if wrapped => {
                     if let Some(reference) =
