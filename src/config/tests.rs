@@ -3379,7 +3379,7 @@ fn test_is_valid_rule_name_invalid() {
     assert!(!is_valid_rule_name("MD002")); // gap in numbering
     assert!(!is_valid_rule_name("MD006")); // gap in numbering
     assert!(!is_valid_rule_name("MD999"));
-    assert!(!is_valid_rule_name("MD100"));
+    assert!(!is_valid_rule_name("MD101"));
 
     // Invalid formats
     assert!(!is_valid_rule_name(""));

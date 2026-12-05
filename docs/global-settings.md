@@ -247,6 +247,8 @@ Current opt-in rules:
 | MD096 | Table row sorting            |
 | MD097 | Plain table headers          |
 | MD098 | Blanket disable              |
+| MD099 | Literal Unicode              |
+| MD100 | Unnecessary escape           |
 
 ```toml
 [global]

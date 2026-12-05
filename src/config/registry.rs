@@ -356,6 +356,7 @@ pub static RULE_ALIAS_MAP: StaticMap = StaticMap::new(&[
     ("LIST-INDENT", "MD005"),
     ("LIST-ITEM-SPACING", "MD076"),
     ("LIST-MARKER-SPACE", "MD030"),
+    ("LITERAL-UNICODE", "MD099"),
     ("MD001", "MD001"),
     ("MD003", "MD003"),
     ("MD004", "MD004"),
@@ -448,6 +449,8 @@ pub static RULE_ALIAS_MAP: StaticMap = StaticMap::new(&[
     ("MD096", "MD096"),
     ("MD097", "MD097"),
     ("MD098", "MD098"),
+    ("MD099", "MD099"),
+    ("MD100", "MD100"),
     ("MERGE-CONFLICT", "MD092"),
     ("MISSING-CHUNK-LABELS", "MD078"),
     ("MKDOCS-NAV", "MD074"),
@@ -503,6 +506,7 @@ pub static RULE_ALIAS_MAP: StaticMap = StaticMap::new(&[
     ("TOC-VALIDATION", "MD073"),
     ("UL-INDENT", "MD007"),
     ("UL-STYLE", "MD004"),
+    ("UNNECESSARY-ESCAPE", "MD100"),
     ("UNUSED-DISABLE-COMMENT", "MD087"),
 ]);
 

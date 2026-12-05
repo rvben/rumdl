@@ -927,5 +927,25 @@
     "fix": "Fix is not available.",
     "fix_availability": "None",
     "url": "https://rumdl.dev/md098/"
+  },
+  {
+    "code": "MD099",
+    "name": "literal-unicode",
+    "aliases": [],
+    "summary": "Prefer literal Unicode characters to character references",
+    "category": "other",
+    "fix": "Fix is sometimes available.",
+    "fix_availability": "Sometimes",
+    "url": "https://rumdl.dev/md099/"
+  },
+  {
+    "code": "MD100",
+    "name": "unnecessary-escape",
+    "aliases": [],
+    "summary": "Avoid likely unnecessary punctuation escapes in prose",
+    "category": "other",
+    "fix": "Fix is not available.",
+    "fix_availability": "None",
+    "url": "https://rumdl.dev/md100/"
   }
 ]

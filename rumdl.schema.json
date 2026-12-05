@@ -513,6 +513,12 @@
     "MD098": {
       "$ref": "#/$defs/MD098"
     },
+    "MD099": {
+      "$ref": "#/$defs/MD099"
+    },
+    "MD100": {
+      "$ref": "#/$defs/MD100"
+    },
     "blank-line-after-frontmatter": {
       "$ref": "#/$defs/MD071"
     },
@@ -632,6 +638,9 @@
     },
     "list-marker-space": {
       "$ref": "#/$defs/MD030"
+    },
+    "literal-unicode": {
+      "$ref": "#/$defs/MD099"
     },
     "merge-conflict": {
       "$ref": "#/$defs/MD092"
@@ -797,6 +806,9 @@
     },
     "ul-style": {
       "$ref": "#/$defs/MD004"
+    },
+    "unnecessary-escape": {
+      "$ref": "#/$defs/MD100"
     },
     "unused-disable-comment": {
       "$ref": "#/$defs/MD087"
@@ -1081,6 +1093,12 @@
         "MD098": {
           "$ref": "#/$defs/MD098"
         },
+        "MD099": {
+          "$ref": "#/$defs/MD099"
+        },
+        "MD100": {
+          "$ref": "#/$defs/MD100"
+        },
         "blank-line-after-frontmatter": {
           "$ref": "#/$defs/MD071"
         },
@@ -1203,6 +1221,9 @@
         },
         "list-marker-space": {
           "$ref": "#/$defs/MD030"
+        },
+        "literal-unicode": {
+          "$ref": "#/$defs/MD099"
         },
         "merge-conflict": {
           "$ref": "#/$defs/MD092"
@@ -1368,6 +1389,9 @@
         },
         "ul-style": {
           "$ref": "#/$defs/MD004"
+        },
+        "unnecessary-escape": {
+          "$ref": "#/$defs/MD100"
         },
         "unused-disable-comment": {
           "$ref": "#/$defs/MD087"
@@ -5009,6 +5033,45 @@
     },
     "MD098": {
       "description": "Disable comments should name explicit rules",
+      "type": "object",
+      "properties": {
+        "severity": {
+          "$ref": "#/$defs/Severity"
+        },
+        "enabled": {
+          "type": "boolean",
+          "description": "Enables or disables this rule."
+        }
+      }
+    },
+    "MD099": {
+      "description": "Prefer literal Unicode characters to character references",
+      "type": "object",
+      "properties": {
+        "allow": {
+          "description": "Character references allowed as written, including the ampersand and semicolon.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        },
+        "numeric": {
+          "description": "Also report numeric character references.",
+          "type": "boolean",
+          "default": true
+        },
+        "severity": {
+          "$ref": "#/$defs/Severity"
+        },
+        "enabled": {
+          "type": "boolean",
+          "description": "Enables or disables this rule."
+        }
+      }
+    },
+    "MD100": {
+      "description": "Avoid likely unnecessary punctuation escapes in prose",
       "type": "object",
       "properties": {
         "severity": {

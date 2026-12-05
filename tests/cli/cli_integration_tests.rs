@@ -4459,3 +4459,38 @@ fn blanket_disable_is_opt_in_and_not_suppressed_by_inline_comments() {
         .code(1)
         .stdout(predicate::str::contains("[MD098]").count(2));
 }
+
+#[test]
+fn entity_and_escape_rules_preserve_rendering_and_technical_strings() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("test.md");
+    let source = "Press &uarr; now.\n\n*&eacute;*x stays literal.\n\nUse foo\\.bar or a\\/b.\n";
+    fs::write(&path, source).unwrap();
+    cargo_bin_cmd!("rumdl")
+        .current_dir(dir.path())
+        .args([
+            "check",
+            "--isolated",
+            "--no-cache",
+            "--enable",
+            "MD099,MD100",
+            "test.md",
+        ])
+        .assert()
+        .code(1)
+        .stdout(predicate::str::contains("[MD099]").count(2))
+        .stdout(predicate::str::contains("[MD100]").count(2));
+    cargo_bin_cmd!("rumdl")
+        .current_dir(dir.path())
+        .args(["fmt", "--isolated", "--no-cache", "--enable", "MD099,MD100", "test.md"])
+        .assert()
+        .success();
+    let fixed = fs::read_to_string(path).unwrap();
+    assert_eq!(fixed, source.replace("&uarr;", "↑"));
+    let render = |markdown: &str| {
+        let mut html = String::new();
+        pulldown_cmark::html::push_html(&mut html, pulldown_cmark::Parser::new(markdown));
+        html
+    };
+    assert_eq!(render(&fixed), render(source));
+}
