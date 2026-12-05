@@ -86,6 +86,7 @@ mod md093_no_formatting_in_headings;
 mod md095_link_confusables;
 mod md096_table_sort;
 mod md097_no_formatting_in_table_headers;
+mod md098_blanket_disable;
 
 pub use code_fence_utils::CodeFenceStyle;
 pub use md001_heading_increment::MD001HeadingIncrement;
@@ -173,6 +174,7 @@ pub use md093_no_formatting_in_headings::MD093NoFormattingInHeadings;
 pub use md095_link_confusables::MD095LinkConfusables;
 pub use md096_table_sort::MD096TableSort;
 pub use md097_no_formatting_in_table_headers::MD097NoFormattingInTableHeaders;
+pub use md098_blanket_disable::MD098BlanketDisable;
 
 mod md012_no_multiple_blanks;
 pub use md012_no_multiple_blanks::MD012NoMultipleBlanks;
@@ -765,6 +767,12 @@ const RULES: &[RuleEntry] = &[
         name: "MD097",
         primary_alias: "no-formatting-in-table-headers",
         ctor: MD097NoFormattingInTableHeaders::from_config,
+        opt_in: true,
+    },
+    RuleEntry {
+        name: "MD098",
+        primary_alias: "blanket-disable",
+        ctor: MD098BlanketDisable::from_config,
         opt_in: true,
     },
 ];

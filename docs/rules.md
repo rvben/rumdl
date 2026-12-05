@@ -8,7 +8,7 @@ description: "Every lint rule rumdl implements, grouped by headings, lists, whit
 
 ## Introduction
 
-rumdl implements <!-- RULE_COUNT -->91<!-- /RULE_COUNT --> rules for checking Markdown files. This document provides a comprehensive reference of all available rules, organized by category.
+rumdl implements <!-- RULE_COUNT -->92<!-- /RULE_COUNT --> rules for checking Markdown files. This document provides a comprehensive reference of all available rules, organized by category.
 Each rule has a brief description and a link to its detailed documentation.
 
 For information on global configuration settings (file selection, rule enablement, etc.), see the [Global Settings Reference](global-settings.md).
@@ -57,6 +57,7 @@ The following rules are **disabled by default** because they enforce opinionated
 | [MD095](md095.md) | Link confusables              | Detect confusable non-ASCII characters in link destinations               |
 | [MD096](md096.md) | Table sort                    | Row order can be intentional; requires an explicitly named sort column    |
 | [MD097](md097.md) | Plain table headers           | Inline code and emphasis can be intentional in column labels              |
+| [MD098](md098.md) | Blanket disable               | Some projects deliberately allow blanket disable comments                 |
 
 ### Enabling Opt-in Rules
 
@@ -237,13 +238,14 @@ Severity affects:
 
 ## HTML and Comment Rules
 
-| Rule ID           | Rule Name              | Description                                |
-| ----------------- | ---------------------- | ------------------------------------------ |
-| [MD033](md033.md) | No inline HTML         | Inline HTML                                |
-| [MD086](md086.md) | No unclosed comments   | Comment openers should have a closer       |
-| [MD087](md087.md) | Unused disable comment | Disable comments should suppress something |
-| [MD091](md091.md) | No markdown in HTML    | Markdown in an HTML block renders as text  |
-| [MD092](md092.md) | Merge conflict markers | Unresolved conflicts prevent formatting    |
+| Rule ID           | Rule Name              | Description                                 |
+| ----------------- | ---------------------- | ------------------------------------------- |
+| [MD033](md033.md) | No inline HTML         | Inline HTML                                 |
+| [MD086](md086.md) | No unclosed comments   | Comment openers should have a closer        |
+| [MD087](md087.md) | Unused disable comment | Disable comments should suppress something  |
+| [MD098](md098.md) | Blanket disable        | Disable comments should name explicit rules |
+| [MD091](md091.md) | No markdown in HTML    | Markdown in an HTML block renders as text   |
+| [MD092](md092.md) | Merge conflict markers | Unresolved conflicts prevent formatting     |
 
 ## Code Block Rules
 

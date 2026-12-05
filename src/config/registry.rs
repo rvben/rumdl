@@ -316,6 +316,7 @@ impl StaticMap {
 /// `rule_alias_map_is_sorted` test holds new entries to that.
 pub static RULE_ALIAS_MAP: StaticMap = StaticMap::new(&[
     ("BLANK-LINE-AFTER-FRONTMATTER", "MD071"),
+    ("BLANKET-DISABLE", "MD098"),
     ("BLANKS-AROUND-FENCES", "MD031"),
     ("BLANKS-AROUND-HEADINGS", "MD022"),
     ("BLANKS-AROUND-HORIZONTAL-RULES", "MD065"),
@@ -446,6 +447,7 @@ pub static RULE_ALIAS_MAP: StaticMap = StaticMap::new(&[
     ("MD095", "MD095"),
     ("MD096", "MD096"),
     ("MD097", "MD097"),
+    ("MD098", "MD098"),
     ("MERGE-CONFLICT", "MD092"),
     ("MISSING-CHUNK-LABELS", "MD078"),
     ("MKDOCS-NAV", "MD074"),

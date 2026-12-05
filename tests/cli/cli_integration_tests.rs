@@ -4430,3 +4430,32 @@ fn table_header_formatting_is_opt_in_and_configurable_independently_of_headings(
         .stdout(predicate::str::contains("Strong emphasis in table header: **Name**"))
         .stderr(predicate::str::is_empty());
 }
+
+#[test]
+fn blanket_disable_is_opt_in_and_not_suppressed_by_inline_comments() {
+    let dir = tempdir().unwrap();
+    fs::write(
+        dir.path().join("test.md"),
+        "<!-- rumdl-configure-file {\"MD098\":false} -->\n<!-- rumdl-disable-file -->\n<!-- markdownlint-disable-line -->\n",
+    )
+    .unwrap();
+    cargo_bin_cmd!("rumdl")
+        .current_dir(dir.path())
+        .args(["check", "--isolated", "--no-cache", "test.md"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("[MD098]").count(0));
+    cargo_bin_cmd!("rumdl")
+        .current_dir(dir.path())
+        .args([
+            "check",
+            "--isolated",
+            "--no-cache",
+            "--enable",
+            "blanket-disable",
+            "test.md",
+        ])
+        .assert()
+        .code(1)
+        .stdout(predicate::str::contains("[MD098]").count(2));
+}

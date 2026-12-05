@@ -510,8 +510,14 @@
     "MD097": {
       "$ref": "#/$defs/MD097"
     },
+    "MD098": {
+      "$ref": "#/$defs/MD098"
+    },
     "blank-line-after-frontmatter": {
       "$ref": "#/$defs/MD071"
+    },
+    "blanket-disable": {
+      "$ref": "#/$defs/MD098"
     },
     "blanks-around-fences": {
       "$ref": "#/$defs/MD031"
@@ -1072,8 +1078,14 @@
         "MD097": {
           "$ref": "#/$defs/MD097"
         },
+        "MD098": {
+          "$ref": "#/$defs/MD098"
+        },
         "blank-line-after-frontmatter": {
           "$ref": "#/$defs/MD071"
+        },
+        "blanket-disable": {
+          "$ref": "#/$defs/MD098"
         },
         "blanks-around-fences": {
           "$ref": "#/$defs/MD031"
@@ -4986,6 +4998,19 @@
           "type": "boolean",
           "default": true
         },
+        "severity": {
+          "$ref": "#/$defs/Severity"
+        },
+        "enabled": {
+          "type": "boolean",
+          "description": "Enables or disables this rule."
+        }
+      }
+    },
+    "MD098": {
+      "description": "Disable comments should name explicit rules",
+      "type": "object",
+      "properties": {
         "severity": {
           "$ref": "#/$defs/Severity"
         },

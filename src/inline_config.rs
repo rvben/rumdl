@@ -1233,6 +1233,8 @@ impl DisableScope {
 pub struct DisableSite {
     /// 1-indexed line the comment opens on
     pub line: usize,
+    /// Byte offset of the opening line in the document
+    pub line_offset: usize,
     /// Byte range of the comment within that line, clipped to the line's end
     pub span: std::ops::Range<usize>,
     /// The directive as written, e.g. `disable-line`
@@ -1297,6 +1299,7 @@ pub fn collect_disable_sites(
             };
             sites.push(DisableSite {
                 line: line_num,
+                line_offset: line_start,
                 span: directive.span,
                 kind,
                 rules: directive.rules.iter().map(|rule| (*rule).to_string()).collect(),
@@ -1320,6 +1323,7 @@ pub fn collect_disable_sites(
         };
         sites.push(DisableSite {
             line: directive.start_line,
+            line_offset: line_start,
             span: (directive.open - line_start)..(directive.end - line_start).min(line.len()),
             kind,
             rules: directive.rules.iter().map(|rule| (*rule).to_string()).collect(),
@@ -1354,6 +1358,7 @@ pub fn collect_disable_sites(
             .map_or(content.len(), |close| offset + close + 3);
         sites.push(DisableSite {
             line: line_num,
+            line_offset: line_start,
             span: (offset - line_start)..(comment_end - line_start).min(line.len()),
             kind: "configure-file",
             rules,

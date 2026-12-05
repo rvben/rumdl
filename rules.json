@@ -917,5 +917,15 @@
     "fix": "Fix is not available.",
     "fix_availability": "None",
     "url": "https://rumdl.dev/md097/"
+  },
+  {
+    "code": "MD098",
+    "name": "blanket-disable",
+    "aliases": [],
+    "summary": "Disable comments should name explicit rules",
+    "category": "other",
+    "fix": "Fix is not available.",
+    "fix_availability": "None",
+    "url": "https://rumdl.dev/md098/"
   }
 ]

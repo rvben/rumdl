@@ -462,7 +462,12 @@ pub(crate) fn retain_reportable_warnings(
                 .disabling_layer(base_rule_name, line)
                 .map(|layer| (line, layer))
         });
-        if let Some((line, layer)) = disabled_at {
+        // A blanket-disable policy must be able to inspect the comments that
+        // suppress diagnostics, including its own. Configure exceptions outside
+        // the document so a blanket directive cannot silence the policy.
+        if let Some((line, layer)) = disabled_at
+            && base_rule_name != "MD098"
+        {
             if let Some(record) = suppressed.as_deref_mut() {
                 record.push(crate::rule::SuppressedWarning {
                     rule_name: base_rule_name.to_string(),

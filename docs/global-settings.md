@@ -246,6 +246,7 @@ Current opt-in rules:
 | MD082 | No empty sections            |
 | MD096 | Table row sorting            |
 | MD097 | Plain table headers          |
+| MD098 | Blanket disable              |
 
 ```toml
 [global]
