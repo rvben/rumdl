@@ -271,7 +271,7 @@ fn strip_links_and_images(text: &str) -> String {
 /// # Whether TOC order must match document order (default: true)
 /// enforce-order = true
 /// # Indent size per nesting level (default: from MD007 config, or 2)
-/// indent = 2
+/// # indent = 2
 /// ```
 #[derive(Clone)]
 pub struct MD073TocValidation {
@@ -315,6 +315,21 @@ impl MD073TocValidation {
     /// Create a new rule with default settings
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Returns the effective TOC indent and the rule supplying it.
+    pub fn effective_indent(config: &crate::config::Config) -> (i64, Option<&'static str>) {
+        for name in ["MD073", "MD007"] {
+            if let Some(indent) = config
+                .rules
+                .get(name)
+                .and_then(|rule| rule.values.get("indent"))
+                .and_then(toml::Value::as_integer)
+            {
+                return (indent.clamp(1, 8), Some(name));
+            }
+        }
+        (Self::default().indent as i64, None)
     }
 
     /// Whether `content` contains a TOC marker that is Markdown syntax rather
@@ -809,6 +824,13 @@ impl Rule for MD073TocValidation {
     }
 
     fn default_config_section(&self) -> Option<(String, toml::Value)> {
+        let (name, mut section) = self.config_schema()?;
+        // Writing an explicit indent disables inheritance from MD007.
+        section.as_table_mut()?.remove("indent");
+        Some((name, section))
+    }
+
+    fn config_schema(&self) -> Option<(String, toml::Value)> {
         let value: toml::Value = toml::from_str(
             r#"
 # Whether this rule is enabled (opt-in, disabled by default)
@@ -831,8 +853,10 @@ indent = 2
     where
         Self: Sized,
     {
-        let mut rule = MD073TocValidation::default();
-        let mut indent_from_md073 = false;
+        let mut rule = Self {
+            indent: Self::effective_indent(config).0 as usize,
+            ..Self::default()
+        };
 
         if let Some(rule_config) = config.rules.get("MD073") {
             // Parse enabled (opt-in rule, defaults to false)
@@ -854,20 +878,6 @@ indent = 2
             if let Some(enforce_order) = rule_config.values.get("enforce-order").and_then(toml::Value::as_bool) {
                 rule.enforce_order = enforce_order;
             }
-
-            // Parse indent (MD073-specific override)
-            if let Some(indent) = rule_config.values.get("indent").and_then(toml::Value::as_integer) {
-                rule.indent = (indent.clamp(1, 8)) as usize;
-                indent_from_md073 = true;
-            }
-        }
-
-        // If indent not explicitly set in MD073, read from MD007 config
-        if !indent_from_md073
-            && let Some(md007_config) = config.rules.get("MD007")
-            && let Some(indent) = md007_config.values.get("indent").and_then(toml::Value::as_integer)
-        {
-            rule.indent = (indent.clamp(1, 8)) as usize;
         }
 
         Box::new(rule)

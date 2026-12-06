@@ -7,7 +7,7 @@ use rumdl_lib::exit_codes::exit;
 
 use rumdl_config::ConfigSource;
 use rumdl_config::normalize_key;
-use rumdl_lib::rules::MD013Config;
+use rumdl_lib::rules::{MD013Config, MD073TocValidation};
 
 use crate::ConfigSubcommand;
 use crate::cli_utils::load_config_with_cli_error_handling;
@@ -88,19 +88,21 @@ fn default_config_values_for_rule(rule_name: &str) -> toml::map::Map<String, tom
         .unwrap_or_default()
 }
 
-/// The value and provenance of a rule option that a global setting supplies.
-///
-/// One option is inherited: MD013's `line-length` is the `[global]` setting when
-/// MD013 does not set its own. Reporting the option's static default there names
-/// a limit the lint does not enforce, so the answer is read from the same
-/// [`MD013Config::from_document_config`] the rule is built with and attributed to
-/// the global setting it came from.
-fn inherited_global_option(
+/// Resolve inherited options through the same configuration paths used for linting.
+fn effective_rule_option(
     rule_name: &str,
     field: &str,
     final_config: &rumdl_config::Config,
     sourced: &rumdl_config::SourcedConfig,
 ) -> Option<(toml::Value, ConfigSource)> {
+    if rule_name == "MD073" && field == "indent" {
+        let (indent, rule) = MD073TocValidation::effective_indent(final_config);
+        let source = rule
+            .and_then(|rule| sourced.rules.get(rule))
+            .and_then(|section| section.values.get(field))
+            .map_or(ConfigSource::Default, |value| value.source);
+        return Some((toml::Value::Integer(indent), source));
+    }
     if rule_name != "MD013" || field != "line-length" {
         return None;
     }
@@ -180,7 +182,7 @@ fn handle_config_get(key: &str, config_path: Option<&str>, no_config: bool, inli
             // global setting still wins, so the written value is not the enforced
             // one.
             if let Some((value, source)) =
-                inherited_global_option(&normalized_rule_name, &normalized_field, &final_config, &sourced)
+                effective_rule_option(&normalized_rule_name, &normalized_field, &final_config, &sourced)
             {
                 print_config_value(&normalized_rule_name, &normalized_field, &value, source);
                 return;
@@ -271,7 +273,7 @@ fn handle_config_get(key: &str, config_path: Option<&str>, no_config: bool, inli
                 }
 
                 if let Some((value, source)) =
-                    inherited_global_option(&normalized_rule_name, &normalized_field, &final_config, &sourced)
+                    effective_rule_option(&normalized_rule_name, &normalized_field, &final_config, &sourced)
                 {
                     print_config_value(&normalized_rule_name, &normalized_field, &value, source);
                     continue;

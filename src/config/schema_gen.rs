@@ -32,7 +32,7 @@
 //!   keep their descriptions without a type constraint. A nullable field can
 //!   declare a concrete schema for its value when present.
 //! * MD073 is the one rule without a config struct: it builds its section by
-//!   hand, so its options stay typed from the rule's defaults and stay
+//!   hand, so its options stay typed from the rule's validation schema and stay
 //!   undescribed. `test_schema_describes_the_options_it_derives` names it as the
 //!   only allowed gap, so a newly added rule cannot join it silently.
 //! * Not covered: a misspelled *key*. rumdl matches option keys case- and
