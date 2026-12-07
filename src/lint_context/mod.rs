@@ -1163,10 +1163,11 @@ impl<'a> LintContext<'a> {
 
         // Detect MyST colon directives (:::{name} ... :::) — these are structural
         // containers, NOT code blocks. Content inside is linted as markdown.
+        let mut myst_target_exclusions = Vec::new();
         let myst_directive_ranges = profile_section!(
             "MyST colon directives",
             profile,
-            flavor_detection::detect_myst_colon_directives(content, &mut lines, flavor)
+            flavor_detection::detect_myst_colon_directives(content, &mut lines, flavor, &mut myst_target_exclusions)
         );
 
         // Detect MyST % comments
@@ -1186,7 +1187,8 @@ impl<'a> LintContext<'a> {
                 &mut lines,
                 flavor,
                 &code_block_details,
-                &line_offsets
+                &line_offsets,
+                &mut myst_target_exclusions
             )
         );
 
@@ -1358,7 +1360,13 @@ impl<'a> LintContext<'a> {
         profile_section!(
             "MyST targets",
             profile,
-            flavor_detection::detect_myst_targets(content, &mut lines, flavor, &html_block_lines)
+            flavor_detection::detect_myst_targets(
+                content,
+                &mut lines,
+                flavor,
+                &html_block_lines,
+                myst_target_exclusions
+            )
         );
 
         // Now detect headings and blockquotes
@@ -2891,6 +2899,36 @@ impl<'a> LintContext<'a> {
         self.line_info(line_num)
             .and_then(|line| line.heading_container)
             .unwrap_or(HeadingContainer::Unknown)
+    }
+
+    /// First line of a table or fence together with any MyST targets attached to it.
+    /// A target in a list cannot label a block outside that item, or vice versa.
+    pub(crate) fn myst_block_start(&self, opening: usize) -> usize {
+        let lines = &self.lines;
+        if opening == 0 || !lines[opening - 1].is_myst_target {
+            return opening;
+        }
+        let block = &lines[opening];
+        if block.blockquote.is_some() || block.list_item.is_some() {
+            return opening;
+        }
+        // A target has at most three leading spaces, so it can continue a
+        // top-level list item but cannot be nested two items deep. CommonMark
+        // can read an outdented target as lazy paragraph text; MyST targets
+        // are blocks and must reach the item's content column to belong to it.
+        let item_at = |line: &LineInfo| {
+            let start = line.byte_offset + line.indent;
+            let item = self.parser_blocks().outer_item_overlapping(start..start + 1)?;
+            let marker = self.line_offsets.partition_point(|&offset| offset <= item.start) - 1;
+            let column = self.lines[marker].list_item.as_deref()?.content_column;
+            (line.visual_indent >= column).then_some(item.start)
+        };
+        let container = item_at(block);
+        let mut anchor = opening;
+        while anchor > 0 && lines[anchor - 1].is_myst_target && item_at(&lines[anchor - 1]) == container {
+            anchor -= 1;
+        }
+        anchor
     }
 
     /// Check if a line is part of a list block
