@@ -19,6 +19,12 @@ static SHORTCUT_REFERENCE_REGEX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r
 static REFERENCE_DEFINITION_REGEX: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^\s*\[((?:[^\]\\]|\\.)+)\]:\s+(.+)$").unwrap());
 
+// A definition whose destination is on the next line (CommonMark section 4.7),
+// as emitted by Prettier and markdownlint. The context parses these as
+// reference definitions, so the shortcut-reference scan must skip them too.
+static LABEL_ONLY_DEFINITION_REGEX: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[ ]{0,3}\[((?:[^\]\\]|\\.)+)\]:[ \t]*$").unwrap());
+
 // Multi-line reference definition continuation pattern
 static CONTINUATION_REGEX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\s+(.+)$").unwrap());
 
@@ -372,7 +378,7 @@ impl MD053LinkImageReferenceDefinitions {
             }
 
             // Skip lines that are reference definitions
-            if REFERENCE_DEFINITION_REGEX.is_match(line_content) {
+            if REFERENCE_DEFINITION_REGEX.is_match(line_content) || LABEL_ONLY_DEFINITION_REGEX.is_match(line_content) {
                 continue;
             }
 
@@ -618,6 +624,16 @@ impl Rule for MD053LinkImageReferenceDefinitions {
 mod tests {
     use super::*;
     use crate::lint_context::LintContext;
+
+    #[test]
+    fn test_unused_wrapped_definition_is_reported() {
+        let rule = MD053LinkImageReferenceDefinitions::new();
+        let content = "[unused]:\n  https://example.com\n\nSome prose.\n";
+        let ctx = LintContext::new(content, crate::config::MarkdownFlavor::Standard, None);
+        let warnings = rule.check(&ctx).unwrap();
+        assert_eq!(warnings.len(), 1, "wrapped definition should be reported: {warnings:?}");
+        assert!(warnings[0].message.contains("[unused]"));
+    }
 
     #[test]
     fn test_used_references_follow_unicode_case_fold_and_label_whitespace() {
