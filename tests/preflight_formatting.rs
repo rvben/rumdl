@@ -255,7 +255,27 @@ fn preflight_preserves_symlinks_and_permissions() {
 
 #[test]
 fn combined_cli_pipeline_preserves_rendered_content_across_flavors_and_endings() {
-    fn render(source: &str) -> String {
+    fn render(source: &str, flavor: &str) -> String {
+        if flavor == "mdx" {
+            // MDX reads four-space indentation as paragraph or list content.
+            // Compare its tree independently of positions and fence language.
+            fn normalize(node: &mut markdown::mdast::Node) {
+                node.position_set(None);
+                if let markdown::mdast::Node::Code(code) = node
+                    && matches!(code.lang.as_deref(), Some("text" | "plaintext"))
+                {
+                    code.lang = None;
+                }
+                if let Some(children) = node.children_mut() {
+                    for child in children {
+                        normalize(child);
+                    }
+                }
+            }
+            let mut root = markdown::to_mdast(source, &markdown::ParseOptions::mdx()).unwrap();
+            normalize(&mut root);
+            return format!("{root:?}");
+        }
         let mut html = String::new();
         pulldown_cmark::html::push_html(&mut html, pulldown_cmark::Parser::new(source));
         html
@@ -298,10 +318,10 @@ fn combined_cli_pipeline_preserves_rendered_content_across_flavors_and_endings()
             let once = fs::read_to_string(dir.path().join("a.md")).unwrap();
             // MD046's documented conversion may add an explicit fence language.
             assert_eq!(
-                render(&once)
+                render(&once, flavor)
                     .replace(" class=\"language-text\"", "")
                     .replace(" class=\"language-plaintext\"", ""),
-                render(&input).replace(" class=\"language-text\"", ""),
+                render(&input, flavor).replace(" class=\"language-text\"", ""),
                 "{flavor}/{ending}: {once}"
             );
             let output = run(dir.path(), &["fmt", "--preflight", "--flavor", flavor, "a.md"]);

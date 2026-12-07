@@ -1087,10 +1087,40 @@ impl<'a> Iterator for ParsedListItemsIter<'a> {
 #[derive(Debug, Clone)]
 pub(super) struct CommonMarkOrderedListInfo {
     pub(super) start_value: u64,
-    pub(super) item_lines: Vec<usize>,
+    pub(super) items: Vec<OrderedItemSource>,
 }
 
-/// A borrowed ordered list as grouped by the CommonMark parser.
+#[derive(Debug, Clone)]
+pub(super) struct OrderedItemSource {
+    pub(super) line_num: usize,
+    // Most markers already live on their line. A second marker on the same
+    // line, or one only recognized by MDX, needs its own source columns.
+    marker: Option<Box<ListItemInfo>>,
+}
+
+impl OrderedItemSource {
+    pub(super) fn at(content: &str, lines: &[LineInfo], start: usize) -> Option<Self> {
+        let line_num = lines.partition_point(|line| line.byte_offset <= start);
+        let line = lines.get(line_num.checked_sub(1)?)?;
+        let col = start - line.byte_offset;
+        let marker = if line
+            .list_item
+            .as_deref()
+            .is_some_and(|item| item.is_ordered && item.marker_column == col)
+        {
+            None
+        } else {
+            Some(Box::new(super::line_computation::list_item_info(
+                line.content(content).get(col..)?,
+                col,
+                true,
+            )?))
+        };
+        Some(Self { line_num, marker })
+    }
+}
+
+/// A borrowed ordered list as grouped by the document parser.
 ///
 /// This grouping is independent of visual list blocks: nested ordered lists
 /// have their own membership and start value even when their source lines are
@@ -1106,7 +1136,7 @@ impl<'a> CommonMarkOrderedList<'a> {
         Self { list, lines }
     }
 
-    /// The number on the first item, as interpreted by CommonMark.
+    /// The starting number recorded by the parser.
     #[inline]
     pub fn start_value(self) -> u64 {
         self.list.start_value
@@ -1115,9 +1145,8 @@ impl<'a> CommonMarkOrderedList<'a> {
     /// Iterate over this list's ordered items in source order.
     pub fn items(self) -> CommonMarkOrderedListItemsIter<'a> {
         CommonMarkOrderedListItemsIter {
-            item_lines: &self.list.item_lines,
+            items: self.list.items.iter(),
             lines: self.lines,
-            current_index: 0,
         }
     }
 }
@@ -1195,31 +1224,19 @@ impl ExactSizeIterator for CommonMarkOrderedListsIter<'_> {}
 
 /// Iterator over the parsed items in one CommonMark ordered list.
 pub struct CommonMarkOrderedListItemsIter<'a> {
-    item_lines: &'a [usize],
+    items: std::slice::Iter<'a, OrderedItemSource>,
     lines: &'a [LineInfo],
-    current_index: usize,
 }
 
 impl<'a> Iterator for CommonMarkOrderedListItemsIter<'a> {
     type Item = ParsedListItem<'a>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        while let Some(&line_num) = self.item_lines.get(self.current_index) {
-            self.current_index += 1;
-            let Some(line_index) = line_num.checked_sub(1) else {
-                continue;
-            };
-            let Some(line_info) = self.lines.get(line_index) else {
-                continue;
-            };
-            let Some(item) = line_info.list_item.as_deref() else {
-                continue;
-            };
-            if item.is_ordered {
-                return Some(ParsedListItem::new(line_num, item, line_info));
-            }
-        }
-        None
+        self.items.find_map(|source| {
+            let line = &self.lines[source.line_num - 1];
+            let item = source.marker.as_deref().or(line.list_item.as_deref())?;
+            Some(ParsedListItem::new(source.line_num, item, line))
+        })
     }
 }
 

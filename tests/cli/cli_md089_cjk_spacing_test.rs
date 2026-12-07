@@ -120,25 +120,22 @@ fn md089_fmt_does_not_open_a_list_inside_a_list_item() {
     let content = "# T\n\n1. 项\n2. 3)中文\n";
     fs::write(&file, content).unwrap();
     run(dir.path(), &["fmt", "--enable", "MD089", "test.md"]);
+    let formatted = fs::read_to_string(&file).unwrap();
     assert_eq!(
-        fs::read_to_string(&file).unwrap(),
-        content,
+        formatted, content,
         "an enumeration label inside a list item must survive fmt unchanged"
     );
-    let stdout = run(dir.path(), &["check", "test.md"]);
-    assert!(
-        !stdout.contains("[MD029]"),
-        "the item content must still be a paragraph:\n{stdout}"
-    );
-    // Positive control: the same document with the space already in place
-    // opens the nested list, so the assertion above can observe MD029 when it
-    // applies.
-    fs::write(&file, "# T\n\n1. 项\n2. 3) 中文\n").unwrap();
-    let stdout = run(dir.path(), &["check", "test.md"]);
-    assert!(
-        stdout.contains("[MD029]"),
-        "a nested ordered list reports MD029:\n{stdout}"
-    );
+
+    let ordered_lists = |text: &str| {
+        use pulldown_cmark::{Event, Parser, Tag};
+
+        Parser::new(text)
+            .filter(|event| matches!(event, Event::Start(Tag::List(Some(_)))))
+            .count()
+    };
+    assert_eq!(ordered_lists(&formatted), 1);
+    // Inserting a space after the label opens a second ordered list.
+    assert_eq!(ordered_lists(&content.replace("3)中文", "3) 中文")), 2);
 }
 
 #[test]

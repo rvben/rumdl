@@ -1,5 +1,5 @@
 use crate::utils::html_block::{opens_tag_line_html_block, opens_untagged_html_block, parse_html_block_start};
-use crate::utils::list_fix_guard::{Allowed, drop_mdx_structure_changing_fixes, drop_structure_changing_fixes};
+use crate::utils::list_fix_guard::{Allowed, drop_structure_changing_fixes};
 use crate::utils::range_utils::calculate_match_range;
 
 use crate::rule::{Fix, LintError, LintResult, LintWarning, Rule, RuleCategory, Severity};
@@ -624,11 +624,7 @@ impl Rule for MD027MultipleSpacesBlockquote {
         // paragraph above it. Whatever it is shaped like, one space would turn it
         // into a heading, list, fence or break, so it stays reported and unfixed.
         // MDX reads no indented code, so its own parse decides what a fix changes.
-        if ctx.flavor == crate::config::MarkdownFlavor::MDX {
-            drop_mdx_structure_changing_fixes(ctx, &mut spacing);
-        } else {
-            drop_structure_changing_fixes(ctx, &mut spacing, Allowed::Nothing);
-        }
+        drop_structure_changing_fixes(ctx, &mut spacing, Allowed::Nothing);
 
         let mut warnings = spacing;
         warnings.extend(malformed);

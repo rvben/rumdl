@@ -93,23 +93,27 @@ fn parse_without_crashing<T, E: ToString>(parse: impl FnOnce() -> Result<T, E>) 
     }
 }
 
-/// The MDX syntax tree of `content` with every source position removed, as text:
-/// two documents with the same signature parse to the same structure and
-/// content. `None` when the document does not parse as MDX.
-pub(crate) fn structure_signature(content: &str) -> Option<String> {
+/// Compare parsed structure and literal values independently of source positions.
+/// Renumbering may also change the start value of an ordered list.
+pub(crate) fn structure_signature(content: &str, allow_list_start: bool) -> Option<String> {
     let mut root = parse_for_structure(content)?;
-    strip_positions(&mut root);
+    strip_positions(&mut root, allow_list_start);
     Some(format!("{root:?}"))
 }
 
-/// The byte range of each innermost block of `content` in source order, each
-/// widened to whole lines: containers (block quotes, lists, list items) are
-/// replaced by the blocks they hold. `None` when the document does not parse as
-/// MDX.
-pub(crate) fn leaf_block_ranges(content: &str) -> Option<Vec<std::ops::Range<usize>>> {
+pub(crate) struct MdxGuardSource {
+    pub body_start: usize,
+    pub signature: String,
+    pub blocks: Vec<std::ops::Range<usize>>,
+}
+
+/// Collect the original signature and the source ranges used to isolate unsafe
+/// edits in one parse. A list is one block so its sibling and parent relationships
+/// participate in the comparison.
+pub(super) fn guard_source(body: &str, body_start: usize, allow_list_start: bool) -> Option<MdxGuardSource> {
     fn collect(node: &Node, content: &str, ranges: &mut Vec<std::ops::Range<usize>>) {
         for child in node.children().into_iter().flatten() {
-            let container = matches!(child, Node::Blockquote(_) | Node::List(_) | Node::ListItem(_));
+            let container = matches!(child, Node::Blockquote(_));
             if container && child.children().is_some_and(|c| !c.is_empty()) {
                 collect(child, content, ranges);
                 continue;
@@ -126,10 +130,19 @@ pub(crate) fn leaf_block_ranges(content: &str) -> Option<Vec<std::ops::Range<usi
             }
         }
     }
-    let root = parse_for_structure(content)?;
-    let mut ranges = Vec::new();
-    collect(&root, content, &mut ranges);
-    Some(ranges)
+    let mut root = parse_for_structure(body)?;
+    let mut blocks = Vec::new();
+    collect(&root, body, &mut blocks);
+    for block in &mut blocks {
+        block.start += body_start;
+        block.end += body_start;
+    }
+    strip_positions(&mut root, allow_list_start);
+    Some(MdxGuardSource {
+        body_start,
+        signature: format!("{root:?}"),
+        blocks,
+    })
 }
 
 fn parse_for_structure(content: &str) -> Option<Node> {
@@ -149,13 +162,14 @@ fn mdx_parse_options() -> markdown::ParseOptions {
     options
 }
 
-fn strip_positions(node: &mut Node) {
+fn strip_positions(node: &mut Node, allow_list_start: bool) {
     if let Some(position) = node.position_mut() {
         *position = markdown::unist::Position::new(1, 1, 0, 1, 1, 0);
     }
     // The stops of an expression say where each slice of it sits in the source,
     // which is a position too.
     match node {
+        Node::List(list) if allow_list_start && list.ordered => list.start = None,
         Node::MdxFlowExpression(expression) => expression.stops.clear(),
         Node::MdxTextExpression(expression) => expression.stops.clear(),
         Node::MdxjsEsm(esm) => esm.stops.clear(),
@@ -164,7 +178,9 @@ fn strip_positions(node: &mut Node) {
         _ => {}
     }
     if let Some(children) = node.children_mut() {
-        children.iter_mut().for_each(strip_positions);
+        for child in children {
+            strip_positions(child, allow_list_start);
+        }
     }
 }
 
@@ -409,6 +425,28 @@ impl MdxContext {
             }
         }
         native
+    }
+
+    /// Each ordered list owns its direct item markers, including when a nested
+    /// list opens on the same line as the item containing it.
+    pub(super) fn ordered_lists(&self, content: &str, lines: &[LineInfo]) -> Vec<super::CommonMarkOrderedListInfo> {
+        nodes(&self.root)
+            .filter_map(|node| {
+                let Node::List(list) = node else { return None };
+                let start_value = u64::from(list.start?);
+                let items: Vec<_> = list
+                    .children
+                    .iter()
+                    .filter_map(|child| {
+                        let start = child.position()?.start.offset;
+                        let item = super::OrderedItemSource::at(content, lines, start)?;
+                        let line = &lines[item.line_num - 1];
+                        (!line.in_math_block && !line.in_mkdocstrings && !line.in_html_comment).then_some(item)
+                    })
+                    .collect();
+                (!items.is_empty()).then_some(super::CommonMarkOrderedListInfo { start_value, items })
+            })
+            .collect()
     }
 
     pub(super) fn apply_lines(&self, content: &str, lines: &mut [LineInfo], commonmark_code: &[(usize, usize)]) {
@@ -862,7 +900,7 @@ mod tests {
             let component = content.find("<Tip>").unwrap();
             let component_end = content.find("</Tip>").unwrap() + "</Tip>".len();
             assert!(mdx.jsx.contains(&(component, component_end)));
-            assert!(structure_signature(&content).is_some());
+            assert!(structure_signature(&content, false).is_some());
         }
     }
 

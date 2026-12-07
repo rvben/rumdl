@@ -14,7 +14,7 @@
 //! not overlap, so each one can ride on the fix of the item that caused it and
 //! still compose when every fix is applied together.
 
-use crate::lint_context::LintContext;
+use crate::lint_context::{CommonMarkOrderedList, LintContext};
 use crate::rule::{Fix, LintWarning};
 use crate::utils::blockquote::{effective_indent_in_blockquote, parse_blockquote_prefix};
 
@@ -426,6 +426,58 @@ pub fn move_owned_lines(
     if moves.values().all(|&(_, delta)| delta == 0) {
         return;
     }
+    let frames = moves
+        .iter()
+        .filter_map(|(&line, &(index, delta))| {
+            OwnerFrame::for_item(ctx, line + 1, delta, Some(index)).map(|frame| (line, vec![frame]))
+        })
+        .collect();
+    move_owned_lines_with_frames(ctx, &frames, nesting, warnings);
+}
+
+/// A renumbering can move more than one content column on a single line.
+/// Each marker owns its own continuation edits, including in an editor quick fix.
+pub(crate) fn move_numbered_item_lines(
+    ctx: &LintContext,
+    lists: crate::lint_context::CommonMarkOrderedLists<'_>,
+    warnings: &mut [LintWarning],
+) {
+    let moves: std::collections::HashMap<_, _> = warnings
+        .iter()
+        .enumerate()
+        .filter_map(|(index, warning)| {
+            let fix = warning.fix.as_ref()?;
+            let delta = fix.replacement.len() as isize - fix.range.len() as isize;
+            (delta != 0).then_some((fix.range.start, (index, delta)))
+        })
+        .collect();
+    if moves.is_empty() {
+        return;
+    }
+    let mut frames = std::collections::HashMap::<usize, Vec<OwnerFrame>>::new();
+    for item in lists.into_iter().flat_map(CommonMarkOrderedList::items) {
+        if let Some(&(index, delta)) = moves.get(&item.marker_byte_offset()) {
+            frames.entry(item.line_num() - 1).or_default().push(OwnerFrame {
+                marker_column: item.marker_column(),
+                bq_level: item.blockquote_depth(),
+                min_indent: item.content_column().saturating_sub(item.blockquote_prefix_len()),
+                own: delta,
+                warning: Some(index),
+            });
+        }
+    }
+    for line in frames.values_mut() {
+        line.sort_by_key(|frame| frame.marker_column);
+    }
+    move_owned_lines_with_frames(ctx, &frames, Nesting::Relative, warnings);
+}
+
+fn move_owned_lines_with_frames(
+    ctx: &LintContext,
+    frames: &std::collections::HashMap<usize, Vec<OwnerFrame>>,
+    nesting: Nesting,
+    warnings: &mut [LintWarning],
+) {
     let lines = ctx.raw_lines();
     let mut stack: Vec<OwnerFrame> = Vec::new();
     // Where the outermost list being walked starts, and whether a move in it
@@ -439,10 +491,10 @@ pub fn move_owned_lines(
         if lazy || line.trim().is_empty() {
             continue;
         }
-        let marker = is_marker_line(ctx, line_idx);
+        let marker = is_marker_line(ctx, line_idx) || frames.contains_key(&line_idx);
         if marker && stack.is_empty() {
             if std::mem::take(&mut list_unfixable) {
-                decline_fixes(list_start..line_idx, moves, warnings);
+                decline_fixes(list_start..line_idx, frames, warnings);
             }
             list_start = line_idx;
         }
@@ -458,12 +510,19 @@ pub fn move_owned_lines(
         }
         move_owned_line(ctx, line, line_idx, &owners, warnings);
         if marker {
-            let (warning, own) = moves.get(&line_idx).map_or((None, 0), |&(w, d)| (Some(w), d));
-            stack.extend(OwnerFrame::for_item(ctx, line_idx + 1, own, warning));
+            let changes = frames.get(&line_idx).map_or(&[][..], Vec::as_slice);
+            if let Some(outer) = OwnerFrame::for_item(ctx, line_idx + 1, 0, None)
+                && changes
+                    .first()
+                    .is_none_or(|frame| frame.marker_column != outer.marker_column)
+            {
+                stack.push(outer);
+            }
+            stack.extend_from_slice(changes);
         }
     }
     if list_unfixable {
-        decline_fixes(list_start..lines.len(), moves, warnings);
+        decline_fixes(list_start..lines.len(), frames, warnings);
     }
 }
 
@@ -473,14 +532,12 @@ pub fn move_owned_lines(
 /// the list's warnings stay unfixed together.
 fn decline_fixes(
     list: std::ops::Range<usize>,
-    moves: &std::collections::HashMap<usize, (usize, isize)>,
+    frames: &std::collections::HashMap<usize, Vec<OwnerFrame>>,
     warnings: &mut [LintWarning],
 ) {
-    for (line_idx, &(index, _)) in moves {
-        if list.contains(line_idx)
-            && let Some(warning) = warnings.get_mut(index)
-        {
-            warning.fix = None;
+    for (_, items) in frames.iter().filter(|(line, _)| list.contains(*line)) {
+        for index in items.iter().filter_map(|frame| frame.warning) {
+            warnings[index].fix = None;
         }
     }
 }

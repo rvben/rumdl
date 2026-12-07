@@ -6,10 +6,8 @@ use crate::rule::{Fix, LintError, LintResult, LintWarning, Rule, RuleCategory, S
 use crate::utils::list_fix_guard::{
     Allowed, drop_structure_changing_fixes, is_inside_literal_code, protect_literal_code,
 };
-use crate::utils::list_indent_shift::{Nesting, move_owned_lines};
+use crate::utils::list_indent_shift::move_numbered_item_lines;
 use crate::utils::range_utils::byte_to_char_count;
-use crate::utils::regex_cache::ORDERED_LIST_MARKER_REGEX;
-use std::collections::HashMap;
 use toml;
 
 mod md029_config;
@@ -40,7 +38,7 @@ impl MD029OrderedListPrefix {
     }
 
     /// Calculate the expected number for a list item.
-    /// The `start_value` is the CommonMark-provided start value for the list.
+    /// The first marker of the parsed list supplies `start_value`.
     /// For style `Ordered`, items should be `start_value, start_value+1, start_value+2, ...`
     #[inline]
     fn get_expected_number(&self, index: usize, detected_style: Option<ListStyle>, start_value: u64) -> usize {
@@ -104,10 +102,8 @@ impl MD029OrderedListPrefix {
         }
     }
 
-    /// Check a CommonMark-grouped list for correct ordering.
-    /// Uses the CommonMark start value to validate items (e.g., a list starting at 11
-    /// expects items 11, 12, 13... - no violation there).
-    fn check_commonmark_list_group(
+    /// Number the direct children of one parsed list in source order.
+    fn check_list_group(
         &self,
         ctx: &crate::lint_context::LintContext,
         group: &[ParsedListItem<'_>],
@@ -119,104 +115,84 @@ impl MD029OrderedListPrefix {
             return;
         }
 
-        // Group items by indentation level (marker_column) to handle nested lists
-        type LevelGroups<'a> = HashMap<usize, Vec<ParsedListItem<'a>>>;
-        let mut level_groups: LevelGroups = HashMap::new();
+        // Determine style for this group
+        let detected_style = if let Some(doc_style) = document_wide_style {
+            Some(doc_style)
+        } else if self.config.style == ListStyle::OneOrOrdered {
+            Some(Self::detect_list_style(group, start_value))
+        } else {
+            None
+        };
 
-        for &list_item in group {
-            level_groups
-                .entry(list_item.marker_column())
-                .or_default()
-                .push(list_item);
-        }
-
-        // Process each indentation level in sorted order for deterministic output
-        let mut sorted_levels: Vec<_> = level_groups.into_iter().collect();
-        sorted_levels.sort_by_key(|(indent, _)| *indent);
-
-        for (_indent, mut items) in sorted_levels {
-            // Sort by line number
-            items.sort_by_key(|item| item.line_num());
-
-            if items.is_empty() {
+        // The first marker sets the start for this list.
+        for (idx, list_item) in group.iter().copied().enumerate() {
+            let Some(actual_num) = Self::parse_marker_number(list_item.marker()) else {
+                continue;
+            };
+            let expected_num = self.get_expected_number(idx, detected_style, start_value);
+            if actual_num == expected_num {
                 continue;
             }
-
-            // Determine style for this group
-            let detected_style = if let Some(doc_style) = document_wide_style {
-                Some(doc_style)
-            } else if self.config.style == ListStyle::OneOrOrdered {
-                Some(Self::detect_list_style(&items, start_value))
+            let line_num = list_item.line_num();
+            let line_info = list_item.line_info();
+            let marker_start = list_item.marker_byte_offset();
+            let number_len = if let Some(dot_pos) = list_item.marker().find('.') {
+                dot_pos
+            } else if let Some(paren_pos) = list_item.marker().find(')') {
+                paren_pos
             } else {
-                None
+                list_item.marker().len()
             };
 
-            // Check each item using the CommonMark start value
-            for (idx, list_item) in items.iter().copied().enumerate() {
-                if let Some(actual_num) = Self::parse_marker_number(list_item.marker()) {
-                    let expected_num = self.get_expected_number(idx, detected_style, start_value);
+            let style_name = match detected_style.as_ref().unwrap_or(&ListStyle::Ordered) {
+                ListStyle::OneOne => "one",
+                ListStyle::Ordered => "ordered",
+                ListStyle::Ordered0 => "ordered0",
+                ListStyle::Zero => "zero",
+                _ => "ordered",
+            };
 
-                    if actual_num != expected_num {
-                        let line_num = list_item.line_num();
-                        let line_info = list_item.line_info();
-                        let marker_start = list_item.marker_byte_offset();
-                        let number_len = if let Some(dot_pos) = list_item.marker().find('.') {
-                            dot_pos
-                        } else if let Some(paren_pos) = list_item.marker().find(')') {
-                            paren_pos
-                        } else {
-                            list_item.marker().len()
-                        };
+            let style_context = match self.config.style {
+                ListStyle::Consistent => format!("document style '{style_name}'"),
+                ListStyle::OneOrOrdered => format!("list style '{style_name}'"),
+                ListStyle::One | ListStyle::OneOne => "configured style 'one'".to_string(),
+                ListStyle::Ordered => "configured style 'ordered'".to_string(),
+                ListStyle::Ordered0 => "configured style 'ordered0'".to_string(),
+                ListStyle::Zero => "configured style 'zero'".to_string(),
+            };
 
-                        let style_name = match detected_style.as_ref().unwrap_or(&ListStyle::Ordered) {
-                            ListStyle::OneOne => "one",
-                            ListStyle::Ordered => "ordered",
-                            ListStyle::Ordered0 => "ordered0",
-                            ListStyle::Zero => "zero",
-                            _ => "ordered",
-                        };
+            // Only provide auto-fix when:
+            // 1. The list starts at 1 (default numbering), OR
+            // 2. We're using an explicit constant style, 'one' or 'zero'
+            //    (the numbers carry no information)
+            // When start_value > 1, the user explicitly chose that number,
+            // so auto-fixing would destroy their intent.
+            let should_provide_fix =
+                start_value == 1 || matches!(self.config.style, ListStyle::One | ListStyle::OneOne | ListStyle::Zero);
 
-                        let style_context = match self.config.style {
-                            ListStyle::Consistent => format!("document style '{style_name}'"),
-                            ListStyle::OneOrOrdered => format!("list style '{style_name}'"),
-                            ListStyle::One | ListStyle::OneOne => "configured style 'one'".to_string(),
-                            ListStyle::Ordered => "configured style 'ordered'".to_string(),
-                            ListStyle::Ordered0 => "configured style 'ordered0'".to_string(),
-                            ListStyle::Zero => "configured style 'zero'".to_string(),
-                        };
+            // marker_column is a byte offset within the line; convert to a
+            // character column for the diagnostic.
+            let line_text = line_info.content(ctx.content);
 
-                        // Only provide auto-fix when:
-                        // 1. The list starts at 1 (default numbering), OR
-                        // 2. We're using an explicit constant style, 'one' or 'zero'
-                        //    (the numbers carry no information)
-                        // When start_value > 1, the user explicitly chose that number,
-                        // so auto-fixing would destroy their intent.
-                        let should_provide_fix = start_value == 1
-                            || matches!(self.config.style, ListStyle::One | ListStyle::OneOne | ListStyle::Zero);
-
-                        // marker_column is a byte offset within the line; convert to a
-                        // character column for the diagnostic.
-                        let line_text = line_info.content(ctx.content);
-
-                        warnings.push(LintWarning {
-                            rule_name: Some(self.name().to_string()),
-                            message: format!(
-                                "Ordered list item number {actual_num} does not match {style_context} (expected {expected_num})"
-                            ),
-                            line: line_num,
-                            column: byte_to_char_count(line_text, list_item.marker_column()),
-                            end_line: line_num,
-                            end_column: byte_to_char_count(line_text, list_item.marker_column() + number_len),
-                            severity: Severity::Warning,
-                            fix: if should_provide_fix {
-                                Some(Fix::new(marker_start..marker_start + number_len, expected_num.to_string()))
-                            } else {
-                                None
-                            },
-                        });
-                    }
-                }
-            }
+            warnings.push(LintWarning {
+                rule_name: Some(self.name().to_string()),
+                message: format!(
+                    "Ordered list item number {actual_num} does not match {style_context} (expected {expected_num})"
+                ),
+                line: line_num,
+                column: byte_to_char_count(line_text, list_item.marker_column()),
+                end_line: line_num,
+                end_column: byte_to_char_count(line_text, list_item.marker_column() + number_len),
+                severity: Severity::Warning,
+                fix: if should_provide_fix {
+                    Some(Fix::new(
+                        marker_start..marker_start + number_len,
+                        expected_num.to_string(),
+                    ))
+                } else {
+                    None
+                },
+            });
         }
     }
 }
@@ -235,24 +211,8 @@ impl Rule for MD029OrderedListPrefix {
     }
 
     fn check(&self, ctx: &crate::lint_context::LintContext) -> LintResult {
-        // Early returns for performance
-        if ctx.content.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        // Quick check for any ordered list markers before processing
-        if (!ctx.content.contains('.') && !ctx.content.contains(')'))
-            || !ctx.content.lines().any(|line| ORDERED_LIST_MARKER_REGEX.is_match(line))
-        {
-            return Ok(Vec::new());
-        }
-
         let mut warnings = Vec::new();
-
-        // Use pulldown-cmark's AST for authoritative list membership and start values.
-        // This respects CommonMark's list start values (e.g., a list starting at 11
-        // expects items 11, 12, 13... - no violation there).
-        let list_groups = ctx.commonmark_ordered_lists();
+        let list_groups = ctx.ordered_lists_for_lint();
 
         if list_groups.is_empty() {
             return Ok(Vec::new());
@@ -278,7 +238,7 @@ impl Rule for MD029OrderedListPrefix {
             None
         };
 
-        // Process each CommonMark-defined list group with its start value
+        // Each parsed list has its own start value.
         for list in list_groups {
             let mut items: Vec<_> = list.items().collect();
             let starts_in_literal = items
@@ -296,7 +256,52 @@ impl Rule for MD029OrderedListPrefix {
             } else {
                 list.start_value()
             };
-            self.check_commonmark_list_group(ctx, &items, &mut warnings, document_wide_style, start_value);
+            let previous_warnings = warnings.len();
+            self.check_list_group(ctx, &items, &mut warnings, document_wide_style, start_value);
+            if warnings.len() == previous_warnings
+                || ctx.flavor == crate::config::MarkdownFlavor::MDX
+                || !items.windows(2).any(|pair| {
+                    pair[1].marker_column() >= pair[0].marker_column() + 2
+                        && Self::parse_marker_number(pair[1].marker()) == Some(1)
+                })
+            {
+                continue;
+            }
+
+            warnings.truncate(previous_warnings);
+            // A sequence restarted at 1 two spaces deeper is commonly intended
+            // as a sublist even when it falls short of CommonMark's content column.
+            // Close it on dedent so separate parents get independent sequences.
+            let mut levels = vec![(items[0].marker_column(), start_value, Vec::new())];
+            for item in items {
+                let col = item.marker_column();
+                while levels.len() > 1 {
+                    let (base, _, members) = levels.last().unwrap();
+                    let previous: ParsedListItem<'_> = *members.last().unwrap();
+                    // A right-aligned marker moves left when it gains a digit.
+                    let parent_column = levels[levels.len() - 2].0;
+                    let aligned = col > parent_column
+                        && col + item.marker().len() == previous.marker_column() + previous.marker().len();
+                    if col >= *base || aligned {
+                        break;
+                    }
+                    let (_, start, members) = levels.pop().unwrap();
+                    self.check_list_group(ctx, &members, &mut warnings, document_wide_style, start);
+                }
+                let at_root = levels.len() == 1;
+                let (base, _, members) = levels.last_mut().unwrap();
+                if at_root {
+                    *base = (*base).min(col);
+                }
+                if col >= *base + 2 && Self::parse_marker_number(item.marker()) == Some(1) {
+                    levels.push((col, 1, vec![item]));
+                } else {
+                    members.push(item);
+                }
+            }
+            for (_, start, members) in levels {
+                self.check_list_group(ctx, &members, &mut warnings, document_wide_style, start);
+            }
         }
 
         // Sort warnings by line number for deterministic output
@@ -305,16 +310,7 @@ impl Rule for MD029OrderedListPrefix {
         // A renumbering that changes the number's width (`9.` -> `10.`) moves the
         // item's content column, so everything the item owns, nested lists
         // included, moves with it.
-        let moves = warnings
-            .iter()
-            .enumerate()
-            .filter_map(|(index, warning)| {
-                let fix = warning.fix.as_ref()?;
-                let delta = fix.replacement.len() as isize - fix.range.len() as isize;
-                (delta != 0).then_some((warning.line - 1, (index, delta)))
-            })
-            .collect();
-        move_owned_lines(ctx, &moves, Nesting::Relative, &mut warnings);
+        move_numbered_item_lines(ctx, list_groups, &mut warnings);
         protect_literal_code(ctx, &mut warnings);
         drop_structure_changing_fixes(ctx, &mut warnings, Allowed::ListStart);
 
@@ -326,9 +322,6 @@ impl Rule for MD029OrderedListPrefix {
     }
 
     fn fix(&self, ctx: &crate::lint_context::LintContext) -> Result<String, LintError> {
-        // Note: do not call self.should_skip() here — MD029's should_skip only covers
-        // unordered list markers (*, -, +), not ordered list markers (digits + . or )).
-        // check() has its own fast-path early-return for documents without ordered markers.
         let warnings = self.check(ctx)?;
         if warnings.is_empty() {
             return Ok(ctx.content.to_string());
@@ -347,7 +340,7 @@ impl Rule for MD029OrderedListPrefix {
     /// characters only, so it says nothing about ordered lists; the parsed list
     /// set does, and `check` reads the same cached value.
     fn should_skip(&self, ctx: &crate::lint_context::LintContext) -> bool {
-        ctx.content.is_empty() || ctx.commonmark_ordered_lists().is_empty()
+        ctx.content.is_empty() || ctx.ordered_lists_for_lint().is_empty()
     }
 
     fn as_any(&self) -> &dyn std::any::Any {
