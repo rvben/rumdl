@@ -54,15 +54,13 @@ pub struct MD081Config {
     #[serde(default)]
     pub targets: EmphasisTarget,
 
-    /// Maximum emphasis spans allowed in a single paragraph. A paragraph with
-    /// more than this many spans is flagged. Unset disables the check; `Some(0)`
-    /// forbids all emphasis in a paragraph.
+    /// Maximum spans selected by `targets` per paragraph. Omit to disable this
+    /// check. Zero flags every paragraph containing a selected span.
     #[serde(default)]
     pub max_per_paragraph: Option<usize>,
 
-    /// Maximum length of a run of adjacent emphasis spans separated only by
-    /// whitespace and punctuation. A longer run is flagged. Unset disables the
-    /// check; `Some(0)` forbids any emphasis (every span is at least a run of one).
+    /// Maximum spans selected by `targets` in a run separated only by whitespace
+    /// and punctuation. Omit to disable this check. Zero flags even a single span.
     #[serde(default)]
     pub max_consecutive: Option<usize>,
 }

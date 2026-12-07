@@ -4644,16 +4644,16 @@
       "type": "object",
       "properties": {
         "max-consecutive": {
-          "description": "Maximum length of a run of adjacent emphasis spans separated only by\nwhitespace and punctuation. A longer run is flagged. Unset disables the\ncheck; `Some(0)` forbids any emphasis (every span is at least a run of one)."
+          "description": "Maximum spans selected by `targets` in a run separated only by whitespace\nand punctuation. Omit to disable this check. Zero flags even a single span."
         },
         "max_consecutive": {
-          "description": "Maximum length of a run of adjacent emphasis spans separated only by\nwhitespace and punctuation. A longer run is flagged. Unset disables the\ncheck; `Some(0)` forbids any emphasis (every span is at least a run of one)."
+          "description": "Maximum spans selected by `targets` in a run separated only by whitespace\nand punctuation. Omit to disable this check. Zero flags even a single span."
         },
         "max-per-paragraph": {
-          "description": "Maximum emphasis spans allowed in a single paragraph. A paragraph with\nmore than this many spans is flagged. Unset disables the check; `Some(0)`\nforbids all emphasis in a paragraph."
+          "description": "Maximum spans selected by `targets` per paragraph. Omit to disable this\ncheck. Zero flags every paragraph containing a selected span."
         },
         "max_per_paragraph": {
-          "description": "Maximum emphasis spans allowed in a single paragraph. A paragraph with\nmore than this many spans is flagged. Unset disables the check; `Some(0)`\nforbids all emphasis in a paragraph."
+          "description": "Maximum spans selected by `targets` per paragraph. Omit to disable this\ncheck. Zero flags every paragraph containing a selected span."
         },
         "targets": {
           "description": "Which emphasis spans to count. Defaults to `strong` (bold only), the\npattern reported as the primary readability problem. One of `strong`, `emphasis`, `all`.",
