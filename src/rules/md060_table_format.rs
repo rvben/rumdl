@@ -868,9 +868,7 @@ impl MD060TableFormat {
             .chain(table_block.content_lines.iter().map(|&idx| lines[idx]))
             .collect();
 
-        // The delimiter has no inline JSX of its own. If it lies in JSX,
-        // the element encloses the table, even when its rows are only two spaces in.
-        let in_jsx = ctx.lines[table_block.delimiter_line].in_jsx_block;
+        let in_jsx = table_block.inside_jsx(ctx);
 
         // The other rows are not at the header's indentation, and moving them there
         // would leave indented code. Gherkin tables are not subject to that rule.
@@ -1170,8 +1168,7 @@ impl MD060TableFormat {
             .map(|(i, line)| {
                 if in_jsx {
                     let row = formatted_indices[i];
-                    let cells = stripped_lines[i].trim_start_matches([' ', '\t']);
-                    let prefix = &table_lines[row][..table_lines[row].len() - cells.len()];
+                    let prefix = TableUtils::jsx_row_prefix(table_lines[row], stripped_lines[i]);
                     format!("{prefix}{line}")
                 } else if let Some(mdg_indent) = &mdg_indent {
                     format!("{blockquote_prefix}{mdg_indent}{line}")
@@ -1186,7 +1183,7 @@ impl MD060TableFormat {
                 } else if let Some(header_prefix) = header_prefix.filter(|_| i == 0) {
                     format!("{header_prefix}{line}")
                 } else if header_prefix.is_some() {
-                    let own = Self::extract_blockquote_prefix(table_lines[i]).0;
+                    let own = Self::extract_blockquote_prefix(table_lines[formatted_indices[i]]).0;
                     format!("{own}{line}")
                 } else if container_indented && blockquote_prefix.is_empty() {
                     // The row's own indentation keeps it inside its admonition or tab

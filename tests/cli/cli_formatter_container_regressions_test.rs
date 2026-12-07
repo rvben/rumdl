@@ -398,3 +398,56 @@ fn mdx_jsx_table_prefix_belongs_to_each_row() {
         top_level.replace("  |", "|")
     );
 }
+
+#[test]
+fn table_rules_preserve_each_jsx_row_prefix() {
+    for (open, indent, close) in [("<Note>", "  ", "</Note>"), ("- item\n\n  <Note>", "    ", "  </Note>")] {
+        for (rule, options, before, after) in [
+            (
+                "MD055",
+                &["MD055.style='leading_and_trailing'"][..],
+                ["A | B", "--- | ---", "a | b"],
+                ["| A | B |", "| --- | --- |", "| a | b |"],
+            ),
+            (
+                "MD056",
+                &[][..],
+                ["| A | B |", "| --- | --- |", "| a |"],
+                ["| A | B |", "| --- | --- |", "| a |  |"],
+            ),
+        ] {
+            let wrap = |rows: [&str; 3]| {
+                format!(
+                    "{open}\n{indent}{}\n{indent}{}\n{indent} {}\n{close}\n",
+                    rows[0], rows[1], rows[2]
+                )
+            };
+            assert_eq!(format("mdx", rule, options, &wrap(before)), wrap(after), "{rule}");
+        }
+    }
+}
+
+#[test]
+fn table_format_uses_each_quoted_rows_own_prefix_after_passthrough() {
+    let input = "- > |A|B|\n  > |---|---|\n  > plain\n  >  |x|y|\n";
+    let expected = "- > | A | B |\n  > | --- | --- |\n  > plain\n  >  | x | y |\n";
+    assert_eq!(
+        format("md", "MD060", &["MD060.enabled=true", "MD060.style='compact'"], input),
+        expected
+    );
+}
+
+#[test]
+fn jsx_table_repairs_keep_list_markers_on_the_header() {
+    let source = "<Note>\n  - A | B\n    --- | ---\n     a | b\n</Note>\n";
+    let bordered = "<Note>\n  - | A | B |\n    | --- | --- |\n     | a | b |\n</Note>\n";
+    assert_eq!(
+        format("mdx", "MD055", &["MD055.style='leading_and_trailing'"], source),
+        bordered
+    );
+    let short = bordered.replace("a | b |", "a |");
+    assert_eq!(
+        format("mdx", "MD056", &[], &short),
+        bordered.replace("a | b |", "a |  |")
+    );
+}

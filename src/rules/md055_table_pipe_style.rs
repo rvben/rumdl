@@ -231,8 +231,15 @@ impl MD055TablePipeStyle {
             repairable: false,
             header_prefix_len: None,
         };
-        self.fix_table_row_with_context(line, line, target_style, &dummy_block, 0, MarkdownFlavor::Standard)
-            .unwrap_or_else(|| line.to_string())
+        self.fix_table_row_with_context(
+            line,
+            line,
+            target_style,
+            &dummy_block,
+            0,
+            &crate::lint_context::LintContext::new(line, MarkdownFlavor::Standard, None),
+        )
+        .unwrap_or_else(|| line.to_string())
     }
 
     /// Fix a table row to match the target style, with full context for list tables
@@ -246,8 +253,15 @@ impl MD055TablePipeStyle {
         target_style: &str,
         table_block: &TableBlock,
         table_line_index: usize,
-        flavor: MarkdownFlavor,
+        ctx: &crate::lint_context::LintContext,
     ) -> Option<String> {
+        let flavor = ctx.flavor;
+        if table_block.inside_jsx(ctx) {
+            let content = TableUtils::extract_table_row_content(line, table_block, table_line_index);
+            let fixed = self.fix_table_content(trim_row(content), target_style, flavor)?;
+            let prefix = TableUtils::jsx_row_prefix(line, content);
+            return Some(format!("{prefix}{fixed}"));
+        }
         // Extract blockquote prefix first
         let (bq_prefix, after_bq) = TableUtils::extract_blockquote_prefix(line);
 
@@ -551,7 +565,7 @@ impl Rule for MD055TablePipeStyle {
                             target_style,
                             table_block,
                             table_line_idx,
-                            ctx.flavor,
+                            ctx,
                         ) else {
                             continue;
                         };
