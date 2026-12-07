@@ -1893,7 +1893,7 @@ fn test_md060_loose_last_column_basic() {
         column_align_body: None,
         loose_last_column: true,
         aligned_delimiter: false,
-        pad_width: None,
+        ..MD060Config::default()
     };
     let rule = MD060TableFormat::from_config_struct(config, default_md013_config(), false);
 
@@ -1963,7 +1963,7 @@ fn test_md060_loose_last_column_header_delimiter_still_aligned() {
         column_align_body: None,
         loose_last_column: true,
         aligned_delimiter: false,
-        pad_width: None,
+        ..MD060Config::default()
     };
     let rule = MD060TableFormat::from_config_struct(config, default_md013_config(), false);
 
@@ -1993,7 +1993,7 @@ fn test_md060_loose_last_column_multiple_columns() {
         column_align_body: None,
         loose_last_column: true,
         aligned_delimiter: false,
-        pad_width: None,
+        ..MD060Config::default()
     };
     let rule = MD060TableFormat::from_config_struct(config, default_md013_config(), false);
 
@@ -2029,7 +2029,7 @@ fn test_md060_loose_last_column_single_column_table() {
         column_align_body: None,
         loose_last_column: true,
         aligned_delimiter: false,
-        pad_width: None,
+        ..MD060Config::default()
     };
     let rule = MD060TableFormat::from_config_struct(config, default_md013_config(), false);
 
@@ -2064,7 +2064,7 @@ fn test_md060_column_align_header_basic() {
         column_align_body: None,
         loose_last_column: false,
         aligned_delimiter: false,
-        pad_width: None,
+        ..MD060Config::default()
     };
     let rule = MD060TableFormat::from_config_struct(config, default_md013_config(), false);
 
@@ -2107,7 +2107,7 @@ fn test_md060_column_align_body_basic() {
         column_align_body: Some(ColumnAlign::Right), // Body is right-aligned
         loose_last_column: false,
         aligned_delimiter: false,
-        pad_width: None,
+        ..MD060Config::default()
     };
     let rule = MD060TableFormat::from_config_struct(config, default_md013_config(), false);
 
@@ -2149,7 +2149,7 @@ fn test_md060_column_align_header_and_body_different() {
         column_align_body: Some(ColumnAlign::Left),     // Body left-aligned
         loose_last_column: false,
         aligned_delimiter: false,
-        pad_width: None,
+        ..MD060Config::default()
     };
     let rule = MD060TableFormat::from_config_struct(config, default_md013_config(), false);
 
@@ -2181,7 +2181,7 @@ fn test_md060_column_align_header_only_set() {
         column_align_body: None,                      // Body uses column_align (Right)
         loose_last_column: false,
         aligned_delimiter: false,
-        pad_width: None,
+        ..MD060Config::default()
     };
     let rule = MD060TableFormat::from_config_struct(config, default_md013_config(), false);
 
@@ -2209,7 +2209,7 @@ fn test_md060_column_align_body_only_set() {
         column_align_body: Some(ColumnAlign::Center), // Body centered
         loose_last_column: false,
         aligned_delimiter: false,
-        pad_width: None,
+        ..MD060Config::default()
     };
     let rule = MD060TableFormat::from_config_struct(config, default_md013_config(), false);
 
@@ -2236,7 +2236,7 @@ fn test_md060_column_align_auto_with_header_body_override() {
         column_align_body: None,                        // Body uses Auto (delimiter markers)
         loose_last_column: false,
         aligned_delimiter: false,
-        pad_width: None,
+        ..MD060Config::default()
     };
     let rule = MD060TableFormat::from_config_struct(config, default_md013_config(), false);
 
@@ -2278,7 +2278,7 @@ fn test_md060_column_align_all_combinations() {
                 column_align_body: body_align,
                 loose_last_column: false,
                 aligned_delimiter: false,
-                pad_width: None,
+                ..MD060Config::default()
             };
             let rule = MD060TableFormat::from_config_struct(config, default_md013_config(), false);
 
@@ -2311,7 +2311,7 @@ fn test_md060_loose_last_column_with_header_body_alignment() {
         column_align_body: Some(ColumnAlign::Left),
         loose_last_column: true,
         aligned_delimiter: false,
-        pad_width: None,
+        ..MD060Config::default()
     };
     let rule = MD060TableFormat::from_config_struct(config, default_md013_config(), false);
 
@@ -2341,7 +2341,7 @@ fn test_md060_features_idempotency() {
         column_align_body: Some(ColumnAlign::Left),
         loose_last_column: false, // Keep strict for idempotency test
         aligned_delimiter: false,
-        pad_width: None,
+        ..MD060Config::default()
     };
     let rule = MD060TableFormat::from_config_struct(config.clone(), default_md013_config(), false);
 
@@ -2373,7 +2373,7 @@ fn test_md060_loose_last_column_exact_output() {
         column_align_body: None,
         loose_last_column: true,
         aligned_delimiter: false,
-        pad_width: None,
+        ..MD060Config::default()
     };
     let rule = MD060TableFormat::from_config_struct(config, default_md013_config(), false);
 
@@ -2406,7 +2406,7 @@ fn test_md060_loose_last_column_empty_cell() {
         column_align_body: None,
         loose_last_column: true,
         aligned_delimiter: false,
-        pad_width: None,
+        ..MD060Config::default()
     };
     let rule = MD060TableFormat::from_config_struct(config, default_md013_config(), false);
 
@@ -2443,7 +2443,7 @@ fn test_md060_loose_last_column_preserves_alignment_markers() {
         column_align_body: None,
         loose_last_column: true,
         aligned_delimiter: false,
-        pad_width: None,
+        ..MD060Config::default()
     };
     let rule = MD060TableFormat::from_config_struct(config, default_md013_config(), false);
 
@@ -2472,7 +2472,7 @@ fn test_md060_column_align_header_center_exact() {
         column_align_body: None, // Uses column_align (Left)
         loose_last_column: false,
         aligned_delimiter: false,
-        pad_width: None,
+        ..MD060Config::default()
     };
     let rule = MD060TableFormat::from_config_struct(config, default_md013_config(), false);
 
@@ -2523,7 +2523,7 @@ fn test_md060_column_align_body_right_exact() {
         column_align_body: Some(ColumnAlign::Right),
         loose_last_column: false,
         aligned_delimiter: false,
-        pad_width: None,
+        ..MD060Config::default()
     };
     let rule = MD060TableFormat::from_config_struct(config, default_md013_config(), false);
 
@@ -2568,7 +2568,7 @@ fn test_md060_delimiter_unaffected_by_column_align() {
         column_align_body: Some(ColumnAlign::Left),
         loose_last_column: false,
         aligned_delimiter: false,
-        pad_width: None,
+        ..MD060Config::default()
     };
     let rule = MD060TableFormat::from_config_struct(config, default_md013_config(), false);
 
@@ -2606,7 +2606,7 @@ fn test_md060_loose_last_column_with_cjk() {
         column_align_body: None,
         loose_last_column: true,
         aligned_delimiter: false,
-        pad_width: None,
+        ..MD060Config::default()
     };
     let rule = MD060TableFormat::from_config_struct(config, default_md013_config(), false);
 
@@ -3061,7 +3061,7 @@ fn test_md060_loose_last_column_header_caps_width() {
         column_align_body: None,
         loose_last_column: true,
         aligned_delimiter: false,
-        pad_width: None,
+        ..MD060Config::default()
     };
     let rule = MD060TableFormat::from_config_struct(config, default_md013_config(), false);
 
@@ -3100,7 +3100,7 @@ fn test_md060_loose_last_column_body_shorter_than_header() {
         column_align_body: None,
         loose_last_column: true,
         aligned_delimiter: false,
-        pad_width: None,
+        ..MD060Config::default()
     };
     let rule = MD060TableFormat::from_config_struct(config, default_md013_config(), false);
 
@@ -3132,7 +3132,7 @@ fn test_md060_loose_last_column_three_columns_exact_output() {
         column_align_body: None,
         loose_last_column: true,
         aligned_delimiter: false,
-        pad_width: None,
+        ..MD060Config::default()
     };
     let rule = MD060TableFormat::from_config_struct(config, default_md013_config(), false);
 
@@ -3163,7 +3163,7 @@ fn test_md060_loose_last_column_idempotent() {
         column_align_body: None,
         loose_last_column: true,
         aligned_delimiter: false,
-        pad_width: None,
+        ..MD060Config::default()
     };
     let rule = MD060TableFormat::from_config_struct(config, default_md013_config(), false);
 
@@ -3192,7 +3192,7 @@ fn test_md060_loose_last_column_single_column_follow_header() {
         column_align_body: None,
         loose_last_column: true,
         aligned_delimiter: false,
-        pad_width: None,
+        ..MD060Config::default()
     };
     let rule = MD060TableFormat::from_config_struct(config, default_md013_config(), false);
 
@@ -3218,7 +3218,7 @@ fn test_md060_loose_last_column_with_alignment_markers_follow() {
         column_align_body: None,
         loose_last_column: true,
         aligned_delimiter: false,
-        pad_width: None,
+        ..MD060Config::default()
     };
     let rule = MD060TableFormat::from_config_struct(config, default_md013_config(), false);
 
@@ -3251,7 +3251,7 @@ fn test_md060_loose_last_column_cjk_follow_header() {
         column_align_body: None,
         loose_last_column: true,
         aligned_delimiter: false,
-        pad_width: None,
+        ..MD060Config::default()
     };
     let rule = MD060TableFormat::from_config_struct(config, default_md013_config(), false);
 
@@ -3277,7 +3277,7 @@ fn test_md060_loose_last_column_aligned_no_space_style() {
         column_align_body: None,
         loose_last_column: true,
         aligned_delimiter: false,
-        pad_width: None,
+        ..MD060Config::default()
     };
     let rule = MD060TableFormat::from_config_struct(config, default_md013_config(), false);
 
@@ -3309,7 +3309,7 @@ fn test_md060_loose_last_column_all_body_shorter_than_header() {
         column_align_body: None,
         loose_last_column: true,
         aligned_delimiter: false,
-        pad_width: None,
+        ..MD060Config::default()
     };
     let config_strict = MD060Config {
         enabled: true,
@@ -3320,7 +3320,7 @@ fn test_md060_loose_last_column_all_body_shorter_than_header() {
         column_align_body: None,
         loose_last_column: false,
         aligned_delimiter: false,
-        pad_width: None,
+        ..MD060Config::default()
     };
 
     let ctx = LintContext::new(content, MarkdownFlavor::Standard, None);
@@ -3349,7 +3349,7 @@ fn test_md060_loose_last_column_header_only_table() {
         column_align_body: None,
         loose_last_column: true,
         aligned_delimiter: false,
-        pad_width: None,
+        ..MD060Config::default()
     };
     let rule = MD060TableFormat::from_config_struct(config, default_md013_config(), false);
 
@@ -3377,7 +3377,7 @@ fn test_md060_loose_last_column_empty_header_last_col() {
         column_align_body: None,
         loose_last_column: true,
         aligned_delimiter: false,
-        pad_width: None,
+        ..MD060Config::default()
     };
     let rule = MD060TableFormat::from_config_struct(config, default_md013_config(), false);
 
@@ -3409,7 +3409,7 @@ fn md060_config_with_aligned_delimiter(style: &str, aligned_delimiter: bool) -> 
         column_align_body: None,
         loose_last_column: false,
         aligned_delimiter,
-        pad_width: None,
+        ..MD060Config::default()
     }
 }
 
@@ -3566,7 +3566,7 @@ fn md060_aligned_config_with_max_width(aligned_delimiter: bool, max_width: usize
         column_align_body: None,
         loose_last_column: false,
         aligned_delimiter,
-        pad_width: None,
+        ..MD060Config::default()
     }
 }
 
@@ -3629,6 +3629,52 @@ fn test_md060_aligned_autocompact_aligned_delimiter_idempotent() {
         warnings.is_empty(),
         "Already-correct auto-compacted aligned-delimiter table should produce no warnings, got: {warnings:?}"
     );
+}
+
+#[test]
+fn padded_empty_cells_follow_the_effective_table_style() {
+    // Unequal content widths distinguish compact rows from aligned rows.
+    let single = "| Long header | B | C |\n| --- | --- | --- |\n| | x | |";
+    let padded = single.replace("| | x | |", "|  | x |  |");
+    for options in [
+        "style = 'compact'",
+        "style = 'compact'\npad-width = 1",
+        "style = 'any'",
+        "style = 'tight'\npad-width = 1",
+        "style = 'aligned'\nmax-width = 8",
+    ] {
+        let config: MD060Config = toml::from_str(&format!("enabled = true\nempty-cell = 'padded'\n{options}")).unwrap();
+        let rule = MD060TableFormat::from_config_struct(config, default_md013_config(), false);
+        for flavor in [MarkdownFlavor::Standard, MarkdownFlavor::MDX] {
+            let ctx = LintContext::new(single, flavor, None);
+            assert!(!rule.check(&ctx).unwrap().is_empty(), "{options}");
+            assert_eq!(rule.fix(&ctx).unwrap(), padded, "{options}");
+            let clean = LintContext::new(&padded, flavor, None);
+            assert!(rule.check(&clean).unwrap().is_empty(), "{options}");
+            assert_eq!(rule.fix(&clean).unwrap(), padded, "{options}");
+        }
+    }
+}
+
+#[test]
+fn padded_empty_cells_preserve_zero_and_wider_padding() {
+    let source = "| A | B |\n| --- | --- |\n| x | |";
+    for width in [0, 2] {
+        let config: MD060Config = toml::from_str(&format!(
+            "style = 'compact'\npad-width = {width}\nempty-cell = 'padded'"
+        ))
+        .unwrap();
+        let rule = MD060TableFormat::from_config_struct(config, default_md013_config(), false);
+        let ctx = LintContext::new(source, MarkdownFlavor::Standard, None);
+        let fixed = rule.fix(&ctx).unwrap();
+        let padding = " ".repeat(width);
+        assert!(fixed.ends_with(&format!("|{padding}x{padding}|{padding}{padding}|")));
+        assert!(
+            rule.check(&LintContext::new(&fixed, MarkdownFlavor::Standard, None))
+                .unwrap()
+                .is_empty()
+        );
+    }
 }
 
 #[test]
@@ -3740,6 +3786,7 @@ fn md060_config_with_pad_width(style: &str, pad_width: Option<usize>) -> MD060Co
         loose_last_column: false,
         aligned_delimiter: false,
         pad_width,
+        ..MD060Config::default()
     }
 }
 

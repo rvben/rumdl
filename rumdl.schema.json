@@ -4024,6 +4024,16 @@
         "column_align_header": {
           "description": "Controls alignment specifically for the header row.\n\nWhen set, overrides `column-align` for the header row only.\nIf not set, falls back to `column-align`.\n\n# Examples\n\n```toml\n[MD060]\nstyle = \"aligned\"\ncolumn-align-header = \"center\"  # Center header text\ncolumn-align-body = \"left\"      # Left-align body text\n```"
         },
+        "empty-cell": {
+          "description": "Empty cells in unaligned rows with one space of cell padding.\nUse `single` for one space between pipes (mdformat), or `padded`\nfor two (Mintlify). Other padding widths use the full padding on both sides. One of `single`, `padded`.",
+          "default": "single",
+          "type": "string"
+        },
+        "empty_cell": {
+          "description": "Empty cells in unaligned rows with one space of cell padding.\nUse `single` for one space between pipes (mdformat), or `padded`\nfor two (Mintlify). Other padding widths use the full padding on both sides. One of `single`, `padded`.",
+          "default": "single",
+          "type": "string"
+        },
         "enabled": {
           "type": "boolean",
           "description": "Enables or disables this rule."

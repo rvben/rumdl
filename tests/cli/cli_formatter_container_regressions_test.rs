@@ -548,3 +548,16 @@ fn ordered_lists_keep_indented_restarts_separate_and_aligned_siblings_together()
         }
     }
 }
+
+#[test]
+fn md060_padded_empty_cells_preserve_the_jsx_container() {
+    let source = "<Note>\n  | A | B |\n  | --- | --- |\n  | x | |\n</Note>\n";
+    let expected = source.replace("| x | |", "| x |  |");
+    let options = [
+        "MD060.enabled=true",
+        "MD060.style='compact'",
+        "MD060.empty-cell='padded'",
+    ];
+    assert_eq!(format("mdx", "MD060", &options, source), expected);
+    assert_eq!(format("mdx", "MD060", &options, &expected), expected);
+}
