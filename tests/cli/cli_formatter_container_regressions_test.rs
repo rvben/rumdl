@@ -354,3 +354,47 @@ fn mdx_jsx_fenced_example_preserves_following_list() {
         );
     }
 }
+
+#[test]
+fn mdx_jsx_table_styles_preserve_indentation() {
+    for (open, close) in [("<Note>", "</Note>"), ("<Tabs>\n<Tab>", "</Tab>\n</Tabs>")] {
+        let input = format!("{open}\n  | A | B |\n  | --- | --- |\n  | a | b |\n{close}\n");
+        for style in ["any", "compact", "aligned"] {
+            let option = format!("MD060.style = '{style}'");
+            let expected = if style == "aligned" {
+                input
+                    .replace("| A | B |", "| A   | B   |")
+                    .replace("| a | b |", "| a   | b   |")
+            } else {
+                input.clone()
+            };
+            assert_eq!(
+                format("mdx", "MD060", &["MD060.enabled = true", &option], &input),
+                expected,
+                "{style}"
+            );
+        }
+    }
+}
+
+#[test]
+fn mdx_jsx_table_prefix_belongs_to_each_row() {
+    let options = ["MD060.enabled = true", "MD060.style = 'compact'"];
+    let nested = "- item\n\n  <Note>\n    | A | B |\n     | --- | --- |\n    |a|b|\n  </Note>\n";
+    assert_eq!(
+        format("mdx", "MD060", &options, nested),
+        nested.replace("|a|b|", "| a | b |")
+    );
+
+    let uneven = "<Note>\n    | A | B |\n  | --- | --- |\n  prose\n   |a|b|\n</Note>\n";
+    assert_eq!(
+        format("mdx", "MD060", &options, uneven),
+        uneven.replace("|a|b|", "| a | b |")
+    );
+
+    let top_level = "  | <Tag /> | B |\n  | --- | --- |\n  | a | b |\n";
+    assert_eq!(
+        format("mdx", "MD060", &options, top_level),
+        top_level.replace("  |", "|")
+    );
+}

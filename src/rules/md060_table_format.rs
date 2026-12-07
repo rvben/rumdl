@@ -856,8 +856,9 @@ impl MD060TableFormat {
         &self,
         lines: &[&str],
         table_block: &crate::utils::table_utils::TableBlock,
-        flavor: crate::config::MarkdownFlavor,
+        ctx: &crate::lint_context::LintContext,
     ) -> TableFormatResult {
+        let flavor = ctx.flavor;
         let mut result = Vec::new();
         let mut auto_compacted = false;
         let mut aligned_width = None;
@@ -867,9 +868,14 @@ impl MD060TableFormat {
             .chain(table_block.content_lines.iter().map(|&idx| lines[idx]))
             .collect();
 
+        // The delimiter has no inline JSX of its own. If it lies in JSX,
+        // the element encloses the table, even when its rows are only two spaces in.
+        let in_jsx = ctx.lines[table_block.delimiter_line].in_jsx_block;
+
         // The other rows are not at the header's indentation, and moving them there
         // would leave indented code. Gherkin tables are not subject to that rule.
-        if flavor != crate::config::MarkdownFlavor::MDG
+        if !in_jsx
+            && flavor != crate::config::MarkdownFlavor::MDG
             && TableUtils::header_is_indented_as_code(table_lines[0], table_lines[1], table_block)
         {
             return TableFormatResult {
@@ -1162,7 +1168,12 @@ impl MD060TableFormat {
             .into_iter()
             .enumerate()
             .map(|(i, line)| {
-                if let Some(mdg_indent) = &mdg_indent {
+                if in_jsx {
+                    let row = formatted_indices[i];
+                    let cells = stripped_lines[i].trim_start_matches([' ', '\t']);
+                    let prefix = &table_lines[row][..table_lines[row].len() - cells.len()];
+                    format!("{prefix}{line}")
+                } else if let Some(mdg_indent) = &mdg_indent {
                     format!("{blockquote_prefix}{mdg_indent}{line}")
                 } else if list_context.is_some() {
                     if i == 0 {
@@ -1225,7 +1236,7 @@ impl Rule for MD060TableFormat {
         let table_blocks = &ctx.table_blocks;
 
         for table_block in table_blocks.iter().filter(|block| block.parser_confirmed) {
-            let format_result = self.fix_table_block(lines, table_block, ctx.flavor);
+            let format_result = self.fix_table_block(lines, table_block, ctx);
 
             let table_line_indices: Vec<usize> = std::iter::once(table_block.header_line)
                 .chain(std::iter::once(table_block.delimiter_line))
@@ -1305,7 +1316,7 @@ impl Rule for MD060TableFormat {
         let mut result_lines: Vec<String> = lines.iter().map(|&s| s.to_string()).collect();
 
         for table_block in table_blocks.iter().filter(|block| block.parser_confirmed) {
-            let format_result = self.fix_table_block(lines, table_block, ctx.flavor);
+            let format_result = self.fix_table_block(lines, table_block, ctx);
 
             let table_line_indices: Vec<usize> = std::iter::once(table_block.header_line)
                 .chain(std::iter::once(table_block.delimiter_line))
@@ -1388,6 +1399,21 @@ mod tests {
         let lines: Vec<&str> = fixed.lines().collect();
         assert_eq!(lines[0].len(), lines[1].len());
         assert_eq!(lines[1].len(), lines[2].len());
+    }
+
+    #[test]
+    fn jsx_table_padding_is_checked_independently_of_indentation() {
+        let compact = "<Note>\n  | A | B |\n  | --- | --- |\n  | a | b |\n</Note>\n";
+        let ctx = LintContext::new(compact, crate::config::MarkdownFlavor::MDX, None);
+        for style in ["any", "compact"] {
+            let rule = MD060TableFormat::new(true, style.to_string());
+            assert!(rule.check(&ctx).unwrap().is_empty(), "{style}");
+        }
+        let aligned = MD060TableFormat::new(true, "aligned".to_string());
+        assert!(!aligned.check(&ctx).unwrap().is_empty());
+        let fixed = aligned.fix(&ctx).unwrap();
+        let ctx = LintContext::new(&fixed, crate::config::MarkdownFlavor::MDX, None);
+        assert!(aligned.check(&ctx).unwrap().is_empty());
     }
 
     #[test]
