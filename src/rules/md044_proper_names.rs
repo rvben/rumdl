@@ -11,6 +11,7 @@ mod md044_config;
 pub(super) use md044_config::MD044Config;
 
 type WarningPosition = (usize, usize, String, usize); // (line, column, found_name, proper_name_index)
+type ViolationCache = HashMap<(crate::config::MarkdownFlavor, u64), Vec<WarningPosition>>;
 
 /// Bound repeated delimiter scans in one line. Ordinary links need no index.
 /// Queries can start after an opening byte that was escaped in the full line,
@@ -150,7 +151,7 @@ pub struct MD044ProperNames {
     exact_names: HashSet<String>,
     /// Lowercased `ignore_frontmatter_fields`, for case-insensitive lookup.
     ignore_fields: HashSet<String>,
-    // Memoizes name violations keyed by content hash. Deliberately behind an
+    // Memoizes name violations keyed by flavor and content hash. Deliberately behind an
     // `Arc<Mutex<..>>` so it is SHARED across clones: rule instances are cloned
     // per config group and recreated for inline-config overrides, and the same
     // file's content is frequently re-checked (check then fix), so a shared
@@ -158,7 +159,7 @@ pub struct MD044ProperNames {
     // in, same warnings out); the cache only affects how fast that answer is
     // produced. The lock is held only for the map get/insert, never across the
     // regex scan.
-    content_cache: Arc<Mutex<HashMap<u64, Vec<WarningPosition>>>>,
+    content_cache: Arc<Mutex<ViolationCache>>,
 }
 
 impl MD044ProperNames {
@@ -277,12 +278,12 @@ impl MD044ProperNames {
     // The caller has already checked for configured names present in the content.
     fn find_name_violations(&self, ctx: &crate::lint_context::LintContext) -> Vec<WarningPosition> {
         let content = ctx.content;
-        // Check if we have cached results
-        let hash = fast_hash(content);
+        // The flavor decides which lines are comments, JSX or code, so it is part of the key
+        let key = (ctx.flavor, fast_hash(content));
         {
             // Use a separate scope for borrowing to minimize lock time
             if let Ok(cache) = self.content_cache.lock()
-                && let Some(cached) = cache.get(&hash)
+                && let Some(cached) = cache.get(&key)
             {
                 return cached.clone();
             }
@@ -539,7 +540,7 @@ impl MD044ProperNames {
 
         // Store in cache (ignore if mutex is poisoned)
         if let Ok(mut cache) = self.content_cache.lock() {
-            cache.insert(hash, violations.clone());
+            cache.insert(key, violations.clone());
         }
         violations
     }
@@ -1717,6 +1718,25 @@ javascript in code block
         let result = rule.check(&ctx).unwrap();
         assert_eq!(result.len(), 1, "An unconfigured casing still flags");
         assert_eq!(result[0].message, "Proper name 'github' should be 'Github'");
+    }
+
+    #[test]
+    fn test_same_content_checked_under_each_flavor() {
+        use crate::config::MarkdownFlavor;
+
+        // `{/* ... */}` is a comment only in MDX, so the same bytes lint differently by flavor
+        let content = "{/* javascript */}\n";
+        for order in [
+            [MarkdownFlavor::Standard, MarkdownFlavor::MDX],
+            [MarkdownFlavor::MDX, MarkdownFlavor::Standard],
+        ] {
+            let rule = MD044ProperNames::new(vec!["JavaScript".to_string()], true);
+            for flavor in order {
+                let ctx = LintContext::new(content, flavor, None);
+                let expected = usize::from(flavor == MarkdownFlavor::Standard);
+                assert_eq!(rule.check(&ctx).unwrap().len(), expected, "{flavor:?} after {order:?}");
+            }
+        }
     }
 
     #[test]
