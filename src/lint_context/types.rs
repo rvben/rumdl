@@ -213,7 +213,7 @@ pub struct DefinitionText {
     pub marker_prefix_len: Option<usize>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ListItemInfo {
     /// The marker used (*, -, +, or number with . or ))
     pub marker: String,

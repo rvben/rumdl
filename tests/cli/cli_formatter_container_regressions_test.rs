@@ -331,3 +331,26 @@ fn mdx_table_fixes_skip_table_shaped_esm_content() {
         source
     );
 }
+
+#[test]
+fn mdx_jsx_fenced_example_preserves_following_list() {
+    let options = [
+        "MD013.line-length = 0",
+        "MD013.reflow = true",
+        "MD013.reflow-mode = 'normalize'",
+    ];
+    let prefix = "<Accordion title=\"Example\">\n  ```text\n  first\n\n  second\n  ```\n</Accordion>\n\nSome text:\n\n";
+    for (items, expected) in [
+        ("- one\n- two\n", "- one\n- two\n"),
+        ("1. one\n   continued\n2. two\n", "1. one continued\n2. two\n"),
+        (
+            "- one\n  - nested\n  - next\n- two\n",
+            "- one\n  - nested\n  - next\n- two\n",
+        ),
+    ] {
+        assert_eq!(
+            format("mdx", "MD013", &options, &format!("{prefix}{items}")),
+            format!("{prefix}{expected}")
+        );
+    }
+}

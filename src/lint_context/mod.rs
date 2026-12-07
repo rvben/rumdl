@@ -363,7 +363,7 @@ pub(super) struct SkipByteRanges<'a> {
 use std::sync::{Arc, OnceLock};
 
 /// Map from line byte offset to list item data: (is_ordered, marker, marker_column, content_column, number)
-pub(super) type ListItemMap = std::collections::HashMap<usize, (bool, String, usize, usize, Option<usize>)>;
+pub(super) type ListItemMap = std::collections::HashMap<usize, ListItemInfo>;
 
 /// Type alias for byte ranges used in JSX expression and MDX comment detection
 pub(super) type ByteRanges = Vec<(usize, usize)>;
@@ -951,7 +951,7 @@ impl<'a> LintContext<'a> {
 
         let mdx_esm_ranges = mdx_context.as_ref().map_or_else(Vec::new, |mdx| mdx.esm.clone());
         let (jsx_expression_ranges, mdx_comment_ranges) = if let Some(mdx) = &mdx_context {
-            mdx.apply_lines(&mut lines);
+            mdx.apply_lines(content, &mut lines, &parser_code_blocks);
             (mdx.expressions.clone(), mdx.comments.clone())
         } else {
             (jsx_expression_ranges, mdx_comment_ranges)

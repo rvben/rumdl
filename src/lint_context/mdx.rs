@@ -26,6 +26,7 @@ pub(super) struct MdxContext {
     pub comments: Vec<(usize, usize)>,
     text: Vec<(usize, usize)>,
     jsx: Vec<(usize, usize)>,
+    list_item_starts: Vec<usize>,
     pub(super) esm: Vec<(usize, usize)>,
     /// Byte ranges of the tables markdown-rs reads, JSX-wrapped ones included
     pub(super) tables: Vec<(usize, usize)>,
@@ -302,6 +303,7 @@ impl MdxContext {
             comments: Vec::new(),
             text: Vec::new(),
             jsx: Vec::new(),
+            list_item_starts: Vec::new(),
             esm: Vec::new(),
             tables: Vec::new(),
         };
@@ -339,6 +341,7 @@ impl MdxContext {
                         });
                     }
                 }
+                Node::ListItem(_) => ctx.list_item_starts.push(range.0),
                 Node::InlineCode(_) => ctx.code_spans.push(range),
                 Node::Emphasis(_) | Node::Strong(_) | Node::Delete(_) if has_multiple_spaces => {
                     let width = match node {
@@ -408,7 +411,7 @@ impl MdxContext {
         native
     }
 
-    pub(super) fn apply_lines(&self, lines: &mut [LineInfo]) {
+    pub(super) fn apply_lines(&self, content: &str, lines: &mut [LineInfo], commonmark_code: &[(usize, usize)]) {
         for line in lines.iter_mut() {
             // JSX is not literal HTML, including lowercase intrinsic elements.
             line.in_html_block = false;
@@ -417,6 +420,21 @@ impl MdxContext {
             line.in_jsx_expression = false;
             line.in_mdx_comment = false;
             line.in_esm_block = false;
+        }
+        // A JSX child fence can leave the CommonMark parser inside code past
+        // the closing tag. Recover the items the MDX tree actually opens.
+        for &start in &self.list_item_starts {
+            if !super::LintContext::binary_search_ranges(commonmark_code, start) {
+                continue;
+            }
+            let idx = lines.partition_point(|line| line.byte_offset <= start) - 1;
+            let line = &mut lines[idx];
+            if line.list_item.is_none() && !line.in_math_block && !line.in_mkdocstrings && !line.in_html_comment {
+                let col = start - line.byte_offset;
+                let marker = &line.content(content)[col..];
+                let ordered = marker.as_bytes().first().is_some_and(u8::is_ascii_digit);
+                line.list_item = super::line_computation::list_item_info(marker, col, ordered).map(Box::new);
+            }
         }
         for &(start, end) in &self.esm {
             mark_lines(lines, start, end, |line| line.in_esm_block = true);
