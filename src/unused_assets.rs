@@ -531,7 +531,7 @@ fn html_destinations(content: &str, ctx: &LintContext<'_>, result: &mut Vec<Stri
     }
 }
 
-fn decode_entities(value: &str) -> String {
+pub(crate) fn decode_entities(value: &str) -> String {
     let mut result = String::new();
     let mut remaining = value;
     while let Some(start) = remaining.find('&') {

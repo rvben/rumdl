@@ -84,6 +84,7 @@ mod cli_non_commonmark_whitespace_test;
 mod cli_quoted_continuation_headings_test;
 mod cli_quoted_headings_rules_test;
 mod cli_quoted_headings_test;
+mod cli_reference_definition_reading_test;
 mod cli_respect_gitignore_test;
 mod cli_rules_wrapper_test;
 mod cli_setext_ascii_whitespace_test;

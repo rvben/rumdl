@@ -113,7 +113,7 @@ pub(super) fn extend_collapsed_byte_end(content: &str, link_type: LinkType, byte
 // out of `ctx.reference_defs` and breaking MD053/MD057 follow-ups.
 static REF_DEF_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"(?ms)^[ ]{0,3}\[((?:[^\]\\]|\\.)+)\]:\s*(?:<((?:[^<>\n\\]|\\.)*)>|([^\s<][^\s]*))(?:\s+(?:"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)'|\(((?:[^()\\]|\\.)*)\)))?$"#,
+        r#"(?ms)^[ ]{0,3}\[((?:[^\]\\]|\\.)+)\]:[\t-\r ]*(?:<((?:[^<>\n\\]|\\.)*)>|([^\t-\r <][^\t-\r ]*))(?:[\t-\r ]+(?:"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)'|\(((?:[^()\\]|\\.)*)\)))?[ \t\x0B\x0C\r]*$"#,
     )
     .unwrap()
 });
@@ -121,7 +121,17 @@ static REF_DEF_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
 // A definition line holding only its label (`[id]:`), whose destination is on
 // the next line (CommonMark §4.7).
 static REF_DEF_LABEL_ONLY: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^[ ]{0,3}\[((?:[^\]\\]|\\.)+)\]:[ \t]*$").unwrap());
+    LazyLock::new(|| Regex::new(r"^[ ]{0,3}\[((?:[^\]\\]|\\.)+)\]:[ \t\x0B\x0C\r]*$").unwrap());
+
+// A definition line whose destination is followed by a title opener (`"`, `'`
+// or `(`) that does not close on the line: the title continues on the lines
+// below, so the parser has to supply the extent.
+static REF_DEF_TITLE_OPEN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"^[ ]{0,3}\[((?:[^\]\\]|\\.)+)\]:[\t-\r ]*(?:<(?:[^<>\n\\]|\\.)*>|[^\t-\r <][^\t-\r ]*)[\t-\r ]+["'(]"#,
+    )
+    .unwrap()
+});
 
 // Python-Markdown accepts a non-whitespace destination and matches the closing
 // title delimiter at the end of the line, allowing that delimiter inside the title.
@@ -138,7 +148,7 @@ static MKDOCS_REF_DEF: LazyLock<Regex> = LazyLock::new(|| {
 // handling as `REF_DEF_PATTERN`. The capture groups mirror the title groups
 // (1 = "...", 2 = '...', 3 = (...)) so the same unescape path applies.
 static REF_DEF_TITLE_CONTINUATION: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"^\s*(?:"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)'|\(((?:[^()\\]|\\.)*)\))\s*$"#).unwrap()
+    Regex::new(r#"^[\t-\r ]*(?:"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)'|\(((?:[^()\\]|\\.)*)\))[\t-\r ]*$"#).unwrap()
 });
 
 /// How many of the lines a paragraph opens with are link reference definitions.
@@ -1004,7 +1014,8 @@ pub(super) fn finalize_links_and_images<'a>(
             // CommonMark §6.7 title delimiter forms must be recognized so links
             // like `[x](url (title))` don't get auto-fixed without their title.
             // CommonMark §6.1 backslash escapes are unescaped to match the
-            // pulldown-cmark path (see `unescape_commonmark_punctuation`).
+            // pulldown-cmark path; character references stay as written, so a
+            // rewritten link keeps its text.
             let url = cap
                 .get(2)
                 .or_else(|| cap.get(3))
@@ -1116,7 +1127,8 @@ pub(super) fn finalize_links_and_images<'a>(
             // CommonMark §6.7 title delimiter forms must be recognized so images
             // like `![alt](url (title))` don't lose their title on auto-fix.
             // CommonMark §6.1 backslash escapes are unescaped to match the
-            // pulldown-cmark path (see `unescape_commonmark_punctuation`).
+            // pulldown-cmark path; character references stay as written, so a
+            // rewritten link keeps its text.
             let url = cap
                 .get(2)
                 .or_else(|| cap.get(3))
@@ -1245,6 +1257,71 @@ pub(super) fn unescape_commonmark_punctuation(input: &str) -> String {
     out
 }
 
+/// CommonMark §6.1: resolve backslash escapes and character references in one
+/// pass, as the parser does for a destination or title, so `\&amp;` stays the
+/// literal text `&amp;` and `&amp;amp;` becomes `&amp;`.
+pub(super) fn unescape_and_decode(input: &str) -> String {
+    if !input.contains(['\\', '&']) {
+        return input.to_string();
+    }
+    let mut out = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' && i + 1 < bytes.len() && is_ascii_punctuation(bytes[i + 1]) {
+            out.push(bytes[i + 1] as char);
+            i += 2;
+        } else if b == b'&'
+            && let Some((decoded, len)) = character_reference(&input[i..])
+        {
+            out.push_str(&decoded);
+            i += len;
+        } else {
+            let ch_len = utf8_char_len(b);
+            out.push_str(&input[i..i + ch_len]);
+            i += ch_len;
+        }
+    }
+    out
+}
+
+/// The character reference at the start of `text` (which begins with `&`) and
+/// its length in bytes. Numeric references follow CommonMark §2.5: 1 to 7
+/// decimal or 1 to 6 hexadecimal digits, and an invalid code point (zero, a
+/// surrogate, beyond U+10FFFF) is U+FFFD. Named references are those the
+/// shared decoder knows.
+fn character_reference(text: &str) -> Option<(String, usize)> {
+    let end = text.bytes().take(34).position(|c| c == b';')?;
+    let body = &text[1..end];
+    if body.is_empty() || !body.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'#') {
+        return None;
+    }
+    let decoded = if let Some(digits) = body.strip_prefix("#x").or_else(|| body.strip_prefix("#X")) {
+        numeric_reference(digits, 16, 6)?
+    } else if let Some(digits) = body.strip_prefix('#') {
+        numeric_reference(digits, 10, 7)?
+    } else {
+        let decoded = crate::unused_assets::decode_entities(&text[..=end]);
+        if decoded == text[..=end] {
+            return None;
+        }
+        decoded
+    };
+    Some((decoded, end + 1))
+}
+
+fn numeric_reference(digits: &str, radix: u32, max_digits: usize) -> Option<String> {
+    if digits.is_empty() || digits.len() > max_digits || !digits.chars().all(|c| c.is_digit(radix)) {
+        return None;
+    }
+    let code = u32::from_str_radix(digits, radix).ok()?;
+    let ch = char::from_u32(code)
+        .filter(|&c| c != '\0')
+        .unwrap_or(char::REPLACEMENT_CHARACTER);
+    Some(ch.to_string())
+}
+
 #[inline]
 fn is_ascii_punctuation(b: u8) -> bool {
     // CommonMark §2.1: ASCII punctuation = !"#$%&'()*+,-./:;<=>?@[\]^_`{|}~
@@ -1334,21 +1411,49 @@ fn parser_definitions_at(content: &str, starts: &[usize]) -> Vec<Option<ParserDe
             definitions[index] = Some(ParserDefinition {
                 span: starts[index]..end,
                 dest: definition.dest.to_string(),
+                title: definition.title.as_ref().map(|title| strip_relabels(title, &marker)),
             });
         }
     }
     definitions
 }
 
-/// The destination of the definition `text` opens with, as the parser reads
-/// it.
-fn definition_destination(text: &str) -> Option<String> {
+/// `text` without the prefixes `parser_definitions_at` put inside labels.
+fn strip_relabels(text: &str, marker: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find(marker) {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + marker.len()..];
+        let digits = after.bytes().take_while(u8::is_ascii_digit).count();
+        if digits > 0
+            && let Some(tail) = after[digits..].strip_prefix(marker)
+        {
+            rest = tail;
+        } else {
+            out.push_str(marker);
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The destination and title of the definition `text` opens with, as the
+/// parser reads them.
+fn definition_reading(text: &str) -> Option<(String, Option<String>)> {
     let parser = pulldown_cmark::Parser::new_ext(text, rumdl_parser_options_for(text));
-    parser
-        .reference_definitions()
-        .iter()
-        .next()
-        .map(|(_, definition)| definition.dest.to_string())
+    parser.reference_definitions().iter().next().map(|(_, definition)| {
+        (
+            definition.dest.to_string(),
+            definition.title.as_ref().map(ToString::to_string),
+        )
+    })
+}
+
+/// Whether `c` is whitespace to the parser (0x09 to 0x0D and the space).
+fn is_parser_whitespace(c: char) -> bool {
+    matches!(c, '\t'..='\r' | ' ')
 }
 
 /// Byte offset of the label of a definition written inside a container: past
@@ -1390,36 +1495,131 @@ fn is_blank_label(label: &str) -> bool {
     label.bytes().all(|b| b == b' ' || (0x09..=0x0d).contains(&b))
 }
 
+/// The text of a definition spanning several lines, from its label to the end
+/// of its extent, with a map `(text offset, source offset, length)` per line.
+///
+/// With `quotes` unset every blockquote prefix is stripped from the lines (the
+/// line's own blockquote reading). With `quotes` set only that many `>`
+/// markers are stripped from the continuation lines, the number written before
+/// the label, so a `>` further in stays part of the text.
+fn wrapped_definition_text(
+    content: &str,
+    lines: &[LineInfo],
+    line_idx: usize,
+    definition: &ParserDefinition,
+    quotes: Option<(usize, usize)>,
+) -> (String, Vec<(usize, usize, usize)>) {
+    let mut text = String::new();
+    let mut offsets = Vec::new();
+    for (position, line_info) in lines[line_idx..].iter().enumerate() {
+        if line_info.byte_offset >= definition.span.end {
+            break;
+        }
+        let (line, base) = match (quotes, line_info.blockquote.as_deref()) {
+            (None, Some(bq)) => (bq.content.as_str(), line_info.byte_offset + bq.prefix.len()),
+            (Some((quotes, indent)), _) if position > 0 => {
+                let raw = line_info.content(content);
+                let stripped = strip_quote_markers(raw, quotes, indent);
+                (&raw[stripped..], line_info.byte_offset + stripped)
+            }
+            _ => (line_info.content(content), line_info.byte_offset),
+        };
+        // The first line's text starts at the label, so list markers and
+        // indentation in front of it are not part of the definition.
+        let skip = definition.span.start.saturating_sub(base).min(line.len());
+        let (line, base) = if position == 0 {
+            (&line[skip..], base + skip)
+        } else {
+            (line, base)
+        };
+        let len = definition.span.end.saturating_sub(base).min(line.len());
+        offsets.push((text.len(), base, len));
+        text.push_str(&line[..len]);
+        text.push('\n');
+    }
+    (text, offsets)
+}
+
+/// Bytes of leading blockquote markers on `line`, at most `quotes` of them,
+/// each followed by one optional space. The first marker may follow the
+/// `indent` columns of the enclosing list item plus up to three spaces, later
+/// ones up to three. A line without the marker where one is expected is a lazy
+/// continuation.
+fn strip_quote_markers(line: &str, quotes: usize, indent: usize) -> usize {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    for marker in 0..quotes {
+        let spaces = bytes[i..].iter().take_while(|&&b| b == b' ').count();
+        let allowed = if marker == 0 { indent + 3 } else { 3 };
+        if spaces > allowed || bytes.get(i + spaces) != Some(&b'>') {
+            break;
+        }
+        i += spaces + 1;
+        if bytes.get(i) == Some(&b' ') {
+            i += 1;
+        }
+    }
+    i
+}
+
 /// Read a wrapped definition using the same grammar as a single-line one.
-/// Strip blockquote prefixes from continuation lines while retaining a map
-/// to source offsets for title edits. The parser supplies the full extent,
-/// so a title may span several lines without consuming following prose.
+/// The parser supplies the full extent, so a title may span several lines
+/// without consuming following prose. The line's own blockquote reading comes
+/// first; a definition it cannot read (an indented `>` run that is the
+/// destination, not a quote marker) is read again with only the quote markers
+/// written before the label stripped, and that reading is kept only when the
+/// parser reads the same destination from it.
 fn wrapped_reference_definition(
     content: &str,
     lines: &[LineInfo],
     line_idx: usize,
     definition: &ParserDefinition,
 ) -> Option<ReferenceDef> {
-    let mut text = String::new();
-    let mut offsets = Vec::new();
-    for line_info in &lines[line_idx..] {
-        if line_info.byte_offset >= definition.span.end {
-            break;
+    let line_start = lines[line_idx].byte_offset;
+    let quotes = content[line_start..definition.span.start.max(line_start)]
+        .matches('>')
+        .count();
+    let indent = content[line_start..definition.span.start.max(line_start)]
+        .find('>')
+        .unwrap_or(0);
+    let quotes = (quotes, indent);
+    // The parser's own reading is the reference: the first text that reads the
+    // same destination and title wins. Stripping only the markers written
+    // before the label keeps a `>` further in (a title line indented four
+    // columns) as literal text; the line's blockquote reading strips every
+    // marker. A definition no text reproduces keeps the line reading.
+    let agrees = |text: &str| {
+        definition_reading(text)
+            .is_some_and(|(destination, title)| destination == definition.dest && title == definition.title)
+    };
+    for mode in [Some(quotes), None] {
+        let (text, offsets) = wrapped_definition_text(content, lines, line_idx, definition, mode);
+        if agrees(&text)
+            && let Some(read) = read_wrapped_definition(&text, &offsets, line_idx, definition)
+        {
+            return Some(read);
         }
-        let (line, base) = match line_info.blockquote.as_deref() {
-            Some(bq) => (bq.content.as_str(), line_info.byte_offset + bq.prefix.len()),
-            None => (line_info.content(content), line_info.byte_offset),
-        };
-        // The first line's text starts at the label, so list markers and
-        // indentation in front of it are not part of the definition.
-        let skip = definition.span.start.saturating_sub(base).min(line.len());
-        let (line, base) = (&line[skip..], base + skip);
-        let len = definition.span.end.saturating_sub(base).min(line.len());
-        offsets.push((text.len(), base, len));
-        text.push_str(&line[..len]);
-        text.push('\n');
     }
-    let cap = REF_DEF_PATTERN.captures(&text)?;
+    // No reconstruction reproduces the parser's title: keep the parser's own,
+    // which is the definition's identity, over the stripped text's.
+    let (text, offsets) = wrapped_definition_text(content, lines, line_idx, definition, None);
+    if let Some(mut read) = read_wrapped_definition(&text, &offsets, line_idx, definition) {
+        read.title.clone_from(&definition.title);
+        return Some(read);
+    }
+    let (text, offsets) = wrapped_definition_text(content, lines, line_idx, definition, Some(quotes));
+    let mut read = read_wrapped_definition(&text, &offsets, line_idx, definition)?;
+    read.title.clone_from(&definition.title);
+    (definition_reading(&text)?.0 == definition.dest).then_some(read)
+}
+
+fn read_wrapped_definition(
+    text: &str,
+    offsets: &[(usize, usize, usize)],
+    line_idx: usize,
+    definition: &ParserDefinition,
+) -> Option<ReferenceDef> {
+    let cap = REF_DEF_PATTERN.captures(text)?;
     if cap.get(0)?.start() != 0 {
         return None;
     }
@@ -1439,7 +1639,7 @@ fn wrapped_reference_definition(
     // document used to discover duplicates. That pass may have inserted label
     // markers inside a multiline title. The parser also removes continuation
     // indentation and decodes character references for MD054's title identity.
-    let parser = pulldown_cmark::Parser::new_ext(&text, rumdl_parser_options_for(&text));
+    let parser = pulldown_cmark::Parser::new_ext(text, rumdl_parser_options_for(text));
     let title = parser
         .reference_definitions()
         .iter()
@@ -1459,6 +1659,13 @@ fn wrapped_reference_definition(
         title_byte_start,
         title_byte_end,
     })
+}
+
+/// Whether the line reading of a definition the parser reads differs from the
+/// parser's: another extent, or a title whose character references the line
+/// reading does not resolve.
+fn needs_parser_reading(parsed: &ParserDefinition, reference: &ReferenceDef) -> bool {
+    parsed.span.end != reference.byte_end || reference.title.as_deref().is_some_and(|title| title.contains('&'))
 }
 
 /// Mask standalone Jinja control statements for a reference-definition
@@ -1624,19 +1831,23 @@ pub(super) fn parse_reference_defs(
             // Group 3: bare destination.
             // CommonMark §6.1: apply backslash unescape so the regex fallback
             // produces the same string as pulldown-cmark's parsed value.
-            let url = unescape_commonmark_punctuation(
-                cap.get(2)
-                    .or_else(|| cap.get(3))
-                    .expect("destination alternation always matches")
-                    .as_str(),
-            );
+            let raw_destination = cap
+                .get(2)
+                .or_else(|| cap.get(3))
+                .expect("destination alternation always matches")
+                .as_str()
+                .to_string();
+            let url = unescape_commonmark_punctuation(&raw_destination);
             // Group 4: "..." title, group 5: '...' title, group 6: (...) title.
             let title_match = cap.get(4).or_else(|| cap.get(5)).or_else(|| cap.get(6));
 
             let match_obj = cap.get(0).unwrap();
             let byte_offset = base_offset + match_obj.start();
 
-            let mut byte_end = base_offset + match_obj.end();
+            // The definition ends at its last non-whitespace byte, as the parser's does.
+            let mut byte_end =
+                base_offset + match_obj.start() + match_obj.as_str().trim_end_matches(is_parser_whitespace).len();
+            let mut raw_title = title_match.map(|m| m.as_str().to_string());
             let mut title = title_match.map(|m| unescape_commonmark_punctuation(m.as_str()));
             let (mut title_byte_start, mut title_byte_end) = if let Some(m) = title_match {
                 let start = base_offset + m.start().saturating_sub(1);
@@ -1671,51 +1882,65 @@ pub(super) fn parse_reference_defs(
                         .or_else(|| tcap.get(2))
                         .or_else(|| tcap.get(3))
                         .expect("title alternation always matches");
+                    raw_title = Some(tmatch.as_str().to_string());
                     title = Some(unescape_commonmark_punctuation(tmatch.as_str()));
                     title_byte_start = Some(next_base + tmatch.start().saturating_sub(1));
                     title_byte_end = Some(next_base + tmatch.end() + 1);
-                    byte_end = next.byte_offset + next.byte_len;
+                    byte_end = next_base + next_line.trim_end_matches(is_parser_whitespace).len();
                 }
             }
 
             let label_start =
                 byte_offset + (match_obj.as_str().len() - match_obj.as_str().trim_start_matches(' ').len());
-            let destination =
-                match parser_definitions.binary_search_by_key(&label_start, |definition| definition.span.start) {
-                    Ok(index) => parser_definitions[index].dest.clone(),
-                    Err(_) => {
-                        let after_flavor_marker = line_idx
-                            .checked_sub(1)
-                            .and_then(|previous| lines.get(previous))
-                            .is_some_and(|previous| {
-                                previous.is_container_marker
-                                    || previous.is_kramdown_block_ial
-                                    || previous.in_kramdown_extension_block
-                                    || (flavor.is_pandoc_compatible() && previous.is_div_marker)
-                            });
-                        let read_by_flavor = !deep
-                            && (line_info.in_mkdocs_container()
-                                || after_flavor_marker
-                                || flavor_definition_end.is_some_and(|end| end + 1 == line_idx));
-                        if read_by_flavor {
-                            let last_line = lines[line_idx..]
-                                .iter()
-                                .take_while(|line| line.byte_offset < byte_end)
-                                .count();
-                            flavor_definition_end = Some(line_idx + last_line.max(1) - 1);
-                            let first_line_end = content[label_start..]
-                                .find('\n')
-                                .map_or(content.len(), |end| label_start + end);
-                            definition_destination(&content[label_start..first_line_end]).unwrap_or_else(|| url.clone())
-                        } else {
-                            // Set once the parser has been asked about every such line.
-                            unlisted.push((refs.len(), label_start, false, deep));
-                            String::new()
+            let listed = parser_definitions.binary_search_by_key(&label_start, |definition| definition.span.start);
+            let destination = match listed {
+                Ok(index) => parser_definitions[index].dest.clone(),
+                Err(_) => {
+                    let after_flavor_marker = line_idx
+                        .checked_sub(1)
+                        .and_then(|previous| lines.get(previous))
+                        .is_some_and(|previous| {
+                            previous.is_container_marker
+                                || previous.is_kramdown_block_ial
+                                || previous.in_kramdown_extension_block
+                                || (flavor.is_pandoc_compatible() && previous.is_div_marker)
+                        });
+                    let read_by_flavor = !deep
+                        && (line_info.in_mkdocs_container()
+                            || after_flavor_marker
+                            || flavor_definition_end.is_some_and(|end| end + 1 == line_idx));
+                    if read_by_flavor {
+                        let last_line = lines[line_idx..]
+                            .iter()
+                            .take_while(|line| line.byte_offset < byte_end)
+                            .count();
+                        flavor_definition_end = Some(line_idx + last_line.max(1) - 1);
+                        // The definition keeps the extent the flavor read; its
+                        // destination and title are the parser's reading of that
+                        // text, or the written values resolved the same way.
+                        match definition_reading(&content[label_start..byte_end.max(label_start)]) {
+                            Some((destination, parsed_title)) => {
+                                if let Some(parsed_title) = parsed_title {
+                                    title = Some(parsed_title);
+                                } else {
+                                    title = raw_title.as_deref().map(unescape_and_decode);
+                                }
+                                destination
+                            }
+                            None => {
+                                title = raw_title.as_deref().map(unescape_and_decode);
+                                unescape_and_decode(&raw_destination)
+                            }
                         }
+                    } else {
+                        // Set once the parser has been asked about every such line.
+                        unlisted.push((refs.len(), label_start, false, deep));
+                        String::new()
                     }
-                };
+                }
+            };
 
-            refs.push(ReferenceDef {
+            let mut reference = ReferenceDef {
                 line: line_num,
                 id,
                 url,
@@ -1725,8 +1950,23 @@ pub(super) fn parse_reference_defs(
                 byte_end,
                 title_byte_start,
                 title_byte_end,
-            });
-        } else if let Some(cap) = REF_DEF_LABEL_ONLY.captures(line)
+            };
+            // The parser's extent and decoded title win over the line reading
+            // where they differ: a title that closes on a later line, or one
+            // holding a character reference.
+            if let Ok(index) = listed
+                && needs_parser_reading(&parser_definitions[index], &reference)
+                && let Some(read) = wrapped_reference_definition(content, lines, line_idx, &parser_definitions[index])
+            {
+                reference = ReferenceDef {
+                    byte_offset: reference.byte_offset,
+                    ..read
+                };
+            }
+            refs.push(reference);
+        } else if let Some(cap) = REF_DEF_LABEL_ONLY
+            .captures(line)
+            .or_else(|| REF_DEF_TITLE_OPEN.captures(line))
             && !cap[1].starts_with('^')
             && !is_blank_label(&cap[1])
         {
@@ -1798,7 +2038,19 @@ pub(super) fn parse_reference_defs(
                         read[index] = false;
                     }
                 }
-                Some(definition) => refs[index].destination = definition.dest,
+                Some(definition) => {
+                    if needs_parser_reading(&definition, &refs[index])
+                        && let Some(read) =
+                            wrapped_reference_definition(content, lines, refs[index].line - 1, &definition)
+                    {
+                        refs[index] = ReferenceDef {
+                            byte_offset: refs[index].byte_offset,
+                            ..read
+                        };
+                    } else {
+                        refs[index].destination = definition.dest;
+                    }
+                }
                 None => read[index] = false,
             }
         }
@@ -1806,7 +2058,148 @@ pub(super) fn parse_reference_defs(
         refs.retain(|_| read.next().unwrap_or(true));
     }
 
+    if flavor == MarkdownFlavor::MkDocs {
+        refs.retain_mut(|reference| python_markdown_reads(content, reference));
+    }
+    if flavor == MarkdownFlavor::Kramdown {
+        refs.retain_mut(|reference| kramdown_reads(content, reference));
+    }
+
     refs
+}
+
+/// Whether Python-Markdown reads `reference` as a definition, whose grammar is
+/// narrower than CommonMark's: a destination holds no whitespace, also between
+/// angle brackets, only spaces, tabs and line endings separate it from the colon
+/// and the title, a title sits on one line, and only spaces and tabs follow on the
+/// last line. A title on a line of its own that breaks any of the last three is
+/// prose, and the definition before it stands without a title.
+fn python_markdown_reads(content: &str, reference: &mut ReferenceDef) -> bool {
+    if reference.url.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let reads_whole =
+        |reference: &ReferenceDef| plain_separators(content, reference) && ends_its_line(content, reference);
+    let reads = (title_is_one_line(content, reference) && reads_whole(reference))
+        || (drop_title_on_its_own_line(content, reference) && reads_whole(reference));
+    if reads && reference.title_byte_start.is_none() {
+        take_title_from_next_line(content, reference);
+    }
+    reads
+}
+
+/// Whether kramdown reads `reference` as a definition, whose grammar is narrower
+/// than CommonMark's: the label holds no `]`, the destination starts on the
+/// label's line, and a title sits on one line. A title on a line of its own that
+/// spans lines is prose, and the definition before it stands without a title.
+fn kramdown_reads(content: &str, reference: &mut ReferenceDef) -> bool {
+    let written = &content[reference.byte_offset..reference.byte_end];
+    let after_label = written
+        .find('[')
+        .and_then(|open| written[open..].find(']').map(|close| &written[open + close + 1..]));
+    let destination_on_label_line = after_label
+        .and_then(|rest| rest.strip_prefix(':'))
+        .is_some_and(|rest| !rest.trim_start_matches([' ', '\t']).starts_with(['\n', '\r']));
+    destination_on_label_line
+        && (title_is_one_line(content, reference) || drop_title_on_its_own_line(content, reference))
+}
+
+/// Extends an untitled `reference` over the next line when Python-Markdown reads
+/// that line as its title: after spaces, tabs and no more quote markers than the
+/// definition's own line has (one more opens a new quote), a whole line of
+/// `"..."`, `'...'` or `(...)`, matched greedily, so `"A "quoted" title"` is one
+/// title where CommonMark reads no title and a paragraph. The title is decoded
+/// as every other definition title is, so rules compare it with decoded values.
+fn take_title_from_next_line(content: &str, reference: &mut ReferenceDef) {
+    let Some(newline) = content[reference.byte_end..].find('\n') else {
+        return;
+    };
+    let definition_line = content[..reference.byte_offset]
+        .rfind('\n')
+        .map_or(0, |newline| newline + 1);
+    let label = content[reference.byte_offset..]
+        .find('[')
+        .map_or(reference.byte_offset, |bracket| reference.byte_offset + bracket);
+    let depth = content[definition_line..label].matches('>').count();
+    let line_start = reference.byte_end + newline + 1;
+    let line_end = content[line_start..]
+        .find('\n')
+        .map_or(content.len(), |newline| line_start + newline);
+    let line = &content[line_start..line_end];
+    let after_markers = line.trim_start_matches([' ', '\t', '>']);
+    if line[..line.len() - after_markers.len()].matches('>').count() > depth {
+        return;
+    }
+    let body = after_markers.trim_end_matches([' ', '\t', '\r']);
+    let start = line_start + (line.len() - after_markers.len());
+    let close = match body.chars().next() {
+        Some('(') => ')',
+        Some(quote @ ('"' | '\'')) => quote,
+        _ => return,
+    };
+    if body.len() < 2 || !body.ends_with(close) {
+        return;
+    }
+    let end = start + body.len();
+    reference.title = Some(unescape_and_decode(&body[1..body.len() - 1])).filter(|title| !title.is_empty());
+    reference.title_byte_start = Some(start);
+    reference.title_byte_end = Some(end);
+    reference.byte_end = end;
+}
+
+/// Whether only spaces, tabs and line endings separate the destination of
+/// `reference` from its colon and from its title, if any.
+fn plain_separators(content: &str, reference: &ReferenceDef) -> bool {
+    let end = reference.title_byte_start.unwrap_or(reference.byte_end);
+    content
+        .get(reference.byte_offset..end)
+        .and_then(|source| source.find("]:").map(|colon| &source[colon + 2..]))
+        .is_none_or(|separators| {
+            !separators.contains(|c: char| c.is_whitespace() && !matches!(c, ' ' | '\t' | '\n' | '\r'))
+        })
+}
+
+/// Whether the title of `reference`, if any, stays on one line.
+fn title_is_one_line(content: &str, reference: &ReferenceDef) -> bool {
+    reference
+        .title_byte_start
+        .zip(reference.title_byte_end)
+        .is_none_or(|(start, end)| {
+            content
+                .get(start..end)
+                .is_some_and(|title| !title.contains(['\n', '\r']))
+        })
+}
+
+/// Whether only spaces and tabs follow `reference` on its last line.
+fn ends_its_line(content: &str, reference: &ReferenceDef) -> bool {
+    let line_end = content[reference.byte_end..]
+        .find('\n')
+        .map_or(content.len(), |newline| reference.byte_end + newline);
+    !content[reference.byte_offset..line_end]
+        .trim_end_matches([' ', '\t', '\r'])
+        .ends_with(char::is_whitespace)
+}
+
+/// Ends `reference` before its title when the title opens a line of its own,
+/// and reports whether it did.
+fn drop_title_on_its_own_line(content: &str, reference: &mut ReferenceDef) -> bool {
+    let Some(start) = reference.title_byte_start else {
+        return false;
+    };
+    let line_start = content[..start].rfind('\n').map_or(0, |newline| newline + 1);
+    let opens_its_line = line_start > reference.byte_offset
+        && content[line_start..start]
+            .chars()
+            .all(|c| c.is_whitespace() || c == '>');
+    if !opens_its_line {
+        return false;
+    }
+    reference.title = None;
+    reference.title_byte_start = None;
+    reference.title_byte_end = None;
+    reference.byte_end = content[..line_start].trim_end_matches(['\n', '\r']).len();
+    true
 }
 
 /// A definition a link may resolve to, with its label folded for matching.
@@ -1845,6 +2238,7 @@ pub(super) fn definition_candidates(
             definition: ParserDefinition {
                 span: start..def.byte_end,
                 dest: def.destination.clone(),
+                title: def.title.clone(),
             },
         });
     }

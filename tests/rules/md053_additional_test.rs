@@ -405,3 +405,69 @@ fn test_list_continuation_not_marked_as_code_block() {
         "List continuation paragraph should NOT be marked as in_code_block"
     );
 }
+
+fn md053_messages(content: &str) -> Vec<String> {
+    let rule = MD053LinkImageReferenceDefinitions::default();
+    let ctx = LintContext::new(content, rumdl_lib::config::MarkdownFlavor::Standard, None);
+    rule.check(&ctx).unwrap().into_iter().map(|w| w.message).collect()
+}
+
+#[test]
+fn test_reference_in_an_html_comment_with_inline_parentheses_stays_a_usage() {
+    assert!(md053_messages("<!-- [foo] -->\n\n[foo]: /target\n").is_empty());
+}
+
+#[test]
+fn test_trailing_whitespace_definition_is_judged() {
+    for content in [
+        "[u]: /url  \n",
+        "[u]: /url\t\n",
+        "[u]: /url \"t\"  \n",
+        "[u]: <a b>  \n",
+    ] {
+        assert_eq!(
+            md053_messages(content),
+            vec!["Unused link/image reference: [u]".to_string()],
+            "{content:?}"
+        );
+    }
+    assert!(md053_messages("[u]: /url  \n\nSee [u].\n").is_empty());
+}
+
+#[test]
+fn test_multi_line_title_is_part_of_the_definition() {
+    for content in ["[u]: /url \"title\nmore\"\n", "[u]: /url\n  \"title\n  more\"\n"] {
+        assert_eq!(
+            md053_messages(content),
+            vec!["Unused link/image reference: [u]".to_string()],
+            "{content:?}"
+        );
+    }
+    // A reference inside the title text is not a usage.
+    assert_eq!(
+        md053_messages("[u]: /url \"title\n[x]\"\n\n[x]: /other\n").len(),
+        2,
+        "both unused: `[x]` in the title is text"
+    );
+}
+
+#[test]
+fn test_indented_marker_destination_is_judged_and_unindented_is_not_a_definition() {
+    assert_eq!(
+        md053_messages("[u]:\n    >>\n"),
+        vec!["Unused link/image reference: [u]".to_string()]
+    );
+    assert!(md053_messages("[u]:\n>>\n").is_empty());
+    assert!(md053_messages("[u]:\n >>\n").is_empty());
+}
+
+#[test]
+fn test_mixed_stack_exemption_and_markers_behave_as_before() {
+    // A destination written `&#35;` is not the literal `#` comment form.
+    assert_eq!(
+        md053_messages("1.  item\n\n    > [u]:\n    > &#35;\n"),
+        vec!["Unused link/image reference: [u]".to_string()]
+    );
+    // A literal `#` destination stays exempt.
+    assert!(md053_messages("[u]:\n    #\n").is_empty());
+}

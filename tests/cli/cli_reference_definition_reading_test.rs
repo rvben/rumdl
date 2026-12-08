@@ -1,0 +1,180 @@
+//! A link reference definition is read the way the parser reads it: trailing
+//! whitespace, a title that closes on a later line, an indented `>` run as the
+//! destination, and what an inline link's text does or does not use.
+//!
+//! Every fixture is checked against pulldown-cmark first, and the expectation
+//! for the binary is derived from what the parser read, so a fixture the parser
+//! disagrees with fails before the binary runs.
+
+use pulldown_cmark::Parser;
+use std::fs;
+use std::process::Command;
+use tempfile::tempdir;
+
+/// Wrap `body` (lines) in a container; every line gets the container prefix.
+fn wrap(kind: &str, body: &str) -> String {
+    let lines: Vec<&str> = body.split('\n').collect();
+    let (first, rest) = match kind {
+        "plain" => ("", ""),
+        "list" => ("- ", "  "),
+        "ordered" => ("1. ", "   "),
+        "quote" => ("> ", "> "),
+        "nested" => ("> - ", ">   "),
+        other => panic!("unknown container {other}"),
+    };
+    lines
+        .iter()
+        .enumerate()
+        .map(|(i, line)| {
+            let prefix = if i == 0 { first } else { rest };
+            if line.is_empty() && !prefix.trim().is_empty() {
+                prefix.trim_end().to_string()
+            } else {
+                format!("{prefix}{line}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+const KINDS: &[&str] = &["plain", "list", "ordered", "quote", "nested"];
+
+/// (destination, title) of every definition the parser lists, by label.
+fn oracle(document: &str) -> Vec<(String, String, Option<String>)> {
+    let options = rumdl_lib::utils::rumdl_parser_options_for(document);
+    let parser = Parser::new_ext(document, options);
+    let mut found: Vec<(String, String, Option<String>)> = parser
+        .reference_definitions()
+        .iter()
+        .map(|(label, def)| {
+            (
+                label.to_string(),
+                def.dest.to_string(),
+                def.title.as_ref().map(|t| t.to_string()),
+            )
+        })
+        .collect();
+    found.sort();
+    found
+}
+
+fn run(args: &[&str], document: &str, config: Option<&str>) -> (String, String, Option<i32>) {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("doc.md");
+    fs::write(&path, document).unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_rumdl"));
+    command.current_dir(dir.path());
+    if let Some(config) = config {
+        fs::write(dir.path().join(".rumdl.toml"), config).unwrap();
+        command.args(args).args(["--no-cache"]);
+    } else {
+        command.args(args).args(["--isolated", "--no-cache"]);
+    }
+    let output = command.arg("doc.md").output().expect("run rumdl");
+    (
+        String::from_utf8(output.stdout).unwrap(),
+        fs::read_to_string(&path).unwrap(),
+        output.status.code(),
+    )
+}
+
+/// Lines of MD053 warnings.
+fn md053_lines(document: &str) -> Vec<usize> {
+    let (stdout, _, code) = run(&["check", "--enable", "MD053"], document, None);
+    assert!(matches!(code, Some(0 | 1)), "rumdl failed on {document:?}");
+    let mut lines: Vec<usize> = stdout
+        .lines()
+        .filter_map(|l| {
+            let (_, rest) = l.split_once("doc.md:")?;
+            let (pos, msg) = rest.split_once(": [MD053] ")?;
+            msg.starts_with("Unused link/image reference")
+                .then(|| pos.split(':').next().unwrap().parse().ok())
+                .flatten()
+        })
+        .collect();
+    lines.sort();
+    lines
+}
+
+/// Definition bodies the parser reads; each is unused and must warn once.
+const READ: &[&str] = &[
+    "[u]: /url  ",
+    "[u]: /url\t",
+    "[u]: /url \"t\"  ",
+    "[u]: <a b>  ",
+    "[u]: /url \"title\nmore\"",
+    "[u]: /url\n\"title\nmore\"",
+    "[u]: /url\n\"title\nmore\"  ",
+    "[u]:\n    >>",
+    "[u]:\n    >",
+    "[u]:\n    >> \"t\"",
+];
+
+/// Bodies the parser does not read as a definition; no warning.
+const NOT_READ: &[&str] = &["[u]:\n>>", "[u]:\n >>", "[u]: /url \"t\"\u{a0}"];
+
+#[test]
+fn definitions_the_parser_reads_are_judged_in_every_container() {
+    let mut failures = Vec::new();
+    for kind in KINDS {
+        for body in READ {
+            let document = format!("# T\n\n{}\n", wrap(kind, body));
+            let defs = oracle(&document);
+            if defs.len() != 1 {
+                failures.push(format!("oracle disagrees with the fixture {document:?}: {defs:?}"));
+                continue;
+            }
+            let got = md053_lines(&document);
+            if got != vec![3] {
+                failures.push(format!("{document:?}: expected one warning at line 3, got {got:?}"));
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "{} failures:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
+#[test]
+fn text_the_parser_does_not_read_as_a_definition_is_not_judged() {
+    let mut failures = Vec::new();
+    for kind in KINDS {
+        for body in NOT_READ {
+            let document = format!("# T\n\n{}\n", wrap(kind, body));
+            let defs = oracle(&document);
+            // A definition-looking line that is paragraph text in the oracle
+            // must not warn; the one NBSP row is a definition in no container.
+            if !defs.is_empty() {
+                continue;
+            }
+            let got = md053_lines(&document);
+            if !got.is_empty() {
+                failures.push(format!("{document:?}: expected no warning, got {got:?}"));
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "{} failures:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
+#[test]
+fn harness_sees_a_warning_and_its_absence() {
+    assert_eq!(md053_lines("# T\n\n[u]: /url\n"), vec![3]);
+    assert!(md053_lines("# T\n\n[u]: /url\n\nSee [u].\n").is_empty());
+}
+
+#[test]
+fn md009_still_reports_and_fixes_trailing_spaces_on_a_definition() {
+    let document = "# T\n\n[u]: /url   \n\nSee [u].\n";
+    let (stdout, _, _) = run(&["check", "--enable", "MD009"], document, None);
+    assert!(stdout.contains("[MD009]") && stdout.contains("doc.md:3:"), "{stdout}");
+    let (_, fixed, _) = run(&["check", "--fix", "--enable", "MD009"], document, None);
+    assert_eq!(fixed, "# T\n\n[u]: /url\n\nSee [u].\n");
+}

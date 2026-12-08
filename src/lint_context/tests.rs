@@ -7606,3 +7606,441 @@ fn reference_definition_matches_labels_the_way_commonmark_does() {
     assert!(ctx.reference_definition("mylabel").is_none());
     assert!(ctx.reference_definition("my label two").is_none());
 }
+
+mod definition_reading {
+    use super::*;
+
+    fn defs(content: &str) -> Vec<ReferenceDef> {
+        LintContext::new(content, MarkdownFlavor::Standard, None)
+            .reference_definitions()
+            .to_vec()
+    }
+
+    #[test]
+    fn trailing_whitespace_after_the_destination_is_part_of_no_value() {
+        for (content, end) in [
+            ("[u]: /url  \n", "[u]: /url".len()),
+            ("[u]: /url\t\n", "[u]: /url".len()),
+            ("[u]: /url \t \n", "[u]: /url".len()),
+            ("[u]: <a b>  \n", "[u]: <a b>".len()),
+            ("[u]: /url \"t\"  \n", "[u]: /url \"t\"".len()),
+            ("[u]: /url\x0b\n", "[u]: /url".len()),
+        ] {
+            let d = defs(content);
+            assert_eq!(d.len(), 1, "{content:?} is a definition");
+            assert_eq!(d[0].byte_end, end, "{content:?} extent excludes trailing whitespace");
+        }
+        assert_eq!(defs("[u]: /url  \n")[0].url, "/url");
+        assert_eq!(defs("[u]: <a b>  \n")[0].destination, "a b");
+        assert_eq!(defs("[u]: /url \"t\"  \n")[0].title.as_deref(), Some("t"));
+    }
+
+    #[test]
+    fn trailing_whitespace_control_without_spaces_is_unchanged() {
+        let d = defs("[u]: /url\n");
+        assert_eq!(d.len(), 1);
+        assert_eq!(d[0].byte_end, "[u]: /url".len());
+    }
+
+    #[test]
+    fn a_title_that_closes_on_a_later_line_is_read_whole() {
+        let content = "[u]: /url \"title\nmore\"\n";
+        let d = defs(content);
+        assert_eq!(d.len(), 1);
+        assert_eq!(d[0].title.as_deref(), Some("title\nmore"));
+        assert_eq!(d[0].byte_end, content.trim_end().len());
+        assert_eq!(d[0].title_byte_start, Some(content.find('"').unwrap()));
+        assert_eq!(d[0].title_byte_end, Some(content.trim_end().len()));
+        let ctx = LintContext::new(content, MarkdownFlavor::Standard, None);
+        assert!(ctx.is_in_reference_def(content.find("more").unwrap()));
+    }
+
+    #[test]
+    fn a_title_opened_on_the_next_line_closing_later_is_read_whole() {
+        let content = "[u]: /url\n  \"title\n  more\"\n";
+        let d = defs(content);
+        assert_eq!(d.len(), 1);
+        assert_eq!(d[0].title.as_deref(), Some("title\nmore"));
+        assert_eq!(d[0].byte_end, content.trim_end().len());
+        assert_eq!(d[0].title_byte_start, Some(content.find('"').unwrap()));
+        assert_eq!(d[0].title_byte_end, Some(content.trim_end().len()));
+    }
+
+    #[test]
+    fn a_nonbreaking_space_after_a_title_is_not_a_title() {
+        // The parser's whitespace set excludes U+00A0: on the destination line the
+        // text after the destination is not a title, so no definition is read.
+        assert!(defs("[u]: /url \"t\"\u{a0}\n").is_empty());
+        // On the next line the definition stays `/url`, untitled.
+        let d = defs("[u]: /url\n\"t\"\u{a0}\n");
+        assert_eq!(d.len(), 1);
+        assert_eq!(d[0].title, None);
+        assert_eq!(d[0].byte_end, "[u]: /url".len());
+    }
+
+    #[test]
+    fn a_title_line_inside_a_nested_quote_is_not_a_title() {
+        let d = defs("[u]: /url\n> \"t\n> b\"\n");
+        assert_eq!(d.len(), 1);
+        assert_eq!(d[0].title, None);
+        assert_eq!(d[0].byte_end, "[u]: /url".len());
+    }
+
+    #[test]
+    fn a_literal_quote_marker_inside_a_quoted_title_is_kept() {
+        let d = defs("> [u]: /url \"a\n>b\"\n");
+        assert_eq!(d.len(), 1);
+        assert_eq!(d[0].title.as_deref(), Some("a\nb"));
+    }
+
+    #[test]
+    fn character_references_in_a_one_line_title_are_decoded() {
+        let d = defs("[u]: /url \"a&amp;b\"\n");
+        assert_eq!(d[0].title.as_deref(), Some("a&b"));
+    }
+
+    #[test]
+    fn an_indented_marker_run_on_the_destination_line_is_the_destination() {
+        for (content, dest) in [("[u]:\n    >>\n", ">>"), ("[u]:\n    >\n", ">")] {
+            let d = defs(content);
+            assert_eq!(d.len(), 1, "{content:?}");
+            assert_eq!(d[0].destination, dest, "{content:?}");
+        }
+    }
+
+    #[test]
+    fn an_unindented_marker_run_is_a_quote_not_a_destination() {
+        assert!(defs("[u]:\n>>\n").is_empty());
+        assert!(defs("[u]:\n >>\n").is_empty());
+        assert!(defs("[u]:\n  >>\n").is_empty());
+    }
+
+    #[test]
+    fn an_indented_marker_run_inside_containers() {
+        let d = defs("- [u]:\n      >>\n");
+        assert_eq!(d.len(), 1, "list item");
+        assert_eq!(d[0].destination, ">>");
+        let d = defs("> [u]:\n>     >>\n");
+        assert_eq!(d.len(), 1, "blockquote");
+        assert_eq!(d[0].destination, ">>");
+        let d = defs("1. a\n\n   - b\n\n     [u]:\n         >>\n");
+        assert_eq!(d.len(), 1, "nested list");
+        assert_eq!(d[0].destination, ">>");
+    }
+
+    #[test]
+    fn a_definition_the_baseline_reads_keeps_its_reading_in_mixed_stacks() {
+        // The comment-reference exemption sees the written destination.
+        let d = defs("1.  item\n\n    > [u]:\n    > &#35;\n");
+        assert_eq!(d.len(), 1);
+        assert_eq!(d[0].url, "&#35;");
+        assert_eq!(d[0].destination, "#");
+        // A one-line title keeps its delimiters' range in a mixed stack.
+        let content = "  > [u]:\n  > /url \"a   \n    >b\"\n";
+        let d = defs(content);
+        assert_eq!(d.len(), 1);
+        assert!(d[0].title_byte_start.is_some());
+        assert!(d[0].title_byte_end.is_some());
+    }
+
+    #[test]
+    fn a_marker_indented_inside_a_quoted_title_is_literal_text() {
+        let d = defs("> [u]: /url \"a\n>     >b\"\n");
+        assert_eq!(d.len(), 1);
+        assert_eq!(d[0].title.as_deref(), Some("a\n>b"));
+    }
+
+    #[test]
+    fn a_flavor_only_definition_decodes_character_references_as_the_parser_does() {
+        let destination = |written: &str| {
+            let content = format!("::: {{.note}}\n[u]: {written}\n:::\n");
+            let ctx = LintContext::new(&content, MarkdownFlavor::Pandoc, None);
+            let d = ctx.reference_definitions();
+            assert_eq!(d.len(), 1, "{content:?} has one definition");
+            d[0].destination.clone()
+        };
+        // More digits than the grammar allows stay literal.
+        assert_eq!(destination("/p&#000000065;"), "/p&#000000065;");
+        assert_eq!(destination("/p&#65;"), "/pA");
+        assert_eq!(destination("/p&#128;"), "/p\u{80}");
+        assert_eq!(destination("/p&#0;"), "/p\u{fffd}");
+        // The escaped ampersand is literal and opens no reference.
+        assert_eq!(destination("/p&a\\&amp;y"), "/p&a&amp;y");
+    }
+
+    #[test]
+    fn a_fallback_link_keeps_its_written_destination() {
+        let content = "!!! note\n\n    [t](/p&#32;q)\n";
+        let ctx = LintContext::new(content, MarkdownFlavor::MkDocs, None);
+        assert_eq!(ctx.links().len(), 1);
+        assert_eq!(ctx.links()[0].url, "/p&#32;q");
+    }
+
+    #[test]
+    fn a_marker_indented_in_a_title_outside_a_quote_is_literal_text() {
+        let d = defs("[u]: /url \"a\n    >b\"\n");
+        assert_eq!(d.len(), 1);
+        assert_eq!(d[0].title.as_deref(), Some("a\n>b"));
+    }
+
+    #[test]
+    fn a_flavor_only_title_decodes_from_the_written_text() {
+        let content = "::: {.note}\n[u]: /a( \"x\\&amp;y\"\n:::\n";
+        let ctx = LintContext::new(content, MarkdownFlavor::Pandoc, None);
+        let d = ctx.reference_definitions();
+        assert_eq!(d.len(), 1);
+        assert_eq!(d[0].title.as_deref(), Some("x&amp;y"));
+    }
+
+    #[test]
+    fn a_title_in_a_quote_nested_in_a_list_is_the_parsers_title() {
+        for content in [
+            "- a\n\n    > [u]: /url \"a\n    > b\"\n",
+            "- a\n\n  > [u]: /url \"a\n  > b\"\n",
+            "1. a\n\n   > [u]: /url \"a\n   > b\"\n",
+            "- a\n\n    > [u]: /url \"a\n    >     >b\"\n",
+        ] {
+            let parser = pulldown_cmark::Parser::new_ext(content, crate::utils::rumdl_parser_options_for(content));
+            let expected = parser
+                .reference_definitions()
+                .iter()
+                .next()
+                .map(|(_, definition)| definition.title.as_ref().map(ToString::to_string));
+            let d = defs(content);
+            assert_eq!(d.len(), 1, "{content:?}");
+            assert_eq!(Some(d[0].title.clone()), expected, "{content:?}");
+        }
+    }
+
+    #[test]
+    fn a_destination_with_a_nonbreaking_space_is_prose_to_mkdocs() {
+        let listed = |content: &str, flavor| LintContext::new(content, flavor, None).reference_definitions().len();
+        for content in ["[u]: /one\u{a0}two\n", "[u]:\n  /one\u{a0}two\n", "[u]: <one two>\n"] {
+            assert_eq!(listed(content, MarkdownFlavor::Standard), 1, "{content:?}");
+            assert_eq!(listed(content, MarkdownFlavor::MkDocs), 0, "{content:?}");
+        }
+        assert_eq!(listed("[u]: /one-two\n", MarkdownFlavor::MkDocs), 1);
+        assert_eq!(listed("[u]:\n  </one-two>\n", MarkdownFlavor::MkDocs), 1);
+    }
+
+    #[test]
+    fn a_control_character_after_a_definition_is_prose_to_mkdocs() {
+        let listed = |content: &str| {
+            LintContext::new(content, MarkdownFlavor::MkDocs, None)
+                .reference_definitions()
+                .len()
+        };
+        for content in ["[u]: /url\u{b}\n", "[u]: /url \u{c}\n", "[u]: /url \"t\"\u{b}\n"] {
+            assert_eq!(listed(content), 0, "{content:?}");
+        }
+        for content in ["[u]: /url\t\n", "[u]: /url  \r\n", "[u]: /url \"t\" \n", "[u]: /url"] {
+            assert_eq!(listed(content), 1, "{content:?}");
+        }
+        // On a line of its own, the title alone becomes prose.
+        for content in ["[u]: /url\n\"t\"\u{b}\n", "> [u]: /url\n> \"t\"\u{c}\n"] {
+            let ctx = LintContext::new(content, MarkdownFlavor::MkDocs, None);
+            let read = ctx
+                .reference_definitions()
+                .iter()
+                .map(|d| (d.title.clone(), d.title_byte_start, &content[d.byte_offset..d.byte_end]))
+                .collect::<Vec<_>>();
+            assert_eq!(read, [(None, None, "[u]: /url")], "{content:?}");
+        }
+    }
+
+    #[test]
+    fn a_control_character_before_a_destination_or_title_is_prose_to_mkdocs() {
+        let read = |content: &str| {
+            let ctx = LintContext::new(content, MarkdownFlavor::MkDocs, None);
+            ctx.reference_definitions()
+                .iter()
+                .map(|d| (d.title.clone(), content[d.byte_offset..d.byte_end].to_string()))
+                .collect::<Vec<_>>()
+        };
+        for content in [
+            "[u]: /url\u{b}\"t\"\n",
+            "[u]:\u{b}/url\n",
+            "[u]:\u{c}/url \"t\"\n",
+            "[u]: /url \u{b} \"t\"\n",
+        ] {
+            assert_eq!(read(content), [], "{content:?}");
+        }
+        for (content, title, source) in [
+            ("[u]: /url\t\"t\"\n", Some("t"), "[u]: /url\t\"t\""),
+            ("[u]:\t/url\n", None, "[u]:\t/url"),
+            ("[u]:\n  /url\n", None, "[u]:\n  /url"),
+            // On a line of its own, the title alone becomes prose.
+            ("[u]: /url\n\u{b}\"t\"\n", None, "[u]: /url"),
+        ] {
+            assert_eq!(
+                read(content),
+                [(title.map(str::to_string), source.to_string())],
+                "{content:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn mkdocs_reads_a_title_on_the_next_line_greedily() {
+        let read = |content: &str, flavor| {
+            LintContext::new(content, flavor, None)
+                .reference_definitions()
+                .iter()
+                .map(|d| (d.title.clone(), content[d.byte_offset..d.byte_end].to_string()))
+                .collect::<Vec<_>>()
+        };
+        let one = |title: Option<&str>, source: &str| vec![(title.map(str::to_string), source.to_string())];
+        for (content, title, source) in [
+            (
+                "[a]: /one\n\"A \"quoted\" title\"\n",
+                "A \"quoted\" title",
+                "[a]: /one\n\"A \"quoted\" title\"",
+            ),
+            ("[a]: /one\n  'x'\n", "x", "[a]: /one\n  'x'"),
+            ("[a]: /one\n(a) (b)\n", "a) (b", "[a]: /one\n(a) (b)"),
+            ("[a]: /one\n\t\"x\"  \r\n", "x", "[a]: /one\n\t\"x\""),
+            (
+                "> [a]: /one\n> \"x \"y\" z\"\n",
+                "x \"y\" z",
+                "[a]: /one\n> \"x \"y\" z\"",
+            ),
+            // A lazy line with fewer quote markers still continues the quote.
+            ("> [a]: /one\n\"x\"\n", "x", "[a]: /one\n\"x\""),
+            // The title is decoded like every other definition title.
+            (
+                "[a]: /one\n\"A &amp; \\* \"q\"\"\n",
+                "A & * \"q\"",
+                "[a]: /one\n\"A &amp; \\* \"q\"\"",
+            ),
+        ] {
+            assert_eq!(
+                read(content, MarkdownFlavor::MkDocs),
+                one(Some(title), source),
+                "{content:?}"
+            );
+        }
+        // CommonMark reads no title where the greedy match spans an inner delimiter.
+        for content in ["[a]: /one\n\"A \"quoted\" title\"\n", "[a]: /one\n(a) (b)\n"] {
+            assert_eq!(
+                read(content, MarkdownFlavor::Standard),
+                one(None, "[a]: /one"),
+                "{content:?}"
+            );
+        }
+        for content in [
+            "[a]: /one\n\"x\" more\n",
+            "[a]: /one\n\"x'\n",
+            "[a]: /one\n\"x)\n",
+            "[a]: /one\n\u{a0}\"x\"\n",
+            "[a]: /one\n\n\"x\"\n",
+            "[a]: /one\n\"\n",
+            // A quote marker the definition's line lacks opens a new quote.
+            "[a]: /one\n> \"x\"\n",
+            "- [a]: /one\n  > \"x\"\n",
+        ] {
+            assert_eq!(
+                read(content, MarkdownFlavor::MkDocs),
+                one(None, "[a]: /one"),
+                "{content:?}"
+            );
+        }
+        assert_eq!(
+            read("> [a]: /one\n> > \"x\"\n", MarkdownFlavor::MkDocs),
+            one(None, "[a]: /one")
+        );
+    }
+
+    #[test]
+    fn a_title_spanning_lines_is_prose_to_mkdocs() {
+        let read = |content: &str, flavor| {
+            LintContext::new(content, flavor, None)
+                .reference_definitions()
+                .iter()
+                .map(|d| {
+                    let title_range = d.title_byte_start.zip(d.title_byte_end);
+                    (
+                        d.title.clone(),
+                        title_range,
+                        content[d.byte_offset..d.byte_end].to_string(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        // Opened on the line of the destination, the title takes the definition with it.
+        for content in [
+            "[u]: /url \"title\nmore\"\n",
+            "[u]:\n  /url \"title\n  more\"\n",
+            "[u]: /url \"title\rmore\"\n",
+        ] {
+            assert_eq!(read(content, MarkdownFlavor::Standard).len(), 1, "{content:?}");
+            assert_eq!(read(content, MarkdownFlavor::MkDocs), [], "{content:?}");
+        }
+        // Opened on a line of its own, it is prose after an untitled definition.
+        for (content, definition) in [
+            ("[u]: /url\n  \"title\n  more\"\n", "[u]: /url"),
+            ("[u]: /url\r\n\"title\r\nmore\"\r\n", "[u]: /url"),
+            ("> [u]: /url\n> \"title\n> more\"\n", "[u]: /url"),
+        ] {
+            let standard = read(content, MarkdownFlavor::Standard);
+            assert_eq!(standard.len(), 1, "{content:?}");
+            assert_eq!(
+                standard[0].0.as_deref().map(|t| t.contains("more")),
+                Some(true),
+                "{content:?}"
+            );
+            assert!(standard[0].1.is_some(), "{content:?}");
+            assert_eq!(
+                read(content, MarkdownFlavor::MkDocs),
+                [(None, None, definition.to_string())],
+                "{content:?}"
+            );
+        }
+        // A title on the line after the destination is one line.
+        let one_line = read("[u]: /url\n    \"title\"\n", MarkdownFlavor::MkDocs);
+        assert_eq!(one_line.len(), 1);
+        assert_eq!(one_line[0].0.as_deref(), Some("title"));
+    }
+
+    #[test]
+    fn kramdown_reads_a_definition_from_one_line() {
+        let read = |content: &str, flavor| {
+            LintContext::new(content, flavor, None)
+                .reference_definitions()
+                .iter()
+                .map(|d| (d.title.clone(), content[d.byte_offset..d.byte_end].to_string()))
+                .collect::<Vec<_>>()
+        };
+        // A title spanning lines, a destination after the label's line and a label
+        // holding `]` make prose of the whole definition.
+        for content in [
+            "[u]: /url \"title\nmore\"\n",
+            "[u]: /url 'title\nmore'\n",
+            "[u]:\n  /url\n",
+            "[u]:\n  /url \"title\"\n",
+            "[u\\]v]: /url\n",
+        ] {
+            assert_eq!(read(content, MarkdownFlavor::Standard).len(), 1, "{content:?}");
+            assert_eq!(read(content, MarkdownFlavor::Kramdown), [], "{content:?}");
+        }
+        // Opened on a line of its own, such a title is prose after an untitled definition.
+        for content in ["[u]: /url\n  \"title\n  more\"\n", "> [u]: /url\n> \"title\n> more\"\n"] {
+            assert_eq!(
+                read(content, MarkdownFlavor::Kramdown),
+                [(None, "[u]: /url".to_string())],
+                "{content:?}"
+            );
+        }
+        // A title on one line, also the line after the destination, is read.
+        for (content, written) in [
+            ("[u]: /url \"title\"\n", "[u]: /url \"title\""),
+            ("[u]: /url\n  \"title\"\n", "[u]: /url\n  \"title\""),
+            ("- [u]: /url \"title\"\n", "[u]: /url \"title\""),
+        ] {
+            assert_eq!(
+                read(content, MarkdownFlavor::Kramdown),
+                [(Some("title".to_string()), written.to_string())],
+                "{content:?}"
+            );
+        }
+    }
+}
