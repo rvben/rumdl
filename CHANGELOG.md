@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.1](https://github.com/rvben/rumdl/compare/v0.4.0...v0.4.1) - 2026-12-08
+
+### Added
+
+- **MD052**: name a definition that continues a paragraph ([244ae56](https://github.com/rvben/rumdl/commit/244ae56f53dbb98774571a22aa6798c252873705))
+
+### Fixed
+
+- **MD053**: check definitions inside blockquotes and nested list items ([7179df9](https://github.com/rvben/rumdl/commit/7179df9f615ead8bd241be57d842a390290e3e00))
+- **MD053**: report unused wrapped link reference definitions (#1060) ([5311abc](https://github.com/rvben/rumdl/commit/5311abc04562725fa87c705a9ef606d7f03b37ef))
+
 ## [0.4.0](https://github.com/rvben/rumdl/compare/v0.3.11...v0.4.0) - 2026-12-08
 
 ### Breaking Changes
