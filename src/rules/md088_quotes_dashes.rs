@@ -404,10 +404,18 @@ impl MD088QuotesDashes {
         // Modifier_Letter, not punctuation: Crimean Tatar, Nenets and Chechen spell
         // words with it, so rewriting it to ASCII changes a word rather than its
         // typography. U+02BB, the Hawaiian okina, is the same category and is absent
-        // for the same reason.
+        // for the same reason. The guillemets and the CJK quotation marks
+        // U+301D, U+301E and U+301F are absent too: they are the quotation marks
+        // of their languages, not look-alikes of the ASCII ones.
         match c {
-            '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}' | '\u{2032}' if self.config.normalize_quotes => Some("'"),
-            '\u{201C}' | '\u{201D}' | '\u{201E}' | '\u{201F}' | '\u{2033}' if self.config.normalize_quotes => {
+            '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}' | '\u{2032}' | '\u{2035}'
+                if self.config.normalize_quotes =>
+            {
+                Some("'")
+            }
+            '\u{201C}' | '\u{201D}' | '\u{201E}' | '\u{201F}' | '\u{2033}' | '\u{2036}'
+                if self.config.normalize_quotes =>
+            {
                 Some("\"")
             }
             '\u{2010}' | '\u{2011}' | '\u{2012}' | '\u{2013}' | '\u{2014}' | '\u{2015}'
@@ -623,6 +631,28 @@ mod tests {
 
         let fixed = rule.fix(&ctx).unwrap();
         assert_eq!(fixed, "Dash variants: ------");
+    }
+
+    #[test]
+    fn test_detects_and_fixes_reversed_prime_marks() {
+        let rule = MD088QuotesDashes::default();
+        let ctx = LintContext::new("Marks: a\u{2035} and b\u{2036}", MarkdownFlavor::Standard, None);
+
+        let warnings = rule.check(&ctx).unwrap();
+        assert_eq!(warnings.len(), 2);
+        assert!(warnings.iter().all(|w| w.fix.is_some()));
+
+        assert_eq!(rule.fix(&ctx).unwrap(), "Marks: a' and b\"");
+    }
+
+    #[test]
+    fn test_cjk_quotation_marks_are_left_alone() {
+        let rule = MD088QuotesDashes::default();
+        let content = "\u{301D}\u{5F15}\u{7528}\u{301E} and \u{301D}\u{5F15}\u{7528}\u{301F}";
+        let ctx = LintContext::new(content, MarkdownFlavor::Standard, None);
+
+        assert!(rule.check(&ctx).unwrap().is_empty());
+        assert_eq!(rule.fix(&ctx).unwrap(), content);
     }
 
     #[test]
