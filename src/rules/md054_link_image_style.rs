@@ -1567,6 +1567,23 @@ mod fix_tests {
     }
 
     #[test]
+    fn fix_withheld_definition_leaves_the_existing_one_reusable() {
+        // In MkDocs a new definition whose title needs escapes is withheld, but
+        // the existing definition for the same destination stays reusable.
+        let config = md054_config::MD054Config {
+            inline: false,
+            preferred_style: PreferredStyles::from_iter([PreferredStyle::Collapsed, PreferredStyle::Full]),
+            ..Default::default()
+        };
+        let rule = MD054LinkImageStyle::from_config_struct(config);
+        let content = "[x](/url \"A & B\")\n\n[u]: /url \"A & B\"\n";
+        let got = rule
+            .fix(&LintContext::new(content, MarkdownFlavor::MkDocs, None))
+            .unwrap();
+        assert_eq!(got, "[x][u]\n\n[u]: /url \"A & B\"\n");
+    }
+
+    #[test]
     fn fix_preferred_style_list_falls_back_to_next_when_first_unreachable() {
         // List `[autolink, full]`: URL is not autolinkable (relative), so the
         // first entry isn't reachable. Must fall back to the second (`full`).
@@ -2084,6 +2101,848 @@ mod fix_tests {
         // is skipped, not the key-name check).
         let keys = registry.config_keys_for("MD054").expect("md054 must be registered");
         assert!(keys.contains("preferred-style"));
+    }
+
+    // -------------------------------------------------------------------
+    // reuse of an existing definition compares what the parser reads
+    // -------------------------------------------------------------------
+
+    #[test]
+    fn fix_does_not_reuse_a_definition_whose_decoded_destination_differs() {
+        // `[a]` resolves to `/one&two`; the link resolves to `/one&amp;two`.
+        let rule = rule_inline_disallowed();
+        let content = "[a]: /one&amp;two\n\nSee [x](/one&amp;amp;two).\n";
+        let fixed = assert_round_trip_clean(&rule, content);
+        assert!(!fixed.contains("[x][a]"), "target changed, got:\n{fixed}");
+        assert!(fixed.contains("[a]: /one&amp;two"), "got:\n{fixed}");
+    }
+
+    #[test]
+    fn fix_does_not_reuse_a_definition_whose_destination_holds_a_c1_reference() {
+        // HTML readers turn `&#128;` into `\u{20AC}`, not U+0080, so the definition
+        // may point elsewhere than the link written with the character itself.
+        let rule = rule_inline_disallowed();
+        for flavor in [
+            MarkdownFlavor::Standard,
+            MarkdownFlavor::MkDocs,
+            MarkdownFlavor::Kramdown,
+        ] {
+            for link in ["/a\u{80}b", "/a\u{20AC}b"] {
+                let content = format!("[text]({link})\n\n[u]: /a&#128;b\n");
+                let got = rule.fix(&LintContext::new(&content, flavor, None)).unwrap();
+                assert_eq!(
+                    got,
+                    format!("[text][text]\n\n[u]: /a&#128;b\n\n[text]: {link}\n"),
+                    "{flavor:?} {content:?}"
+                );
+            }
+            // The same holds for a title.
+            for title in ["x\u{80}", "x\u{20AC}"] {
+                let content = format!("[text](/a \"{title}\")\n\n[u]: /a \"x&#128;\"\n");
+                let got = rule.fix(&LintContext::new(&content, flavor, None)).unwrap();
+                assert_eq!(
+                    got,
+                    format!("[text][text]\n\n[u]: /a \"x&#128;\"\n\n[text]: /a \"{title}\"\n"),
+                    "{flavor:?} {content:?}"
+                );
+            }
+            // Control: a reference outside the C1 range is reused.
+            let content = "[text](/a\u{FF}b)\n\n[u]: /a&#255;b\n";
+            let got = rule.fix(&LintContext::new(content, flavor, None)).unwrap();
+            assert_eq!(got, "[text][u]\n\n[u]: /a&#255;b\n", "{flavor:?}");
+            let content = "[text](/a \"x\u{FF}\")\n\n[u]: /a \"x&#255;\"\n";
+            let got = rule.fix(&LintContext::new(content, flavor, None)).unwrap();
+            assert_eq!(got, "[text][u]\n\n[u]: /a \"x&#255;\"\n", "{flavor:?}");
+        }
+    }
+
+    #[test]
+    fn fix_reuses_a_definition_whose_decoded_destination_matches() {
+        // Control: `/one&amp;two` and `/one&two` both read as `/one&two`.
+        let rule = rule_inline_disallowed();
+        let content = "[a]: /one&amp;two\n\nSee [x](/one&two).\n";
+        let fixed = assert_round_trip_clean(&rule, content);
+        assert!(fixed.contains("[x][a]"), "got:\n{fixed}");
+    }
+
+    #[test]
+    fn fix_does_not_attach_a_multi_line_title_to_an_untitled_link() {
+        let rule = rule_inline_disallowed();
+        for definition in ["[u]: /url \"title\n  more\"", "[u]: /url\n  \"title\n  more\""] {
+            let content = format!("{definition}\n\nSee [text](/url).\n");
+            let fixed = assert_round_trip_clean(&rule, &content);
+            assert!(!fixed.contains("[text][u]"), "title attached, got:\n{fixed}");
+        }
+    }
+
+    #[test]
+    fn fix_reuses_a_multi_line_titled_definition_for_the_same_title() {
+        let rule = rule_inline_disallowed();
+        let content = "[u]: /url\n  \"title\n  more\"\n\nSee [text](/url \"title\nmore\").\n";
+        let fixed = assert_round_trip_clean(&rule, content);
+        assert_eq!(
+            fixed, "[u]: /url\n  \"title\n  more\"\n\nSee [text][u].\n",
+            "the identical titled definition is reused"
+        );
+    }
+
+    #[test]
+    fn fix_does_not_reuse_a_definition_for_a_title_the_link_lacks_in_a_quote() {
+        // The definition's title holds a literal `>`; the link's does not.
+        let rule = rule_inline_disallowed();
+        let content = "> [u]: /url \"a\n>     >b\"\n\nSee [text](/url \"a&#10;b\").\n";
+        let parser = pulldown_cmark::Parser::new_ext(content, crate::utils::rumdl_parser_options_for(content));
+        let titles: Vec<_> = parser
+            .reference_definitions()
+            .iter()
+            .map(|(_, definition)| definition.title.as_ref().map(ToString::to_string))
+            .collect();
+        assert_eq!(
+            titles,
+            vec![Some("a\n>b".to_string())],
+            "the parser reads the quote marker as text"
+        );
+        let fixed = assert_round_trip_clean(&rule, content);
+        assert!(!fixed.contains("[text][u]"), "got:\n{fixed}");
+    }
+
+    #[test]
+    fn fix_keeps_a_stripped_title_out_of_the_identity_when_no_reading_matches_the_parser() {
+        let rule = rule_inline_disallowed();
+        let content = " > > [u]: /url \"a\n    > >b\"\n\nSee [text](/url \"a&#10;b\").\n";
+        let fixed = assert_round_trip_clean(&rule, content);
+        assert!(!fixed.contains("[text][u]"), "got:\n{fixed}");
+    }
+
+    #[test]
+    fn fix_leaves_a_mkdocs_container_link_with_a_character_reference_alone() {
+        // The parser reads an admonition body as code, so these links keep the
+        // text they were written with: `&amp;` is neither comparable with a
+        // definition's decoded value nor safe to copy into a new definition.
+        let rule = rule_inline_disallowed();
+        for content in [
+            "[a]: /one&amp;amp;two\n\n!!! note\n\n    See [text](/one&amp;two).\n",
+            "[a]: /url \"A&amp;amp;B\"\n\n!!! note\n\n    See [text](/url \"A&amp;B\").\n",
+            "!!! note\n\n    See [text](/one&amp;two).\n",
+            "!!! note\n\n    See [text](/url \"A&#38;B\").\n",
+            "!!! note\n\n    See ![alt](/one&amp;two.png) and ![alt](/i.png \"A&amp;B\").\n",
+        ] {
+            let ctx = LintContext::new(content, MarkdownFlavor::MkDocs, None);
+            assert_eq!(rule.fix(&ctx).unwrap(), content);
+        }
+    }
+
+    #[test]
+    fn fix_converts_a_mkdocs_container_link_without_a_character_reference() {
+        let rule = rule_inline_disallowed();
+        let content = "[a]: /one&amp;two\n\n!!! note\n\n    See [text](/url \"A B\") and [x](/one?a=1&b=2), not [y](/url \"A & B\").\n";
+        let ctx = LintContext::new(content, MarkdownFlavor::MkDocs, None);
+        let fixed = rule.fix(&ctx).unwrap();
+        // A title with `&` would need `\&` in a definition, which Python-Markdown keeps.
+        assert!(
+            fixed.contains("See [text][text] and [x][x], not [y](/url \"A & B\")."),
+            "got:\n{fixed}"
+        );
+    }
+
+    #[test]
+    fn fix_does_not_reuse_a_mkdocs_definition_written_with_a_backslash() {
+        let rule = rule_inline_disallowed();
+        let fixed = |content: &str, flavor| rule.fix(&LintContext::new(content, flavor, None)).unwrap();
+
+        // Python-Markdown resolves `[u]` to `/a\*b&c`, which is not the link's `/a*b&c`.
+        let escaped = "[x](/a*b&c)\n\n[y][u]\n\n[u]: /a\\*b&amp;c\n";
+        let mkdocs = fixed(escaped, MarkdownFlavor::MkDocs);
+        assert!(mkdocs.starts_with("[x][x]\n"), "got:\n{mkdocs}");
+        assert!(mkdocs.contains("\n[x]: /a*b&c\n"), "got:\n{mkdocs}");
+        assert!(fixed(escaped, MarkdownFlavor::Standard).starts_with("[x][u]\n"));
+
+        let plain = "[x](/a*b&c)\n\n[y][u]\n\n[u]: /a*b&amp;c\n";
+        assert!(fixed(plain, MarkdownFlavor::MkDocs).starts_with("[x][u]\n"));
+    }
+
+    #[test]
+    fn fix_compares_a_decoded_next_line_title_in_mkdocs() {
+        let rule = rule_inline_disallowed();
+        let fixed = |content: &str| {
+            rule.fix(&LintContext::new(content, MarkdownFlavor::MkDocs, None))
+                .unwrap()
+        };
+        // The definition's title reads `A & "quoted" title`, the link's
+        // `A &amp; "quoted" title`, so the link is not given that definition.
+        let content = "[text](/url 'A &amp;amp; \"quoted\" title')\n\n[a]: /url\n\"A &amp; \"quoted\" title\"\n";
+        assert_eq!(fixed(content), content);
+        // A link with the same decoded title reuses it.
+        let content = "[text](/url 'A & \"quoted\" title')\n\n[a]: /url\n\"A &amp; \"quoted\" title\"\n";
+        assert_eq!(fixed(content), "[text][a]\n\n[a]: /url\n\"A &amp; \"quoted\" title\"\n");
+    }
+
+    #[test]
+    fn fix_leaves_a_mkdocs_link_with_a_kept_backslash_alone() {
+        let rule = rule_inline_disallowed();
+        let fixed = |content: &str, flavor| rule.fix(&LintContext::new(content, flavor, None)).unwrap();
+
+        // Python-Markdown keeps a backslash before `&`, `"` or `:` in an inline link,
+        // so its href is `/a\&amp;b`, where the definition's is `/a&amp;b`.
+        let reusable = "[text](/a\\&amp;b)\n\n[id]: /a&amp;amp;b\n";
+        for content in [
+            reusable,
+            "[text](/a \"t\\\"q\")\n",
+            "[text](/a\\:b)\n",
+            "![alt](/a\\&amp;b)\n\n[id]: /a&amp;amp;b\n",
+        ] {
+            assert_eq!(fixed(content, MarkdownFlavor::MkDocs), content);
+        }
+        assert!(fixed(reusable, MarkdownFlavor::Standard).starts_with("[text][id]\n"));
+        // It drops one before a character it escapes, as CommonMark does.
+        assert_eq!(
+            fixed("[text](/a\\*b)\n", MarkdownFlavor::MkDocs),
+            "[text][text]\n\n[text]: /a*b\n"
+        );
+        assert_eq!(
+            fixed("[text](/a \"t\\*q\")\n", MarkdownFlavor::MkDocs),
+            "[text][text]\n\n[text]: /a \"t*q\"\n"
+        );
+        // The text is copied as written, so a backslash there is no obstacle.
+        assert_eq!(
+            fixed("[note\\: [a\\]] b](/url)\n\n[id]: /url\n", MarkdownFlavor::MkDocs),
+            "[note\\: [a\\]] b][id]\n\n[id]: /url\n"
+        );
+        assert_eq!(
+            fixed("![a\\:b](/url)\n\n[id]: /url\n", MarkdownFlavor::MkDocs),
+            "![a\\:b][id]\n\n[id]: /url\n"
+        );
+        assert_eq!(
+            fixed("[a\\] b\\: c](/url)\n\n[id]: /url\n", MarkdownFlavor::MkDocs),
+            "[a\\] b\\: c][id]\n\n[id]: /url\n"
+        );
+    }
+
+    #[test]
+    fn fix_leaves_a_kramdown_link_with_a_backslash_alone() {
+        let rule = rule_inline_disallowed();
+        let fixed = |content: &str, flavor| rule.fix(&LintContext::new(content, flavor, None)).unwrap();
+
+        // kramdown keeps every backslash in a destination or title, so a definition
+        // written with one is not the inline link's destination, and an inline link
+        // written with one has no definition CommonMark reads alike.
+        assert_eq!(
+            fixed("[x](/one*two&q)\n\n[a]: /one\\*two&amp;q\n", MarkdownFlavor::Kramdown),
+            "[x][x]\n\n[a]: /one\\*two&amp;q\n\n[x]: /one*two&q\n"
+        );
+        for content in ["[x](/one\\*two)\n", "[x](/u \"a \\* b\")\n", "![x](/one\\*two)\n"] {
+            assert_eq!(fixed(content, MarkdownFlavor::Kramdown), content);
+        }
+        assert_eq!(
+            fixed("[x](/one*two&q)\n\n[a]: /one\\*two&amp;q\n", MarkdownFlavor::Standard),
+            "[x][a]\n\n[a]: /one\\*two&amp;q\n"
+        );
+        // Without a backslash the definition is reused, and the text keeps its own.
+        assert_eq!(
+            fixed("[x\\*](/one&q)\n\n[a]: /one&amp;q\n", MarkdownFlavor::Kramdown),
+            "[x\\*][a]\n\n[a]: /one&amp;q\n"
+        );
+    }
+
+    #[test]
+    fn fix_reuses_a_kramdown_definition_only_with_a_quoted_title() {
+        let rule = rule_inline_disallowed();
+        let fixed = |content: &str, flavor| rule.fix(&LintContext::new(content, flavor, None)).unwrap();
+
+        // kramdown reads `(hello)` as part of the destination, not as a title.
+        for destination in ["/one", "/one&q"] {
+            let written = destination.replace('&', "&amp;");
+            let content = format!("[x]({destination} \"hello\")\n\n[a]: {written} (hello)\n");
+            assert_eq!(
+                fixed(&content, MarkdownFlavor::Kramdown),
+                format!("[x][x]\n\n[a]: {written} (hello)\n\n[x]: {destination} \"hello\"\n")
+            );
+            assert_eq!(
+                fixed(&content, MarkdownFlavor::Standard),
+                format!("[x][a]\n\n[a]: {written} (hello)\n")
+            );
+            for quoted in ["\"hello\"", "'hello'"] {
+                assert_eq!(
+                    fixed(
+                        &format!("[x]({destination} \"hello\")\n\n[a]: {written} {quoted}\n"),
+                        MarkdownFlavor::Kramdown
+                    ),
+                    format!("[x][a]\n\n[a]: {written} {quoted}\n")
+                );
+            }
+        }
+        // A destination ending in a parenthesis is still reused.
+        assert_eq!(
+            fixed(
+                "[x](/wiki/Foo_(bar))\n\n[a]: /wiki/Foo_(bar)\n",
+                MarkdownFlavor::Kramdown
+            ),
+            "[x][a]\n\n[a]: /wiki/Foo_(bar)\n"
+        );
+    }
+
+    #[test]
+    fn fix_reuses_a_kramdown_definition_only_when_kramdown_reads_it_alone() {
+        let rule = rule_inline_disallowed();
+        let fixed = |content: &str| {
+            rule.fix(&LintContext::new(content, MarkdownFlavor::Kramdown, None))
+                .unwrap()
+        };
+
+        for (content, expected) in [
+            // kramdown resolves `id` to its last definition, one CommonMark does
+            // not read because its destination holds spaces.
+            (
+                "[text](/a&b)\n\n[id]: /a&amp;b\n\n[id]: /other with spaces\n",
+                "[text][text]\n\n[id]: /a&amp;b\n\n[id]: /other with spaces\n\n[text]: /a&b\n",
+            ),
+            // kramdown adds the attributes of the list after a definition to the link.
+            (
+                "[text](/a&b)\n\n[id]: /a&amp;b\n{: rel=\"nofollow\" .private}\n",
+                "[text][text]\n\n[id]: /a&amp;b\n{: rel=\"nofollow\" .private}\n\n[text]: /a&b\n",
+            ),
+            (
+                "[text](/a&b)\n\n> [id]: /a&b\n> {: .private}\n",
+                "[text][text]\n\n> [id]: /a&b\n> {: .private}\n\n[text]: /a&b\n",
+            ),
+            // A new label avoids one only kramdown reads.
+            (
+                "[text](/a)\n\n[text]: /other with spaces\n",
+                "[text][text-2]\n\n[text]: /other with spaces\n\n[text-2]: /a\n",
+            ),
+            // kramdown ends a label on its line, so a label spanning lines is no
+            // definition of it, nor a second one of a label on one line.
+            ("[x](/x)\n\n[a\nb]: /x\n", "[x][x]\n\n[a\nb]: /x\n\n[x]: /x\n"),
+            (
+                "[x](/x)\n\n[a b]: /x\n\n[a\nb]: /y\n",
+                "[x][a b]\n\n[a b]: /x\n\n[a\nb]: /y\n",
+            ),
+            // A definition with no attribute list after it is reused.
+            (
+                "[text](/a&b)\n\n[id]: /a&amp;b\n\nA paragraph {: .private}\n",
+                "[text][id]\n\n[id]: /a&amp;b\n\nA paragraph {: .private}\n",
+            ),
+        ] {
+            assert_eq!(fixed(content), expected, "{content:?}");
+        }
+    }
+
+    #[test]
+    fn fix_reuses_a_definition_only_under_a_label_every_reader_matches() {
+        // Python-Markdown lowercases a whole label, so `ΟΣ` ends in a final sigma
+        // and matches `ος`; kramdown lowercases each character, so `ΟΣ` matches `οσ`.
+        let inline_off = rule_inline_disallowed();
+        let collapsed = MD054LinkImageStyle::new(true, true, false, false, true, true);
+        let fix = |rule: &MD054LinkImageStyle, content: &str, flavor| {
+            rule.fix(&LintContext::new(content, flavor, None)).unwrap()
+        };
+
+        // A later definition either reader matches to the label shadows it there.
+        for (flavor, definitions) in [
+            (
+                MarkdownFlavor::MkDocs,
+                "[\u{3BF}\u{3C2}]: /p&amp;q\n[\u{39F}\u{3A3}]: /other\n",
+            ),
+            (
+                MarkdownFlavor::Kramdown,
+                "[\u{3BF}\u{3C3}]: /p&amp;q\n\n[\u{39F}\u{3A3}]: /other\n",
+            ),
+        ] {
+            assert_eq!(
+                fix(&inline_off, &format!("[text](/p&q)\n\n{definitions}"), flavor),
+                format!("[text][text]\n\n{definitions}\n[text]: /p&q\n"),
+                "{flavor:?}"
+            );
+        }
+        // A definition alone under its label is reused, whichever sigma it ends in,
+        // unless the readers lowercase it differently: the link gets the label
+        // lowercased, `ος` for `ΟΣ`, which kramdown does not match to it. CommonMark
+        // and MDX fold case fully, so `ος` and `ΟΣ` match there.
+        for flavor in [
+            MarkdownFlavor::Standard,
+            MarkdownFlavor::MkDocs,
+            MarkdownFlavor::Kramdown,
+            MarkdownFlavor::Pandoc,
+        ] {
+            for label in ["\u{3BF}\u{3C2}", "\u{3BF}\u{3C3}", "\u{39F}\u{3C3}", "I\u{3A3}A"] {
+                let lowercased = label.to_lowercase();
+                assert_eq!(
+                    fix(&inline_off, &format!("[text](/p&q)\n\n[{label}]: /p&amp;q\n"), flavor),
+                    format!("[text][{lowercased}]\n\n[{label}]: /p&amp;q\n"),
+                    "{flavor:?} {label:?}"
+                );
+            }
+            let content = "[text](/p&q)\n\n[\u{39F}\u{3A3}]: /p&amp;q\n";
+            let expected = if flavor == MarkdownFlavor::Standard {
+                "[text][\u{3BF}\u{3C2}]\n\n[\u{39F}\u{3A3}]: /p&amp;q\n"
+            } else {
+                "[text][text]\n\n[\u{39F}\u{3A3}]: /p&amp;q\n\n[text]: /p&q\n"
+            };
+            assert_eq!(fix(&inline_off, content, flavor), expected, "{flavor:?}");
+        }
+        // MDX writes the label as micromark folds it, which matches every sigma.
+        for label in ["\u{3BF}\u{3C2}", "\u{3BF}\u{3C3}", "\u{39F}\u{3A3}", "I\u{3A3}A"] {
+            let content = format!("[text](/p&q)\n\n[{label}]: /p&amp;q\n");
+            let ctx = LintContext::new(&content, MarkdownFlavor::MDX, None);
+            assert!(ctx.has_mdx_parse(), "{label:?}");
+            let fixed = inline_off.fix(&ctx).unwrap();
+            assert!(
+                fixed.starts_with("[text][") && fixed.ends_with(&format!("]\n\n[{label}]: /p&amp;q\n")),
+                "{label:?} -> {fixed:?}"
+            );
+            assert!(!fixed.contains("[text][text]"), "{label:?} -> {fixed:?}");
+        }
+        // The label as written runs to its first unescaped bracket.
+        for label in ["a\\]b", "a\\\\", "\\\\\\]"] {
+            let content = format!("[text](/p)\n\n[{label}]: /p\n");
+            assert_eq!(
+                fix(&inline_off, &content, MarkdownFlavor::Standard),
+                format!("[text][{label}]\n\n[{label}]: /p\n"),
+                "{label:?}"
+            );
+        }
+        // A label written as the link text is reused only when both readers match
+        // it to the definition.
+        for (flavor, content) in [
+            (
+                MarkdownFlavor::MkDocs,
+                "[\u{3BF}\u{3C3}](/url)\n\n[\u{39F}\u{3A3}]: /url\n",
+            ),
+            (
+                MarkdownFlavor::Kramdown,
+                "[\u{39F}\u{3A3}](/url)\n\n[\u{3BF}\u{3C2}]: /url\n",
+            ),
+        ] {
+            assert_eq!(fix(&collapsed, content, flavor), content, "{flavor:?}");
+        }
+        assert_eq!(
+            fix(
+                &collapsed,
+                "[\u{3BF}\u{3C3}](/url)\n\n[\u{3BF}\u{3C3}]: /url\n",
+                MarkdownFlavor::MkDocs
+            ),
+            "[\u{3BF}\u{3C3}][]\n\n[\u{3BF}\u{3C3}]: /url\n"
+        );
+        // A full reference collapses when the flavor's reader matches its label to
+        // the text: CommonMark and MDX fold `ΟΣ` and `οσ` alike, Python-Markdown
+        // lowercases `ΟΣ` to `ος`.
+        let full_off = MD054LinkImageStyle::from_config_struct(md054_config::MD054Config {
+            full: false,
+            preferred_style: PreferredStyles::single(PreferredStyle::Collapsed),
+            ..Default::default()
+        });
+        let content = "[\u{39F}\u{3A3}][\u{3BF}\u{3C3}]\n\n[\u{3BF}\u{3C3}]: /a\n";
+        for flavor in [MarkdownFlavor::Standard, MarkdownFlavor::MDX] {
+            assert_eq!(
+                fix(&full_off, content, flavor),
+                "[\u{39F}\u{3A3}][]\n\n[\u{3BF}\u{3C3}]: /a\n",
+                "{flavor:?}"
+            );
+        }
+        assert_eq!(fix(&full_off, content, MarkdownFlavor::MkDocs), content);
+        // So does an inline link onto a definition whose label folds to its text.
+        let collapsed_only = MD054LinkImageStyle::from_config_struct(md054_config::MD054Config {
+            inline: false,
+            full: false,
+            shortcut: false,
+            preferred_style: PreferredStyles::single(PreferredStyle::Collapsed),
+            ..Default::default()
+        });
+        let content = "[STRASSE](/u)\n\n[stra\u{df}e]: /u\n";
+        for flavor in [MarkdownFlavor::Standard, MarkdownFlavor::MDX] {
+            assert_eq!(
+                fix(&collapsed_only, content, flavor),
+                "[STRASSE][]\n\n[stra\u{df}e]: /u\n",
+                "{flavor:?}"
+            );
+        }
+        assert_eq!(fix(&collapsed_only, content, MarkdownFlavor::MkDocs), content);
+    }
+
+    #[test]
+    fn fix_ignores_a_definition_inside_a_fence_python_markdown_reads() {
+        // autolink, collapsed, full, inline, shortcut, url_inline
+        let rule = MD054LinkImageStyle::new(true, true, false, false, false, true);
+        let fixed = |content: &str| {
+            rule.fix(&LintContext::new(content, MarkdownFlavor::MkDocs, None))
+                .unwrap()
+        };
+        let link = "[site](/url)\n\n[site]: /url\n\n";
+        for example in [
+            "```\n[site]: /example\n```\n",
+            "~~~ python\n[site]: /example\n~~~\n",
+            "- item\n\n```\n[site]: /example\n```\n",
+            "```{.a}\n[site]: /example\n```\n",
+            "``` hl_lines=\"1\"\n[site]: /example\n```\n",
+            "```python hl_lines='1 2'\n[site]: /example\n```\n",
+            "```.py hl_lines=\"1\" \n[site]: /example\n```\n",
+            "```{ .a title=\"x}y\" }\n[site]: /example\n```\n",
+            "```{a='x}y' }\n[site]: /example\n```\n",
+            "```{.a data-x=1}\n[site]: /example\n```\n",
+            "```{a=\"x}\n[site]: /example\n```\n",
+            "```{=}\n[site]: /example\n```\n",
+            "```{a=b c=\"}\"}\n[site]: /example\n```\n",
+            "```{}\n[site]: /example\n```\n",
+            // Python-Markdown expands tabs to spaces before it reads fences.
+            "~~~\n[site]: /example\n~~~\t\n",
+            "```\tpython\n[site]: /example\n```\n",
+        ] {
+            let content = format!("{link}{example}");
+            assert_eq!(
+                fixed(&content),
+                format!("[site][]\n\n[site]: /url\n\n{example}"),
+                "{example:?}"
+            );
+        }
+        // Python-Markdown reads a definition after a fence it does not close,
+        // one indented, or one whose info string `fenced_code` does not take,
+        // such as braces that do not pair up as an attribute list.
+        for example in [
+            "```\n[site]: /example\n````\n",
+            "   ```\n[site]: /example\n   ```\n",
+            "   ```\n[site]: /example\n```\n",
+            "```python title=\"x\"\n[site]: /example\n```\n",
+            "```{.a}{.b}\n[site]: /example\n```\n",
+            "```{.a} \n[site]: /example\n```\n",
+            "```{.a b=}c}\n[site]: /example\n```\n",
+            "```{a=\"x\" b}c}\n[site]: /example\n```\n",
+            "```{ }}\n[site]: /example\n```\n",
+            "```{a= c=\"}\"}\n[site]: /example\n```\n",
+        ] {
+            let content = format!("{link}{example}");
+            assert_eq!(fixed(&content), content, "{example:?}");
+        }
+    }
+
+    #[test]
+    fn fix_reuses_only_the_definition_a_label_resolves_to() {
+        let rule = rule_inline_disallowed();
+        let fixed = |content: &str, flavor| rule.fix(&LintContext::new(content, flavor, None)).unwrap();
+
+        // CommonMark resolves a label to its first definition, here one whose
+        // label spans two lines, so the later one is not reused.
+        for destination in ["/p", "/p&q"] {
+            let written = destination.replace('&', "&amp;");
+            assert_eq!(
+                fixed(
+                    &format!("[text]({destination})\n\n[multi\nword]: /other\n\n[multi word]: {written}\n"),
+                    MarkdownFlavor::Standard
+                ),
+                format!("[text][text]\n\n[multi\nword]: /other\n\n[multi word]: {written}\n\n[text]: {destination}\n")
+            );
+        }
+        // The two labels match by case folding, as CommonMark matches them.
+        let definitions = "[STRASSE\nword]: /other\n\n[stra\u{df}e word]: /p\n";
+        assert_eq!(
+            fixed(&format!("[text](/p)\n\n{definitions}"), MarkdownFlavor::Standard),
+            format!("[text][text]\n\n{definitions}\n[text]: /p\n")
+        );
+        // Nor is a label a definition on two lines holds written again.
+        let collapsed = MD054LinkImageStyle::new(true, true, false, false, true, true);
+        let content = "[multi word](/p)\n\n[multi\nword]: /other\n";
+        assert_eq!(
+            collapsed
+                .fix(&LintContext::new(content, MarkdownFlavor::Standard, None))
+                .unwrap(),
+            content
+        );
+        assert_eq!(
+            collapsed
+                .fix(&LintContext::new("[multi word](/p)\n", MarkdownFlavor::Standard, None))
+                .unwrap(),
+            "[multi word][]\n\n[multi word]: /p\n"
+        );
+        // kramdown resolves a label to its last definition, Python-Markdown too,
+        // which also reads a label closing on the next line.
+        for (definitions, flavor) in [
+            ("[u]: /p\n[u]: /other\n", MarkdownFlavor::Kramdown),
+            ("[u]: /p\n[u\n]: /other\n", MarkdownFlavor::MkDocs),
+            ("[u]: /p\n\n> [u\n> ]: /other\n", MarkdownFlavor::MkDocs),
+        ] {
+            assert_eq!(
+                fixed(&format!("[text](/p)\n\n{definitions}"), flavor),
+                format!("[text][text]\n\n{definitions}\n[text]: /p\n"),
+                "{definitions:?}"
+            );
+        }
+        // A label followed by more text on its line is no definition's.
+        assert_eq!(
+            fixed("[text](/p)\n\n[u]: /p\n\n[u] and\n]: more\n", MarkdownFlavor::MkDocs),
+            "[text][u]\n\n[u]: /p\n\n[u] and\n]: more\n"
+        );
+        // A single definition is reused in each flavor.
+        for flavor in [
+            MarkdownFlavor::Standard,
+            MarkdownFlavor::Kramdown,
+            MarkdownFlavor::MkDocs,
+        ] {
+            assert_eq!(fixed("[text](/p)\n\n[u]: /p\n", flavor), "[text][u]\n\n[u]: /p\n");
+        }
+    }
+
+    #[test]
+    fn fix_falls_back_to_the_next_preferred_style_a_link_cannot_take() {
+        let rule = MD054LinkImageStyle::from_config_struct(md054_config::MD054Config {
+            url_inline: false,
+            preferred_style: PreferredStyles::from_iter([PreferredStyle::Full, PreferredStyle::Autolink]),
+            ..Default::default()
+        });
+        let fixed = |content: &str, flavor| rule.fix(&LintContext::new(content, flavor, None)).unwrap();
+
+        // The definition would need an escape Python-Markdown keeps.
+        let escaped = "[https://example.com/?a=1&b=2;c=3](https://example.com/?a=1&b=2;c=3)\n";
+        assert_eq!(
+            fixed(escaped, MarkdownFlavor::MkDocs),
+            "<https://example.com/?a=1&b=2;c=3>\n"
+        );
+        // Python-Markdown reads no definition whose destination holds a space.
+        let spaced = "[https://example.com/a\u{a0}b](https://example.com/a\u{a0}b)\n";
+        assert_eq!(
+            fixed(spaced, MarkdownFlavor::MkDocs),
+            "<https://example.com/a\u{a0}b>\n"
+        );
+        // Other flavors read both definitions, so the first style still wins.
+        for content in [escaped, spaced] {
+            let standard = fixed(content, MarkdownFlavor::Standard);
+            assert!(standard.contains("][") && standard.contains("\n["), "got:\n{standard}");
+        }
+
+        // A style the link cannot take at all gives way to the next as well: the
+        // collapsed form would need the label `[text]`, which kramdown reads as a
+        // different definition.
+        let rule = MD054LinkImageStyle::from_config_struct(md054_config::MD054Config {
+            inline: false,
+            preferred_style: PreferredStyles::from_iter([PreferredStyle::Collapsed, PreferredStyle::Full]),
+            ..Default::default()
+        });
+        let content = "# T\n\n[text](/url \"hello\")\n\n[text]: /url (hello)\n";
+        let fixed = |flavor| rule.fix(&LintContext::new(content, flavor, None)).unwrap();
+        assert_eq!(
+            fixed(MarkdownFlavor::Kramdown),
+            "# T\n\n[text][text-2]\n\n[text]: /url (hello)\n\n[text-2]: /url \"hello\"\n"
+        );
+        // CommonMark reads the parenthesized title as the same one.
+        assert_eq!(
+            fixed(MarkdownFlavor::Standard),
+            "# T\n\n[text][]\n\n[text]: /url (hello)\n"
+        );
+    }
+
+    #[test]
+    fn fix_leaves_a_title_spanning_lines_inline_in_kramdown() {
+        // kramdown reads no definition whose title spans lines, so neither an
+        // existing one nor a new one can carry the title.
+        let rule = MD054LinkImageStyle::from_config_struct(md054_config::MD054Config {
+            inline: false,
+            ..Default::default()
+        });
+        let fixed = |content: &str, flavor| rule.fix(&LintContext::new(content, flavor, None)).unwrap();
+        for content in [
+            "# T\n\n[a](/url \"a\nb\")\n\n[id]: /url \"a\nb\"\n",
+            "# T\n\n[a](/url \"a\nb\")\n",
+        ] {
+            assert_eq!(fixed(content, MarkdownFlavor::Kramdown), content, "{content:?}");
+        }
+        // CommonMark reads both, so the link takes the definition there.
+        assert_eq!(
+            fixed(
+                "# T\n\n[a](/url \"a\nb\")\n\n[id]: /url \"a\nb\"\n",
+                MarkdownFlavor::Standard
+            ),
+            "# T\n\n[a][id]\n\n[id]: /url \"a\nb\"\n"
+        );
+        // A title on one line converts in kramdown too.
+        assert_eq!(
+            fixed("# T\n\n[a](/url \"a b\")\n", MarkdownFlavor::Kramdown),
+            "# T\n\n[a][a]\n\n[a]: /url \"a b\"\n"
+        );
+    }
+
+    #[test]
+    fn fix_leaves_a_mkdocs_link_no_definition_can_carry_alone() {
+        let rule = rule_inline_disallowed();
+        let fixed = |content: &str, flavor| rule.fix(&LintContext::new(content, flavor, None)).unwrap();
+
+        // Python-Markdown reads a definition only with a destination free of
+        // whitespace and a title on one line.
+        for content in [
+            "[text](/url \"title&#10;more\")\n\n[u]: /url \"title\nmore\"\n",
+            "[text](/url \"title\nmore\")\n",
+            "[text](/url \"first&#13;second\")\n",
+            "![alt](/image.png \"title\nmore\")\n",
+            "[text](<one two>)\n",
+            "[text](/one\u{a0}two)\n\n[other][u]\n\n[u]:\n  /one\u{a0}two\n",
+            "![alt](<one two.png>)\n",
+            "[text](/a\\z)\n\n[u]: /a\\z\n",
+            "[text](/a&b>)\n\n[u]: /a&b>\n",
+        ] {
+            assert_eq!(fixed(content, MarkdownFlavor::MkDocs), content);
+        }
+        let standard = fixed(
+            "[text](/url \"title&#10;more\")\n\n[u]: /url \"title\nmore\"\n",
+            MarkdownFlavor::Standard,
+        );
+        assert!(standard.starts_with("[text][u]\n"), "got:\n{standard}");
+        let image = fixed("![alt](/image.png \"title\nmore\")\n", MarkdownFlavor::Standard);
+        assert!(image.starts_with("![alt][alt]\n"), "got:\n{image}");
+        let spaced = fixed("[text](<one two>)\n", MarkdownFlavor::Standard);
+        assert!(spaced.starts_with("[text][text]\n"), "got:\n{spaced}");
+        let one_line = fixed("[text](/url \"title\")\n", MarkdownFlavor::MkDocs);
+        assert!(one_line.starts_with("[text][text]\n"), "got:\n{one_line}");
+
+        // Python-Markdown keeps a backslash escape in a definition, so a new one
+        // needing it is withheld, and its label stays free for the next link.
+        for content in [
+            "[x](/p?a=1&b=2;c=3)\n",
+            "[x](/p?a=1&b=2;c=3) and [y](/p?a=1&b=2;c=3)\n",
+            "[x](/u \"a\\\\b\")\n",
+            "![x](/p?a=1&b=2;c=3)\n",
+        ] {
+            assert_eq!(fixed(content, MarkdownFlavor::MkDocs), content);
+        }
+        // The freed label goes to the next destination and stays with it.
+        assert_eq!(
+            fixed(
+                "[x](/p?a=1&b=2;c=3) [x](/other) [z](/p?a=1&b=2;c=3) [x](/third)\n",
+                MarkdownFlavor::MkDocs
+            ),
+            "[x](/p?a=1&b=2;c=3) [x][x] [z](/p?a=1&b=2;c=3) [x][x-2]\n\n[x]: /other\n[x-2]: /third\n"
+        );
+        assert_eq!(
+            fixed("[x](/p?a=1&b=2;c=3) [x](/other)\n", MarkdownFlavor::MkDocs),
+            "[x](/p?a=1&b=2;c=3) [x][x]\n\n[x]: /other\n"
+        );
+        assert_eq!(
+            fixed("[x](/p?a=1&b=2;c=3)\n", MarkdownFlavor::Standard),
+            "[x][x]\n\n[x]: </p?a=1\\&b=2;c=3>\n"
+        );
+        let reused = "[x](/p?a=1&b=2;c=3)\n\n[u]: /p?a=1&b=2;c=3\n";
+        assert_eq!(fixed(reused, MarkdownFlavor::MkDocs), "[x][u]\n\n[u]: /p?a=1&b=2;c=3\n");
+    }
+
+    #[test]
+    fn fix_keeps_the_definition_of_a_mkdocs_reference_it_restyles() {
+        let fixed = |config: MD054Config, content: &str| {
+            MD054LinkImageStyle::from_config_struct(config)
+                .fix(&LintContext::new(content, MarkdownFlavor::MkDocs, None))
+                .unwrap()
+        };
+        let to_full = || MD054Config {
+            shortcut: false,
+            collapsed: false,
+            preferred_style: PreferredStyles::single(PreferredStyle::Full),
+            ..Default::default()
+        };
+        let to_shortcut = || MD054Config {
+            full: false,
+            preferred_style: PreferredStyles::single(PreferredStyle::Shortcut),
+            ..Default::default()
+        };
+
+        // A definition an inline link cannot reuse stays the definition of its own references.
+        assert_eq!(
+            fixed(to_full(), "See [u] and [u][].\n\n[u]: /a\\*b\n"),
+            "See [u][u] and [u][u].\n\n[u]: /a\\*b\n"
+        );
+        assert_eq!(
+            fixed(to_shortcut(), "[u][u]\n\n[u]: /url \"A&#10;B\"\n"),
+            "[u]\n\n[u]: /url \"A&#10;B\"\n"
+        );
+        // Of two definitions for a label Python-Markdown reads the last, so neither is reused.
+        let rule = rule_inline_disallowed();
+        let content = "[text](/p&q)\n\n[u]: /p&q\n[u]: /other\n";
+        let ctx = LintContext::new(content, MarkdownFlavor::MkDocs, None);
+        assert_eq!(
+            rule.fix(&ctx).unwrap(),
+            "[text][text]\n\n[u]: /p&q\n[u]: /other\n\n[text]: /p&q\n"
+        );
+        let ctx = LintContext::new(content, MarkdownFlavor::Standard, None);
+        assert!(rule.fix(&ctx).unwrap().starts_with("[text][u]\n"));
+        // Labels match trimmed and folded, and Python-Markdown also reads a
+        // definition directly after a paragraph line.
+        for content in [
+            "[text](/p&q)\n\n[u]: /p&q\n[ U ]: /other\n",
+            "[text](/p&q)\n\n[u]: /p&q\nText\n[u]: /other\n",
+            "[text](/p&q)\n\n> [u]: /p&q\n> Text\n> [u]: /other\n",
+            "[text](/p&q)\n\n[u]: /p&q\n\n- [u]: /other\n",
+            "[text](/p&q)\n\n[u]: /p&q\n\n1. > [u]: /other\n",
+            // Python-Markdown stores a label as written and looks it up with
+            // whitespace collapsed, so `[a  b]` is never found.
+            "[text](/p&q)\n\n[a  b]: /p&q\n",
+            "[text](/p&q)\n\n[a\tb]: /p&q\n",
+            "[text](/p&q)\n\n[ a ]: /p&q\n",
+            // Python-Markdown knows no `1)` list marker, and reads no definition in HTML.
+            "[text](/p&q)\n\n1) [u]: /p&amp;q\n",
+            "[text](/p&q)\n\n> 1) [u]: /p&amp;q\n",
+            "[text](/p&q)\n\n1) [u]: /p&amp;q\n\nText\n[u]: /other\n",
+            // A marker after paragraph text opens no list, so a definition after a
+            // marker is not reused.
+            "[text](/p&q)\n\nHere is a list:\n- [u]: /p&amp;q\n",
+            "[text](/p&q)\n\n1. [u]: /p&amp;q\n",
+            "[text](/p&q)\n\n> [u]: /p&amp;q\n",
+            "[text](/p&q)\n\n- a\n\n    [u]: /p&amp;q\n",
+            // Python-Markdown may read a definition that CommonMark keeps in HTML
+            // or a fence, so a second definition there makes the label ambiguous.
+            "[text](/p&q)\n\n[u]: /p&amp;q\n\n<div markdown=\"1\">\n[u]: /other\n</div>\n",
+            "[text](/p&q)\n\n[u]: /p&amp;q\n\n<DIV class=\"x\" Markdown>\n[u]: /other\n</DIV>\n",
+            "[text](/p&q)\n\n[u]: /p&amp;q\n\n<span>\n[u]: /other\n</span>\n",
+            "[text](/p&q)\n\n[u]: /p&amp;q\n\n  ~~~\n[u]: /other\n  ~~~\n",
+            "[text](/p&q)\n\n[u]: /p&amp;q\n\n<!--\n[u]: /other\n-->\n",
+            "[text](/p&q)\n\n[u]: /p&amp;q\n\n<div>\n[u]: /other\n</div>\n",
+            // Python-Markdown keeps a `<div>` raw across blank lines.
+            "[text](/p&q)\n\n<div>\n\n[u]: /p&amp;q\n\n</div>\n",
+            // Python-Markdown reads no definition with a control character before its title.
+            "[text](/p&q)\n\n[u]: /p&amp;q\u{b}\"ok\"\n",
+            // Python-Markdown reads the whole next line as the title, inner quotes included.
+            "[text](/p&q)\n\n[u]: /p&amp;q\n\"A \"quoted\" title\"\n",
+        ] {
+            let ctx = LintContext::new(content, MarkdownFlavor::MkDocs, None);
+            let got = rule.fix(&ctx).unwrap();
+            let rest = &content["[text](/p&q)".len()..];
+            assert_eq!(got, format!("[text][text]{rest}\n[text]: /p&q\n"), "{content:?}");
+        }
+        let content = "[text](/p&q \"ok\")\n\n[u]: /p&amp;q\u{b}\"ok\"\n";
+        let ctx = LintContext::new(content, MarkdownFlavor::MkDocs, None);
+        assert_eq!(
+            rule.fix(&ctx).unwrap(),
+            "[text][text]\n\n[u]: /p&amp;q\u{b}\"ok\"\n\n[text]: /p&q \"ok\"\n"
+        );
+        let plain = LintContext::new("[text](/p&q)\n\n[a b]: /p&q\n", MarkdownFlavor::MkDocs, None);
+        assert_eq!(rule.fix(&plain).unwrap(), "[text][a b]\n\n[a b]: /p&q\n");
+        for content in [
+            "[text](/p&q)\n\n   [u]: /p&amp;q\n",
+            "[text](/p&q)\n\n[u]: /p&amp;q\n\"A\" title\n",
+            "[text](/p&q)\n\n[u]: /p&amp;q\n\n<span>\n[v]: /other\n</span>\n",
+            // A quote after the definition is a new block, not its title.
+            "[text](/p&q)\n\n[u]: /p&amp;q\n> \"A quotation\"\n",
+        ] {
+            let ctx = LintContext::new(content, MarkdownFlavor::MkDocs, None);
+            let rest = &content["[text](/p&q)".len()..];
+            assert_eq!(rule.fix(&ctx).unwrap(), format!("[text][u]{rest}"), "{content:?}");
+        }
+        // Nor is a label defined only after paragraph text given to a new definition.
+        let content = "[d]\n\n[d](/new)\n\nText\n[d]: /old\n";
+        let ctx = LintContext::new(content, MarkdownFlavor::MkDocs, None);
+        assert_eq!(
+            rule.fix(&ctx).unwrap(),
+            "[d]\n\n[d][d-2]\n\nText\n[d]: /old\n\n[d-2]: /new\n"
+        );
+
+        // A multi-line title on its own line is prose, and `[x]` keeps its definition.
+        let rule = rule_inline_disallowed();
+        let content = "[x]\n\n[x](/else)\n\n[x]: /u\n\"title\nmore\"\n";
+        let ctx = LintContext::new(content, MarkdownFlavor::MkDocs, None);
+        assert_eq!(
+            rule.fix(&ctx).unwrap(),
+            "[x]\n\n[x][x-2]\n\n[x]: /u\n\"title\nmore\"\n\n[x-2]: /else\n"
+        );
+        // So does a title line ending in a control character.
+        let content = "[x]\n\n[x](/else)\n\n[x]: /u\n\"title\"\u{b}\n";
+        let ctx = LintContext::new(content, MarkdownFlavor::MkDocs, None);
+        assert_eq!(
+            rule.fix(&ctx).unwrap(),
+            "[x]\n\n[x][x-2]\n\n[x]: /u\n\"title\"\u{b}\n\n[x-2]: /else\n"
+        );
     }
 }
 

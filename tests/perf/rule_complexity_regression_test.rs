@@ -2930,6 +2930,36 @@ fn test_md054_long_line_linear_complexity() {
     }
 }
 
+/// A label left open is read up to the next bracket, each definition the line
+/// reading takes is found in one lookup, and so is the close of each fence, so
+/// neither a paragraph of open labels, a long list of definitions nor a run of
+/// unclosed fences is rescanned once per line.
+#[test]
+fn test_md054_definition_reading_linear_complexity() {
+    let rule = MD054LinkImageStyle::new(true, true, true, false, true, true);
+    for (name, flavor, unit) in [
+        ("open labels", MarkdownFlavor::MkDocs, "[a\n"),
+        ("definitions", MarkdownFlavor::Standard, "[d{}]: /d{}\n"),
+        ("unclosed fences", MarkdownFlavor::MkDocs, "```a\n"),
+    ] {
+        let durations: Vec<_> = [4000, 8000, 16000]
+            .into_iter()
+            .map(|count| {
+                let lines: String = (0..count).map(|i| unit.replace("{}", &i.to_string())).collect();
+                let content = if name == "open labels" {
+                    format!("{lines}[x](/u)\n")
+                } else {
+                    format!("[x](/u)\n\n{lines}")
+                };
+                let ctx = LintContext::new(&content, flavor, None);
+                assert_eq!(rule.check(&ctx).unwrap().len(), 1, "{name}");
+                measure_rule_time_with_context(&rule, &ctx, 3)
+            })
+            .collect();
+        assert_linear_complexity(&format!("MD054 definition reading, {name}"), &durations, 3.0);
+    }
+}
+
 #[test]
 fn test_md054_fix_planning_linear_complexity() {
     let rule = MD054LinkImageStyle::new(true, true, true, false, true, true);

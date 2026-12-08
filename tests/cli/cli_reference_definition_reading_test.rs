@@ -6,7 +6,7 @@
 //! for the binary is derived from what the parser read, so a fixture the parser
 //! disagrees with fails before the binary runs.
 
-use pulldown_cmark::Parser;
+use pulldown_cmark::{Event, Parser, Tag};
 use std::fs;
 use std::process::Command;
 use tempfile::tempdir;
@@ -177,4 +177,58 @@ fn md009_still_reports_and_fixes_trailing_spaces_on_a_definition() {
     assert!(stdout.contains("[MD009]") && stdout.contains("doc.md:3:"), "{stdout}");
     let (_, fixed, _) = run(&["check", "--fix", "--enable", "MD009"], document, None);
     assert_eq!(fixed, "# T\n\n[u]: /url\n\nSee [u].\n");
+}
+
+fn md054_inline_false(document: &str) -> String {
+    let (_, fixed, _) = run(
+        &["check", "--fix", "--enable", "MD054"],
+        document,
+        Some("[MD054]\ninline = false\n"),
+    );
+    fixed
+}
+
+/// (destination, title) of every link in the document, in order.
+fn links(document: &str) -> Vec<(String, String)> {
+    Parser::new_ext(document, rumdl_lib::utils::rumdl_parser_options_for(document))
+        .filter_map(|e| match e {
+            Event::Start(Tag::Link { dest_url, title, .. }) => Some((dest_url.to_string(), title.to_string())),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn md054_fix_keeps_every_link_destination_and_title() {
+    let cases = [
+        // A multi-line titled definition must not attach its title to an untitled link.
+        "[u]: /url \"title\n  more\"\n\nSee [text](/url).\n",
+        "[u]: /url\n  \"title\n  more\"\n\nSee [text](/url).\n",
+        // Decoded destinations differ although the spellings nest.
+        "[a]: /one&amp;two\n\nSee [x](/one&amp;amp;two).\n",
+        // Decoded destinations are equal: reuse is allowed and must stay faithful.
+        "[a]: /one&amp;two\n\nSee [x](/one&two).\n",
+        // The identical title is reused.
+        "[u]: /url\n  \"title\n  more\"\n\nSee [text](/url \"title\nmore\").\n",
+    ];
+    for kind in ["plain", "quote", "list"] {
+        for case in cases {
+            let (def, rest) = case.split_once("\n\n").unwrap();
+            let document = format!("{}\n\n{}", wrap(kind, def), rest);
+            let before = links(&document);
+            let fixed = md054_inline_false(&document);
+            let after = links(&fixed);
+            assert_eq!(
+                before, after,
+                "link targets changed.\nbefore: {document:?}\nafter: {fixed:?}"
+            );
+            assert_eq!(md054_inline_false(&fixed), fixed, "not idempotent: {document:?}");
+        }
+    }
+}
+
+#[test]
+fn md054_fix_reuses_a_definition_with_the_same_decoded_destination() {
+    let fixed = md054_inline_false("[a]: /one&amp;two\n\nSee [x](/one&two).\n");
+    assert_eq!(fixed, "[a]: /one&amp;two\n\nSee [x][a].\n");
 }

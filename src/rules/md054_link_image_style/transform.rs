@@ -23,7 +23,7 @@
 //! Anything outside this matrix returns `None` from `plan_conversion`, and the
 //! warning is left without an auto-fix.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::LazyLock;
 
@@ -31,10 +31,11 @@ use pulldown_cmark::LinkType;
 use regex::Regex;
 
 use crate::lint_context::LintContext;
-use crate::lint_context::types::{ParsedImage, ParsedLink};
+use crate::lint_context::types::{LineInfo, ParsedImage, ParsedLink};
+use crate::utils::python_markdown_lists::expand_tabs;
 
-use super::label::{LabelChoice, LabelGenerator, normalize_label};
-use super::md054_config::{MD054Config, PreferredStyle, PreferredStyles};
+use super::label::{LabelChoice, LabelGenerator, label_collision_key, normalize_label};
+use super::md054_config::{MD054Config, PreferredStyle};
 
 /// One in-place edit applied to the document.
 #[derive(Debug, Clone)]
@@ -173,22 +174,52 @@ struct LinkFacts {
     has_title: bool,
 }
 
-/// Pick the target style for a given source.
+/// The target styles for a given source, in order of preference.
 ///
 /// `cfg.preferred_style` is an ordered list of `PreferredStyle` entries. Each
 /// entry expands to one or more concrete styles (a single style for explicit
-/// values, the source-aware default ordering for `Auto`). The first style that
-/// is allowed by the config *and* reachable from the source wins.
-fn target_style(source: Style, facts: LinkFacts, cfg: &MD054Config) -> Option<Style> {
-    pick_target(source, facts, &cfg.preferred_style, cfg)
-}
-
-fn pick_target(source: Style, facts: LinkFacts, prefs: &PreferredStyles, cfg: &MD054Config) -> Option<Style> {
-    prefs
+/// values, the source-aware default ordering for `Auto`). The styles allowed by
+/// the config *and* reachable from the source are the candidates.
+fn target_styles(source: Style, facts: LinkFacts, cfg: &MD054Config) -> impl Iterator<Item = Style> + '_ {
+    cfg.preferred_style
         .as_slice()
         .iter()
-        .flat_map(|entry| entry_candidates(*entry, source).iter().copied())
-        .find(|t| *t != source && t.allowed(cfg) && reachable(source, *t, facts))
+        .flat_map(move |entry| entry_candidates(*entry, source).iter().copied())
+        .filter(move |t| *t != source && t.allowed(cfg) && reachable(source, *t, facts))
+}
+
+/// Convert a link or image to the first target style of `target_styles` that
+/// it can take and the flavor reads back as written. A target `convert` cannot
+/// build gives way to the next, and so does one that needs a definition the flavor
+/// cannot read, or in MkDocs one that needs escapes.
+fn convert_to_first_readable(
+    ctx: &LintContext,
+    source: Style,
+    facts: LinkFacts,
+    cfg: &MD054Config,
+    (url, title): (&str, Option<&str>),
+    labels: &mut LabelGenerator,
+    mut convert: impl FnMut(Style, &mut LabelGenerator) -> Option<(SpanEdit, Option<RefDefInsert>)>,
+) -> Option<(SpanEdit, Option<RefDefInsert>)> {
+    for target in target_styles(source, facts, cfg) {
+        if needs_definition(source, target) && unreadable_as_definition(ctx, url, title) {
+            continue;
+        }
+        // A target this link cannot take, such as a collapsed form whose label is
+        // already another destination's, leaves the next one to try.
+        let Some((edit, new_ref)) = convert(target, labels) else {
+            continue;
+        };
+        // A new definition that needs escapes is withheld, and so is the label it took.
+        if let Some(def) = &new_ref
+            && escaped_in_mkdocs_definition(ctx, &def.url, def.title.as_deref())
+        {
+            labels.release(&def.label, &def.url, def.title.as_deref());
+            continue;
+        }
+        return Some((edit, new_ref));
+    }
+    None
 }
 
 /// Whether a (source → target) conversion is implemented, well-defined, and
@@ -259,7 +290,67 @@ pub(super) fn plan(ctx: &LintContext, cfg: &MD054Config) -> FixPlan {
     // part of the destination identity — two defs with the same URL but
     // different titles are *different* destinations and must keep distinct
     // labels. Template definitions reserve labels for collision avoidance but
-    // cannot be reused: the template engine may consume their contents.
+    // cannot be reused: the template engine may consume their contents. Nor can
+    // a definition its label does not resolve to in CommonMark, which takes the
+    // first one, also when that one's label spans lines, or a kramdown definition
+    // written with a backslash, which kramdown keeps, or with a title in
+    // parentheses, which kramdown reads as part of the destination, or one of
+    // several for a label, where kramdown resolves to the last, also when
+    // CommonMark reads only one of them, or one with an attribute list on the
+    // next line, which kramdown adds to the link, or a MkDocs one written with
+    // a backslash, which Python-Markdown keeps in the destination where an inline
+    // link drops it, or one of several for a
+    // label, where Python-Markdown resolves to the last,
+    // or one whose label holds more than single spaces between words, which
+    // Python-Markdown stores as written and looks up with whitespace collapsed,
+    // or one on a line Python-Markdown does not read a definition from, or one
+    // after a list or quote marker, which may not open a list or quote there, or
+    // one in an element Python-Markdown keeps raw across blank lines. Nor can a
+    // destination or title holding a C1 control character, which CommonMark
+    // decodes from a numeric reference such as `&#128;` where Python-Markdown and
+    // kramdown leave the reference for the browser to remap, to `€` for that one.
+    let line_labels = definition_line_labels(ctx);
+    let python_markdown_raw = std::cell::LazyCell::new(|| ctx.python_markdown_raw_html_lines());
+    let reads_differently = |d: &crate::lint_context::types::ReferenceDef| {
+        let written = &ctx.content[d.byte_offset..d.byte_end];
+        let c1 = |text: &str| text.chars().any(|c| ('\u{80}'..='\u{9F}').contains(&c));
+        if c1(&d.destination) || d.title.as_deref().is_some_and(c1) {
+            return true;
+        }
+        match ctx.flavor {
+            crate::config::MarkdownFlavor::Kramdown => {
+                written.contains('\\')
+                    || line_labels
+                        .get(&label_collision_key(&d.id))
+                        .is_none_or(|offsets| offsets.len() > 1)
+                    || (d.title.is_some() && written.trim_end().ends_with(')'))
+                    || attribute_list_follows(ctx, d.byte_end)
+            }
+            crate::config::MarkdownFlavor::MkDocs => {
+                written.contains('\\')
+                    || python_markdown_raw
+                        .get(ctx.line_number_at_offset(d.byte_offset) - 1)
+                        .copied()
+                        .unwrap_or(false)
+                    || !label_written_plainly(written)
+                    || !opens_its_line(ctx.content, d.byte_offset)
+                    || line_labels.get(&label_collision_key(&d.id)).is_none_or(|offsets| {
+                        offsets.len() > 1
+                            || !offsets
+                                .iter()
+                                .any(|offset| (d.byte_offset..d.byte_end).contains(offset))
+                    })
+            }
+            _ => false,
+        }
+    };
+    // CommonMark and MDX fold the case of a label fully, so the lowercased label
+    // written into a reference matches its definition; another reader may
+    // lowercase the label differently.
+    let folds_case = matches!(
+        ctx.flavor,
+        crate::config::MarkdownFlavor::Standard | crate::config::MarkdownFlavor::MDX
+    );
     let mut existing: Vec<(usize, &str, &str, Option<&str>, bool)> = ctx
         .reference_definitions()
         .iter()
@@ -267,19 +358,54 @@ pub(super) fn plan(ctx: &LintContext, cfg: &MD054Config) -> FixPlan {
             (
                 d.byte_offset,
                 d.id.as_str(),
-                d.url.as_str(),
+                d.destination.as_str(),
                 d.title.as_deref(),
-                !ctx.overlaps_template_code(d.byte_offset, d.byte_end),
+                !ctx.overlaps_template_code(d.byte_offset, d.byte_end)
+                    && !reads_differently(d)
+                    && (folds_case
+                        || written_label(&ctx.content[d.byte_offset..d.byte_end])
+                            .is_some_and(|label| normalize_label(label) == normalize_label(&d.id))),
             )
         })
         .collect();
+    // A definition the parser resolves a label to but the line reading misses,
+    // one whose label spans lines, takes its label, and being earlier in the
+    // document it shadows a later definition of that label.
+    let read_definitions = ctx.reference_definitions();
+    existing.extend(
+        ctx.body_reference_labels()
+            .zip(ctx.body_reference_definitions())
+            .filter(|(_, definition)| {
+                // The read definitions are in source order and do not overlap.
+                let after = read_definitions.partition_point(|d| d.byte_offset <= definition.start);
+                after == 0 || read_definitions[after - 1].byte_end <= definition.start
+            })
+            .map(|(label, definition)| (definition.start, label, "", None, false)),
+    );
     existing.extend(template_definition_labels(ctx).map(|(offset, label)| (offset, label, "", None, false)));
+    // Python-Markdown and kramdown also read definitions the parser takes for
+    // paragraph text; their labels are taken.
+    let read_labels: HashSet<String> = ctx
+        .reference_definitions()
+        .iter()
+        .map(|d| label_collision_key(&d.id))
+        .collect();
+    for (normalized, offsets) in &line_labels {
+        if !read_labels.contains(normalized) {
+            existing.extend(
+                offsets
+                    .iter()
+                    .map(|&offset| (offset, normalized.as_str(), "", None, false)),
+            );
+        }
+    }
     existing.sort_by_key(|&(offset, ..)| offset);
     let mut labels = LabelGenerator::from_existing(
         existing
             .into_iter()
             .map(|(_, label, url, title, can_reuse)| (label, url, title, can_reuse)),
-    );
+    )
+    .folding_case(folds_case);
 
     let content = ctx.content;
 
@@ -290,7 +416,10 @@ pub(super) fn plan(ctx: &LintContext, cfg: &MD054Config) -> FixPlan {
     let mut pending: Vec<(SpanEdit, Option<RefDefInsert>)> = Vec::new();
 
     for link in ctx.links() {
-        if skip_link(ctx, link.line, link.byte_offset, link.byte_end) {
+        if skip_link(ctx, link.line, link.byte_offset, link.byte_end)
+            || unreadable_fallback_link(ctx, link.line, &link.url, link.title.as_deref())
+            || keeps_backslash(ctx, &content[link.byte_offset..link.byte_end])
+        {
             continue;
         }
         let text_eq_url = super::link_text_matches_url(&link.text, &link.url);
@@ -318,16 +447,22 @@ pub(super) fn plan(ctx: &LintContext, cfg: &MD054Config) -> FixPlan {
             is_image: false,
             has_title: link.title.is_some(),
         };
-        let Some(target) = target_style(source, facts, cfg) else {
-            continue;
-        };
-        if let Some((edit, new_ref)) = convert_link(content, link, source, target, &mut labels) {
-            pending.push((edit, new_ref));
-        }
+        pending.extend(convert_to_first_readable(
+            ctx,
+            source,
+            facts,
+            cfg,
+            (&link.url, link.title.as_deref()),
+            &mut labels,
+            |target, labels| convert_link(content, link, source, target, labels),
+        ));
     }
 
     for image in ctx.images() {
-        if skip_link(ctx, image.line, image.byte_offset, image.byte_end) {
+        if skip_link(ctx, image.line, image.byte_offset, image.byte_end)
+            || unreadable_fallback_link(ctx, image.line, &image.url, image.title.as_deref())
+            || keeps_backslash(ctx, &content[image.byte_offset..image.byte_end])
+        {
             continue;
         }
         let text_eq_url = image.alt_text == image.url;
@@ -349,12 +484,15 @@ pub(super) fn plan(ctx: &LintContext, cfg: &MD054Config) -> FixPlan {
             is_image: true,
             has_title: image.title.is_some(),
         };
-        let Some(target) = target_style(source, facts, cfg) else {
-            continue;
-        };
-        if let Some((edit, new_ref)) = convert_image(content, image, source, target, &mut labels) {
-            pending.push((edit, new_ref));
-        }
+        pending.extend(convert_to_first_readable(
+            ctx,
+            source,
+            facts,
+            cfg,
+            (&image.url, image.title.as_deref()),
+            &mut labels,
+            |target, labels| convert_image(content, image, source, target, labels),
+        ));
     }
 
     finalize_plan(pending)
@@ -415,6 +553,323 @@ pub(super) fn skip_non_prose(ctx: &LintContext, line: usize, start: usize, end: 
 /// disabled rules independently of the source exclusions used by `check()`.
 fn skip_link(ctx: &LintContext, line: usize, start: usize, end: usize) -> bool {
     skip_non_prose(ctx, line, start, end) || ctx.is_rule_disabled("MD054", line)
+}
+
+/// Whether a link or image the parser did not read (MkDocs containers) keeps a
+/// character reference in its destination or title. Those values are the
+/// written text, not what the link resolves to, so they can neither be compared
+/// with a definition nor written into a new one; the link is left alone.
+fn unreadable_fallback_link(ctx: &LintContext, line: usize, url: &str, title: Option<&str>) -> bool {
+    ctx.line_info(line).is_some_and(LineInfo::in_mkdocs_container)
+        && (has_character_reference(url) || title.is_some_and(has_character_reference))
+}
+
+/// Whether an inline link or image written as `source` holds a backslash in its
+/// destination or title that its flavor keeps and CommonMark drops. Python-Markdown
+/// drops a backslash only before its own escapable characters, so `\&` and `\"`
+/// stay, and kramdown keeps every one. No other form of the link carries such a
+/// backslash both parsers read alike. The text is copied as written, so a
+/// backslash there changes nothing.
+fn keeps_backslash(ctx: &LintContext, source: &str) -> bool {
+    const PYTHON_MARKDOWN_ESCAPABLE: &[u8] = b"\\`*_{}[]()>#+-.!";
+    let kept: fn(u8) -> bool = match ctx.flavor {
+        crate::config::MarkdownFlavor::MkDocs => {
+            |next| next.is_ascii_punctuation() && !PYTHON_MARKDOWN_ESCAPABLE.contains(&next)
+        }
+        crate::config::MarkdownFlavor::Kramdown => |_| true,
+        _ => return false,
+    };
+    let mut bytes = after_link_text(source).bytes();
+    while let Some(b) = bytes.next() {
+        if b == b'\\' && bytes.next().is_some_and(kept) {
+            return true;
+        }
+    }
+    false
+}
+
+/// The part of an inline link or image written as `source` that follows its text:
+/// the destination and title. Brackets nest, and a backslash escapes the byte after
+/// it, so the part returned holds at least the destination and title.
+fn after_link_text(source: &str) -> &str {
+    let bytes = source.as_bytes();
+    let mut depth = 0usize;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i += 1,
+            b'[' => depth += 1,
+            b']' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return &source[i + 1..];
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    source
+}
+
+/// Whether a conversion gives a link a definition it does not have yet, either a
+/// new one or an existing one for the same destination.
+fn needs_definition(source: Style, target: Style) -> bool {
+    use Style::{Collapsed, Full, Shortcut};
+    !matches!(source, Full | Collapsed | Shortcut) && matches!(target, Full | Collapsed | Shortcut)
+}
+
+/// Whether no definition can carry this destination and title in the flavor.
+/// Python-Markdown reads a definition only when its destination holds no whitespace,
+/// also between angle brackets, and its title sits on one line. It strips a `>` from
+/// the end of the destination. kramdown too reads only a title on one line.
+fn unreadable_as_definition(ctx: &LintContext, url: &str, title: Option<&str>) -> bool {
+    let title_spans_lines = title.is_some_and(|title| title.contains(['\n', '\r']));
+    match ctx.flavor {
+        crate::config::MarkdownFlavor::MkDocs => {
+            url.chars().any(char::is_whitespace) || url.ends_with('>') || title_spans_lines
+        }
+        crate::config::MarkdownFlavor::Kramdown => title_spans_lines,
+        _ => false,
+    }
+}
+
+/// Whether a new MkDocs definition for this destination and title needs a backslash
+/// escape, which Python-Markdown keeps in a definition's destination and title.
+fn escaped_in_mkdocs_definition(ctx: &LintContext, url: &str, title: Option<&str>) -> bool {
+    ctx.flavor == crate::config::MarkdownFlavor::MkDocs
+        && (format_url_destination(url).is_some_and(|dest| dest.contains('\\')) || format_title(title).contains('\\'))
+}
+
+/// The label of the definition written in `source`, between its brackets.
+///
+/// A reused definition's label is written into the link lowercased, which every
+/// reader matches to the label as written unless they lowercase it differently
+/// (`ΟΣ` is `ος` to Python-Markdown and `οσ` to kramdown).
+fn written_label(source: &str) -> Option<&str> {
+    let (_, rest) = source.split_once('[')?;
+    let mut escaped = false;
+    let end = rest.char_indices().find_map(|(index, c)| {
+        let closes = c == ']' && !escaped;
+        escaped = c == '\\' && !escaped;
+        closes.then_some(index)
+    })?;
+    Some(&rest[..end])
+}
+
+/// Whether the label of the definition written in `source` holds no whitespace
+/// but single spaces between words.
+fn label_written_plainly(source: &str) -> bool {
+    source
+        .split_once('[')
+        .and_then(|(_, rest)| rest.split_once(']'))
+        .is_some_and(|(label, _)| {
+            label.trim() == label && !label.contains("  ") && !label.contains(|c: char| c.is_whitespace() && c != ' ')
+        })
+}
+
+/// Whether the definition at `offset` opens its line, after at most three spaces.
+fn opens_its_line(content: &str, offset: usize) -> bool {
+    let line_start = content[..offset].rfind('\n').map_or(0, |newline| newline + 1);
+    let label = content[offset..].find('[').map_or(offset, |bracket| offset + bracket);
+    let indent = &content[line_start..label];
+    indent.len() <= 3 && indent.bytes().all(|b| b == b' ')
+}
+
+/// Whether the line after the definition ending at `end` opens a kramdown
+/// attribute list, `{: ...}`, after any quote markers.
+fn attribute_list_follows(ctx: &LintContext, end: usize) -> bool {
+    let line = ctx.line_number_at_offset(end.saturating_sub(1));
+    ctx.lines.get(line).is_some_and(|next| {
+        next.content(ctx.content)
+            .trim_start_matches(['>', ' ', '\t'])
+            .starts_with("{:")
+    })
+}
+
+/// Whether Python-Markdown's attribute list scanner reads `attrs`, the text between
+/// the outer braces of a fence opener, without a `}` left over. It reads tokens
+/// (`key="value"`, `key='value'`, `key=value`, a word, a space) from the start and
+/// stops at the first character none of them matches; a `}` in the rest means the
+/// braces do not pair up, and `fenced_code` then reads no fence there.
+fn python_markdown_attrs_pair_up(attrs: &str) -> bool {
+    let bytes = attrs.as_bytes();
+    let last_double = attrs.rfind('"');
+    let last_single = attrs.rfind('\'');
+    let run_end = |from: usize| {
+        bytes[from..]
+            .iter()
+            .position(|&b| matches!(b, b' ' | b'=' | b'}'))
+            .map_or(bytes.len(), |offset| from + offset)
+    };
+    let mut at = 0;
+    while at < bytes.len() {
+        if bytes[at] == b' ' {
+            at += 1;
+            continue;
+        }
+        let key_end = run_end(at);
+        if key_end == at {
+            break;
+        }
+        at = key_end;
+        if bytes.get(key_end) != Some(&b'=') {
+            continue;
+        }
+        let value = key_end + 1;
+        let last_quote = match bytes.get(value) {
+            Some(b'"') => last_double,
+            Some(b'\'') => last_single,
+            _ => None,
+        };
+        if last_quote.is_some_and(|last| last > value) {
+            let quote = bytes[value];
+            at = value
+                + 1
+                + bytes[value + 1..]
+                    .iter()
+                    .position(|&b| b == quote)
+                    .expect("a later quote exists")
+                + 1;
+        } else if run_end(value) > value {
+            at = run_end(value);
+        }
+    }
+    !attrs[at..].contains('}')
+}
+
+/// The line ranges, as indices into `ctx.lines`, of the fences Python-Markdown's
+/// `fenced_code` reads, opening and closing lines included. A fence opens at the
+/// start of a line with three or more backticks or tildes, then either `{...}` whose
+/// braces pair up or an optional language and `hl_lines="..."`, and closes at the
+/// next line of the same fence alone.
+fn python_markdown_fences(ctx: &LintContext) -> Vec<std::ops::Range<usize>> {
+    static OPENER: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"^(`{3,}|~{3,}) *(?:\{([^\n]*)\}|\.?[\w#.+-]* *(?:hl_lines=(?:"[^\n]*"|'[^\n]*') *)?)$"#).unwrap()
+    });
+    static CLOSER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(`{3,}|~{3,}) *$").unwrap());
+    // Python-Markdown expands tabs before it reads fences.
+    let lines: Vec<String> = ctx
+        .lines
+        .iter()
+        .map(|line| expand_tabs(line.content(ctx.content).trim_end_matches('\r')))
+        .collect();
+    let text = |index: usize| lines[index].as_str();
+    // The lines each fence closes on, in order, so an opener finds its close in one lookup.
+    let mut closers: HashMap<&str, Vec<usize>> = HashMap::new();
+    for index in 0..ctx.lines.len() {
+        if let Some(caps) = CLOSER.captures(text(index)) {
+            closers
+                .entry(caps.get(1).expect("the fence group always matches").as_str())
+                .or_default()
+                .push(index);
+        }
+    }
+    let mut fences = Vec::new();
+    let mut index = 0;
+    while index < ctx.lines.len() {
+        let closed = OPENER
+            .captures(text(index))
+            .filter(|caps| {
+                caps.get(2)
+                    .is_none_or(|attrs| python_markdown_attrs_pair_up(attrs.as_str()))
+            })
+            .and_then(|caps| closers.get(caps.get(1).expect("the fence group always matches").as_str()))
+            .and_then(|lines| lines.get(lines.partition_point(|&line| line <= index)).copied());
+        match closed {
+            Some(close) => {
+                fences.push(index..close + 1);
+                index = close + 1;
+            }
+            None => index += 1,
+        }
+    }
+    fences
+}
+
+/// Labels of the lines a MkDocs or kramdown document may define a reference on,
+/// after any quote markers and the list markers Python-Markdown knows, keyed by
+/// `label_collision_key`, with the byte offset of each label. Both also read a
+/// definition CommonMark does not: Python-Markdown directly after a paragraph
+/// line, where CommonMark sees paragraph text, and inside HTML or a fence that
+/// CommonMark keeps raw but Python-Markdown does not (`<span>` on its own line,
+/// an indented `~~~`), and kramdown one whose destination holds spaces, so every
+/// line outside front matter counts, except in MkDocs the inside of a fence
+/// `fenced_code` reads. A MkDocs label may close on a later line of its block,
+/// read past the quote markers of that line; a kramdown label ends on its line.
+fn definition_line_labels(ctx: &LintContext) -> HashMap<String, Vec<usize>> {
+    static DEFINITION_LINE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^(?:[ \t]*(?:>|(?:[-*+]|\d+\.)[ \t]))*[ \t]*\[([^\[\]]*)(\][ \t]*:)?").unwrap());
+    static LABEL_END: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^([^\[\]]*)\][ \t]*:").unwrap());
+    let mut labels: HashMap<String, Vec<usize>> = HashMap::new();
+    let mkdocs = ctx.flavor == crate::config::MarkdownFlavor::MkDocs;
+    if !mkdocs && ctx.flavor != crate::config::MarkdownFlavor::Kramdown {
+        return labels;
+    }
+    let fences = if mkdocs {
+        python_markdown_fences(ctx)
+    } else {
+        Vec::new()
+    };
+    let in_fence = |index: usize| {
+        let after = fences.partition_point(|fence| fence.start <= index);
+        after > 0 && fences[after - 1].contains(&index)
+    };
+    let mut add = |label: &str, offset| {
+        let normalized = label_collision_key(label);
+        if !normalized.is_empty() {
+            labels.entry(normalized).or_default().push(offset);
+        }
+    };
+    for (index, line) in ctx
+        .lines
+        .iter()
+        .enumerate()
+        .filter(|&(index, line)| !line.in_front_matter && !in_fence(index))
+    {
+        let text = line.content(ctx.content);
+        let Some(caps) = DEFINITION_LINE.captures(text) else {
+            continue;
+        };
+        let label = caps.get(1).expect("the label group always matches");
+        let offset = line.byte_offset + label.start();
+        if caps.get(2).is_some() {
+            add(label.as_str(), offset);
+            continue;
+        }
+        if !mkdocs || label.end() < text.trim_end().len() {
+            continue;
+        }
+        let mut written = label.as_str().to_string();
+        for next in ctx.lines[index + 1..].iter().take_while(|next| !next.is_blank) {
+            let text = next
+                .blockquote
+                .as_deref()
+                .map_or_else(|| next.content(ctx.content), |bq| bq.content.as_str());
+            written.push('\n');
+            if let Some(end) = LABEL_END.captures(text).and_then(|caps| caps.get(1)) {
+                written.push_str(end.as_str());
+                add(&written, offset);
+                break;
+            }
+            // A bracket that does not close the label with `:` ends it unread.
+            if text.contains(['[', ']']) {
+                break;
+            }
+            written.push_str(text);
+        }
+    }
+    labels
+}
+
+fn has_character_reference(text: &str) -> bool {
+    text.match_indices('&').any(|(i, _)| {
+        let rest = &text[i + 1..];
+        rest.bytes()
+            .take(33)
+            .position(|c| c == b';')
+            .is_some_and(|end| end > 0 && rest[..end].bytes().all(|c| c.is_ascii_alphanumeric() || c == b'#'))
+    })
 }
 
 /// Convert a single link.
@@ -603,6 +1058,11 @@ fn build_replacement(
             {
                 return None;
             }
+            // The label of a collapsed or shortcut reference is its text, and its
+            // definition is the one it already resolves to.
+            if matches!(source, Style::Collapsed | Style::Shortcut) {
+                return Some((format!("{prefix}[{text}][{text}]"), None));
+            }
             // Source coming *from* a reference style already has its own ref def;
             // never emit another one. For inline/url-inline/autolink sources, only
             // emit a fresh definition when the label generator says it's new
@@ -627,7 +1087,7 @@ fn build_replacement(
             // normalization). Only safe when the source's reference id already
             // matches the text — otherwise we'd need to rename a ref def, which
             // is intentionally out of scope.
-            if !label_matches_text(text, source, original) {
+            if !label_matches_text(text, source, original, labels) {
                 return None;
             }
             // If we'd be emitting a fresh ref def, the URL must be expressible
@@ -648,7 +1108,7 @@ fn build_replacement(
             if !is_valid_label_text(text) {
                 return None;
             }
-            if !label_matches_text(text, source, original) {
+            if !label_matches_text(text, source, original, labels) {
                 return None;
             }
             if !matches!(source, Style::Full | Style::Collapsed | Style::Shortcut)
@@ -747,14 +1207,14 @@ fn is_valid_label_text(text: &str) -> bool {
 }
 
 /// True iff the existing reference id (from the source span) matches the link
-/// text after CommonMark normalization. For non-reference sources we'd be
+/// text as the flavor's reader matches labels. For non-reference sources we'd be
 /// creating a new ref def with `id == text`, which always satisfies the
 /// constraint — return true so collapsed/shortcut targets are reachable.
-fn label_matches_text(text: &str, source: Style, original: &str) -> bool {
+fn label_matches_text(text: &str, source: Style, original: &str, labels: &LabelGenerator) -> bool {
     match source {
         Style::Full => {
             // `[text][ref]` — extract ref portion and compare.
-            extract_full_ref(original).is_some_and(|r| normalize_label(&r) == normalize_label(text))
+            extract_full_ref(original).is_some_and(|r| labels.labels_match(&r, text))
         }
         Style::Collapsed | Style::Shortcut => true, // already matches by construction
         Style::Inline | Style::UrlInline | Style::Autolink => {
