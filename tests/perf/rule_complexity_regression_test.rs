@@ -1576,6 +1576,64 @@ fn test_md088_spaces_on_one_line_linear_complexity() {
     }
 }
 
+/// Attribute lists that never close are each settled in one lookup, so a
+/// paragraph full of them is not rescanned once per opener. Wide openers make a
+/// rescan of their line cost more than the linear work.
+#[test]
+fn test_md088_unclosed_attribute_lists_linear_complexity() {
+    let rule = MD088QuotesDashes::from_config(&rumdl_lib::config::Config::default());
+    for (name, flavor, unit) in [
+        (
+            "one line",
+            MarkdownFlavor::MkDocs,
+            "{.x                                                             ",
+        ),
+        ("one Pandoc paragraph", MarkdownFlavor::Pandoc, "Para {.x and\n"),
+    ] {
+        let durations: Vec<_> = [4000, 8000, 16000]
+            .into_iter()
+            .map(|count| {
+                let content = format!("{}and \u{201C}q\u{201D}.\n", unit.repeat(count));
+                let ctx = LintContext::new(&content, flavor, None);
+                let warnings = rule.check(&ctx).unwrap();
+                assert_eq!(warnings.len(), 2, "{name}");
+                assert!(warnings.iter().all(|w| w.fix.is_some()), "{name}");
+                measure_rule_time_with_context(&*rule, &ctx, 3)
+            })
+            .collect();
+        assert_linear_complexity(&format!("MD088 unclosed attribute lists, {name}"), &durations, 3.0);
+    }
+    // Lists a quote line ends are settled together, not rescanned per opener.
+    let durations: Vec<_> = [4000, 8000, 16000]
+        .into_iter()
+        .map(|count| {
+            let content = format!(
+                "> {}\n>\n> and \u{201C}q\u{201D}.}}\n",
+                "{.x                                                             ".repeat(count)
+            );
+            let ctx = LintContext::new(&content, MarkdownFlavor::Pandoc, None);
+            let warnings = rule.check(&ctx).unwrap();
+            assert_eq!(warnings.len(), 2);
+            assert!(warnings.iter().all(|w| w.fix.is_some()));
+            measure_rule_time_with_context(&*rule, &ctx, 3)
+        })
+        .collect();
+    assert_linear_complexity("MD088 attribute lists a quote line ends", &durations, 3.0);
+    // Closed lists in prose on one long line find that line's end once.
+    let durations: Vec<_> = [20000, 40000, 80000]
+        .into_iter()
+        .map(|count| {
+            let content = format!("Para {}and \u{201C}q\u{201D}.\n", "{.x} ".repeat(count));
+            let ctx = LintContext::new(&content, MarkdownFlavor::Pandoc, None);
+            let warnings = rule.check(&ctx).unwrap();
+            assert_eq!(warnings.len(), 2);
+            assert!(warnings.iter().all(|w| w.fix.is_some()));
+            measure_rule_time_with_context(&*rule, &ctx, 3)
+        })
+        .collect();
+    assert_linear_complexity("MD088 closed attribute lists on one line", &durations, 3.0);
+}
+
 /// MD088 reads the HTML of a MkDocs container once per container depth, not
 /// once per distinct indentation of its lines: a body whose lines are each
 /// indented differently costs about what one of the same size at a single

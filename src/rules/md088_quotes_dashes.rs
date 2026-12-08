@@ -121,11 +121,239 @@ const STRUCTURE_RISK_NOTE: &str =
 /// Appended to a quote finding inside raw HTML, which is reported without a fix.
 const HTML_NOTE: &str = "; not fixed automatically because an ASCII quote inside HTML could end an attribute value";
 
+/// Appended to a quote finding inside an attribute list, which is reported without a fix.
+const ATTR_LIST_NOTE: &str =
+    "; not fixed automatically because an ASCII quote inside an attribute list could end an attribute value";
+
 /// Appended to the diagnostic of a quote left unfixed because it sits in JavaScript.
 const SCRIPT_NOTE: &str = "; not fixed automatically because an ASCII quote inside JavaScript could end a string";
 
 /// Appended to the diagnostic of a quote left unfixed because it sits in CSS.
 const STYLE_NOTE: &str = "; not fixed automatically because an ASCII quote inside CSS could end a string";
+
+/// How a flavor reads an attribute list.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AttributeSyntax {
+    /// Python-Markdown's `attr_list` (MkDocs): a name is any run of characters
+    /// other than a space, `=` and `}`, and a backslash is a literal character.
+    PythonMarkdown,
+    /// Pandoc: a list may span lines up to a blank line, and a backslash escapes
+    /// the character after it.
+    Pandoc,
+    /// kramdown: a list opens with `{:`, ends on its line, and a backslash escapes
+    /// the character after it.
+    Kramdown,
+    /// Hugo: as kramdown, but a list also opens with `{` alone.
+    Hugo,
+}
+
+/// The byte ranges of `text` that hold an attribute list, `{#id .class key="value"}`
+/// or `{: ...}`, in kramdown only the latter, each through its closing brace. A list may open with
+/// bare names, as in `{hidden title="..."}`, or with Pandoc's `-` for
+/// `.unnumbered`, also right before the next attribute, as in `{-#id}`. A name
+/// takes the characters its renderer reads in one. A quote right after `=` opens a
+/// value, elsewhere it is a character of one, as in `name=O'Reilly`. A brace inside
+/// a quoted value does not close the list. A list ends on its line, or in Pandoc
+/// before the next blank line, a line of its blockquote's markers alone included,
+/// where it may also break the line right after its `{` or its `-` and continue
+/// after no more quote markers than its first line has, read past its list markers.
+/// A brace right after a backslash is no opener, except in Pandoc after an escaped
+/// one at the end of a heading, nor is one for which `in_code` holds. Braces
+/// written after a space within a line of text, with more text after the closing
+/// brace than a fenced div's closing colons or a heading's closing hashes, are
+/// prose.
+fn attribute_list_ranges(text: &str, syntax: AttributeSyntax, in_code: impl Fn(usize) -> bool) -> Vec<Range<usize>> {
+    // kramdown starts a name with a word character, Hugo also with `:`.
+    const NAMED: &str = r"(?:[\w:][\w.:-]*[ \t]+)*[\w:][\w.:-]*[ \t]*=";
+    const PANDOC_NAMED: &str = r"(?:\p{L}[\w.:-]*[ \t]+)*\p{L}[\w.:-]*[ \t]*=";
+    const PYTHON_MARKDOWN_NAMED: &str = r"(?:[^ \t\r\n=}{]+[ \t]+)*[^ \t\r\n=}{]+[ \t]*=";
+    static OPENER: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(&format!(r"\{{:?[ \t]*(?:[#.]|{NAMED})")).unwrap());
+    static KRAMDOWN_OPENER: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(&format!(r"\{{:[ \t]*(?:[#.]|{NAMED})")).unwrap());
+    static PYTHON_MARKDOWN_OPENER: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(&format!(r"\{{:?[ \t]*(?:[#.]|{PYTHON_MARKDOWN_NAMED})")).unwrap());
+    static PANDOC_OPENER: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(&format!(
+            r"\{{:?[ \t]*(?:\r?\n(?:[ \t]*>)*[ \t]*)?(?:[#.]|-(?:[ \t\r\n#.]|{PANDOC_NAMED})|{PANDOC_NAMED})"
+        ))
+        .unwrap()
+    });
+    static QUOTE_MARKERS: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"^(?:[ \t]*>)*").unwrap());
+    // The quote and list markers that open a line, as in `- > `, where a list
+    // item's blockquote starts after its list marker.
+    static BLOCK_MARKERS: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"^(?:[ \t]*(?:>|(?:[-*+]|\(?(?:\d+|#|[a-zA-Z]|[ivxlcdmIVXLCDM]+)[.)])[ \t]))*").unwrap()
+    });
+    let opener = match syntax {
+        AttributeSyntax::PythonMarkdown => &PYTHON_MARKDOWN_OPENER,
+        AttributeSyntax::Pandoc => &PANDOC_OPENER,
+        AttributeSyntax::Kramdown => &KRAMDOWN_OPENER,
+        AttributeSyntax::Hugo => &OPENER,
+    };
+    let mut ranges = Vec::new();
+    // The scan table costs memory in proportion to the text, so text with no
+    // opener skips it.
+    let Some(first) = opener.find(text) else {
+        return ranges;
+    };
+    let multiline = syntax == AttributeSyntax::Pandoc;
+    let escapes = syntax != AttributeSyntax::PythonMarkdown;
+    const NONE: u32 = u32::MAX;
+    let bytes = text.as_bytes();
+    // `close[i][state]`: the end of the closing `}` a scan reaches from byte `i`,
+    // outside a value (state 0) or inside one opened by `"` (1) or `'` (2).
+    // Computed backwards, so every opener is answered in one lookup.
+    let mut close = vec![[NONE; 3]; bytes.len() + 2];
+    let mut next_non_blank = None;
+    for i in (0..bytes.len()).rev() {
+        let byte = bytes[i];
+        let ends_list = byte == b'\n' && (!multiline || matches!(next_non_blank, Some(b'\n') | None));
+        if !matches!(byte, b' ' | b'\t' | b'\r') {
+            next_non_blank = Some(byte);
+        }
+        close[i] = if ends_list {
+            [NONE; 3]
+        } else if escapes && byte == b'\\' && bytes.get(i + 1).is_some_and(|&next| next != b'\n') {
+            close[i + 2]
+        } else {
+            let after = close[i + 1];
+            let end = u32::try_from(i + 1).unwrap_or(NONE);
+            let opens_value = i > 0 && bytes[i - 1] == b'=';
+            match byte {
+                b'}' => [end, after[1], after[2]],
+                b'"' => [if opens_value { after[1] } else { after[0] }, after[0], after[2]],
+                b'\'' => [if opens_value { after[2] } else { after[0] }, after[1], after[0]],
+                _ => after,
+            }
+        };
+    }
+    let mut from = first.start();
+    fn quote_markers(line: &str) -> &str {
+        QUOTE_MARKERS.find(line).map_or("", |m| m.as_str())
+    }
+    // Only a Pandoc list spans lines, so only it can reach a blank line of its
+    // blockquote.
+    let mut line_at = 0;
+    let mut quote_blank_lines = Vec::new();
+    for line in text.split('\n').filter(|_| multiline) {
+        let markers = quote_markers(line);
+        let count = markers.matches('>').count();
+        if count > 0 && line[markers.len()..].trim().is_empty() {
+            quote_blank_lines.push((line_at, count));
+        }
+        line_at += line.len() + 1;
+    }
+    let quote_blank_lines = QuoteBlankLines::new(quote_blank_lines);
+    // Openers are found in order, so the start of an opener's line is found
+    // by reading on from the previous opener.
+    let (mut line_start, mut read_to) = (0, 0);
+    // The line end found for the last closing brace, and where that search began,
+    // so a line of many lists is read to its end once.
+    let (mut line_end_from, mut line_end) = (0, 0);
+    while let Some(found) = opener.find_at(text, from) {
+        if let Some(i) = text[read_to..found.start()].rfind('\n') {
+            line_start = read_to + i + 1;
+        }
+        read_to = found.start();
+        let before = &text[line_start..found.start()];
+        let markers = BLOCK_MARKERS.find(before).map_or("", |markers| markers.as_str());
+        let depth = markers.matches('>').count();
+        let deeper = found
+            .as_str()
+            .split_once('\n')
+            .is_some_and(|(_, next)| quote_markers(next).matches('>').count() > depth);
+        let backslashes = before.len() - before.trim_end_matches('\\').len();
+        // Pandoc reads a list after an escaped backslash only where it ends a heading.
+        let after_backslash = multiline && backslashes > 0 && backslashes.is_multiple_of(2);
+        if in_code(found.start()) || (backslashes > 0 && !after_backslash) || deeper {
+            from = found.start() + 1;
+            continue;
+        }
+        // A line break the opener took is scanned again, so a blank line after
+        // it still ends the list.
+        let scan_from = found.end() - usize::from(found.as_str().ends_with('\n'));
+        match close[scan_from][0] {
+            NONE => from = found.end(),
+            end => {
+                let end = end as usize;
+                // A line of no more quote markers than the list's blockquote has
+                // is a blank line of it, and ends the list.
+                let quote_blank = quote_blank_lines.first(found.start()..end, depth);
+                // Braces after a space, with text after them on their line, follow
+                // no element and end no heading, block or table cell, so they are
+                // prose.
+                let text_before = &before[markers.len()..];
+                if !(line_end_from..=line_end).contains(&end) {
+                    line_end_from = end;
+                    line_end = text[end..].find('\n').map_or(text.len(), |i| end + i);
+                }
+                let after = text[end..line_end].trim();
+                let in_prose = text_before.ends_with([' ', '\t'])
+                    && !text_before.trim().is_empty()
+                    && !(after.bytes().all(|b| b == b':')
+                        || after.bytes().all(|b| b == b'#')
+                        || after.starts_with('|'));
+                let ends_heading = || {
+                    let underline = text[line_end..]
+                        .strip_prefix('\n')
+                        .map(|next| next.split('\n').next().unwrap_or(""))
+                        .map(|next| next[quote_markers(next).len()..].trim())
+                        .is_some_and(|next| {
+                            !next.is_empty() && (next.bytes().all(|b| b == b'=') || next.bytes().all(|b| b == b'-'))
+                        });
+                    after.is_empty() && (text_before.trim_start().starts_with('#') || underline)
+                };
+                match quote_blank {
+                    Some(start) => from = start,
+                    // Prose braces can hold an attribute list of an element inside.
+                    None if in_prose || (after_backslash && !ends_heading()) => from = found.start() + 1,
+                    None => {
+                        ranges.push(found.start()..end);
+                        from = end;
+                    }
+                }
+            }
+        }
+    }
+    ranges
+}
+
+/// The lines of a text that hold blockquote markers alone, each as its start and
+/// how many markers it has, with `fewest[k][j]`, the fewest markers among the
+/// `2^k` such lines from the `j`th, so the first line within a range that has no
+/// more than a given number of markers is found in a few steps.
+struct QuoteBlankLines {
+    lines: Vec<(usize, usize)>,
+    fewest: Vec<Vec<usize>>,
+}
+
+impl QuoteBlankLines {
+    fn new(lines: Vec<(usize, usize)>) -> Self {
+        let mut fewest = vec![lines.iter().map(|&(_, count)| count).collect::<Vec<_>>()];
+        while let Some(last) = fewest.last()
+            && last.len() > 1 << (fewest.len() - 1)
+        {
+            let step = 1 << (fewest.len() - 1);
+            let next = (0..last.len() - step).map(|j| last[j].min(last[j + step])).collect();
+            fewest.push(next);
+        }
+        Self { lines, fewest }
+    }
+
+    /// The start of the first line starting within `within`, after its first byte,
+    /// that has from one to `depth` markers.
+    fn first(&self, within: Range<usize>, depth: usize) -> Option<usize> {
+        let mut j = self.lines.partition_point(|&(start, _)| start <= within.start);
+        let end = self.lines.partition_point(|&(start, _)| start < within.end);
+        for (level, counts) in self.fewest.iter().enumerate().rev() {
+            if j + (1 << level) <= end && counts[j] > depth {
+                j += 1 << level;
+            }
+        }
+        (j < end).then(|| self.lines[j].0)
+    }
+}
 
 /// The byte ranges of the document body (from byte `body_start`, after any front
 /// matter) that are raw HTML to the Markdown parser, in document order: inline HTML
@@ -799,6 +1027,7 @@ impl Rule for MD088QuotesDashes {
         let mut container_html: Option<Vec<Range<usize>>> = None;
         let mut python_markdown_raw: Option<Vec<bool>> = None;
         let mut python_markdown_tags: Option<Vec<Range<usize>>> = None;
+        let mut attribute_lists: Option<Vec<Range<usize>>> = None;
 
         let body_start = match ctx.front_matter_end_line() {
             0 => 0,
@@ -814,7 +1043,7 @@ impl Rule for MD088QuotesDashes {
         }
         for line in lines {
             let literal_line = line.line_info.in_front_matter || line.line_info.in_code_block;
-            // Computed for the first space finding of the line and shared by the rest.
+            // Computed for the first finding that needs them and shared by the rest.
             let mut safe_space_runs: Option<Vec<Range<usize>>> = None;
             for (char_idx, (byte_idx, c)) in line.content.char_indices().enumerate() {
                 let Some(replacement) = self.replacement_for(c) else {
@@ -950,6 +1179,25 @@ impl Rule for MD088QuotesDashes {
                                 )))
                     }
                 };
+                // So is a value in an attribute list, in the flavors that read one.
+                let quote_in_attribute_list = !report_only
+                    && matches!(replacement, "'" | "\"")
+                    && (ctx.flavor.supports_attr_lists() || ctx.flavor.is_pandoc_compatible())
+                    && in_runs(
+                        attribute_lists.get_or_insert_with(|| {
+                            let syntax = if ctx.flavor.is_pandoc_compatible() {
+                                AttributeSyntax::Pandoc
+                            } else if ctx.flavor == crate::config::MarkdownFlavor::MkDocs {
+                                AttributeSyntax::PythonMarkdown
+                            } else if ctx.flavor == crate::config::MarkdownFlavor::Kramdown {
+                                AttributeSyntax::Kramdown
+                            } else {
+                                AttributeSyntax::Hugo
+                            };
+                            attribute_list_ranges(ctx.content, syntax, |byte| ctx.is_in_code_block_or_span(byte))
+                        }),
+                        absolute_byte,
+                    );
                 // MDX module source and expressions are JavaScript, where a string is
                 // delimited by ASCII quotes.
                 let quote_in_script = !report_only
@@ -962,6 +1210,7 @@ impl Rule for MD088QuotesDashes {
                     || ctx.is_in_unresolved_autoref_identifier(absolute_byte)
                     || structural_risk
                     || quote_in_html
+                    || quote_in_attribute_list
                     || quote_in_script
                     || raw_text_element.is_some()
                 {
@@ -1000,6 +1249,8 @@ impl Rule for MD088QuotesDashes {
                             message.push_str(STYLE_NOTE);
                         } else if quote_in_html {
                             message.push_str(HTML_NOTE);
+                        } else if quote_in_attribute_list {
+                            message.push_str(ATTR_LIST_NOTE);
                         }
                         message
                     }
@@ -1711,6 +1962,325 @@ This is a ‘quote in fenced code block’
     }
 
     #[test]
+    fn test_quotes_inside_attribute_lists_are_reported_without_fix() {
+        // An attribute value is delimited by ASCII quotes, in every flavor that
+        // reads attribute lists.
+        for (flavor, content) in [
+            (MarkdownFlavor::MkDocs, "# Section {title=\"Size: 8\u{2033} wide\"}\n"),
+            (MarkdownFlavor::MkDocs, "Text.\n{: title=\"it\u{2019}s\" }\n"),
+            (MarkdownFlavor::MkDocs, "[a](/u){title=\"8\u{2036}\"}\n"),
+            // Braces right after the element they qualify are a list even with
+            // text after them.
+            (MarkdownFlavor::Pandoc, "[S]{title=\"8\u{2036} wide\"} more text.\n"),
+            // A blank line of the blockquote after the list does not end it.
+            (
+                MarkdownFlavor::Pandoc,
+                "> # Section {title=\"8\u{2036} wide\"}\n>\n> more\n",
+            ),
+            // Prose braces can hold an element and its list.
+            (
+                MarkdownFlavor::Pandoc,
+                "Text {x=plain [span]{title=\"a\u{201D}b\"}} tail.\n",
+            ),
+            // A fenced div's closing colons and a heading's closing hashes may
+            // follow the list.
+            (
+                MarkdownFlavor::Pandoc,
+                "::: {.note title=\"6\u{2036}\"} :::\nbody\n:::\n",
+            ),
+            (
+                MarkdownFlavor::Quarto,
+                "::: {.note title=\"6\u{2036}\"} ::\nbody\n:::\n",
+            ),
+            (MarkdownFlavor::MkDocs, "# Head {: #id title=\"6\u{2036}\"} ##\n"),
+            (MarkdownFlavor::MkDocs, "## Head {#id title=\"6\u{2036}\"} #\n"),
+            // A table cell's closing pipe may follow the list.
+            (
+                MarkdownFlavor::MkDocs,
+                "| a | b |\n|---|---|\n| value {title=\"Size: 8\u{2033} wide\"} | x |\n",
+            ),
+            (MarkdownFlavor::Pandoc, "# Section {title=\"Size: 8\u{2036} wide\"}\n"),
+            (
+                MarkdownFlavor::Quarto,
+                "# Section {#id .c title=\"\u{201C}q\u{201D}\"}\n",
+            ),
+            (MarkdownFlavor::Kramdown, "Text.\n{: title=\"\u{2018}q\u{2019}\"}\n"),
+            (MarkdownFlavor::Hugo, "Text.\n{class=\"a\" title=\"8\u{2033}\"}\n"),
+            // A brace inside a quoted value does not end the list.
+            (MarkdownFlavor::MkDocs, "# S {title=\"a}b\" data-x=\"8\u{2033}\"}\n"),
+            (MarkdownFlavor::MkDocs, "# S {title='a \"b\" }' data-x=\"8\u{2033}\"}\n"),
+            (MarkdownFlavor::Hugo, "# S {data-x.y:z=\"8\u{2033}\"}\n"),
+            // Python-Markdown and kramdown read bare names before the first value.
+            (MarkdownFlavor::MkDocs, "# H {hidden title=\"8\u{2033} wide\"}\n"),
+            (MarkdownFlavor::Kramdown, "Text\n{: hidden open title=\"8\u{2033}\"}\n"),
+            // Pandoc reads a list across lines, up to a blank line.
+            (MarkdownFlavor::Pandoc, "# Demo {#s\n  title=\"8\u{2036} wide\"}\n"),
+            // Pandoc reads a list after an escaped backslash at the end of a heading.
+            (MarkdownFlavor::Pandoc, "# Heading \\\\{title=\"O\u{201D}Malley\"}\n"),
+            (MarkdownFlavor::Pandoc, "> Heading \\\\{title=\"8\u{2036}\"}\n> ===\n"),
+            (
+                MarkdownFlavor::Quarto,
+                "# Demo {#s\n\n  .c}\n\n{#t\n  title=\"8\u{2036}\"}\n",
+            ),
+            // Python-Markdown reads a key with spaces around its `=`.
+            (MarkdownFlavor::MkDocs, "Text.\n{: title = \"8\u{2033}\"}\n"),
+            // Python-Markdown reads attribute names that start with any letter.
+            (MarkdownFlavor::MkDocs, "# Title {\u{e9}tiquette=\"8\u{2036} wide\"}\n"),
+            // Python-Markdown reads a backslash in a value as a literal character,
+            // and a name that starts with any character but a space, `=` and `}`.
+            (
+                MarkdownFlavor::MkDocs,
+                "# Heading {title=\"Size: 8\u{2036} on C:\\\"}\n",
+            ),
+            (MarkdownFlavor::MkDocs, "# H {-foo=\"8\u{2036} wide\"}\n"),
+            // Pandoc reads a backslash-escaped quote inside a value, and a line
+            // break right after the opening brace.
+            (MarkdownFlavor::Pandoc, "[word]{title=\"a \\\" } \u{2036} z\"}\n"),
+            (MarkdownFlavor::Pandoc, "[word]{\ntitle=\"a \u{2036} b\"}\n"),
+            (MarkdownFlavor::Pandoc, "# H {\n#s title=\"a \u{2036} b\"}\n"),
+            // Pandoc reads `-` as the `.unnumbered` class, also before a line break.
+            (MarkdownFlavor::Pandoc, "# Head {- title=\"8\u{2036} wide\"}\n"),
+            (MarkdownFlavor::Pandoc, "# Head {-\n title=\"a \u{2036} b\"}\n"),
+            (MarkdownFlavor::Pandoc, "# X {-#s title=\"8\u{2036} wide\"}\n"),
+            (MarkdownFlavor::Pandoc, "# X {-.c title=\"8\u{2036} wide\"}\n"),
+            (MarkdownFlavor::Pandoc, "# X {-title=\"8\u{2036} wide\"}\n"),
+            // Pandoc continues a list on the next line of its blockquote, also one
+            // with fewer quote markers or none.
+            (MarkdownFlavor::Pandoc, "> [Span]{\n> title=\"8\u{2036} wide\"}\n"),
+            (MarkdownFlavor::Pandoc, "> [Span]{#s\n> title=\"8\u{2036} wide\"}\n"),
+            (MarkdownFlavor::Pandoc, "> > [Span]{\n> title=\"8\u{2036} wide\"}\n"),
+            (MarkdownFlavor::Pandoc, "> [Span]{\ntitle=\"8\u{2036} wide\"}\n"),
+            // The blockquote of a list item starts after its list marker.
+            (MarkdownFlavor::Pandoc, "- > [S]{\n  > title=\"8\u{2036} wide\"}\n"),
+            (MarkdownFlavor::Pandoc, "1. > [S]{\n   > title=\"8\u{2036} wide\"}\n"),
+            (MarkdownFlavor::Pandoc, "- > > [S]{\n  > > title=\"8\u{2036} wide\"}\n"),
+            // Outside a blockquote, or deeper than its own, a `>` line is text.
+            (MarkdownFlavor::Pandoc, "[x]{title=\"a\n>\nb \u{2036} c\"}\n"),
+            (MarkdownFlavor::Pandoc, "> [x]{title=\"a\n> >\nb \u{2036} c\"}\n"),
+            // kramdown reads a name that starts with a digit, Python-Markdown one
+            // holding any space but an ASCII one.
+            (MarkdownFlavor::Kramdown, "# H\n{: 123=\"8\u{2036} wide\"}\n"),
+            (MarkdownFlavor::Kramdown, "# H\n{: 1-a=\"8\u{2036} wide\"}\n"),
+            (MarkdownFlavor::MkDocs, "# H {key\u{a0}name=\"8\u{2036} wide\"}\n"),
+            // Only a quote right after `=` opens a value.
+            (
+                MarkdownFlavor::MkDocs,
+                "# Section {data-name=O'Reilly title=\"8\u{2036} wide\"}\n",
+            ),
+            (
+                MarkdownFlavor::Pandoc,
+                "[word]{data-q=say\"hi title=\"8\u{2036} wide\"}\n",
+            ),
+        ] {
+            assert_quotes_left_alone_with(content, flavor, ATTR_LIST_NOTE);
+        }
+    }
+
+    #[test]
+    fn test_quotes_outside_attribute_lists_are_fixed() {
+        let rule = quotes_and_dashes_rule();
+        for (flavor, content, fixed) in [
+            // Braces inside a code block open no list after it.
+            (
+                MarkdownFlavor::Pandoc,
+                "```\n{.example\n```\nUse \u{201C}q\u{201D} inside {braces}.\n",
+                "```\n{.example\n```\nUse \"q\" inside {braces}.\n",
+            ),
+            (
+                MarkdownFlavor::Pandoc,
+                "    {.example\nUse \u{201C}q\u{201D} inside {braces}.\n",
+                "    {.example\nUse \"q\" inside {braces}.\n",
+            ),
+            // A flavor without attribute lists reads the braces as text.
+            (
+                MarkdownFlavor::Standard,
+                "# Section {title=\"8\u{2033}\"}\n",
+                "# Section {title=\"8\"\"}\n",
+            ),
+            (
+                MarkdownFlavor::MkDocs,
+                "# \u{201C}Quoted\u{201D} {#id}\n",
+                "# \"Quoted\" {#id}\n",
+            ),
+            (
+                MarkdownFlavor::MkDocs,
+                "{#id} after \u{201C}q\u{201D}\n",
+                "{#id} after \"q\"\n",
+            ),
+            // Braces that hold no attribute are prose.
+            (
+                MarkdownFlavor::Pandoc,
+                "A set {\u{201C}a\u{201D}, b}\n",
+                "A set {\"a\", b}\n",
+            ),
+            // A brace in a code span opens no list.
+            (
+                MarkdownFlavor::Pandoc,
+                "# Using `{.class` in \u{201C}Markdown\u{201D} {#example}\n",
+                "# Using `{.class` in \"Markdown\" {#example}\n",
+            ),
+            (
+                MarkdownFlavor::MkDocs,
+                "Say {hello \u{201C}q\u{201D}}\n",
+                "Say {hello \"q\"}\n",
+            ),
+            // Only Pandoc reads a list across lines, and not across a blank line.
+            (
+                MarkdownFlavor::MkDocs,
+                "# Demo {#s\n\u{201C}q\u{201D}}\n",
+                "# Demo {#s\n\"q\"}\n",
+            ),
+            // A line of the blockquote's markers alone is a blank line, also
+            // one of fewer markers, and a deeper quote is not the list's
+            // continuation.
+            (
+                MarkdownFlavor::Pandoc,
+                "> [S]{#a\n>\n> \u{201C}prose\u{201D}}\n",
+                "> [S]{#a\n>\n> \"prose\"}\n",
+            ),
+            (
+                MarkdownFlavor::Pandoc,
+                "> > [S]{#a\n> b=1\n>\n> title=\"x\u{2036}\"}\n",
+                "> > [S]{#a\n> b=1\n>\n> title=\"x\"\"}\n",
+            ),
+            (
+                MarkdownFlavor::Pandoc,
+                "> [S]{\n> > title=\"8\u{2036} wide\"}\n",
+                "> [S]{\n> > title=\"8\" wide\"}\n",
+            ),
+            (
+                MarkdownFlavor::Pandoc,
+                "- > [S]{#a\n  >\n  > \u{201C}prose\u{201D}}\n",
+                "- > [S]{#a\n  >\n  > \"prose\"}\n",
+            ),
+            (
+                MarkdownFlavor::Pandoc,
+                "- > [S]{\n  > > title=\"8\u{2036} wide\"}\n",
+                "- > [S]{\n  > > title=\"8\" wide\"}\n",
+            ),
+            // A brace after a backslash is text, escaped or not.
+            (
+                MarkdownFlavor::Pandoc,
+                "Literal \\{title=\u{201C}quoted\u{201D}} in prose.\n",
+                "Literal \\{title=\"quoted\"} in prose.\n",
+            ),
+            (
+                MarkdownFlavor::Kramdown,
+                "# H\n\\{: title=\"8\u{2036} wide\"}\n",
+                "# H\n\\{: title=\"8\" wide\"}\n",
+            ),
+            (
+                MarkdownFlavor::MkDocs,
+                "# H \\{title=\"8\u{2036} wide\"}\n",
+                "# H \\{title=\"8\" wide\"}\n",
+            ),
+            (
+                MarkdownFlavor::Pandoc,
+                "[S]\\\\{title=\"8\u{2036} wide\"}\n",
+                "[S]\\\\{title=\"8\" wide\"}\n",
+            ),
+            (
+                MarkdownFlavor::Pandoc,
+                "## H \\\\{title=\"8\u{2036} wide\"} ##\n",
+                "## H \\\\{title=\"8\" wide\"} ##\n",
+            ),
+            (
+                MarkdownFlavor::Pandoc,
+                "# H \\\\\\{title=\"8\u{2036} wide\"}\n",
+                "# H \\\\\\{title=\"8\" wide\"}\n",
+            ),
+            (
+                MarkdownFlavor::Kramdown,
+                "# H \\\\{: title=\"8\u{2036} wide\"}\n",
+                "# H \\\\{: title=\"8\" wide\"}\n",
+            ),
+            // Pandoc reads a name that starts with a letter.
+            (
+                MarkdownFlavor::Pandoc,
+                "[S]{_a=\"8\u{2036} wide\"}\n",
+                "[S]{_a=\"8\" wide\"}\n",
+            ),
+            (
+                MarkdownFlavor::Pandoc,
+                "# Demo {#s\n\n\u{201C}q\u{201D}}\n",
+                "# Demo {#s\n\n\"q\"}\n",
+            ),
+            (
+                MarkdownFlavor::Pandoc,
+                "# Demo {#s\n  \n\u{201C}q\u{201D}}\n",
+                "# Demo {#s\n  \n\"q\"}\n",
+            ),
+            // A line break after the brace opens a list only in Pandoc, and not
+            // before a blank line.
+            (
+                MarkdownFlavor::Pandoc,
+                "[word]{\n\ntitle=\"a \u{2036} b\"}\n",
+                "[word]{\n\ntitle=\"a \" b\"}\n",
+            ),
+            (
+                MarkdownFlavor::Pandoc,
+                "Text {-\n\n\u{201C}ordinary prose\u{201D}}\n",
+                "Text {-\n\n\"ordinary prose\"}\n",
+            ),
+            (
+                MarkdownFlavor::MkDocs,
+                "[word]{\ntitle=\"a \u{2036} b\"}\n",
+                "[word]{\ntitle=\"a \" b\"}\n",
+            ),
+            // An unclosed list leaves a later one to be found.
+            (
+                MarkdownFlavor::MkDocs,
+                "{#a \u{201C}q\u{201D}\n# H {title=\"8\u{2033}\"}\n",
+                "{#a \"q\"\n# H {title=\"8\u{2033}\"}\n",
+            ),
+            // A list ends at its closing brace, even when a brace inside a quoted
+            // value looks like the start of another.
+            (
+                MarkdownFlavor::MkDocs,
+                "Text{title=\"{#a\"} then \u{201C}q\u{201D} and \"x}\"\n",
+                "Text{title=\"{#a\"} then \"q\" and \"x}\"\n",
+            ),
+            // Braces after a space inside a line of text, with text after them,
+            // are prose in every flavor that reads attribute lists.
+            (
+                MarkdownFlavor::Pandoc,
+                "The example is {title=\"8\u{2033} wide\"}.\n",
+                "The example is {title=\"8\" wide\"}.\n",
+            ),
+            (
+                MarkdownFlavor::MkDocs,
+                "The example is {title=\"8\u{2033} wide\"}.\n",
+                "The example is {title=\"8\" wide\"}.\n",
+            ),
+            (
+                MarkdownFlavor::Kramdown,
+                "The example is {: title=\"8\u{2033} wide\"} here.\n",
+                "The example is {: title=\"8\" wide\"} here.\n",
+            ),
+            // kramdown reads an attribute list only after `{:`.
+            (
+                MarkdownFlavor::Kramdown,
+                "Value: {name=\"It\u{2019}s fine\"}\n",
+                "Value: {name=\"It's fine\"}\n",
+            ),
+            (
+                MarkdownFlavor::Kramdown,
+                "A *b*{.cls title=\"e\u{2019}f\"} c\n\nText\n{title=\"8\u{2033}\"}\n",
+                "A *b*{.cls title=\"e'f\"} c\n\nText\n{title=\"8\"\"}\n",
+            ),
+            // Dashes inside an attribute list are fixed.
+            (
+                MarkdownFlavor::MkDocs,
+                "# S {title=\"a\u{2013}b\"}\n",
+                "# S {title=\"a-b\"}\n",
+            ),
+        ] {
+            let ctx = LintContext::new(content, flavor, None);
+            assert_eq!(rule.fix(&ctx).unwrap(), fixed, "{flavor:?} {content:?}");
+        }
+    }
+
+    #[test]
     fn test_quotes_outside_html_and_dashes_inside_it_are_fixed() {
         let rule = quotes_and_dashes_rule();
         for (flavor, content, fixed) in [
@@ -2257,5 +2827,58 @@ This is a ‘quote in fenced code block’
         let doc = "# t {.a\u{a0}.b}\n";
         let (found, offered, fixed) = fix_keeps_parse(doc);
         assert_eq!((found, offered), (1, 0), "{fixed:?}");
+    }
+
+    #[test]
+    fn pandoc_prose_openers_sharing_a_brace_linear_complexity() {
+        // Every opener is prose that reaches the same closing brace, at blockquote
+        // depth zero and inside a blockquote: none may read the lines up to that
+        // brace again. Compares the cost of one quadrupling.
+        for prefix in ["", "> "] {
+            let cost = |count: usize| {
+                let content = format!(
+                    "{}{prefix}}} prose \u{201c}x\u{201d}.\n",
+                    format!("{prefix}say {{.x and\n").repeat(count)
+                );
+                let mut best = std::time::Duration::MAX;
+                for _ in 0..5 {
+                    let start = std::time::Instant::now();
+                    let ranges =
+                        attribute_list_ranges(std::hint::black_box(&content), AttributeSyntax::Pandoc, |_| false);
+                    best = best.min(start.elapsed());
+                    assert!(ranges.is_empty(), "{prefix:?}: {ranges:?}");
+                }
+                best.as_secs_f64()
+            };
+            let (small, large) = (cost(2_000), cost(8_000));
+            assert!(
+                large / small < 8.0,
+                "{prefix:?}: 4x the openers took {:.1}x the time (linear is about 4x, quadratic about 16x)",
+                large / small
+            );
+        }
+    }
+
+    #[test]
+    fn quote_blank_lines_find_the_first_a_linear_scan_finds() {
+        let counts = [3, 1, 4, 1, 5, 9, 2, 6, 5, 3, 5, 8, 9, 7, 9, 3, 2, 3, 8, 4];
+        let lines: Vec<(usize, usize)> = counts
+            .iter()
+            .enumerate()
+            .map(|(i, &count)| (10 * i + 5, count))
+            .collect();
+        let table = QuoteBlankLines::new(lines.clone());
+        for from in 0..=lines.len() * 10 + 10 {
+            for to in from..=lines.len() * 10 + 10 {
+                for depth in 0..=10 {
+                    let expected = lines
+                        .iter()
+                        .find(|&&(start, count)| start > from && start < to && (1..=depth).contains(&count))
+                        .map(|&(start, _)| start);
+                    assert_eq!(table.first(from..to, depth), expected, "{from}..{to} at depth {depth}");
+                }
+            }
+        }
+        assert_eq!(QuoteBlankLines::new(Vec::new()).first(0..10, 3), None);
     }
 }
