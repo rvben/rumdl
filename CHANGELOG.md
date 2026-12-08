@@ -22,6 +22,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Require serde_json 1.0.157 or later to address JSON validation and stack overflow advisories ([2da04ed](https://github.com/rvben/rumdl/commit/2da04edc90715d4efb28500b578003c73dc51ddd)).
 - **lists**: use parser ownership to format nested and MDX lists ([99fa479](https://github.com/rvben/rumdl/commit/99fa479f2dd91aa1ed5c563066082df4a0bedc18))
 - **tables**: preserve row prefixes during table repairs ([f18c4d0](https://github.com/rvben/rumdl/commit/f18c4d0cede093044624103baa494f949078ced6))
 - **MD060**: preserve table indentation inside JSX components ([d3a041d](https://github.com/rvben/rumdl/commit/d3a041d8c770ddd50fe433dc697761c5dfd9dd4b))
