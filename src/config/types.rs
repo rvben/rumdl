@@ -1037,13 +1037,21 @@ pub fn create_default_config(path: &str) -> Result<(), ConfigError> {
     create_preset_config("default", path)
 }
 
+/// Schema directive that opens every generated standalone config file.
+///
+/// TOML tooling such as taplo reads `#:schema` from the leading comments and
+/// validates the file against that schema. rumdl itself reads the line as a
+/// comment. A `pyproject.toml` is described by a different schema, so the
+/// generated `[tool.rumdl]` section does not carry it.
+const SCHEMA_DIRECTIVE: &str = "#:schema https://raw.githubusercontent.com/rvben/rumdl/main/rumdl.schema.json\n";
+
 /// Create a configuration file with a specific style preset
 pub fn create_preset_config(preset: &str, path: &str) -> Result<(), ConfigError> {
     if Path::new(path).exists() {
         return Err(ConfigError::FileExists { path: path.to_string() });
     }
 
-    let config_content = match preset {
+    let preset_content = match preset {
         "default" => generate_default_preset(),
         "google" => generate_google_preset(),
         "relaxed" => generate_relaxed_preset(),
@@ -1053,6 +1061,7 @@ pub fn create_preset_config(preset: &str, path: &str) -> Result<(), ConfigError>
             });
         }
     };
+    let config_content = format!("{SCHEMA_DIRECTIVE}{preset_content}");
 
     match fs::write(path, config_content) {
         Ok(_) => Ok(()),

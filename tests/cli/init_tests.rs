@@ -284,3 +284,40 @@ fn test_create_relaxed_preset_deserializes_into_config() {
         config.err()
     );
 }
+
+#[test]
+fn test_generated_config_opens_with_the_schema_directive() {
+    let directive = "#:schema https://raw.githubusercontent.com/rvben/rumdl/main/rumdl.schema.json\n";
+
+    for preset in ["default", "google", "relaxed"] {
+        let temp_dir = tempdir().unwrap();
+        let config_path = temp_dir.path().join(".rumdl.toml");
+        let config_path_str = config_path.to_str().unwrap();
+
+        create_preset_config(preset, config_path_str).unwrap();
+
+        let content = fs::read_to_string(config_path_str).unwrap();
+        assert!(
+            content.starts_with(directive),
+            "the {preset} preset must open with the schema directive, got: {:?}",
+            content.lines().next()
+        );
+        assert_eq!(
+            content.matches("#:schema").count(),
+            1,
+            "the {preset} preset must carry the directive once"
+        );
+        assert!(toml::from_str::<toml::Value>(&content).is_ok());
+    }
+}
+
+#[test]
+fn test_pyproject_presets_do_not_carry_the_schema_directive() {
+    for preset in ["default", "google", "relaxed"] {
+        let content = rumdl_lib::config::generate_pyproject_preset_config(preset).unwrap();
+        assert!(
+            !content.contains("#:schema"),
+            "the {preset} pyproject preset must not name the rumdl schema"
+        );
+    }
+}

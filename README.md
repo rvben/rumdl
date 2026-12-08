@@ -1012,6 +1012,16 @@ The schema is registered with [SchemaStore](https://www.schemastore.org/), so ed
 
 **VS Code:** Install the "Even Better TOML" extension - schema association is automatic.
 
+**Schema directive:**
+
+A `.rumdl.toml` created by `rumdl init` starts with a `#:schema` comment naming this schema. Tools that read the directive, such as `taplo lint`, validate the file without further setup.
+
+Add the same line to the top of an existing config to get the same result:
+
+```toml
+#:schema https://raw.githubusercontent.com/rvben/rumdl/main/rumdl.schema.json
+```
+
 **Manual Schema Association:**
 
 If your editor doesn't support SchemaStore, associate this schema URL with `.rumdl.toml` or `rumdl.toml` in the editor's TOML schema settings:
