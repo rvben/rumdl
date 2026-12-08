@@ -18,6 +18,7 @@ use std::cell::Cell;
 use std::cmp::Ordering;
 use std::collections::HashSet;
 use std::ops::Range;
+use std::sync::LazyLock;
 
 /// Name of a non-ASCII space character that `normalize-spaces` covers, or `None`
 /// for any other character.
@@ -116,6 +117,337 @@ fn in_runs(runs: &[Range<usize>], idx: usize) -> bool {
 /// Appended to a space finding that is reported without a fix.
 const STRUCTURE_RISK_NOTE: &str =
     "; not fixed automatically because an ASCII space here could change the Markdown structure";
+
+/// Appended to a quote finding inside raw HTML, which is reported without a fix.
+const HTML_NOTE: &str = "; not fixed automatically because an ASCII quote inside HTML could end an attribute value";
+
+/// Appended to the diagnostic of a quote left unfixed because it sits in JavaScript.
+const SCRIPT_NOTE: &str = "; not fixed automatically because an ASCII quote inside JavaScript could end a string";
+
+/// Appended to the diagnostic of a quote left unfixed because it sits in CSS.
+const STYLE_NOTE: &str = "; not fixed automatically because an ASCII quote inside CSS could end a string";
+
+/// The byte ranges of the document body (from byte `body_start`, after any front
+/// matter) that are raw HTML to the Markdown parser, in document order: inline HTML
+/// constructs, container prefixes of their continuation lines included, and the
+/// lines of HTML blocks.
+fn html_ranges(content: &str, body_start: usize) -> Vec<Range<usize>> {
+    let body = &content[body_start..];
+    Parser::new_ext(body, rumdl_parser_options_for(body))
+        .into_offset_iter()
+        .filter(|(event, _)| matches!(event, Event::Html(_) | Event::InlineHtml(_)))
+        .map(|(_, range)| body_start + range.start..body_start + range.end)
+        .collect()
+}
+
+/// The byte ranges of `<script>` and `<style>` elements whose start tag is raw HTML
+/// (one of the sorted `html` ranges), in document order. Each runs from its start
+/// tag to the browser's end of the element, the next end tag of the same name, or
+/// to the end of the document. The browser reads everything in between as script
+/// or style source, also text the Markdown parser reads as a paragraph of its own.
+/// Tag text inside a comment, a declaration, the quoted value of another tag's
+/// attribute or an element the browser reads as text, such as `<textarea>`,
+/// starts no element.
+fn raw_text_element_ranges(content: &str, html: &[Range<usize>]) -> Vec<Range<usize>> {
+    // Elements whose content the browser reads as text up to their end tag;
+    // `<plaintext>` has none, so the rest of the document is its text.
+    const TEXT_ELEMENTS: [&str; 7] = ["textarea", "title", "xmp", "iframe", "noembed", "noframes", "noscript"];
+    let bytes = content.as_bytes();
+    let mut ranges: Vec<Range<usize>> = Vec::new();
+    // Where reading resumes: past the element, comment or declaration found last,
+    // which may run on into later runs, as one spanning lines does.
+    let mut resume = 0;
+    for run in html {
+        // A start tag inside an element already found adds nothing, and skipping it
+        // keeps each search for an end tag from crossing text an earlier one crossed.
+        let mut at = run.start.max(resume);
+        while let Some(offset) = content.get(at..run.end).and_then(|rest| rest.find('<')) {
+            let tag = at + offset;
+            let rest = &content[tag..run.end];
+            if rest.starts_with("<!--") {
+                // A comment runs to its `-->`, which may close it right after `<!--`.
+                at = content[tag + 2..]
+                    .find("-->")
+                    .map_or(content.len(), |end| tag + 2 + end + 3);
+                continue;
+            }
+            if rest.starts_with("<!") || rest.starts_with("<?") {
+                at = content[tag..].find('>').map_or(content.len(), |end| tag + end + 1);
+                continue;
+            }
+            let name_start = tag + 1 + usize::from(rest.as_bytes().get(1) == Some(&b'/'));
+            let name_len = bytes[name_start..run.end]
+                .iter()
+                .take_while(|byte| !matches!(byte, b'\t' | b'\n' | b'\x0C' | b'\r' | b' ' | b'/' | b'>'))
+                .count();
+            if name_len == 0 || !bytes[name_start].is_ascii_alphabetic() {
+                at = tag + 1;
+                continue;
+            }
+            let name = &content[name_start..name_start + name_len];
+            let start_tag_end = tag_end(bytes, name_start + name_len, run.end);
+            at = start_tag_end;
+            if name_start > tag + 1 {
+                continue;
+            }
+            if name.eq_ignore_ascii_case("script") || name.eq_ignore_ascii_case("style") {
+                let end = raw_end_tag_start(content, html, start_tag_end, name).unwrap_or(content.len());
+                ranges.push(tag..end);
+                at = end;
+            } else if name.eq_ignore_ascii_case("plaintext") {
+                at = content.len();
+            } else if TEXT_ELEMENTS.iter().any(|text| name.eq_ignore_ascii_case(text)) {
+                at = raw_end_tag_start(content, html, start_tag_end, name).unwrap_or(content.len());
+            }
+        }
+        resume = resume.max(at);
+    }
+    ranges
+}
+
+/// The start of the first end tag for the element `name` from byte `from` that is
+/// raw HTML, inside one of the sorted, disjoint `html` ranges. One the Markdown
+/// parser reads as text, such as in a code span, reaches the browser escaped and
+/// ends nothing.
+fn raw_end_tag_start(content: &str, html: &[Range<usize>], from: usize, name: &str) -> Option<usize> {
+    let mut at = from;
+    loop {
+        let tag = end_tag_start(content, at, name)?;
+        if in_runs(html, tag) {
+            return Some(tag);
+        }
+        at = tag + 2;
+    }
+}
+
+/// The start of the first end tag for the element `name` from byte `from`: one
+/// naming it in full, in any case, followed by what ends a tag name.
+fn end_tag_start(content: &str, from: usize, name: &str) -> Option<usize> {
+    let bytes = content.as_bytes();
+    let mut at = from;
+    while let Some(offset) = content[at..].find("</") {
+        let tag = at + offset;
+        let name_end = tag + 2 + name.len();
+        if bytes
+            .get(tag + 2..name_end)
+            .is_some_and(|written| written.eq_ignore_ascii_case(name.as_bytes()))
+            && bytes
+                .get(name_end)
+                .is_some_and(|byte| matches!(byte, b'\t' | b'\n' | b'\x0C' | b'\r' | b' ' | b'/' | b'>'))
+        {
+            return Some(tag);
+        }
+        at = tag + 2;
+    }
+    None
+}
+
+/// The end of the tag whose name ends at `from`: past its `>`, read outside the
+/// quoted values of its attributes, or `limit` when no `>` comes first.
+fn tag_end(bytes: &[u8], from: usize, limit: usize) -> usize {
+    let mut at = from;
+    let mut after_equals = false;
+    while at < limit {
+        match bytes[at] {
+            b'>' => return at + 1,
+            quote @ (b'"' | b'\'') if after_equals => {
+                at = bytes[at + 1..limit]
+                    .iter()
+                    .position(|&byte| byte == quote)
+                    .map_or(limit, |end| at + 1 + end + 1);
+                after_equals = false;
+                continue;
+            }
+            b'=' => after_equals = true,
+            b' ' | b'\t' | b'\n' | b'\r' | b'\x0C' => {}
+            _ => after_equals = false,
+        }
+        at += 1;
+    }
+    limit
+}
+
+/// The byte ranges of the destinations and titles of the inline links and images,
+/// from the `](` that ends the text to the end of the link, in document order.
+fn link_destination_ranges(ctx: &LintContext) -> Vec<Range<usize>> {
+    let mut ranges: Vec<Range<usize>> = ctx
+        .links()
+        .iter()
+        .map(|link| (link.byte_offset, link.byte_end, link.link_type))
+        .chain(
+            ctx.images()
+                .iter()
+                .map(|image| (image.byte_offset, image.byte_end, image.link_type)),
+        )
+        .filter(|&(_, _, link_type)| link_type == pulldown_cmark::LinkType::Inline)
+        .filter_map(|(start, end, _)| {
+            let close = ctx.content.get(start..end)?.rfind("](")?;
+            Some(start + close..end)
+        })
+        .collect();
+    ranges.sort_unstable_by_key(|range| range.start);
+    ranges
+}
+
+/// The byte ranges of the document body (from byte `body_start`) that Python-Markdown
+/// reads as an inline HTML tag, in document order. It takes more attribute names than
+/// CommonMark, such as Alpine's `@click`, and a tag may continue across lines up to a
+/// blank line. A code span is read before any tag, so a tag starting or ending in
+/// one is none.
+fn python_markdown_tag_ranges(ctx: &LintContext, body_start: usize) -> Vec<Range<usize>> {
+    let content = ctx.content;
+    static TAG: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(
+            r#"</?[a-zA-Z][^\s"'<>@]*(?:\s+[^\s"'=<>]+(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>]+))?)*\s*/?>"#,
+        )
+        .unwrap()
+    });
+    let mut ranges = Vec::new();
+    let mut block_start = body_start;
+    let mut line_start = body_start;
+    for line in content[body_start..].split_inclusive('\n') {
+        let line_end = line_start + line.len();
+        if line.trim().is_empty() || line_end == content.len() {
+            let block_end = if line.trim().is_empty() { line_start } else { line_end };
+            ranges.extend(
+                TAG.find_iter(&content[block_start..block_end])
+                    .map(|tag| block_start + tag.start()..block_start + tag.end())
+                    .filter(|tag| {
+                        !ctx.is_byte_offset_in_code_span(tag.start) && !ctx.is_byte_offset_in_code_span(tag.end - 1)
+                    }),
+            );
+            block_start = line_end;
+        }
+        line_start = line_end;
+    }
+    ranges
+}
+
+/// The byte ranges that are raw HTML inside the MkDocs containers of the document
+/// (admonitions and content tabs), in document order.
+///
+/// The Markdown parser reads the indented body of a container as code. Each body is
+/// read here with its container indentation removed, one nesting depth at a time, as
+/// MkDocs reads it.
+fn mkdocs_container_html_ranges(ctx: &LintContext) -> Vec<Range<usize>> {
+    if !ctx
+        .lines
+        .iter()
+        .any(|line| line.in_mkdocs_container() && line.content(ctx.content).contains('<'))
+    {
+        return Vec::new();
+    }
+    // A container's body is one indent deeper than its opener. A line indented
+    // deeper still is code or a continuation within that body, not another body.
+    let depths: std::collections::BTreeSet<usize> = ctx
+        .lines
+        .iter()
+        .filter(|line| line.is_container_marker && (line.in_admonition || line.in_content_tab))
+        .map(|line| container_depth(line.content(ctx.content)) + 1)
+        .collect();
+
+    let mut ranges: Vec<Range<usize>> = Vec::new();
+    for depth in depths {
+        // The body lines at this depth, dedented; every other line is blank. Each
+        // entry is the start of a line in `text` and in the document.
+        let mut text = String::new();
+        let mut starts: Vec<(usize, Option<usize>)> = Vec::with_capacity(ctx.lines.len());
+        for line in &ctx.lines {
+            let content = line.content(ctx.content);
+            if line.in_mkdocs_container()
+                && let Some(indent) = container_indent_len(content, depth)
+            {
+                starts.push((text.len(), Some(line.byte_offset + indent)));
+                text.push_str(&content[indent..]);
+            } else {
+                starts.push((text.len(), None));
+            }
+            text.push('\n');
+        }
+        for (event, range) in Parser::new_ext(&text, rumdl_parser_options_for(&text)).into_offset_iter() {
+            if !matches!(event, Event::Html(_) | Event::InlineHtml(_)) {
+                continue;
+            }
+            let first = starts.partition_point(|&(start, _)| start <= range.start) - 1;
+            for (idx, &(start, document_start)) in starts.iter().enumerate().skip(first) {
+                if start >= range.end {
+                    break;
+                }
+                let Some(document_start) = document_start else { continue };
+                let line_end = starts.get(idx + 1).map_or(text.len(), |&(next, _)| next) - 1;
+                let (from, to) = (range.start.max(start), range.end.min(line_end));
+                if from < to {
+                    ranges.push(document_start + from - start..document_start + to - start);
+                }
+            }
+        }
+    }
+
+    ranges.sort_unstable_by_key(|range| range.start);
+    let mut merged: Vec<Range<usize>> = Vec::with_capacity(ranges.len());
+    for range in ranges {
+        match merged.last_mut() {
+            Some(last) if range.start <= last.end => last.end = last.end.max(range.end),
+            _ => merged.push(range),
+        }
+    }
+    merged
+}
+
+/// The byte length of `depth` container indents at the start of `text`, if it is
+/// indented that deep. An indent is four columns, and a tab reaches the next one.
+fn container_indent_len(text: &str, depth: usize) -> Option<usize> {
+    let mut bytes = text.bytes();
+    let mut len = 0;
+    for _ in 0..depth {
+        let mut column = 0;
+        while column < 4 {
+            match bytes.next()? {
+                b' ' => column += 1,
+                b'\t' => column = 4,
+                _ => return None,
+            }
+            len += 1;
+        }
+    }
+    Some(len)
+}
+
+/// The number of whole container indents at the start of `text`.
+fn container_depth(text: &str) -> usize {
+    let (mut depth, mut column) = (0, 0);
+    for byte in text.bytes() {
+        match byte {
+            b' ' => column += 1,
+            b'\t' => column = 4,
+            _ => break,
+        }
+        if column == 4 {
+            depth += 1;
+            column = 0;
+        }
+    }
+    depth
+}
+
+/// The byte range of the document body that may lie inside a JSX tag, if any.
+///
+/// A JSX tag can hold an expression with a `>`, a string, a nested tag or a blank line
+/// in it, each of which ends the tag early for the Markdown parser. Without reading
+/// JavaScript, the bounds that hold are these: a tag starts at a `<` followed by a name
+/// character or `/`, and ends at a `>`. So the range is everything from the first such
+/// `<` to the last `>`.
+fn jsx_tag_range(content: &str, body_start: usize) -> Option<Range<usize>> {
+    let text = &content[body_start..];
+    let first = text.match_indices('<').map(|(i, _)| i).find(|&i| {
+        text[i + 1..]
+            .chars()
+            .next()
+            .is_some_and(|next| next.is_alphabetic() || matches!(next, '/' | '_' | '$'))
+    });
+    let (first, last) = first.zip(text.rfind('>'))?;
+    (first < last).then(|| body_start + first..body_start + last + 1)
+}
 
 /// Maps every space `normalize-spaces` covers to an ASCII space, so that text can be
 /// compared with and without the replacement applied.
@@ -460,6 +792,19 @@ impl Rule for MD088QuotesDashes {
         // (warning index, absolute byte) of each space finding that carries a fix.
         let mut space_fixes: Vec<(usize, usize)> = Vec::new();
 
+        // Computed for the first quote finding of the document and shared by the rest.
+        let mut html: Option<Vec<Range<usize>>> = None;
+        let mut raw_text_elements: Option<Vec<Range<usize>>> = None;
+        let mut jsx_tags: Option<Option<Range<usize>>> = None;
+        let mut container_html: Option<Vec<Range<usize>>> = None;
+        let mut python_markdown_raw: Option<Vec<bool>> = None;
+        let mut python_markdown_tags: Option<Vec<Range<usize>>> = None;
+
+        let body_start = match ctx.front_matter_end_line() {
+            0 => 0,
+            end => ctx.lines.get(end).map_or(ctx.content.len(), |line| line.byte_offset),
+        };
+
         let mut lines = ctx.filtered_lines();
         if !self.config.check_frontmatter {
             lines = lines.skip_front_matter();
@@ -499,11 +844,126 @@ impl Rule for MD088QuotesDashes {
                             safe_space_runs.get_or_insert_with(|| structure_keeping_space_runs(line.content)),
                             byte_idx,
                         ));
+                // An attribute value is delimited by ASCII quotes, so an ASCII quote
+                // written into a tag can end the value early.
+                // The source of a `<script>` or `<style>` element delimits its strings
+                // with ASCII quotes. `Some(true)` is a script, `Some(false)` a style.
+                let raw_text_element = if !report_only && matches!(replacement, "'" | "\"") {
+                    let elements = raw_text_elements.get_or_insert_with(|| {
+                        if ctx.has_mdx_parse() {
+                            // The MDX parser gives the exact tags, and a `<script>` or
+                            // `<style>` element among them still holds source code.
+                            let tags: Vec<Range<usize>> = ctx
+                                .html_tags()
+                                .iter()
+                                .map(|tag| tag.byte_offset..tag.byte_end)
+                                .collect();
+                            return raw_text_element_ranges(ctx.content, &tags);
+                        }
+                        let html = html.get_or_insert_with(|| html_ranges(ctx.content, body_start));
+                        // The Markdown parser reads a MkDocs container body as code,
+                        // so the raw HTML in it comes from reading it dedented.
+                        let container = container_html.get_or_insert_with(|| mkdocs_container_html_ranges(ctx));
+                        // Python-Markdown passes on tags CommonMark reads as text,
+                        // outside code.
+                        let python_markdown = if ctx.flavor == crate::config::MarkdownFlavor::MkDocs {
+                            python_markdown_tags
+                                .get_or_insert_with(|| python_markdown_tag_ranges(ctx, body_start))
+                                .as_slice()
+                        } else {
+                            &[]
+                        };
+                        if container.is_empty() && python_markdown.is_empty() {
+                            raw_text_element_ranges(ctx.content, html)
+                        } else {
+                            // A tag written as a link destination is none to Python-Markdown.
+                            let destinations = link_destination_ranges(ctx);
+                            let mut runs: Vec<Range<usize>> = html
+                                .iter()
+                                .chain(container.iter())
+                                .chain(python_markdown.iter().filter(|run| {
+                                    !in_runs(&destinations, run.start) && !ctx.is_in_reference_def(run.start)
+                                }))
+                                .filter(|run| !ctx.is_in_code_block_or_span(run.start))
+                                .cloned()
+                                .collect();
+                            runs.sort_unstable_by_key(|run| run.start);
+                            // The readings overlap where they agree; one range stands for both.
+                            runs.dedup_by(|next, kept| {
+                                let overlaps = next.start < kept.end;
+                                if overlaps {
+                                    kept.end = kept.end.max(next.end);
+                                }
+                                overlaps
+                            });
+                            raw_text_element_ranges(ctx.content, &runs)
+                        }
+                    });
+                    let index = elements.partition_point(|element| element.end <= absolute_byte);
+                    elements
+                        .get(index)
+                        .filter(|element| element.start <= absolute_byte)
+                        .map(|element| {
+                            ctx.content.as_bytes()[element.start + 1..]
+                                .get(..6)
+                                .is_some_and(|name| name.eq_ignore_ascii_case(b"script"))
+                        })
+                } else {
+                    None
+                };
+                let quote_in_html = !report_only && matches!(replacement, "'" | "\"") && {
+                    let in_tag = ctx.is_in_html_tag(absolute_byte) || ctx.is_in_jsx_component_tag(absolute_byte);
+                    if ctx.has_mdx_parse() {
+                        // The MDX parser gives the exact tags; the text between them
+                        // is prose, also where CommonMark reads an HTML block.
+                        in_tag
+                    } else {
+                        in_runs(
+                            html.get_or_insert_with(|| html_ranges(ctx.content, body_start)),
+                            absolute_byte,
+                        )
+                        // In MDX that does not parse, the end of a tag is a guess.
+                        || (ctx.flavor.supports_jsx()
+                            && (in_tag
+                                || jsx_tags
+                                    .get_or_insert_with(|| jsx_tag_range(ctx.content, body_start))
+                                    .as_ref()
+                                    .is_some_and(|range| range.contains(&absolute_byte))))
+                        || (line.line_info.in_mkdocs_container()
+                            && in_runs(
+                                container_html.get_or_insert_with(|| mkdocs_container_html_ranges(ctx)),
+                                absolute_byte,
+                            ))
+                        // Python-Markdown keeps an element raw across blank lines,
+                        // where CommonMark's HTML block has already ended, and reads
+                        // tags CommonMark does not.
+                        || (ctx.flavor == crate::config::MarkdownFlavor::MkDocs
+                            && (python_markdown_raw
+                                .get_or_insert_with(|| ctx.python_markdown_raw_html_lines())
+                                .get(line.line_num - 1)
+                                .copied()
+                                .unwrap_or(false)
+                                || in_runs(
+                                    python_markdown_tags
+                                        .get_or_insert_with(|| python_markdown_tag_ranges(ctx, body_start)),
+                                    absolute_byte,
+                                )))
+                    }
+                };
+                // MDX module source and expressions are JavaScript, where a string is
+                // delimited by ASCII quotes.
+                let quote_in_script = !report_only
+                    && matches!(replacement, "'" | "\"")
+                    && ctx.flavor.supports_jsx()
+                    && (line.line_info.in_esm_block || ctx.is_in_jsx_expression(absolute_byte));
                 let fix = if report_only
                     || ctx.is_in_link(absolute_byte)
                     || ctx.is_in_bare_url(absolute_byte)
                     || ctx.is_in_unresolved_autoref_identifier(absolute_byte)
                     || structural_risk
+                    || quote_in_html
+                    || quote_in_script
+                    || raw_text_element.is_some()
                 {
                     None
                 } else {
@@ -527,12 +987,22 @@ impl Rule for MD088QuotesDashes {
                         }
                         message
                     }
-                    None => format!(
-                        "Unicode character {} ({}) should be replaced with {}",
-                        c,
-                        unicode::format_codepoint(c),
-                        replacement
-                    ),
+                    None => {
+                        let mut message = format!(
+                            "Unicode character {} ({}) should be replaced with {}",
+                            c,
+                            unicode::format_codepoint(c),
+                            replacement
+                        );
+                        if quote_in_script || raw_text_element == Some(true) {
+                            message.push_str(SCRIPT_NOTE);
+                        } else if raw_text_element == Some(false) {
+                            message.push_str(STYLE_NOTE);
+                        } else if quote_in_html {
+                            message.push_str(HTML_NOTE);
+                        }
+                        message
+                    }
                 };
 
                 if space_name.is_some() && fix.is_some() {
@@ -833,6 +1303,451 @@ This is a ‘quote in fenced code block’
 
         let fixed = rule.fix(&ctx).unwrap();
         assert_eq!(fixed, "[link](https://example\u{2010}\u{2018}.com) and prose -.");
+    }
+
+    fn quotes_and_dashes_rule() -> MD088QuotesDashes {
+        MD088QuotesDashes::from_config_struct(MD088Config {
+            normalize_quotes: true,
+            normalize_dashes: true,
+            ..Default::default()
+        })
+    }
+
+    /// Asserts that every finding in `content` is reported without a fix, with the
+    /// HTML note, and that fixing leaves the document as written.
+    fn assert_quotes_left_alone(content: &str, flavor: MarkdownFlavor) {
+        assert_quotes_left_alone_with(content, flavor, HTML_NOTE);
+    }
+
+    fn assert_quotes_left_alone_with(content: &str, flavor: MarkdownFlavor, note: &str) {
+        let rule = quotes_and_dashes_rule();
+        let ctx = LintContext::new(content, flavor, None);
+        let warnings = rule.check(&ctx).unwrap();
+        assert!(!warnings.is_empty(), "the quotes are still reported in {content:?}");
+        for warning in &warnings {
+            assert!(warning.fix.is_none(), "no fix in {content:?}: {warning:#?}");
+            assert!(warning.message.ends_with(note), "{content:?}: {}", warning.message);
+        }
+        assert_eq!(rule.fix(&ctx).unwrap(), content);
+    }
+
+    #[test]
+    fn test_quotes_inside_html_are_reported_without_fix() {
+        // An ASCII quote written into an attribute value closes or unbalances it.
+        for content in [
+            "Text <span title=\"Size: 8\u{2033} and \u{201C}q\u{201D}\">x</span> end.",
+            "<div title=\"x\u{201D}\">\n\nbody\n\n</div>",
+            "Text <span title='it\u{2019}s'>x</span> end.",
+            "Text <span\n  title=\"a \u{2035}b\u{2036}\">x</span> end.",
+            // A tag continued on the next line of a container.
+            "> Text <span\n> title=\"8\u{2036} wide\">z</span>",
+            "> <div\n> title=\"8\u{2036} wide\">\n> z\n> </div>",
+            "- item <span\n  title='it\u{2019}s'>z</span>",
+            // Markup earlier in an HTML block does not change how a later tag is read.
+            "<div>\n<textarea><!--</textarea>\n<span title=\"8\u{2036} wide\">z</span>\n</div>\n",
+            "<div>\n<!-->\n<span title=\"8\u{2036} wide\">z</span>\n</div>\n",
+            "<div>\n<!-- <i x=\" -->\n<span title=\"a > b\u{2036} long\">z</span>\n</div>\n",
+            "<div title=\"a > b\" data-x=\"8\u{2036}\">\nz\n</div>\n",
+            // Nor does front matter.
+            "---\nexample: |\n  <!--\n---\n\nText <span title=\"8\u{2036} wide\">z</span>\n",
+        ] {
+            assert_quotes_left_alone(content, MarkdownFlavor::Standard);
+        }
+        // Python-Markdown keeps an element raw across blank lines, an attribute
+        // value included, where CommonMark's HTML block ends at the first one.
+        assert_quotes_left_alone(
+            "<div>\n<p title=\"a\n\nb \u{2036} c\">x</p>\n</div>\n",
+            MarkdownFlavor::MkDocs,
+        );
+        // Python-Markdown reads a tag with an attribute name CommonMark does not
+        // take, such as `@click`, as HTML; the text after it is prose.
+        assert_quotes_left_alone(
+            "Text <button @click=\"toggle\" title=\"Size 8\u{2036} wide\">OK</button>.\n",
+            MarkdownFlavor::MkDocs,
+        );
+        assert_quotes_left_alone(
+            "Text <button\n@click=\"toggle\" title=\"8\u{2036}\">OK</button>.\n",
+            MarkdownFlavor::MkDocs,
+        );
+        let ctx = LintContext::new(
+            "Text <b @x=\"1\">Say \u{201C}q\u{201D}</b>\n\n<b\n\n@x=\"\u{201C}\">\n",
+            MarkdownFlavor::MkDocs,
+            None,
+        );
+        assert_eq!(
+            quotes_and_dashes_rule().fix(&ctx).unwrap(),
+            "Text <b @x=\"1\">Say \"q\"</b>\n\n<b\n\n@x=\"\"\">\n"
+        );
+        // A code span is read before a tag, so a tag starting or ending in one is
+        // text and the quotes beside it are prose.
+        for (content, fixed) in [
+            (
+                "Use `<span title=\"` around \u{201C}example\u{201D} and `\">`.\n",
+                "Use `<span title=\"` around \"example\" and `\">`.\n",
+            ),
+            (
+                "Use `<span title=\"` around \u{201C}example\u{201D}\">.\n",
+                "Use `<span title=\"` around \"example\"\">.\n",
+            ),
+            (
+                "Text <b @x=\"a \u{201C}q\u{201D} `\">` b.\n",
+                "Text <b @x=\"a \"q\" `\">` b.\n",
+            ),
+        ] {
+            let ctx = LintContext::new(content, MarkdownFlavor::MkDocs, None);
+            assert_eq!(quotes_and_dashes_rule().fix(&ctx).unwrap(), fixed, "{content:?}");
+        }
+        // A comment within prose is inline, so the prose around it is fixed
+        // also in a document that holds HTML blocks.
+        let ctx = LintContext::new(
+            "Text <!-- note --> \u{201C}prose\u{201D}\n\n<div></div>\n",
+            MarkdownFlavor::MkDocs,
+            None,
+        );
+        assert_eq!(
+            quotes_and_dashes_rule().fix(&ctx).unwrap(),
+            "Text <!-- note --> \"prose\"\n\n<div></div>\n"
+        );
+        // Markdown inside an element with a `markdown` attribute is prose.
+        let ctx = LintContext::new(
+            "<div markdown>\n\nSay \u{201C}q\u{201D}.\n\n</div>\n",
+            MarkdownFlavor::MkDocs,
+            None,
+        );
+        assert_eq!(
+            quotes_and_dashes_rule().fix(&ctx).unwrap(),
+            "<div markdown>\n\nSay \"q\".\n\n</div>\n"
+        );
+    }
+
+    #[test]
+    fn test_quotes_inside_jsx_tags_are_reported_without_fix() {
+        // A JSX tag runs past a `>` inside an expression, where the Markdown parser
+        // ends the tag.
+        for content in [
+            "<Card title=\"Size 8\u{2036} wide\" />\n",
+            "<Card when={a > b} title=\"Size 8\u{2036} wide\" />\n",
+            "Text <Card when={a > b} title=\"Size 8\u{2036} wide\" /> end.\n",
+            "Text <span test={x > y} title=\"8\u{2036} wide\" /> end.\n",
+            "Text <Card val={`x} > y`} title=\"8\u{2036} wide\" /> end.\n",
+            "<Card\n  when={a > b}\n  title=\"8\u{2036} wide\"\n/>\n",
+            "<\u{c9}tiquette title=\"Size 8\u{2036} wide\" />\n",
+            "<Widget\n  size={3}\n\n  label=\"8\u{2036} wide\"\n/>\n",
+            "<Card\n  when={a > b}\n\n  title=\"8\u{2036} wide\"\n/>\n",
+            "<span\n  data-n={3}\n\n  title=\"8\u{2036} wide\"\n>x</span>\n",
+            "<div\n\n  title=\"8\u{2036} wide\"\n>\n\nx\n\n</div>\n",
+            "Text <_card title=\"Size 8\u{2036} wide\" /> end.\n",
+        ] {
+            assert_quotes_left_alone(content, MarkdownFlavor::MDX);
+        }
+    }
+
+    #[test]
+    fn test_quotes_inside_mdx_javascript_are_reported_without_fix() {
+        for content in [
+            "Use {\"length: 8\u{2036}\"} here.\n",
+            "export const title = \"Size: 8\u{2036} wide\";\n\n# Hi\n",
+            "import x from \"./8\u{2036}.js\";\n\n# Hi\n",
+            "<Card title={\"8\u{2036} wide\"} />\n",
+        ] {
+            assert_quotes_left_alone_with(content, MarkdownFlavor::MDX, SCRIPT_NOTE);
+        }
+    }
+
+    #[test]
+    fn test_quotes_inside_script_and_style_elements_are_reported_without_fix() {
+        // The browser reads the whole element as source up to its end tag, also the
+        // text CommonMark reads as a paragraph after an HTML block ends.
+        for flavor in [MarkdownFlavor::Standard, MarkdownFlavor::MkDocs] {
+            for content in [
+                "Sample <script>const unit = \"8\u{2036} wide\";</script> here.\n",
+                "Sample <SCRIPT type=\"module\">const unit = '8\u{2032}';</Script> here.\n",
+                "<p>A <script>\nlet a = \"8\u{2036} x\";\n\nlet b = \"9\u{2036} y\";\n</script></p>\n",
+                "Open <script>\n\nlet b = \"9\u{2036} y\";\n",
+                // Only an end tag naming the element in full ends it.
+                "Intro <script>const s = \"</scripture>\"; const t = \"6\u{2036}\";</script>\n",
+                // An end tag inside the start tag's attribute value ends nothing.
+                "A <script data-x=\"</script>\">const x = \"8\u{2036} wide\";</script> b\n",
+                // A start tag after an element read as text is one.
+                "<textarea>a</textarea> <script>const x = \"8\u{2036} wide\";</script>\n",
+                // An end tag in a code span reaches the browser escaped and ends
+                // nothing.
+                "Text <script>var s = 1; `</script>` and var t = \"8\u{2036}\";</script> end.\n",
+            ] {
+                assert_quotes_left_alone_with(content, flavor, SCRIPT_NOTE);
+            }
+            for content in [
+                "A <style>p::after { content: \"8\u{2036}\"; }</style> b\n",
+                // A second element of the same HTML block.
+                "<p>A <script>x</script> <style>p::after { content: \"8\u{2036}\"; }</style></p>\n",
+                "A <style>a::after { content: \"</styles>\"; } b::after { content: \"8\u{2036}\"; }</style> c\n",
+                "A <style data-x='</style>'>p::after { content: \"8\u{2036}\"; }</style> b\n",
+            ] {
+                assert_quotes_left_alone_with(content, flavor, STYLE_NOTE);
+            }
+        }
+        // MkDocs reads the body of an admonition as Markdown, its HTML included.
+        assert_quotes_left_alone_with(
+            "# T\n\n!!! note\n\n    Text <script>const s = \"6\u{2036}\";</script> end.\n",
+            MarkdownFlavor::MkDocs,
+            SCRIPT_NOTE,
+        );
+        // Python-Markdown passes on tags CommonMark reads as text, such as one with
+        // an `@` attribute.
+        assert_quotes_left_alone_with(
+            "Before <script @load=\"x\">const msg = \"8\u{2036} wide\";</script> after.\n",
+            MarkdownFlavor::MkDocs,
+            SCRIPT_NOTE,
+        );
+        assert_quotes_left_alone_with(
+            "Before <style @x>p::after { content: \"8\u{2036}\"; }</style> after.\n",
+            MarkdownFlavor::MkDocs,
+            STYLE_NOTE,
+        );
+        // MDX that parses gives the exact tags, and the elements between them still
+        // hold source.
+        for (content, note) in [
+            ("<script>const text = \"8\u{2036} wide\";</script>\n", SCRIPT_NOTE),
+            ("Text <script>const t = '8\u{2032}';</script> end.\n", SCRIPT_NOTE),
+            ("<style>@import \"8\u{2036}.css\";</style>\n", STYLE_NOTE),
+        ] {
+            assert!(
+                LintContext::new(content, MarkdownFlavor::MDX, None).has_mdx_parse(),
+                "{content:?}"
+            );
+            assert_quotes_left_alone_with(content, MarkdownFlavor::MDX, note);
+        }
+        let mdx = "<script>x</script>\n\n<Note>Prose \u{201C}q\u{201D}.</Note>\n\nIt\u{2019}s.\n";
+        assert!(LintContext::new(mdx, MarkdownFlavor::MDX, None).has_mdx_parse());
+        assert_eq!(
+            quotes_and_dashes_rule()
+                .fix(&LintContext::new(mdx, MarkdownFlavor::MDX, None))
+                .unwrap(),
+            "<script>x</script>\n\n<Note>Prose \"q\".</Note>\n\nIt's.\n"
+        );
+        // A tag written as code opens no element.
+        let mkdocs = quotes_and_dashes_rule();
+        for content in [
+            "Code `<script>` and \u{201C}q\u{201D}.\n",
+            "```\n<style>\n```\n\nIt\u{2019}s fine.\n",
+        ] {
+            let fixed = mkdocs
+                .fix(&LintContext::new(content, MarkdownFlavor::MkDocs, None))
+                .unwrap();
+            assert!(!fixed.contains(['\u{201C}', '\u{2019}']), "{content:?} -> {fixed:?}");
+        }
+        // An end tag the browser reads, in an HTML block whose tags Python-Markdown
+        // reads too, ends the element: what follows it is HTML, not JavaScript.
+        for content in [
+            "<div>\n<script>\nvar a = 1;\n</script =x>\n<p>It\u{2019}s</p>\n</div>\n",
+            "!!! note\n\n    <div>\n    <script>\n    var a = 1;\n    </script =x>\n    <p>It\u{2019}s</p>\n    </div>\n",
+            // Tags Python-Markdown reads earlier on the end tag's line.
+            "<div>\n<script>\nvar a = \"<b>x</b><i>y</i><u>z</u>\";</script =x>\n<p>It\u{2019}s</p>\n</div>\n",
+        ] {
+            assert_quotes_left_alone_with(content, MarkdownFlavor::MkDocs, HTML_NOTE);
+        }
+        // Python-Markdown reads a tag written as a link destination as the
+        // destination, so no element opens there.
+        for content in [
+            "See [here](<script>).\n\nIt\u{2019}s prose.\n",
+            "See ![pic](<style>).\n\nIt\u{2019}s prose.\n",
+            "[doc]: <script>\n\nIt\u{2019}s prose.\n",
+        ] {
+            let fixed = mkdocs
+                .fix(&LintContext::new(content, MarkdownFlavor::MkDocs, None))
+                .unwrap();
+            assert!(fixed.ends_with("It's prose.\n"), "{content:?} -> {fixed:?}");
+        }
+
+        // The element ends at its end tag, and a tag name that only starts with
+        // `script` or `style` opens no element.
+        let rule = quotes_and_dashes_rule();
+        for (content, fixed) in [
+            (
+                "A <script>x</script> then \u{201C}q\u{201D}.\n",
+                "A <script>x</script> then \"q\".\n",
+            ),
+            (
+                "A <SCRIPT>x</Script> then \u{201C}q\u{201D}.\n",
+                "A <SCRIPT>x</Script> then \"q\".\n",
+            ),
+            (
+                "A <scripts>\u{201C}q\u{201D}</scripts>.\n",
+                "A <scripts>\"q\"</scripts>.\n",
+            ),
+            ("A <styled>\u{201C}q\u{201D}</styled>.\n", "A <styled>\"q\"</styled>.\n"),
+            (
+                "Code `<script>` and \u{201C}q\u{201D}.\n",
+                "Code `<script>` and \"q\".\n",
+            ),
+            // Tag text inside a comment or an attribute value starts no element.
+            (
+                "<!-- example: <script> -->\n\nIt\u{2019}s fine.\n",
+                "<!-- example: <script> -->\n\nIt's fine.\n",
+            ),
+            (
+                "<!-- 1 > 0, <script> -->\n\nIt\u{2019}s fine.\n",
+                "<!-- 1 > 0, <script> -->\n\nIt's fine.\n",
+            ),
+            // A comment or a declaration that spans lines is still one.
+            (
+                "<!--\n<script>\n-->\n\nIt\u{2019}s fine.\n",
+                "<!--\n<script>\n-->\n\nIt's fine.\n",
+            ),
+            (
+                "A <!-- x\ny <script> --> b\n\nIt\u{2019}s fine.\n",
+                "A <!-- x\ny <script> --> b\n\nIt's fine.\n",
+            ),
+            (
+                "<?php\necho '<script>';\n?>\n\nIt\u{2019}s fine.\n",
+                "<?php\necho '<script>';\n?>\n\nIt's fine.\n",
+            ),
+            (
+                "<?php echo '<script>'; ?>\n\nIt\u{2019}s fine.\n",
+                "<?php echo '<script>'; ?>\n\nIt's fine.\n",
+            ),
+            (
+                "A <a title=\"1 > 0 <script>\">b</a> then \u{201C}q\u{201D}.\n",
+                "A <a title=\"1 > 0 <script>\">b</a> then \"q\".\n",
+            ),
+            (
+                "A <a title = \"1 > 0 <script>\">b</a> then \u{201C}q\u{201D}.\n",
+                "A <a title = \"1 > 0 <script>\">b</a> then \"q\".\n",
+            ),
+            (
+                "A <a title=\"<style>\">b</a> then \u{201C}q\u{201D}.\n",
+                "A <a title=\"<style>\">b</a> then \"q\".\n",
+            ),
+        ] {
+            let ctx = LintContext::new(content, MarkdownFlavor::Standard, None);
+            assert_eq!(rule.fix(&ctx).unwrap(), fixed, "{content:?}");
+        }
+        // Tag text inside an element the browser reads as text starts no element.
+        for name in [
+            "textarea",
+            "TITLE",
+            "xmp",
+            "iframe",
+            "noembed",
+            "noframes",
+            "noscript",
+            "plaintext",
+        ] {
+            let content = format!("<{name}>Example: <script></{name}>\n\nIt\u{2019}s fine.\n");
+            let ctx = LintContext::new(&content, MarkdownFlavor::Standard, None);
+            assert_eq!(rule.fix(&ctx).unwrap(), content.replace('\u{2019}', "'"), "{content:?}");
+        }
+    }
+
+    #[test]
+    fn test_quotes_between_parsed_mdx_tags_are_fixed() {
+        let rule = quotes_and_dashes_rule();
+        for (content, fixed) in [
+            (
+                "Try <b>\u{201C}quoted\u{201D}</b> today.\n",
+                "Try <b>\"quoted\"</b> today.\n",
+            ),
+            (
+                "<Card>\nHe said \u{201C}hello\u{201D}.\n</Card>\n",
+                "<Card>\nHe said \"hello\".\n</Card>\n",
+            ),
+            (
+                "<Card a=\"1\" /> then \u{201C}q\u{201D} and <Card b=\"2\" />\n",
+                "<Card a=\"1\" /> then \"q\" and <Card b=\"2\" />\n",
+            ),
+        ] {
+            let ctx = LintContext::new(content, MarkdownFlavor::MDX, None);
+            assert_eq!(rule.fix(&ctx).unwrap(), fixed, "{content:?}");
+        }
+    }
+
+    #[test]
+    fn test_quotes_in_unparsable_mdx_are_left_alone_up_to_the_last_tag_end() {
+        // The unclosed expression makes the document invalid MDX.
+        let content = "Broken {expression\n\nText <Card when={a > b} title=\"8\u{2036} wide\" /> end.\n";
+        let ctx = LintContext::new(content, MarkdownFlavor::MDX, None);
+        assert!(!ctx.has_mdx_parse());
+        assert_quotes_left_alone(content, MarkdownFlavor::MDX);
+
+        // A tag continues after a blank line.
+        let content = "<Card when={a > b}\n\n  title=\"8\u{2036} wide\"\n/>\n\nBroken {expression\n";
+        assert!(!LintContext::new(content, MarkdownFlavor::MDX, None).has_mdx_parse());
+        assert_quotes_left_alone(content, MarkdownFlavor::MDX);
+
+        // No tag reaches the text before the first opener or after the last `>`.
+        let content = "\u{201C}Before\u{201D} <b>x</b> \u{201C}after\u{201D}.\n\nBroken {expression\n";
+        let ctx = LintContext::new(content, MarkdownFlavor::MDX, None);
+        assert!(!ctx.has_mdx_parse());
+        assert_eq!(
+            quotes_and_dashes_rule().fix(&ctx).unwrap(),
+            "\"Before\" <b>x</b> \"after\".\n\nBroken {expression\n"
+        );
+    }
+
+    #[test]
+    fn test_quotes_inside_html_in_a_mkdocs_container_are_reported_without_fix() {
+        for content in [
+            "!!! note\n\n    <span title=\"8\u{2036} wide\">Hello</span>\n",
+            "!!! note\n\n    <div\n      title=\"8\u{2036} wide\">\n    x\n    </div>\n",
+            "=== \"Tab\"\n\n    !!! note\n\n        <span title=\"8\u{2036} wide\">Hello</span>\n",
+            "!!! note\n\n\t<span title=\"8\u{2036} wide\">Hello</span>\n",
+            "!!! note\n\n  \t<span title=\"8\u{2036} wide\">Hello</span>\n",
+            // A deeper line of an HTML block is HTML at both depths.
+            "!!! note\n\n    <div>\n        <b>x</b> <i>y</i> 8\u{2036} wide\n    </div>\n",
+            "!!! note\n\n    > Quote <span title=\"8\u{2036}\n    > wide\">Hello</span>\n",
+            "=== \"Tab\"\n\n    Text <a href=\"x\" title=\"\u{201C}t\u{201D}\">l</a>\n",
+        ] {
+            assert_quotes_left_alone(content, MarkdownFlavor::MkDocs);
+        }
+        assert_quotes_left_alone_with(
+            "!!! note\n\n    <script>\n    const size = \"8\u{2036} wide\";\n    </script>\n",
+            MarkdownFlavor::MkDocs,
+            SCRIPT_NOTE,
+        );
+        let rule = quotes_and_dashes_rule();
+        let content = "!!! note\n\n    Text \u{201C}q\u{201D} <b>x</b>.\n";
+        let ctx = LintContext::new(content, MarkdownFlavor::MkDocs, None);
+        assert_eq!(rule.fix(&ctx).unwrap(), "!!! note\n\n    Text \"q\" <b>x</b>.\n");
+    }
+
+    #[test]
+    fn test_quotes_outside_html_and_dashes_inside_it_are_fixed() {
+        let rule = quotes_and_dashes_rule();
+        for (flavor, content, fixed) in [
+            (
+                MarkdownFlavor::Standard,
+                "Text <span title=\"a\u{2013}b\">\u{201C}quoted\u{201D}</span> it\u{2019}s.",
+                "Text <span title=\"a-b\">\"quoted\"</span> it's.",
+            ),
+            // Text the parser does not read as HTML: prose between two code spans,
+            // and a comparison.
+            (
+                MarkdownFlavor::Standard,
+                "Write `<span class` and \u{201C}name\u{201D} before typing `>`.",
+                "Write `<span class` and \"name\" before typing `>`.",
+            ),
+            (
+                MarkdownFlavor::Standard,
+                "a < b \u{201C}c\u{201D} > d",
+                "a < b \"c\" > d",
+            ),
+            // Front matter does not turn the body into HTML.
+            (
+                MarkdownFlavor::Standard,
+                "---\na: |\n  <script x='\n---\n\nText \u{201C}q\u{201D} here.\n",
+                "---\na: |\n  <script x='\n---\n\nText \"q\" here.\n",
+            ),
+            // In MDX, text before the first tag and after the last one, and a
+            // paragraph without a tag.
+            (
+                MarkdownFlavor::MDX,
+                "\u{201C}Before\u{201D} <b>x</b> and \u{201C}after\u{201D}.\n\nIt\u{2019}s a < b here.\n",
+                "\"Before\" <b>x</b> and \"after\".\n\nIt's a < b here.\n",
+            ),
+        ] {
+            let ctx = LintContext::new(content, flavor, None);
+            assert_eq!(rule.fix(&ctx).unwrap(), fixed, "{content:?}");
+        }
     }
 
     // ---- normalize-spaces ----

@@ -1576,6 +1576,57 @@ fn test_md088_spaces_on_one_line_linear_complexity() {
     }
 }
 
+/// MD088 reads the HTML of a MkDocs container once per container depth, not
+/// once per distinct indentation of its lines: a body whose lines are each
+/// indented differently costs about what one of the same size at a single
+/// indentation does.
+#[test]
+fn test_md088_container_html_indentation_scaling() {
+    let rule = MD088QuotesDashes::from_config(&rumdl_lib::config::Config::default());
+    let count = 400;
+    let time = |indent: &dyn Fn(usize) -> usize| {
+        // Each line is the same size whatever its indentation.
+        let body: String = (0..count)
+            .map(|i| {
+                let pad = 4 * count - indent(i);
+                format!(
+                    "{}<b>x</b> \u{201C}q\u{201D}{}\n",
+                    " ".repeat(indent(i)),
+                    "z".repeat(pad)
+                )
+            })
+            .collect();
+        let content = format!("!!! note\n\n{body}");
+        let ctx = LintContext::new(&content, MarkdownFlavor::MkDocs, None);
+        rule.check(&ctx).unwrap();
+        measure_rule_time_with_context(&*rule, &ctx, 3)
+    };
+    let uniform = time(&|_| 4);
+    let distinct = time(&|i| 4 + 4 * i);
+    let ratio = distinct.as_secs_f64() / uniform.as_secs_f64();
+    println!("MD088 container HTML, distinct over uniform indentation: {ratio:.2}x");
+    assert!(ratio < 5.0, "each indentation is read again: {ratio:.2}x");
+}
+
+/// MD088 looks for the end tag of a `<script>` start tag once, not once per start
+/// tag in a document full of unclosed ones.
+#[test]
+fn test_md088_unclosed_script_elements_linear_complexity() {
+    let rule = MD088QuotesDashes::from_config(&rumdl_lib::config::Config::default());
+    let durations: Vec<_> = [2000, 4000, 8000]
+        .into_iter()
+        .map(|count| {
+            let content = format!("Say \u{201C}q\u{201D}.\n\n{}", "A <script> b\n\n".repeat(count));
+            let ctx = LintContext::new(&content, MarkdownFlavor::Standard, None);
+            let warnings = rule.check(&ctx).unwrap();
+            assert_eq!(warnings.len(), 2);
+            assert!(warnings.iter().all(|w| w.fix.is_some()));
+            measure_rule_time_with_context(&*rule, &ctx, 3)
+        })
+        .collect();
+    assert_linear_complexity("MD088 unclosed script elements", &durations, 3.0);
+}
+
 /// Assert linear complexity by checking growth ratios
 fn assert_linear_complexity(name: &str, durations: &[Duration], threshold: f64) {
     assert!(durations.len() >= 3, "Need at least 3 measurements for ratio check");

@@ -423,6 +423,7 @@ pub struct LintContext<'a> {
     invalid_utf8: Option<&'a [crate::encoding::InvalidSeq]>, // Set only for lossily decoded input
     jsx_expression_ranges: Vec<(usize, usize)>, // Pre-computed JSX expression ranges (MDX: {expression})
     mdx_esm_ranges: Vec<(usize, usize)>, // Native MDX module source, retained for literal-safe edits
+    mdx_parsed: bool,             // Whether the MDX parser read the document
     mdx_comment_ranges: Vec<(usize, usize)>, // Pre-computed MDX comment ranges ({/* ... */})
     citation_ranges: Vec<crate::utils::skip_context::ByteRange>, // Pre-computed Pandoc/Quarto citation ranges (@key, [@key])
     pandoc_div_ranges: Vec<crate::utils::skip_context::ByteRange>, // Pre-computed Pandoc/Quarto div block ranges (::: ... :::)
@@ -931,6 +932,7 @@ impl<'a> LintContext<'a> {
         );
 
         let mdx_esm_ranges = mdx_context.as_ref().map_or_else(Vec::new, |mdx| mdx.esm.clone());
+        let mdx_parsed = mdx_context.is_some();
         let (jsx_expression_ranges, mdx_comment_ranges) = if let Some(mdx) = &mdx_context {
             mdx.apply_lines(content, &mut lines, &parser_code_blocks);
             (mdx.expressions.clone(), mdx.comments.clone())
@@ -2030,6 +2032,7 @@ impl<'a> LintContext<'a> {
                 invalid_utf8: None,
                 jsx_expression_ranges,
                 mdx_esm_ranges,
+                mdx_parsed,
                 mdx_comment_ranges,
                 citation_ranges,
                 pandoc_div_ranges,
@@ -2166,6 +2169,25 @@ impl<'a> LintContext<'a> {
     /// Lines are 0-indexed (line 0 corresponds to line number 1 in the document).
     pub fn raw_lines(&self) -> &[&'a str] {
         &self.content_lines
+    }
+
+    /// Per zero-indexed line, whether Python-Markdown's HTML preprocessor keeps the
+    /// line as raw HTML. This differs from CommonMark's HTML blocks: an element
+    /// stays raw across blank lines until its closing tag.
+    pub(crate) fn python_markdown_raw_html_lines(&self) -> Vec<bool> {
+        if !self.content_lines.iter().any(|line| line.trim_start().starts_with('<')) {
+            return vec![false; self.content_lines.len()];
+        }
+        // The lines after each fence opener, which hold no tags.
+        let fenced = self
+            .code_block_details
+            .iter()
+            .filter(|block| block.is_fenced)
+            .flat_map(|block| {
+                self.line_number_at_offset(block.start)..self.line_number_at_offset(block.end.saturating_sub(1))
+            })
+            .collect();
+        crate::utils::mkdocs_html_markdown::raw_block_lines(&self.content_lines, &fenced)
     }
 
     /// Zero-indexed source lines that can contain the requested syntax. The
@@ -3114,6 +3136,13 @@ impl<'a> LintContext<'a> {
     #[inline]
     pub fn is_in_jsx_expression(&self, byte_pos: usize) -> bool {
         Self::binary_search_ranges(&self.jsx_expression_ranges, byte_pos)
+    }
+
+    /// Whether the MDX parser read the document, so that tag, expression and module
+    /// ranges are exact. False for other flavors and for MDX it rejects.
+    #[inline]
+    pub(crate) fn has_mdx_parse(&self) -> bool {
+        self.mdx_parsed
     }
 
     /// Check if a byte position is within an MDX comment ({/* ... */}). O(log n).

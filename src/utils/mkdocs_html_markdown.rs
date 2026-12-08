@@ -958,4 +958,18 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn test_raw_block_lines_comments() {
+        let raw = |lines: &[&str]| raw_block_lines(lines, &std::collections::BTreeSet::new());
+        // A comment that opens its line is a raw block.
+        assert_eq!(raw(&["<!-- n --> x", "", "<div></div>"]), [true, false, true]);
+        assert_eq!(raw(&["   <?php x ?>", "", "<div></div>"]), [true, false, true]);
+        // Within prose it is inline text.
+        assert_eq!(raw(&["Text <!-- n --> x", "", "<div></div>"]), [false, false, true]);
+        assert_eq!(raw(&["Text <?php x ?> y", "", "<div></div>"]), [false, false, true]);
+        assert_eq!(raw(&["    <!-- n -->", "", "<div></div>"]), [false, false, true]);
+        // A raw element keeps its lines raw, a comment within them included.
+        assert_eq!(raw(&["<div>", "x <!-- n -->", "</div>"]), [true, true, true]);
+    }
 }
