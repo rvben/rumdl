@@ -413,6 +413,114 @@ fn md053_messages(content: &str) -> Vec<String> {
 }
 
 #[test]
+fn test_inline_link_text_is_not_a_shortcut_usage() {
+    let got = md053_messages("See [foo](/else).\n\n[foo]: /target\n");
+    assert_eq!(got, vec!["Unused link/image reference: [foo]".to_string()]);
+}
+
+#[test]
+fn test_inline_link_text_is_not_a_shortcut_usage_in_containers() {
+    for content in [
+        "- See [foo](/else).\n\n[foo]: /target\n",
+        "1. See [foo](/else).\n\n[foo]: /target\n",
+        "> See [foo](/else).\n\n[foo]: /target\n",
+        "> - See [foo](/else).\n\n[foo]: /target\n",
+    ] {
+        assert_eq!(
+            md053_messages(content),
+            vec!["Unused link/image reference: [foo]".to_string()],
+            "{content:?}"
+        );
+    }
+}
+
+#[test]
+fn test_text_that_is_not_an_inline_link_stays_a_usage() {
+    for content in [
+        "See [foo] (x).\n\n[foo]: /target\n",
+        "See [foo](not closed\n\n[foo]: /target\n",
+        "See [foo](a b).\n\n[foo]: /target\n",
+        "See [foo].\n\n[foo]: /target\n",
+    ] {
+        assert!(md053_messages(content).is_empty(), "{content:?} is a usage");
+    }
+}
+
+#[test]
+fn test_a_bracket_before_an_inline_link_makes_it_a_spaced_reference() {
+    use rumdl_lib::config::MarkdownFlavor;
+    let messages = |content: &str, flavor| {
+        let ctx = LintContext::new(content, flavor, None);
+        MD053LinkImageReferenceDefinitions::default()
+            .check(&ctx)
+            .unwrap()
+            .into_iter()
+            .map(|w| w.message)
+            .collect::<Vec<_>>()
+    };
+    let unused = vec!["Unused link/image reference: [target]".to_string()];
+    for content in [
+        "See [first] [target](url).\n\n[target]: /real\n",
+        "See [first]\n[target](url).\n\n[target]: /real\n",
+        "See [first]\r\n[target](url).\r\n\r\n[target]: /real\r\n",
+        "> See [first]\n> [target](url).\n\n[target]: /real\n",
+        "abc [t]\t[target](url).\n\n[target]: /real\n",
+        "a\tbcd [t]\t[target](url).\n\n[target]: /real\n",
+        "ab\nabc [t]\t[target](url).\n\n[target]: /real\n",
+        "- item\n\n    See [first]\n\t[target](url).\n\n[target]: /real\n",
+    ] {
+        assert!(messages(content, MarkdownFlavor::MkDocs).is_empty(), "{content:?}");
+        assert!(messages(content, MarkdownFlavor::Kramdown).is_empty(), "{content:?}");
+        assert_eq!(messages(content, MarkdownFlavor::Standard), unused, "{content:?}");
+        assert_eq!(messages(content, MarkdownFlavor::Pandoc), unused, "{content:?}");
+    }
+    for content in [
+        "See [first]. [target](url).\n\n[target]: /real\n",
+        "See [first]\n\n[target](url).\n\n[target]: /real\n",
+    ] {
+        assert_eq!(messages(content, MarkdownFlavor::MkDocs), unused, "{content:?}");
+        assert_eq!(messages(content, MarkdownFlavor::Kramdown), unused, "{content:?}");
+    }
+    // Kramdown also reads any run of spaces and tabs, before or after a line
+    // break; Python-Markdown reads one space, or a tab that expands to one.
+    for content in [
+        "See [first]  [target](url).\n\n[target]: /real\n",
+        "See [first] \n[target](url).\n\n[target]: /real\n",
+        "See [first]\t\n[target](url).\n\n[target]: /real\n",
+        // A tab expands to the next multiple of four columns, counted in characters.
+        "abc[t]\t[target](url).\n\n[target]: /real\n",
+        "\u{e9}b [t]\t[target](url).\n\n[target]: /real\n",
+        "a\tb [t]\t[target](url).\n\n[target]: /real\n",
+    ] {
+        assert_eq!(messages(content, MarkdownFlavor::MkDocs), unused, "{content:?}");
+        assert!(messages(content, MarkdownFlavor::Kramdown).is_empty(), "{content:?}");
+    }
+    // Python-Markdown reads one whitespace character of any kind Python's `\s`
+    // matches, and nothing else.
+    for space in ['\u{a0}', '\u{2009}', '\u{3000}', '\u{b}', '\u{c}', '\u{85}', '\u{1c}'] {
+        let content = format!("See [first]{space}[target](url).\n\n[target]: /real\n");
+        assert!(messages(&content, MarkdownFlavor::MkDocs).is_empty(), "{content:?}");
+        assert_eq!(messages(&content, MarkdownFlavor::Standard), unused, "{content:?}");
+    }
+    for between in ["\u{200b}", "\u{a0} ", "\u{2009}\u{2009}"] {
+        let content = format!("See [first]{between}[target](url).\n\n[target]: /real\n");
+        assert_eq!(messages(&content, MarkdownFlavor::MkDocs), unused, "{content:?}");
+    }
+    // Kramdown reads the whitespace of Ruby's `\s`: spaces, tabs, vertical tabs,
+    // form feeds and carriage returns, with at most one line break.
+    for between in ["\u{c}", "\u{b}\u{b}", "\r", " \u{c} ", "\u{c}\n", "\n\u{c}"] {
+        let content = format!("See [first]{between}[target](url).\n\n[target]: /real\n");
+        assert!(messages(&content, MarkdownFlavor::Kramdown).is_empty(), "{content:?}");
+    }
+    for content in [
+        "See [first]\u{a0}[target](url).\n\n[target]: /real\n",
+        "See [first] > [target](url).\n\n[target]: /real\n",
+    ] {
+        assert_eq!(messages(content, MarkdownFlavor::Kramdown), unused, "{content:?}");
+    }
+}
+
+#[test]
 fn test_reference_in_an_html_comment_with_inline_parentheses_stays_a_usage() {
     assert!(md053_messages("<!-- [foo] -->\n\n[foo]: /target\n").is_empty());
 }

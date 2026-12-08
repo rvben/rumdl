@@ -6,7 +6,7 @@
 //! for the binary is derived from what the parser read, so a fixture the parser
 //! disagrees with fails before the binary runs.
 
-use pulldown_cmark::{Event, Parser, Tag};
+use pulldown_cmark::{Event, LinkType, Parser, Tag};
 use std::fs;
 use std::process::Command;
 use tempfile::tempdir;
@@ -168,6 +168,25 @@ fn text_the_parser_does_not_read_as_a_definition_is_not_judged() {
 fn harness_sees_a_warning_and_its_absence() {
     assert_eq!(md053_lines("# T\n\n[u]: /url\n"), vec![3]);
     assert!(md053_lines("# T\n\n[u]: /url\n\nSee [u].\n").is_empty());
+}
+
+#[test]
+fn a_shortcut_inside_an_inline_link_text_is_not_a_usage() {
+    for kind in KINDS {
+        let body = wrap(kind, "See [foo](/else).");
+        let document = format!("# T\n\n{body}\n\n[foo]: /target\n");
+        let defs = oracle(&document);
+        assert_eq!(defs.len(), 1, "{document:?}");
+        let links = Parser::new_ext(&document, rumdl_lib::utils::rumdl_parser_options_for(&document))
+            .filter(|e| matches!(e, Event::Start(Tag::Link { link_type: LinkType::Inline, dest_url, .. }) if &**dest_url == "/else"))
+            .count();
+        assert_eq!(links, 1, "the parser reads one inline link: {document:?}");
+        assert_eq!(md053_lines(&document).len(), 1, "[foo] is unused: {document:?}");
+    }
+    for usage in ["See [foo] (x).", "See [foo](not closed", "See [foo](a b)."] {
+        let document = format!("# T\n\n{usage}\n\n[foo]: /target\n");
+        assert!(md053_lines(&document).is_empty(), "{document:?} is a usage");
+    }
 }
 
 #[test]

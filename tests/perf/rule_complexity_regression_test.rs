@@ -3128,6 +3128,23 @@ fn test_md053_linear_complexity() {
     assert_linear_complexity("MD053", &durations, 6.0);
 }
 
+#[test]
+fn test_md053_tab_separated_links_linear_complexity() {
+    let rule = MD053LinkImageReferenceDefinitions::default();
+    for (name, unit) in [("after a link", "[a](/u)\t"), ("after a bracket", "[t]\t[a](/u)")] {
+        let durations: Vec<_> = [4000, 8000, 16000]
+            .into_iter()
+            .map(|count| {
+                let content = format!("{}\n\n[b]: /u\n", unit.repeat(count));
+                let ctx = LintContext::new(&content, MarkdownFlavor::MkDocs, None);
+                assert_eq!(rule.check(&ctx).unwrap().len(), 1, "{name}");
+                measure_rule_time_with_context(&rule, &ctx, 3)
+            })
+            .collect();
+        assert_linear_complexity(&format!("MD053 tab-separated links, {name}"), &durations, 3.0);
+    }
+}
+
 // =============================================================================
 // Code Rules (MD014, MD031, MD038, MD040, MD046, MD048)
 // =============================================================================

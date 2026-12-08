@@ -190,6 +190,52 @@ impl MD053LinkImageReferenceDefinitions {
         reference.replace('\\', "")
     }
 
+    /// Whether the flavor reads the bracket text that `before` ends with as the
+    /// text of a reference whose label follows. Python-Markdown (MkDocs) allows
+    /// one whitespace character as Python's `\s` matches it, a tab that expands to
+    /// one space, or a line break between the brackets; kramdown any spaces and tabs and at most one line break. After a
+    /// line break any container prefix of quote markers and indentation is
+    /// allowed, more than either parser removes, so a definition is never
+    /// reported unused when it is used.
+    fn follows_a_bracket(before: &str, flavor: crate::config::MarkdownFlavor) -> bool {
+        use crate::config::MarkdownFlavor;
+        let kramdown = match flavor {
+            MarkdownFlavor::MkDocs => false,
+            MarkdownFlavor::Kramdown => true,
+            _ => return false,
+        };
+        // Ruby's `\s` without the line feed.
+        const RUBY_SPACE: [char; 5] = [' ', '\t', '\u{b}', '\u{c}', '\r'];
+        let next_line = if kramdown {
+            before.trim_end_matches(|c| RUBY_SPACE.contains(&c) || c == '>')
+        } else {
+            before.trim_end_matches([' ', '\t', '>'])
+        };
+        if let Some(line) = next_line.strip_suffix('\n') {
+            let line = if kramdown {
+                line.trim_end_matches(RUBY_SPACE)
+            } else {
+                line.strip_suffix('\r').unwrap_or(line)
+            };
+            return line.ends_with(']');
+        }
+        if kramdown {
+            return before.trim_end_matches(RUBY_SPACE).ends_with(']');
+        }
+        // Python's `\s` also matches the separators U+001C to U+001F.
+        let python_space = |c: char| c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c);
+        if let Some(space) = before.chars().next_back().filter(|&c| c != '\t' && python_space(c)) {
+            return before[..before.len() - space.len_utf8()].ends_with(']');
+        }
+        let Some(text) = before.strip_suffix('\t').filter(|text| text.ends_with(']')) else {
+            return false;
+        };
+        // A tab stops at a multiple of four, so the column modulo four counts only
+        // the characters since the last tab or line start.
+        let since_stop = text.rsplit(['\t', '\n']).next().unwrap_or(text);
+        since_stop.chars().count() % 4 == 3
+    }
+
     /// Match reference labels using Unicode case folding and collapsed label
     /// whitespace, while retaining this rule's existing escape handling.
     fn normalize_reference(reference: &str) -> String {
@@ -327,6 +373,26 @@ impl MD053LinkImageReferenceDefinitions {
             .collect();
         span_ranges.sort_unstable_by_key(|&(start, _)| start);
 
+        // Starts of inline links the parser recorded: `[text](dest)` is a link
+        // with its own destination, so its bracket text is no shortcut usage.
+        // Inside MkDocs containers the recorded links include a regex reading
+        // of text the parser took for code, which confirms nothing. Python-Markdown
+        // and kramdown read `[text] [label](dest)`, with whitespace before the
+        // second bracket, as a reference to `label`.
+        let inline_link_starts: HashSet<usize> = ctx
+            .links()
+            .iter()
+            .filter(|link| {
+                !link.is_reference
+                    && link.link_type == pulldown_cmark::LinkType::Inline
+                    && !ctx
+                        .line_info(link.line)
+                        .is_some_and(crate::lint_context::types::LineInfo::in_mkdocs_container)
+                    && !Self::follows_a_bracket(&ctx.content[..link.byte_offset], ctx.flavor)
+            })
+            .map(|link| link.byte_offset)
+            .collect();
+
         for line_info in &ctx.lines {
             if line_info.in_code_block || line_info.in_front_matter {
                 continue;
@@ -369,7 +435,7 @@ impl MD053LinkImageReferenceDefinitions {
 
                     // Text inside a definition (a list-marker line, a title on a
                     // following line) is no usage.
-                    if ctx.is_in_reference_def(match_byte_offset) {
+                    if ctx.is_in_reference_def(match_byte_offset) || inline_link_starts.contains(&match_byte_offset) {
                         continue;
                     }
 
