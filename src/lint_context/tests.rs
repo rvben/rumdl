@@ -7280,3 +7280,118 @@ mod reference_definitions {
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 }
+
+// ---------------------------------------------------------------------------
+// A definition indented four or more columns inside a list item, or written
+// on the list-marker line, is a definition the parser reads. Text that only
+// looks like one is not listed.
+mod container_definitions {
+    use super::*;
+
+    /// Each listed definition as (line, id, written text).
+    fn listed(content: &str) -> Vec<(usize, String, String)> {
+        let ctx = LintContext::new(content, MarkdownFlavor::Standard, None);
+        ctx.reference_definitions()
+            .iter()
+            .map(|def| {
+                (
+                    def.line,
+                    def.id.clone(),
+                    content[def.byte_offset..def.byte_end].to_string(),
+                )
+            })
+            .collect()
+    }
+
+    fn definition(line: usize, id: &str, text: &str) -> (usize, String, String) {
+        (line, id.to_string(), text.to_string())
+    }
+
+    #[test]
+    fn list_shaped_text_in_front_matter_is_not_a_definition() {
+        for content in [
+            "---\nsummary: |\n  - [a]: /u\n---\n\n[look](/u)\n",
+            "---\nsummary: |\n    [a]: /u\n---\n",
+        ] {
+            assert_eq!(listed(content), vec![], "{content:?}");
+        }
+        // Control: the same text in the body is a definition.
+        assert_eq!(
+            listed("---\ntitle: x\n---\n\n- [a]: /u\n"),
+            vec![definition(5, "a", "[a]: /u")]
+        );
+    }
+
+    #[test]
+    fn deeply_indented_and_marker_line_definitions_are_listed() {
+        for (content, expected) in [
+            (
+                "# T\n\n- a\n  - b\n\n    [u]: https://example.com\n",
+                definition(6, "u", "[u]: https://example.com"),
+            ),
+            (
+                "# T\n\n1. a\n   - b\n\n     [u]: https://example.com \"t\"\n",
+                definition(6, "u", "[u]: https://example.com \"t\""),
+            ),
+            (
+                "# T\n\n- a\n\n\t[u]: https://example.com\n",
+                definition(5, "u", "[u]: https://example.com"),
+            ),
+            (
+                "# T\n\n- a\n  - b\n\n    [u]:\n    https://example.com\n",
+                definition(6, "u", "[u]:\n    https://example.com"),
+            ),
+            (
+                "# T\n\n- [u]: https://example.com\n",
+                definition(3, "u", "[u]: https://example.com"),
+            ),
+            (
+                "# T\n\n> - [u]: https://example.com\n",
+                definition(3, "u", "[u]: https://example.com"),
+            ),
+            (
+                "# T\n\n- > [u]: https://example.com\n",
+                definition(3, "u", "[u]: https://example.com"),
+            ),
+            (
+                "# T\n\n- a\n  - b\n\n    [u]: https://example.com\n    \"t\"\n",
+                definition(6, "u", "[u]: https://example.com\n    \"t\""),
+            ),
+        ] {
+            assert_eq!(listed(content), vec![expected], "{content:?}");
+        }
+    }
+
+    #[test]
+    fn a_repeated_deep_label_is_listed_each_time() {
+        let content = "# T\n\n- a\n  - b\n\n    [u]: /a\n\n    [u]: /b\n";
+        assert_eq!(
+            listed(content),
+            vec![definition(6, "u", "[u]: /a"), definition(8, "u", "[u]: /b")]
+        );
+    }
+
+    #[test]
+    fn indented_text_the_parser_does_not_read_as_a_definition_is_not_listed() {
+        for content in [
+            // A paragraph continuation and an indented code block.
+            "text\n    [u]: /a\n",
+            "# T\n\n    [u]: /a\n",
+            // A blank label is no definition, and must not turn a neighbour into one.
+            "- a\n\n  [ ]: /a\n    [u]: /b\n",
+            "[ ]: /a\n",
+            // The parser reads nothing here until the Jinja control lines are masked.
+            "- a\n  - b\n\n    {% if ok %}\n    [u]: /url\n    {% endif %}\n",
+        ] {
+            assert!(
+                pulldown_cmark::Parser::new_ext(content, crate::utils::rumdl_parser_options_for(content))
+                    .reference_definitions()
+                    .iter()
+                    .next()
+                    .is_none(),
+                "the parser reads no definition: {content:?}"
+            );
+            assert_eq!(listed(content), vec![], "{content:?}");
+        }
+    }
+}
