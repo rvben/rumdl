@@ -7,7 +7,7 @@ use crate::utils::skip_context::is_in_math_context;
 use pulldown_cmark::LinkType;
 use regex::Regex;
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
 mod md052_config;
@@ -819,6 +819,70 @@ fn original_case_label(text: &str, reference_lower: &str) -> String {
     }
 }
 
+/// Lines written as a definition of one of the `missing` folded labels that
+/// the parser reads as text because they continue a top-level paragraph.
+///
+/// A line qualifies only when a blank line inserted before it is enough to
+/// make it that definition: it is a continuation line of a paragraph outside
+/// any container, its opening `[` is body Markdown, and the parser reads the
+/// line on its own as a complete definition of the label (which also rules
+/// out an indentation that would make it code), and no right-trimming
+/// template tag ends the line above. A label
+/// written this way more than once maps to `None`, as no single line can be
+/// named.
+fn continued_paragraph_definitions(
+    ctx: &crate::lint_context::LintContext,
+    missing: &HashSet<String>,
+) -> HashMap<String, Option<usize>> {
+    use crate::utils::parser_options::rumdl_parser_options_for;
+    use pulldown_cmark::{Event, Parser, Tag};
+
+    let content = ctx.content;
+    let mut found = HashMap::new();
+    let mut depth = 0usize;
+    for (event, span) in Parser::new_ext(content, rumdl_parser_options_for(content)).into_offset_iter() {
+        match event {
+            Event::Start(tag) => {
+                if depth == 0 && matches!(tag, Tag::Paragraph) {
+                    let first = ctx.line_number_at_offset(span.start);
+                    let last = ctx.line_number_at_offset(span.end.saturating_sub(1));
+                    for line in first + 1..=last {
+                        let Some(info) = ctx.line_info(line) else { continue };
+                        let text = info.content(content).trim_end_matches('\r');
+                        let indent = text.len() - text.trim_start_matches(' ').len();
+                        if !text[indent..].starts_with('[') || !ctx.is_body_markdown(line, info.byte_offset + indent) {
+                            continue;
+                        }
+                        // A right-trimming template tag on the line above strips
+                        // the blank line again when the template renders.
+                        let above = ctx
+                            .line_info(line - 1)
+                            .map_or("", |above| above.content(content).trim_end());
+                        if ["-%}", "-}}", "-#}"].iter().any(|marker| above.ends_with(marker)) {
+                            continue;
+                        }
+                        let parser = Parser::new_ext(text, rumdl_parser_options_for(text));
+                        let Some((label, _)) = parser.reference_definitions().iter().next() else {
+                            continue;
+                        };
+                        let label = fold_reference_label(label);
+                        if missing.contains(&label) {
+                            found
+                                .entry(label)
+                                .and_modify(|seen: &mut Option<usize>| *seen = None)
+                                .or_insert(Some(line));
+                        }
+                    }
+                }
+                depth += 1;
+            }
+            Event::End(_) => depth -= 1,
+            _ => {}
+        }
+    }
+    found
+}
+
 impl Rule for MD052ReferenceLinkImages {
     fn name(&self) -> &'static str {
         "MD052"
@@ -854,12 +918,30 @@ impl Rule for MD052ReferenceLinkImages {
 
         // Use optimized detection method with cached link/image data
         let lines = ctx.raw_lines();
-        for (line_num, col, match_len, reference) in self.find_undefined_references(&references, ctx, mkdocs_mode) {
+        let undefined = self.find_undefined_references(&references, ctx, mkdocs_mode);
+        let continued_definitions = if undefined.is_empty() {
+            HashMap::new()
+        } else {
+            let missing = undefined
+                .iter()
+                .map(|(_, _, _, reference)| fold_reference_label(reference))
+                .collect();
+            continued_paragraph_definitions(ctx, &missing)
+        };
+        for (line_num, col, match_len, reference) in undefined {
             let line_content = lines.get(line_num).unwrap_or(&"");
 
             // Calculate precise character range for the entire undefined reference
             let (start_line, start_col, end_line, end_col) =
                 calculate_match_range(line_num + 1, line_content, col, match_len);
+
+            let message = match continued_definitions.get(&fold_reference_label(&reference)) {
+                Some(Some(line)) => format!(
+                    "Reference '{reference}' not found: line {line} is part of the paragraph above it, \
+                     not a definition; add a blank line before line {line}"
+                ),
+                _ => format!("Reference '{reference}' not found"),
+            };
 
             warnings.push(LintWarning {
                 rule_name: Some(self.name().to_string()),
@@ -867,7 +949,7 @@ impl Rule for MD052ReferenceLinkImages {
                 column: start_col,
                 end_line,
                 end_column: end_col,
-                message: format!("Reference '{reference}' not found"),
+                message,
                 severity: Severity::Warning,
                 fix: None,
             });
@@ -1327,7 +1409,13 @@ Multiple `[one]` and `[two]` in code ignored, but [three] is not.
                 .iter()
                 .map(|warning| (warning.line, warning.message.as_str()))
                 .collect();
-            assert_eq!(findings, [(3, "Reference '#7' not found")], "{content}");
+            let message = if malformed.starts_with("Running") {
+                "Reference '#7' not found: line 6 is part of the paragraph above it, \
+                 not a definition; add a blank line before line 6"
+            } else {
+                "Reference '#7' not found"
+            };
+            assert_eq!(findings, [(3, message)], "{content}");
         }
 
         for definition in [
@@ -1350,7 +1438,11 @@ Multiple `[one]` and `[two]` in code ignored, but [three] is not.
         });
         let after_prose = "See [the docs][x].\nIntro line\n[x]: /docs\n";
         let standard = LintContext::new(after_prose, crate::config::MarkdownFlavor::Standard, None);
-        assert_eq!(rule.check(&standard).unwrap()[0].message, "Reference 'x' not found");
+        assert_eq!(
+            rule.check(&standard).unwrap()[0].message,
+            "Reference 'x' not found: line 3 is part of the paragraph above it, \
+             not a definition; add a blank line before line 3"
+        );
 
         for content in [
             after_prose,
@@ -1377,6 +1469,132 @@ Multiple `[one]` and `[two]` in code ignored, but [three] is not.
         ] {
             let ctx = LintContext::new(content, crate::config::MarkdownFlavor::MkDocs, None);
             assert!(rule.check(&ctx).unwrap().is_empty(), "{content}");
+        }
+    }
+
+    #[test]
+    fn definition_continuing_a_paragraph_is_named_in_the_warning() {
+        let rule = MD052ReferenceLinkImages::new();
+        let hint = |label: &str, line: usize| {
+            format!(
+                "Reference '{label}' not found: line {line} is part of the paragraph above it, \
+                 not a definition; add a blank line before line {line}"
+            )
+        };
+        for (source, label, line) in [
+            ("See [the docs][uv].\n\nSome text\n[uv]: /docs\n", "uv", 4),
+            ("See [the docs][uv].\r\n\r\nSome text\r\n[uv]: /docs\r\n", "uv", 4),
+            (
+                "See [the docs][uv].\n\nSome text\n   [uv]: <https://docs.astral.sh/uv/> \"uv\"\n",
+                "uv",
+                4,
+            ),
+            ("![Logo][logo]\n\nSome text\n[logo]: /logo.png\n", "Logo", 4),
+            (
+                "See [the docs][Straße  Ref].\n\nSome text\n[STRASSE ref]: /docs\n",
+                "straße ref",
+                4,
+            ),
+            (
+                "See [the docs][uv].\n\n{%- if value %}\n[uv]: /docs\n{% endif %}\n",
+                "uv",
+                4,
+            ),
+        ] {
+            let ctx = LintContext::new(source, crate::config::MarkdownFlavor::Standard, None);
+            let result = rule.check(&ctx).unwrap();
+            assert_eq!(result.len(), 1, "{source:?}: {result:?}");
+            assert_eq!(result[0].message, hint(label, line), "{source:?}");
+            let column = if source.starts_with('!') { 1 } else { 5 };
+            assert_eq!((result[0].line, result[0].column), (1, column), "{source:?}");
+            assert!(result[0].fix.is_none());
+
+            // Following the advice resolves the reference.
+            let mut lines: Vec<&str> = source.split_inclusive('\n').collect();
+            let blank = if source.contains("\r\n") { "\r\n" } else { "\n" };
+            lines.insert(line - 1, blank);
+            let fixed = lines.concat();
+            let ctx = LintContext::new(&fixed, crate::config::MarkdownFlavor::Standard, None);
+            assert!(rule.check(&ctx).unwrap().is_empty(), "{fixed:?}");
+        }
+    }
+
+    #[test]
+    fn definition_like_lines_the_advice_would_not_fix_keep_the_plain_warning() {
+        let rule = MD052ReferenceLinkImages::new();
+        for source in [
+            // Genuinely absent.
+            "See [the docs][uv].\n\nSome text\n",
+            // A different label.
+            "See [the docs][uv].\n\nSome text\n[pip]: /pip\n",
+            // A right-trimming tag above strips the blank line when rendered.
+            "See [the docs][uv].\n\nSome text\n{% if value -%}\n[uv]: /docs\n{% endif %}\n",
+            "See [the docs][uv].\n\nSome text {{ value -}}\n[uv]: /docs\n",
+            // Not a definition even on its own line.
+            "See [the docs][uv].\n\nSome text\n[uv]: /docs trailing prose\n",
+            "See [the docs][uv].\n\nSome text\n[uv]:\n",
+            // Two candidates: the advice would be ambiguous.
+            "See [the docs][uv].\n\nSome text\n[uv]: /a\n\nMore text\n[uv]: /b\n",
+            // Containers, where a blank line changes more than the definition.
+            "See [the docs][uv].\n\n> Some text\n> [uv]: /docs\n",
+            "See [the docs][uv].\n\n> Some text\n[uv]: /docs\n",
+            "See [the docs][uv].\n\n- Some text\n  [uv]: /docs\n",
+            // Indented four spaces: a blank line would make it code.
+            "See [the docs][uv].\n\nSome text\n    [uv]: /docs\n",
+            "See [the docs][uv].\n\nSome text\n\t[uv]: /docs\n",
+            // A setext heading, not a paragraph.
+            "See [the docs][uv].\n\nSome text\n[uv]: /docs\n---\n",
+            // Inside a code span, comment or template region.
+            "See [the docs][uv].\n\nSome `text\n[uv]: /docs` here\n",
+            "See [the docs][uv].\n\nSome <!-- text\n[uv]: /docs --> here\n",
+            "See [the docs][uv].\n\nSome {% set text\n[uv]: /docs %} here\n",
+            "See [the docs][uv].\n\nSome `text\n[uv]: /docs\n` here\n",
+            "See [the docs][uv].\n\nSome <!-- text\n[uv]: /docs\n--> here\n",
+            "See [the docs][uv].\n\nSome {% set text = 1\n[uv]: /docs\n%} here\n",
+        ] {
+            let ctx = LintContext::new(source, crate::config::MarkdownFlavor::Standard, None);
+            let result = rule.check(&ctx).unwrap();
+            assert_eq!(result.len(), 1, "{source:?}: {result:?}");
+            assert_eq!(result[0].message, "Reference 'uv' not found", "{source:?}");
+        }
+
+        // Python-Markdown reads a definition inside a paragraph, so MkDocs has nothing to report.
+        let source = "See [the docs][uv].\n\nSome text\n[uv]: /docs\n";
+        let ctx = LintContext::new(source, crate::config::MarkdownFlavor::MkDocs, None);
+        assert!(rule.check(&ctx).unwrap().is_empty());
+    }
+
+    #[test]
+    fn standalone_jinja_control_tags_do_not_hide_definitions() {
+        let rule = MD052ReferenceLinkImages::new();
+        for source in [
+            "See [the docs][uv].\n\n{% if include_pip -%}\n[pip]: <https://pip.pypa.io/>\n{% endif -%}\n[uv]: <https://docs.astral.sh/uv/>\n",
+            "See [the docs][uv].\r\n\r\n{% if value %}\r\n[uv]:\r\n  /docs\r\n{% endif %}\r\n",
+            "See [the docs][uv].\n\n{% if value %}\n[uv]: /docs\n{% endif %}\n",
+        ] {
+            let ctx = LintContext::new(source, crate::config::MarkdownFlavor::Standard, None);
+            assert!(rule.check(&ctx).unwrap().is_empty(), "{source}");
+            assert!(ctx.reference_definition("uv").is_some());
+        }
+        for source in [
+            "See [the docs][uv].\n\n{% if value %}\n[other]: /docs\n{% endif %}\n",
+            "See [the docs][uv].\n\nText {% if value %}\n[uv]: /docs\n",
+            "See [the docs][uv].\n\n{{ value }}\n[uv]: /docs\n",
+            "See [the docs][uv].\n\n{% if value %}\n[uv]: /docs trailing prose\n{% endif %}\n",
+            "See [the docs][uv].\n\n```markdown\n{% if value %}\n[uv]: /docs\n```\n",
+            "See [the docs][uv].\n\n{% raw %}\n{% if value %}\n[uv]: /docs\n{% endraw %}\n",
+            "See [the docs][uv].\n\n{%- raw %}\n{% if value %}\n[uv]: /docs\n{% endraw %}\n",
+            "See [the docs][uv].\n\n[title]: /docs \"First\n{% if value %}\n[uv]: /bad\nlast\"\n",
+            "See [the docs][uv].\n\n[title]: /docs\n[title]: /other \"First\n{% if value %}\n[uv]: /bad\nlast\"\n",
+            "See [the docs][uv].\n{% if value -%}\n[uv]: /docs\n{% endif %}\n",
+            "See [the docs][uv].\n\n{%- if value %}\n[uv]: /docs\n{% endif %}\n",
+            "See [the docs][uv].\n\n{%}\n[uv]: /docs\n",
+            "See [the docs][uv].\n{% if a %}\n\n{% else -%}\n[uv]: /docs\n{% endif %}\n",
+            "See [the docs][uv]. {% if a -%}\n\n{% endif %}\n[uv]: /docs\n",
+        ] {
+            let ctx = LintContext::new(source, crate::config::MarkdownFlavor::Standard, None);
+            assert_eq!(rule.check(&ctx).unwrap().len(), 1, "{source}");
+            assert!(ctx.reference_definition("uv").is_none(), "{source}");
         }
     }
 

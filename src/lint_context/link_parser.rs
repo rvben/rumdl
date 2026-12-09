@@ -1351,6 +1351,45 @@ fn definition_destination(text: &str) -> Option<String> {
         .map(|(_, definition)| definition.dest.to_string())
 }
 
+/// Byte offset of the label of a definition written inside a container: past
+/// spaces, tabs and any run of list and quote markers. `None` when the text
+/// after them does not open with `[`.
+fn container_label_offset(line: &str) -> Option<usize> {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    loop {
+        while matches!(bytes.get(i), Some(b' ' | b'\t')) {
+            i += 1;
+        }
+        match bytes.get(i)? {
+            b'[' => return Some(i),
+            b'>' => i += 1,
+            b'-' | b'+' | b'*' => {
+                if !matches!(bytes.get(i + 1), None | Some(b' ' | b'\t')) {
+                    return None;
+                }
+                i += 1;
+            }
+            b'0'..=b'9' => {
+                let digits = bytes[i..].iter().take_while(|b| b.is_ascii_digit()).count();
+                if digits > 9 || !matches!(bytes.get(i + digits), Some(b'.' | b')')) {
+                    return None;
+                }
+                if !matches!(bytes.get(i + digits + 1), None | Some(b' ' | b'\t')) {
+                    return None;
+                }
+                i += digits + 1;
+            }
+            _ => return None,
+        }
+    }
+}
+
+/// Whether a label is blank, which the parser never reads as a definition.
+fn is_blank_label(label: &str) -> bool {
+    label.bytes().all(|b| b == b' ' || (0x09..=0x0d).contains(&b))
+}
+
 /// Read a wrapped definition using the same grammar as a single-line one.
 /// Strip blockquote prefixes from continuation lines while retaining a map
 /// to source offsets for title edits. The parser supplies the full extent,
@@ -1371,6 +1410,10 @@ fn wrapped_reference_definition(
             Some(bq) => (bq.content.as_str(), line_info.byte_offset + bq.prefix.len()),
             None => (line_info.content(content), line_info.byte_offset),
         };
+        // The first line's text starts at the label, so list markers and
+        // indentation in front of it are not part of the definition.
+        let skip = definition.span.start.saturating_sub(base).min(line.len());
+        let (line, base) = (&line[skip..], base + skip);
         let len = definition.span.end.saturating_sub(base).min(line.len());
         offsets.push((text.len(), base, len));
         text.push_str(&line[..len]);
@@ -1418,6 +1461,90 @@ fn wrapped_reference_definition(
     })
 }
 
+/// Mask standalone Jinja control statements for a reference-definition
+/// validation pass, without moving source offsets. Model the more restrictive
+/// trim-blocks rendering (no extra blank line at a tag). Expressions, inline
+/// statements and left-trimming statements keep their original text.
+fn mask_jinja_control_lines(content: &str, lines: &[LineInfo]) -> Option<String> {
+    if !content.contains("{%") {
+        return None;
+    }
+    // Only mask tags in actual prose paragraphs. A standalone-looking tag
+    // in a multiline reference title (including a duplicate definition) is
+    // not paragraph text, and masking it could manufacture a new definition.
+    let paragraphs: Vec<_> = pulldown_cmark::Parser::new_ext(content, rumdl_parser_options_for(content))
+        .into_offset_iter()
+        .filter_map(|(event, span)| matches!(event, Event::Start(Tag::Paragraph)).then_some(span))
+        .collect();
+    let mut masked = None;
+    let mut raw = false;
+    for (start, end) in crate::utils::jinja_utils::find_jinja_ranges(content) {
+        let tag = &content[start..end];
+        if !tag.starts_with("{%") {
+            continue;
+        }
+        let Some(body) = tag.strip_prefix("{%").and_then(|tag| tag.strip_suffix("%}")) else {
+            continue;
+        };
+        let left_trim = body.starts_with('-');
+        let body = body.trim_matches(['+', '-', ' ', '\t', '\r', '\n']);
+        if raw {
+            if body == "endraw" {
+                raw = false;
+            }
+            continue;
+        }
+        if body == "raw" {
+            raw = true;
+            continue;
+        }
+        if left_trim || !matches!(body.split_whitespace().next(), Some("if" | "endif" | "for" | "endfor")) {
+            continue;
+        }
+        let paragraph_index = paragraphs.partition_point(|range| range.start <= start);
+        if paragraph_index == 0 || end > paragraphs[paragraph_index - 1].end {
+            continue;
+        }
+        let index = lines.partition_point(|line| line.byte_offset <= start);
+        let Some(line) = index.checked_sub(1).and_then(|i| lines.get(i)) else {
+            continue;
+        };
+        if end > line.byte_offset + line.byte_len
+            || line.content(content).trim() != tag
+            || line.in_code_block
+            || line.in_code_span_continuation
+            || line.in_front_matter
+            || line.in_html_block
+            || line.in_html_comment
+            || line.in_math_block
+        {
+            continue;
+        }
+        // A preceding unmasked tag can trim away the very blank line that
+        // would otherwise separate this block from prose.
+        let before = content[..start].trim_end();
+        if before.ends_with("-%}") || before.ends_with("-}}") || before.ends_with("-#}") {
+            continue;
+        }
+        let buffer = masked.get_or_insert_with(|| content.as_bytes().to_vec());
+        buffer[start..end].fill(b' ');
+        // Keep the tag line's ending as the preceding line's ending. This
+        // removes the extra blank line without moving the following content.
+        if let Some(previous) = index.checked_sub(2).and_then(|i| lines.get(i)) {
+            buffer[previous.byte_offset + previous.byte_len..line.byte_offset].fill(b' ');
+        }
+        if tag.ends_with("-%}") {
+            // A right-trim marker removes any following blank lines as well.
+            let mut previous = line;
+            for next in lines[index..].iter().take_while(|next| next.is_blank) {
+                buffer[previous.byte_offset + previous.byte_len..next.byte_offset].fill(b' ');
+                previous = next;
+            }
+        }
+    }
+    masked.map(|bytes| String::from_utf8(bytes).expect("replacing complete tags with spaces preserves UTF-8"))
+}
+
 /// The link reference definitions of a document: the lines written as one
 /// that the Markdown parser reads as one, plus those the flavor reads where
 /// the parser sees text.
@@ -1444,8 +1571,9 @@ pub(super) fn parse_reference_defs(
     let mut refs = Vec::with_capacity(lines.len() / 20);
     // Definitions the parser does not list, with their label offsets, to be
     // checked against the parser once every line is read.
-    // Each entry is (reference index, label offset, whether it is wrapped).
-    let mut unlisted: Vec<(usize, usize, bool)> = Vec::new();
+    // Each entry is (reference index, label offset, whether it is wrapped,
+    // whether it sits deeper than a definition may be written outside a container).
+    let mut unlisted: Vec<(usize, usize, bool, bool)> = Vec::new();
     // The last line of the latest definition the flavor alone reads.
     let mut flavor_definition_end: Option<usize> = None;
 
@@ -1464,15 +1592,30 @@ pub(super) fn parse_reference_defs(
             None => (line_info.content(content), line_info.byte_offset),
         };
 
-        if !line.trim_start_matches(' ').starts_with('[') {
+        // A definition is written 0-3 spaces in. Deeper, or after list or quote
+        // markers on the same line, it can still be one inside a container; the
+        // text from the label on is then read like any other line, and the
+        // parser has to confirm it.
+        let plain = line.trim_start_matches(' ');
+        let (line, base_offset, deep) = if plain.starts_with('[') && line.len() - plain.len() <= 3 {
+            (line, base_offset, false)
+        } else if line_info.in_front_matter {
             continue;
-        }
+        } else if let Some(label) = container_label_offset(line) {
+            (&line[label..], base_offset + label, true)
+        } else {
+            continue;
+        };
 
         if let Some(cap) = REF_DEF_PATTERN.captures(line) {
             let id_raw = cap.get(1).unwrap().as_str();
 
             // Skip footnote definitions
             if id_raw.starts_with('^') {
+                continue;
+            }
+
+            if is_blank_label(id_raw) {
                 continue;
             }
 
@@ -1550,9 +1693,10 @@ pub(super) fn parse_reference_defs(
                                     || previous.in_kramdown_extension_block
                                     || (flavor.is_pandoc_compatible() && previous.is_div_marker)
                             });
-                        let read_by_flavor = line_info.in_mkdocs_container()
-                            || after_flavor_marker
-                            || flavor_definition_end.is_some_and(|end| end + 1 == line_idx);
+                        let read_by_flavor = !deep
+                            && (line_info.in_mkdocs_container()
+                                || after_flavor_marker
+                                || flavor_definition_end.is_some_and(|end| end + 1 == line_idx));
                         if read_by_flavor {
                             let last_line = lines[line_idx..]
                                 .iter()
@@ -1565,7 +1709,7 @@ pub(super) fn parse_reference_defs(
                             definition_destination(&content[label_start..first_line_end]).unwrap_or_else(|| url.clone())
                         } else {
                             // Set once the parser has been asked about every such line.
-                            unlisted.push((refs.len(), label_start, false));
+                            unlisted.push((refs.len(), label_start, false, deep));
                             String::new()
                         }
                     }
@@ -1584,6 +1728,7 @@ pub(super) fn parse_reference_defs(
             });
         } else if let Some(cap) = REF_DEF_LABEL_ONLY.captures(line)
             && !cap[1].starts_with('^')
+            && !is_blank_label(&cap[1])
         {
             // CommonMark §4.7: the destination (and title) may sit on the lines
             // after the label (`[id]:\n  https://…`), as Prettier and markdownlint
@@ -1601,7 +1746,7 @@ pub(super) fn parse_reference_defs(
                 Err(_) => {
                     // Repeated labels are consumed but not listed by the
                     // parser. Validate them in the same batch as inline ones.
-                    unlisted.push((refs.len(), label_start, true));
+                    unlisted.push((refs.len(), label_start, true, deep));
                     refs.push(ReferenceDef {
                         line: line_num,
                         id: cap[1].to_lowercase(),
@@ -1619,9 +1764,30 @@ pub(super) fn parse_reference_defs(
     }
 
     if !unlisted.is_empty() {
-        let starts: Vec<usize> = unlisted.iter().map(|&(_, start, _)| start).collect();
+        let starts: Vec<usize> = unlisted.iter().map(|&(_, start, _, _)| start).collect();
+        let mut definitions = parser_definitions_at(content, &starts);
+        // Only a line outside a container is read once Jinja control lines are
+        // masked: the parser has to read a deeper one as it is written.
+        if unlisted
+            .iter()
+            .zip(&definitions)
+            .any(|(&(_, _, _, deep), def)| def.is_none() && !deep)
+            && let Some(masked) = mask_jinja_control_lines(content, lines)
+        {
+            let missing: Vec<_> = unlisted
+                .iter()
+                .zip(&definitions)
+                .filter_map(|(&(_, start, _, deep), def)| (def.is_none() && !deep).then_some(start))
+                .collect();
+            let mut recovered = parser_definitions_at(&masked, &missing).into_iter();
+            for (&(_, _, _, deep), definition) in unlisted.iter().zip(&mut definitions) {
+                if definition.is_none() && !deep {
+                    *definition = recovered.next().flatten();
+                }
+            }
+        }
         let mut read = vec![true; refs.len()];
-        for (&(index, _, wrapped), definition) in unlisted.iter().zip(parser_definitions_at(content, &starts)) {
+        for (&(index, _, wrapped, _), definition) in unlisted.iter().zip(definitions) {
             match definition {
                 Some(definition) if wrapped => {
                     if let Some(reference) =

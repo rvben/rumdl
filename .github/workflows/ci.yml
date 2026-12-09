@@ -22,7 +22,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
 
@@ -30,7 +30,7 @@ jobs:
       # so an unpinned step puts a same-week mise on every runner. The version
       # is pinned at every call site across the workflows and moved
       # deliberately.
-      - uses: jdx/mise-action@v4
+      - uses: jdx/mise-action@c2a87611a18de5b3828c5652fe268e992400cb5c # v4.3.0
         with:
           version: 2026.8.14 # upd: github-releases jdx/mise
           experimental: true
@@ -46,7 +46,7 @@ jobs:
       - name: Install Rust components
         run: rustup component add rustfmt clippy
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: ci
 
@@ -83,11 +83,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
 
-      - uses: jdx/mise-action@v4
+      - uses: jdx/mise-action@c2a87611a18de5b3828c5652fe268e992400cb5c # v4.3.0
         with:
           version: 2026.8.14 # upd: github-releases jdx/mise
           experimental: true
@@ -100,7 +100,7 @@ jobs:
       # cargo-binstall on PATH breaks that loop: mise finds it and every
       # cargo: tool, cargo-binstall's own mise copy included, installs in
       # seconds.
-      - uses: taiki-e/install-action@v2
+      - uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
         with:
           tool: cargo-binstall
 
@@ -112,7 +112,7 @@ jobs:
         # requested set, and reports the shortfall as an offline failure.
         run: ./scripts/mise-install.sh rust python "cargo:cargo-binstall" "cargo:cargo-nextest"
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: ci
 
@@ -156,11 +156,11 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
 
-      - uses: jdx/mise-action@v4
+      - uses: jdx/mise-action@c2a87611a18de5b3828c5652fe268e992400cb5c # v4.3.0
         with:
           version: 2026.8.14 # upd: github-releases jdx/mise
           experimental: true
@@ -168,7 +168,7 @@ jobs:
 
       # Prebuilt cargo-binstall so mise does not compile it first; see the
       # Test job above.
-      - uses: taiki-e/install-action@v2
+      - uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
         with:
           tool: cargo-binstall
 
@@ -198,7 +198,7 @@ jobs:
         # proxies.
         run: mise bin-paths >> "$GITHUB_PATH"
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: ci-windows
 
@@ -218,23 +218,23 @@ jobs:
       # Require the tools provisioned below without failing optional-tool skips.
       RUMDL_REQUIRE_CODE_BLOCK_TOOLS: ruff,black,sqlfluff,djlint,beautysh,shellcheck,clang-format,prettier,elm-format,shfmt,yamlfmt,goimports,shuck,deno,terraform
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: ci
 
-      - uses: taiki-e/install-action@v2
+      - uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
         with:
           tool: cargo-nextest
 
-      - uses: denoland/setup-deno@v2
+      - uses: denoland/setup-deno@22d081ff2d3a40755e97629de92e3bcbfa7cf2ed # v2.0.5
         with:
           deno-version: v2.x
 
-      - uses: hashicorp/setup-terraform@v3
+      - uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3.1.2
         with:
           terraform_wrapper: false
 
@@ -261,8 +261,11 @@ jobs:
           echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
           # shuck ships prebuilt binaries (the linter is the shuck-cli package;
           # `shuck check -` needs >= 0.0.43 for stdin support, `shuck format -`
-          # is exercised by shuck:format; latest covers both).
-          curl -fsSL https://github.com/ewhauser/shuck/releases/latest/download/shuck-cli-x86_64-unknown-linux-gnu.tar.xz | tar -xJ -C /tmp
+          # is exercised by shuck:format; v0.2.11 covers both). Pinned with a
+          # sha256 so a replaced release asset fails the job; bump both together.
+          curl -fsSL -o /tmp/shuck.tar.xz https://github.com/ewhauser/shuck/releases/download/v0.2.11/shuck-cli-x86_64-unknown-linux-gnu.tar.xz
+          echo "7cf0a7811bae7c33dad70c0affa4f766c413766782090c9d37197d853bc7c5da  /tmp/shuck.tar.xz" | sha256sum -c -
+          tar -xJf /tmp/shuck.tar.xz -C /tmp
           sudo install /tmp/shuck-cli-x86_64-unknown-linux-gnu/shuck /usr/local/bin/
 
       - name: Record required tool versions and resolved executables
@@ -296,11 +299,11 @@ jobs:
       # Missing or unspawnable tools must fail the selected tests, not skip.
       RUMDL_REQUIRE_CODE_BLOCK_TOOLS: '1'
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
 
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
           python-version: '3.12'
 
@@ -314,20 +317,20 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           "RUSTUP_TOOLCHAIN=$toolchain" >> $env:GITHUB_ENV
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: ci-windows
 
-      - uses: taiki-e/install-action@v2
+      - uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
         with:
           tool: cargo-nextest@0.9.148
 
-      - uses: actions/setup-go@v6
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
         with:
           go-version: '1.26.2'
           cache: false
 
-      - uses: denoland/setup-deno@v2
+      - uses: denoland/setup-deno@22d081ff2d3a40755e97629de92e3bcbfa7cf2ed # v2.0.5
         with:
           deno-version: v2.9.7
 
@@ -372,11 +375,11 @@ jobs:
     env:
       RUMDL_REQUIRE_CODE_BLOCK_TOOLS: ruff,black,rustfmt,gofmt,deno
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
 
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
           python-version: '3.12'
 
@@ -386,20 +389,20 @@ jobs:
           rustup toolchain install "$toolchain" --profile minimal --component rustfmt --no-self-update
           echo "RUSTUP_TOOLCHAIN=$toolchain" >> "$GITHUB_ENV"
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: ci-macos
 
-      - uses: taiki-e/install-action@v2
+      - uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
         with:
           tool: cargo-nextest@0.9.148
 
-      - uses: actions/setup-go@v6
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
         with:
           go-version: '1.26.2'
           cache: false
 
-      - uses: denoland/setup-deno@v2
+      - uses: denoland/setup-deno@22d081ff2d3a40755e97629de92e3bcbfa7cf2ed # v2.0.5
         with:
           deno-version: v2.9.7
 
@@ -446,7 +449,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
 
@@ -468,11 +471,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
 
-      - uses: jdx/mise-action@v4
+      - uses: jdx/mise-action@c2a87611a18de5b3828c5652fe268e992400cb5c # v4.3.0
         with:
           version: 2026.8.14 # upd: github-releases jdx/mise
           experimental: true
@@ -481,7 +484,7 @@ jobs:
       - name: Install Rust toolchain
         run: ./scripts/mise-install.sh rust
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: ci-wasi
 
@@ -491,8 +494,9 @@ jobs:
         run: |
           set -o pipefail
           set -eux
-          curl -sSfL https://github.com/bytecodealliance/wasmtime/releases/download/v46.0.1/wasmtime-v46.0.1-x86_64-linux.tar.xz \
-            | tar -xJ
+          curl -sSfL -o /tmp/wasmtime.tar.xz https://github.com/bytecodealliance/wasmtime/releases/download/v46.0.1/wasmtime-v46.0.1-x86_64-linux.tar.xz
+          echo "9ae0b17ea298bcc52277a8208d6ab7fae8e1a89579672f9d82f9d86c116edb62  /tmp/wasmtime.tar.xz" | sha256sum -c -
+          tar -xJf /tmp/wasmtime.tar.xz
           echo "${PWD}/wasmtime-v46.0.1-x86_64-linux" >> "$GITHUB_PATH"
 
       - name: Build and smoke-test the WASI CLI under wasmtime
@@ -506,11 +510,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
 
-      - uses: jdx/mise-action@v4
+      - uses: jdx/mise-action@c2a87611a18de5b3828c5652fe268e992400cb5c # v4.3.0
         with:
           version: 2026.8.14 # upd: github-releases jdx/mise
           experimental: true
@@ -520,9 +524,9 @@ jobs:
         run: ./scripts/mise-install.sh rust
 
       - name: Install wasm-pack
-        uses: taiki-e/install-action@wasm-pack
+        uses: taiki-e/install-action@561ebbac15b9c4254e88f1bcea76451cd5045d74 # wasm-pack
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: ci-wasm
 
@@ -541,11 +545,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: ci-msrv
 

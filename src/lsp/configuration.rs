@@ -14,6 +14,7 @@ use crate::config::{
 };
 use crate::rule::Rule;
 
+use super::config_info::{CONFIG_CHANGED_NOTIFICATION, ConfigInfo, ConfigInfoParams};
 use super::server::{ConfigCacheEntry, ConfigResolver, RumdlLanguageServer};
 use super::types::{ConfigurationPreference, LspRuleSettings, RumdlLspConfig};
 
@@ -43,22 +44,36 @@ enum ResolvedProjectConfig {
 ///
 /// This is intentionally independent of the language-server transport so both
 /// request handling and workspace indexing apply the same precedence policy.
-fn merge_lsp_settings(mut file_config: Config, lsp_config: &RumdlLspConfig) -> Config {
-    let Some(settings) = &lsp_config.settings else {
-        return file_config;
-    };
-
-    match lsp_config.configuration_preference {
-        ConfigurationPreference::EditorFirst => apply_lsp_settings_to_config(&mut file_config, settings),
-        ConfigurationPreference::FilesystemFirst => apply_lsp_settings_if_absent(&mut file_config, settings),
-        ConfigurationPreference::EditorOnly => {
-            let mut default_config = Config::default();
-            apply_lsp_settings_to_config(&mut default_config, settings);
-            return default_config;
+///
+/// `editorOnly` ignores the discovered configuration, also when the editor
+/// sends no settings: editor settings then apply over the defaults, as with
+/// `--no-config`. A config the server was given (`rumdl server --config`, or the
+/// client's `configPath`, which is an editor setting itself) is no discovered
+/// one: `file_config` is that config, and editor settings apply over it.
+/// `explicit_config` says whether one was given.
+fn merge_lsp_settings(mut file_config: Config, lsp_config: &RumdlLspConfig, explicit_config: bool) -> Config {
+    match (lsp_config.configuration_preference, &lsp_config.settings) {
+        (ConfigurationPreference::EditorOnly, settings) => {
+            let mut base = if explicit_config {
+                file_config
+            } else {
+                Config::default()
+            };
+            if let Some(settings) = settings {
+                apply_lsp_settings_to_config(&mut base, settings);
+            }
+            base
+        }
+        (_, None) => file_config,
+        (ConfigurationPreference::EditorFirst, Some(settings)) => {
+            apply_lsp_settings_to_config(&mut file_config, settings);
+            file_config
+        }
+        (ConfigurationPreference::FilesystemFirst, Some(settings)) => {
+            apply_lsp_settings_if_absent(&mut file_config, settings);
+            file_config
         }
     }
-
-    file_config
 }
 
 fn apply_lsp_settings_to_config(config: &mut Config, settings: &LspRuleSettings) {
@@ -241,12 +256,14 @@ impl RumdlLanguageServer {
     /// via LSP initialization options. The `configuration_preference` controls
     /// whether editor settings override filesystem configs or vice versa.
     pub(super) fn merge_lsp_settings(&self, file_config: Config, lsp_config: &RumdlLspConfig) -> Config {
-        merge_lsp_settings(file_config, lsp_config)
+        let explicit_config = self.cli_config_path.is_some() || lsp_config.config_path.is_some();
+        merge_lsp_settings(file_config, lsp_config, explicit_config)
     }
 
     /// Load or reload rumdl configuration from files.
     ///
-    /// Resolves the explicit config path with this precedence:
+    /// A server that reads no config file (`--no-config`, or `editorOnly`
+    /// without a given config) loads the defaults. Otherwise it resolves the explicit config path with this precedence:
     /// 1. `cli_config_path` -- supplied via `rumdl server --config`. Highest priority
     ///    so users distributing a canonical ruleset (e.g. a Claude Code plugin)
     ///    cannot have it overridden by editor settings.
@@ -268,6 +285,20 @@ impl RumdlLanguageServer {
         user_config_dir: Option<&Path>,
         home_dir: Option<&Path>,
     ) {
+        // A reload can fix a site config or break another, so every problem is
+        // worth reporting again.
+        self.reported_site_problems
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        if self.config_resolver.reads_no_config_file().await {
+            log::info!("Using the built-in defaults (--no-config or editorOnly): no config file is read");
+            *self.rumdl_sourced.write().await = None;
+            *self.rumdl_config.write().await = crate::config::Config::default();
+            *self.rumdl_config_info.write().await = ConfigInfo::none();
+            self.config_resolver.invalidate_cache().await;
+            return;
+        }
         let explicit_config_path = match self.cli_config_path.as_deref() {
             Some(path) => Some(path.to_string()),
             None => self.config.read().await.config_path.clone(),
@@ -286,6 +317,7 @@ impl RumdlLanguageServer {
             home_dir,
         ) {
             Ok(sourced_config) => {
+                let info = ConfigInfo::from_trace(&sourced_config.discovery_trace);
                 let loaded_files = sourced_config.loaded_files.clone();
                 let discovery_warnings = sourced_config.discovery_warnings.clone();
                 for warning in
@@ -301,6 +333,7 @@ impl RumdlLanguageServer {
                 let config: crate::config::Config = validated.clone().into();
                 *self.rumdl_sourced.write().await = sourced_for_editorconfig(&config, validated);
                 *self.rumdl_config.write().await = config;
+                *self.rumdl_config_info.write().await = info;
 
                 // Surface shadowed-config collisions (e.g. `rumdl.toml` ignored next to
                 // `.rumdl.toml`) so editor users learn which file is winning.
@@ -330,8 +363,12 @@ impl RumdlLanguageServer {
                 // Use default configuration
                 *self.rumdl_sourced.write().await = None;
                 *self.rumdl_config.write().await = crate::config::Config::default();
+                *self.rumdl_config_info.write().await = ConfigInfo::unknown();
             }
         }
+        // Entries resolved while the old configuration was in place can hold
+        // it (a fallback copies it), so none of them may outlive the reload.
+        self.config_resolver.invalidate_cache().await;
     }
 
     /// Reload rumdl configuration from files (with client notification)
@@ -353,6 +390,24 @@ impl RumdlLanguageServer {
             .await
             .values()
             .any(|entry| entry.sourced.is_some())
+    }
+
+    /// Whether `path`, resolved, is a MkDocs/Zensical config file some
+    /// configuration read to decide a flavor, or a directory holding one.
+    /// Covers the `INHERIT` parents, whose names say nothing (site configs
+    /// themselves are known by name), and a client that reports only the
+    /// directory when one is removed or renamed.
+    pub(crate) async fn reads_site_config(&self, path: &Path) -> bool {
+        let holds =
+            |sources: std::collections::BTreeSet<PathBuf>| sources.iter().any(|source| source.starts_with(path));
+        if holds(self.rumdl_config.read().await.site_config_sources()) {
+            return true;
+        }
+        self.config_cache
+            .read()
+            .await
+            .values()
+            .any(|entry| holds(entry.config.site_config_sources()))
     }
 
     /// Load the workspace-level configuration, the way the CLI would inside `start_dir`.
@@ -398,9 +453,102 @@ impl RumdlLanguageServer {
             .resolve_config_for_file_impl(file_path, user_config_dir, home_dir_override)
             .await
     }
+
+    /// The path the server identifies the document `uri` by, and the
+    /// configuration discovered for it; the server's own configuration when
+    /// the document names no file.
+    ///
+    /// The identifying path has its directory resolved, which loses a docs
+    /// directory a directory symlink leads through. Site detection is told the
+    /// path the editor named, so the page is still a page of that site.
+    pub(crate) async fn document_config(&self, uri: &Url) -> (Option<PathBuf>, Config) {
+        let Some(path) = super::resolve_uri(uri) else {
+            return (None, self.rumdl_config.read().await.clone());
+        };
+        let mut config = self.resolve_config_for_file(&path).await;
+        if let Ok(named) = uri.to_file_path() {
+            config.name_file(&path, &named);
+        }
+        (Some(path), config)
+    }
+
+    /// Answer `rumdl/configInfo`: where the configuration the document is
+    /// linted under came from. A document that names no file is linted under
+    /// the server's own configuration, so that is the one described.
+    pub(crate) async fn config_info(&self, params: ConfigInfoParams) -> tower_lsp::jsonrpc::Result<ConfigInfo> {
+        Ok(match super::resolve_uri(&params.text_document.uri) {
+            Some(path) => self.config_resolver.resolve_config_info_for_file(&path).await,
+            None => self.rumdl_config_info.read().await.clone(),
+        })
+    }
+
+    /// Tell a client that asked for it that `rumdl/configInfo` may now answer
+    /// differently, after the configuration was reloaded or its cache cleared.
+    pub(super) async fn notify_config_changed(&self) {
+        if *self.client_wants_config_changed.read().await {
+            self.client
+                .send_notification::<ConfigChanged>(ConfigChangedParams {})
+                .await;
+        }
+    }
+}
+
+/// The `rumdl/configChanged` notification, which carries nothing: the client
+/// asks again for the documents it cares about.
+enum ConfigChanged {}
+
+/// Empty parameters, sent as `{}`: JSON-RPC allows only an object or an
+/// array, and tower-lsp always sends the parameters it is given.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ConfigChangedParams {}
+
+impl tower_lsp::lsp_types::notification::Notification for ConfigChanged {
+    type Params = ConfigChangedParams;
+    const METHOD: &'static str = CONFIG_CHANGED_NOTIFICATION;
 }
 
 impl ConfigResolver {
+    /// Drop every cached per-file configuration. A resolve that began before
+    /// this does not store its answer afterwards: it may hold what was cleared.
+    pub(crate) async fn invalidate_cache(&self) {
+        let mut cache = self.config_cache.write().await;
+        self.config_cache_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        cache.clear();
+    }
+
+    /// The config file named with `--config` or the client's `configPath`, as
+    /// the server identifies paths (see [`super::resolve_document_path`]), when
+    /// one applies. A relative path is read from the server's working
+    /// directory, so it is resolved against that.
+    pub(crate) async fn explicit_config_file(&self) -> Option<PathBuf> {
+        if self.no_config {
+            return None;
+        }
+        let path = match &self.cli_config_path {
+            Some(path) => path.clone(),
+            None => self.config.read().await.config_path.clone()?,
+        };
+        std::path::absolute(path)
+            .ok()
+            .map(|path| super::resolve_document_path(&path))
+    }
+
+    /// Whether the server reads no config file: under `rumdl server
+    /// --no-config`, and under the `editorOnly` preference unless the server was
+    /// given a config (`--config` or the client's `configPath`), which
+    /// `editorOnly` keeps. No discovered config then selects, excludes or
+    /// interprets a file; documents get the defaults and the editor's settings.
+    pub(crate) async fn reads_no_config_file(&self) -> bool {
+        if self.no_config {
+            return true;
+        }
+        let lsp_config = self.config.read().await;
+        lsp_config.configuration_preference == ConfigurationPreference::EditorOnly
+            && self.cli_config_path.is_none()
+            && lsp_config.config_path.is_none()
+    }
+
     /// The root configuration used to select files during a workspace scan.
     pub(crate) async fn workspace_config(&self) -> Config {
         self.rumdl_config.read().await.clone()
@@ -413,7 +561,8 @@ impl ConfigResolver {
     pub(crate) async fn resolve_effective_config_for_file(&self, file_path: &Path) -> Config {
         let file_config = self.resolve_config_for_file(file_path).await;
         let lsp_config = self.config.read().await.clone();
-        merge_lsp_settings(file_config, &lsp_config)
+        let explicit_config = self.cli_config_path.is_some() || lsp_config.config_path.is_some();
+        merge_lsp_settings(file_config, &lsp_config, explicit_config)
     }
 
     /// Resolve configuration for a specific file
@@ -429,6 +578,8 @@ impl ConfigResolver {
     /// This mirrors the CLI's "explicit config is standalone" rule (see
     /// `src/config/loading.rs::load_with_discovery_impl`) and ensures that a distributed
     /// ruleset is not silently overridden by `.rumdl.toml` files in the user's project.
+    /// When no config file is read (see `reads_no_config_file`), every file
+    /// resolves to the defaults.
     pub(crate) async fn resolve_config_for_file(&self, file_path: &std::path::Path) -> Config {
         self.resolve_config_for_file_impl(file_path, None, None).await
     }
@@ -442,6 +593,29 @@ impl ConfigResolver {
         user_config_dir: Option<&std::path::Path>,
         home_dir_override: Option<&std::path::Path>,
     ) -> Config {
+        self.resolve_with_info_impl(file_path, user_config_dir, home_dir_override)
+            .await
+            .0
+    }
+
+    /// Where the configuration of `file_path` came from, resolved (and cached)
+    /// exactly as the configuration itself is.
+    pub(crate) async fn resolve_config_info_for_file(&self, file_path: &Path) -> ConfigInfo {
+        self.resolve_with_info_impl(file_path, None, None).await.1
+    }
+
+    /// [`Self::resolve_config_for_file_impl`] together with where the
+    /// configuration came from.
+    pub(crate) async fn resolve_with_info_impl(
+        &self,
+        file_path: &std::path::Path,
+        user_config_dir: Option<&std::path::Path>,
+        home_dir_override: Option<&std::path::Path>,
+    ) -> (Config, ConfigInfo) {
+        let epoch = self.config_cache_epoch.load(std::sync::atomic::Ordering::SeqCst);
+        if self.reads_no_config_file().await {
+            return (Config::default(), ConfigInfo::none());
+        }
         if self.cli_config_path.is_some() || self.config.read().await.config_path.is_some() {
             log::debug!(
                 "Explicit config path set; bypassing per-file discovery for {}",
@@ -449,7 +623,8 @@ impl ConfigResolver {
             );
             let config = self.rumdl_config.read().await.clone();
             let sourced = self.rumdl_sourced.read().await.clone();
-            return with_editorconfig(config, sourced.as_deref(), file_path);
+            let info = self.rumdl_config_info.read().await.clone();
+            return (with_editorconfig(config, sourced.as_deref(), file_path), info);
         }
 
         // Get the directory to start searching from
@@ -478,7 +653,10 @@ impl ConfigResolver {
                             "Config cache hit for directory: {} (loaded from: global/user fallback)",
                             search_dir.display(),
                         );
-                        return with_editorconfig(entry.config.clone(), entry.sourced.as_deref(), file_path);
+                        return (
+                            with_editorconfig(entry.config.clone(), entry.sourced.as_deref(), file_path),
+                            entry.info.clone(),
+                        );
                     }
                 } else {
                     let source_owned: String;
@@ -493,7 +671,10 @@ impl ConfigResolver {
                         search_dir.display(),
                         source
                     );
-                    return with_editorconfig(entry.config.clone(), entry.sourced.as_deref(), file_path);
+                    return (
+                        with_editorconfig(entry.config.clone(), entry.sourced.as_deref(), file_path),
+                        entry.info.clone(),
+                    );
                 }
             }
         }
@@ -580,14 +761,15 @@ impl ConfigResolver {
         // changes when it is repaired. Answering with defaults and skipping the cache
         // keeps the file linting on the next resolution instead of for the session.
         if matches!(resolution, ResolvedProjectConfig::Unresolvable) {
-            return Config::default();
+            return (Config::default(), ConfigInfo::unknown());
         }
 
         // Use found config or fall back to global/user config loaded at initialization
-        let (config, sourced, config_file) = match resolution {
+        let (config, sourced, config_file, info) = match resolution {
             ResolvedProjectConfig::Loaded(loaded) => {
                 let LoadedProjectConfig { config, sourced, path } = *loaded;
-                (config, sourced, Some(path))
+                let info = ConfigInfo::discovered(&path);
+                (config, sourced, Some(path), info)
             }
             _ => {
                 let fallback = self
@@ -601,10 +783,10 @@ impl ConfigResolver {
                 // The config this root cannot resolve lies outside it, so nothing this
                 // server watches changes when it is repaired. Answering with defaults
                 // and skipping the cache keeps the file resolving on the next request.
-                let Some((fallback, sourced)) = fallback else {
-                    return Config::default();
+                let Some((fallback, sourced, info)) = fallback else {
+                    return (Config::default(), ConfigInfo::unknown());
                 };
-                (fallback, sourced, None)
+                (fallback, sourced, None, info)
             }
         };
 
@@ -615,11 +797,16 @@ impl ConfigResolver {
             sourced: sourced.clone(),
             config_file,
             from_global_fallback: from_global,
+            info: info.clone(),
         };
 
-        self.config_cache.write().await.insert(search_dir, entry);
+        let mut cache = self.config_cache.write().await;
+        if self.config_cache_epoch.load(std::sync::atomic::Ordering::SeqCst) == epoch {
+            cache.insert(search_dir, entry);
+        }
+        drop(cache);
 
-        with_editorconfig(config, sourced.as_deref(), file_path)
+        (with_editorconfig(config, sourced.as_deref(), file_path), info)
     }
 
     /// The configuration for a file whose own scope holds no config file.
@@ -642,7 +829,7 @@ impl ConfigResolver {
         in_primary_root: bool,
         user_config_dir: Option<&Path>,
         home_dir: Option<&Path>,
-    ) -> Option<(Config, Option<Arc<SourcedConfig<ConfigValidated>>>)> {
+    ) -> Option<(Config, Option<Arc<SourcedConfig<ConfigValidated>>>, ConfigInfo)> {
         if let Some(root) = workspace_root.filter(|_| !in_primary_root) {
             match crate::config::SourcedConfig::load_for_workspace(root, None, user_config_dir, home_dir) {
                 Ok(sourced) => {
@@ -653,10 +840,11 @@ impl ConfigResolver {
                     for warning in crate::config::validate_config_sourced(&sourced, crate::config::default_registry()) {
                         log::warn!("{}", warning.message);
                     }
+                    let info = ConfigInfo::from_trace(&sourced.discovery_trace);
                     let validated = sourced.into_validated_unchecked();
                     let config: Config = validated.clone().into();
                     let sourced = sourced_for_editorconfig(&config, validated);
-                    return Some((config, sourced));
+                    return Some((config, sourced, info));
                 }
                 Err(e) => {
                     log::warn!(
@@ -672,6 +860,7 @@ impl ConfigResolver {
         Some((
             self.rumdl_config.read().await.clone(),
             self.rumdl_sourced.read().await.clone(),
+            self.rumdl_config_info.read().await.clone(),
         ))
     }
 }
@@ -709,7 +898,68 @@ fn with_editorconfig(config: Config, sourced: Option<&SourcedConfig<ConfigValida
 
     let mut sourced = sourced.clone();
     editorconfig::apply(&mut sourced, &resolution.settings, resolution.origin.as_deref());
-    sourced.into()
+    let mut layered: Config = sourced.into();
+    layered.share_site_detection(&config);
+    layered
+}
+
+#[cfg(test)]
+mod preference_tests {
+    use super::*;
+
+    /// A filesystem configuration that differs from the defaults.
+    fn file_config() -> Config {
+        let mut config = Config::default();
+        config.global.line_length = crate::types::LineLength::new(40);
+        config.global.disable.push("MD013".to_string());
+        config
+    }
+
+    #[test]
+    fn editor_only_ignores_the_filesystem_config_without_editor_settings() {
+        let lsp_config = RumdlLspConfig {
+            configuration_preference: ConfigurationPreference::EditorOnly,
+            settings: None,
+            ..Default::default()
+        };
+        let merged = merge_lsp_settings(file_config(), &lsp_config, false);
+        assert_eq!(
+            merged.global.line_length.get(),
+            Config::default().global.line_length.get()
+        );
+        assert!(merged.global.disable.is_empty(), "{:?}", merged.global.disable);
+    }
+
+    #[test]
+    fn editor_only_applies_editor_settings_over_the_defaults() {
+        let lsp_config = RumdlLspConfig {
+            configuration_preference: ConfigurationPreference::EditorOnly,
+            settings: Some(LspRuleSettings {
+                line_length: Some(100),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let merged = merge_lsp_settings(file_config(), &lsp_config, false);
+        assert_eq!(merged.global.line_length.get(), 100);
+        assert!(merged.global.disable.is_empty(), "{:?}", merged.global.disable);
+    }
+
+    #[test]
+    fn the_other_preferences_keep_the_filesystem_config_without_editor_settings() {
+        for preference in [
+            ConfigurationPreference::EditorFirst,
+            ConfigurationPreference::FilesystemFirst,
+        ] {
+            let lsp_config = RumdlLspConfig {
+                configuration_preference: preference,
+                settings: None,
+                ..Default::default()
+            };
+            let merged = merge_lsp_settings(file_config(), &lsp_config, false);
+            assert_eq!(merged.global.line_length.get(), 40, "{preference:?}");
+        }
+    }
 }
 
 #[cfg(test)]

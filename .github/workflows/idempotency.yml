@@ -23,11 +23,11 @@ jobs:
     name: Formatter idempotency (high case count)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
 
-      - uses: jdx/mise-action@v4
+      - uses: jdx/mise-action@c2a87611a18de5b3828c5652fe268e992400cb5c # v4.3.0
         with:
           version: 2026.8.14 # upd: github-releases jdx/mise
           experimental: true
@@ -35,14 +35,14 @@ jobs:
 
       # Bootstrap the prebuilt installer before mise installs cargo tools.
       # Compiling the latest cargo-binstall can require a newer Rust than ours.
-      - uses: taiki-e/install-action@v2
+      - uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
         with:
           tool: cargo-binstall
 
       - name: Install mise tools
         run: ./scripts/mise-install.sh rust "cargo:cargo-binstall" "cargo:cargo-nextest"
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: ci
 

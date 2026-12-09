@@ -60,10 +60,10 @@ jobs:
     runs-on: ubuntu-latest
     # Recheck advisories even when recovering artifacts from an earlier run.
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
-      - uses: taiki-e/install-action@v2
+      - uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
         with:
           tool: cargo-audit
       - name: Audit dependencies for known vulnerabilities
@@ -80,12 +80,12 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
 
       # Toolchain setup
-      - uses: jdx/mise-action@v4
+      - uses: jdx/mise-action@c2a87611a18de5b3828c5652fe268e992400cb5c # v4.3.0
         with:
           version: 2026.8.14 # upd: github-releases jdx/mise
           experimental: true
@@ -93,7 +93,7 @@ jobs:
 
       # Prebuilt cargo-binstall so mise does not compile it from source
       # before it can binstall anything; see the Test job in ci.yml.
-      - uses: taiki-e/install-action@v2
+      - uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
         with:
           tool: cargo-binstall
 
@@ -105,7 +105,7 @@ jobs:
       - name: Install Rust components
         run: rustup component add rustfmt clippy
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: release-test
 
@@ -166,12 +166,12 @@ jobs:
             jemalloc_page_size: '14'
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
 
       # Toolchain setup (mise installs rust, python, maturin, etc.)
-      - uses: jdx/mise-action@v4
+      - uses: jdx/mise-action@c2a87611a18de5b3828c5652fe268e992400cb5c # v4.3.0
         with:
           version: 2026.8.14 # upd: github-releases jdx/mise
           experimental: false  # Use stable releases only
@@ -187,7 +187,7 @@ jobs:
       # The prebuilt cargo-binstall comes first so mise does not compile it
       # from source before it can binstall cargo-zigbuild; see the Test job
       # in ci.yml.
-      - uses: taiki-e/install-action@v2
+      - uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
         with:
           tool: cargo-binstall
 
@@ -225,7 +225,7 @@ jobs:
         if: matrix.os == 'ubuntu-latest'
         run: zig version || echo "Zig verification failed"
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: ${{ matrix.target }}
 
@@ -358,20 +358,20 @@ jobs:
         shell: bash
 
       - name: Upload artifact size report
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
           path: artifact-sizes.json
           name: artifact-sizes-${{ matrix.target }}
 
       # Upload artifacts
       - name: Upload wheel
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
           path: target/wheels/*
           name: wheel-${{ matrix.target }}
 
       - name: Upload release archives
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
           path: |
             rumdl-*-${{ matrix.target }}.tar.gz*
@@ -386,10 +386,10 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
-      - uses: jdx/mise-action@v4
+      - uses: jdx/mise-action@c2a87611a18de5b3828c5652fe268e992400cb5c # v4.3.0
         with:
           version: 2026.8.14 # upd: github-releases jdx/mise
           experimental: true
@@ -405,7 +405,7 @@ jobs:
         run: mise bin-paths >> "$GITHUB_PATH"
       - name: Build source distribution
         run: maturin sdist
-      - uses: actions/upload-artifact@v6
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
           path: target/wheels/*.tar.gz
           name: sdist
@@ -419,19 +419,19 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
 
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           # Keep in sync with rust-toolchain.toml and .mise.toml.
           toolchain: 1.100.0
           targets: wasm32-unknown-unknown
 
       - name: Install wasm-pack
-        uses: taiki-e/install-action@wasm-pack
+        uses: taiki-e/install-action@561ebbac15b9c4254e88f1bcea76451cd5045d74 # wasm-pack
 
       - name: Build WASM
         run: make build-wasm
@@ -444,7 +444,7 @@ jobs:
           mv pkg/package.json.new pkg/package.json
 
       - name: Upload WASM artifact
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
           name: wasm-pkg
           path: pkg/
@@ -466,17 +466,17 @@ jobs:
             wheel-path: "*wheel-x86_64-pc-windows-*/*.whl"
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v7
+        uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
         with:
           enable-cache: false
 
       - name: Download wheel artifacts
-        uses: actions/download-artifact@v7
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
         with:
           pattern: wheel-*
           path: wheels
@@ -544,17 +544,17 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
 
-      - uses: actions/setup-node@v5
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with:
           node-version: '24'
           registry-url: 'https://registry.npmjs.org'
 
       - name: Download release archives
-        uses: actions/download-artifact@v7
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
         with:
           pattern: release-*
           path: archives
@@ -605,7 +605,7 @@ jobs:
           done
 
       - name: Upload npm packages artifact
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
           name: npm-cli-packages
           path: npm/
@@ -630,12 +630,12 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - name: Download npm packages
-        uses: actions/download-artifact@v7
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
         with:
           name: npm-cli-packages
           path: npm
 
-      - uses: actions/setup-node@v5
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with:
           node-version: '24'
 
@@ -681,7 +681,7 @@ jobs:
       contents: read
     steps:
       - name: Download npm packages
-        uses: actions/download-artifact@v7
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
         with:
           name: npm-cli-packages
           path: npm
@@ -731,10 +731,10 @@ jobs:
       attestations: write   # Generate build provenance attestations
       actions: read         # Download a from_run source run's artifacts
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
-      - uses: jdx/mise-action@v4
+      - uses: jdx/mise-action@c2a87611a18de5b3828c5652fe268e992400cb5c # v4.3.0
         with:
           version: 2026.8.14 # upd: github-releases jdx/mise
           experimental: true
@@ -776,7 +776,7 @@ jobs:
       - name: Authenticate to crates.io via Trusted Publishing
         id: crates_auth
         if: ${{ inputs.dry_run != true && inputs.skip_crates_io != true }}
-        uses: rust-lang/crates-io-auth-action@v1.0.5
+        uses: rust-lang/crates-io-auth-action@c6f97d42243bad5fab37ca0427f495c86d5b1a18 # v1.0.5
 
       - name: Publish to crates.io
         if: ${{ inputs.dry_run != true && inputs.skip_crates_io != true }}
@@ -812,7 +812,7 @@ jobs:
       # With from_run set these read the source run's artifacts; without a
       # token download-artifact reads the current run, as a normal release does.
       - name: Download all artifacts
-        uses: actions/download-artifact@v7
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
         with:
           path: artifacts
           run-id: ${{ inputs.from_run || github.run_id }}
@@ -820,7 +820,7 @@ jobs:
 
       - name: Attest build provenance for wheels, sdist, and release archives
         if: ${{ inputs.dry_run != true }}
-        uses: actions/attest-build-provenance@v4
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: |
             artifacts/wheel-*/*.whl
@@ -871,7 +871,7 @@ jobs:
         run: echo "⏭️ Skipping PyPI publishing as requested"
 
       - name: Download WASM artifact
-        uses: actions/download-artifact@v7
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
         with:
           name: wasm-pkg
           path: wasm-pkg
@@ -880,7 +880,7 @@ jobs:
 
       - name: Setup Node.js
         if: ${{ inputs.skip_npm != true }}
-        uses: actions/setup-node@v5
+        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with:
           node-version: '24'
           registry-url: 'https://registry.npmjs.org'
@@ -918,7 +918,7 @@ jobs:
 
       - name: Download npm CLI packages
         if: ${{ inputs.skip_npm != true }}
-        uses: actions/download-artifact@v7
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
         with:
           name: npm-cli-packages
           path: npm-cli
@@ -1025,7 +1025,7 @@ jobs:
       # deleting and re-uploading it; the release body is still updated.
       - name: Create Release
         if: ${{ inputs.dry_run != true }}
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
@@ -1230,14 +1230,14 @@ jobs:
       packages: write    # Push the image to ghcr.io
       actions: read      # Download a from_run source run's artifacts
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
 
       # The image repacks the already-built static musl binaries; nothing is
       # compiled here. amd64 + arm64 archives feed the multi-arch manifest.
       - name: Download Linux musl release archives
-        uses: actions/download-artifact@v7
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
         with:
           pattern: release-*-unknown-linux-musl
           path: artifacts
@@ -1276,7 +1276,7 @@ jobs:
 
       - name: Log in to ghcr.io
         if: ${{ inputs.dry_run != true }}
-        uses: docker/login-action@v3
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}

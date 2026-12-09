@@ -23,7 +23,7 @@ pub struct ConfigLoaded;
 pub struct ConfigValidated;
 
 /// Markdown flavor/dialect enumeration
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum MarkdownFlavor {
     /// Standard Markdown without flavor-specific adjustments

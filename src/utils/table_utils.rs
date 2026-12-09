@@ -100,6 +100,13 @@ pub struct TableBlock {
     pub header_prefix_len: Option<usize>,
 }
 
+impl TableBlock {
+    pub(crate) fn inside_jsx(&self, ctx: &crate::lint_context::LintContext) -> bool {
+        // A delimiter cannot contain inline JSX, so the component encloses the table.
+        ctx.flavor.supports_jsx() && ctx.lines[self.delimiter_line].in_jsx_block
+    }
+}
+
 /// Context information for tables inside list items
 #[derive(Debug, Clone)]
 pub struct ListTableContext {
@@ -1668,6 +1675,13 @@ impl TableUtils {
         } else {
             after_blockquote
         }
+    }
+
+    /// Keep a JSX row's container markers and indentation exactly as written.
+    /// The extracted row content is a suffix of the original line.
+    pub(crate) fn jsx_row_prefix<'a>(line: &'a str, row_content: &str) -> &'a str {
+        debug_assert!(line.ends_with(row_content));
+        &line[..line.len() - row_content.trim_start_matches([' ', '\t']).len()]
     }
 
     /// The text in front of a table row that belongs to its containers: the part

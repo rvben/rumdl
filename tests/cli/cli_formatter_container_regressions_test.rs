@@ -331,3 +331,334 @@ fn mdx_table_fixes_skip_table_shaped_esm_content() {
         source
     );
 }
+
+#[test]
+fn mdx_jsx_fenced_example_preserves_following_list() {
+    let options = [
+        "MD013.line-length = 0",
+        "MD013.reflow = true",
+        "MD013.reflow-mode = 'normalize'",
+    ];
+    let prefix = "<Accordion title=\"Example\">\n  ```text\n  first\n\n  second\n  ```\n</Accordion>\n\nSome text:\n\n";
+    for (items, expected) in [
+        ("- one\n- two\n", "- one\n- two\n"),
+        ("1. one\n   continued\n2. two\n", "1. one continued\n2. two\n"),
+        (
+            "- one\n  - nested\n  - next\n- two\n",
+            "- one\n  - nested\n  - next\n- two\n",
+        ),
+    ] {
+        assert_eq!(
+            format("mdx", "MD013", &options, &format!("{prefix}{items}")),
+            format!("{prefix}{expected}")
+        );
+    }
+}
+
+#[test]
+fn mdx_jsx_table_styles_preserve_indentation() {
+    for (open, close) in [("<Note>", "</Note>"), ("<Tabs>\n<Tab>", "</Tab>\n</Tabs>")] {
+        let input = format!("{open}\n  | A | B |\n  | --- | --- |\n  | a | b |\n{close}\n");
+        for style in ["any", "compact", "aligned"] {
+            let option = format!("MD060.style = '{style}'");
+            let expected = if style == "aligned" {
+                input
+                    .replace("| A | B |", "| A   | B   |")
+                    .replace("| a | b |", "| a   | b   |")
+            } else {
+                input.clone()
+            };
+            assert_eq!(
+                format("mdx", "MD060", &["MD060.enabled = true", &option], &input),
+                expected,
+                "{style}"
+            );
+        }
+    }
+}
+
+#[test]
+fn mdx_jsx_table_prefix_belongs_to_each_row() {
+    let options = ["MD060.enabled = true", "MD060.style = 'compact'"];
+    let nested = "- item\n\n  <Note>\n    | A | B |\n     | --- | --- |\n    |a|b|\n  </Note>\n";
+    assert_eq!(
+        format("mdx", "MD060", &options, nested),
+        nested.replace("|a|b|", "| a | b |")
+    );
+
+    let uneven = "<Note>\n    | A | B |\n  | --- | --- |\n  prose\n   |a|b|\n</Note>\n";
+    assert_eq!(
+        format("mdx", "MD060", &options, uneven),
+        uneven.replace("|a|b|", "| a | b |")
+    );
+
+    let top_level = "  | <Tag /> | B |\n  | --- | --- |\n  | a | b |\n";
+    assert_eq!(
+        format("mdx", "MD060", &options, top_level),
+        top_level.replace("  |", "|")
+    );
+}
+
+#[test]
+fn list_rules_format_markdown_after_a_fenced_jsx_example() {
+    let prefix = "<Note>\n  ```text\n  first\n\n  second\n  ```\n</Note>\n\n";
+    for (rule, options, tail, expected) in [
+        (
+            "MD029",
+            &["MD029.style='ordered'"][..],
+            "> 1. one\n> 3. two\n",
+            "> 1. one\n> 2. two\n",
+        ),
+        (
+            "MD029",
+            &["MD029.style='ordered'"][..],
+            "1. one\n 3. two\n",
+            "1. one\n 2. two\n",
+        ),
+        (
+            "MD029",
+            &["MD029.style='ordered'"][..],
+            "1. 1. nested\n   3. next\n3. outer\n",
+            "1. 1. nested\n   2. next\n2. outer\n",
+        ),
+        ("MD029", &["MD029.style='one'"], "4. one\n6. two\n", "1. one\n1. two\n"),
+        ("MD005", &[][..], "- one\n - two\n", "- one\n- two\n"),
+        ("MD007", &[], "- one\n    - two\n", "- one\n  - two\n"),
+        (
+            "MD029",
+            &["MD029.style='ordered'"],
+            "1. one\n   1. nested\n   8. next\n9. two\n",
+            "1. one\n   1. nested\n   2. next\n2. two\n",
+        ),
+        ("MD030", &[], "-   one\n-   two\n", "- one\n- two\n"),
+        ("MD032", &[], "para\n- one\n- two\n", "para\n\n- one\n- two\n"),
+    ] {
+        for metadata in ["", "---\ntitle: '{literal'\n---\n\n"] {
+            assert_eq!(
+                format("mdx", rule, options, &format!("{metadata}{prefix}{tail}")),
+                format!("{metadata}{prefix}{expected}"),
+                "{rule}"
+            );
+        }
+    }
+}
+
+#[test]
+fn table_rules_preserve_each_jsx_row_prefix() {
+    for (open, indent, close) in [("<Note>", "  ", "</Note>"), ("- item\n\n  <Note>", "    ", "  </Note>")] {
+        for (rule, options, before, after) in [
+            (
+                "MD055",
+                &["MD055.style='leading_and_trailing'"][..],
+                ["A | B", "--- | ---", "a | b"],
+                ["| A | B |", "| --- | --- |", "| a | b |"],
+            ),
+            (
+                "MD056",
+                &[][..],
+                ["| A | B |", "| --- | --- |", "| a |"],
+                ["| A | B |", "| --- | --- |", "| a |  |"],
+            ),
+        ] {
+            let wrap = |rows: [&str; 3]| {
+                format!(
+                    "{open}\n{indent}{}\n{indent}{}\n{indent} {}\n{close}\n",
+                    rows[0], rows[1], rows[2]
+                )
+            };
+            assert_eq!(format("mdx", rule, options, &wrap(before)), wrap(after), "{rule}");
+        }
+    }
+}
+
+#[test]
+fn table_format_uses_each_quoted_rows_own_prefix_after_passthrough() {
+    let input = "- > |A|B|\n  > |---|---|\n  > plain\n  >  |x|y|\n";
+    let expected = "- > | A | B |\n  > | --- | --- |\n  > plain\n  >  | x | y |\n";
+    assert_eq!(
+        format("md", "MD060", &["MD060.enabled=true", "MD060.style='compact'"], input),
+        expected
+    );
+}
+
+#[test]
+fn mdx_list_indent_keeps_an_independent_fix_beside_an_unsafe_one() {
+    let source = "- good\n    - fix\n\nParagraph.\n\n- a\n   - b\n    - c\n";
+    let fixed = format("mdx", "MD007", &[], source);
+    assert_eq!(fixed, "- good\n  - fix\n\nParagraph.\n\n- a\n   - b\n    - c\n");
+    assert_eq!(format("mdx", "MD007", &[], &fixed), fixed);
+}
+
+#[test]
+fn mdx_ordered_items_inside_jsx_include_the_first_child() {
+    let source = "<Steps>\n1. a\n\n2. b\n3. c\n</Steps>\n";
+    let options = ["MD029.style='ordered'"];
+    assert_eq!(format("mdx", "MD029", &options, source), source);
+    assert_eq!(
+        format("mdx", "MD029", &options, &source.replace("3. c", "5. c")),
+        source
+    );
+}
+
+#[test]
+fn jsx_table_repairs_keep_list_markers_on_the_header() {
+    let source = "<Note>\n  - A | B\n    --- | ---\n     a | b\n</Note>\n";
+    let bordered = "<Note>\n  - | A | B |\n    | --- | --- |\n     | a | b |\n</Note>\n";
+    assert_eq!(
+        format("mdx", "MD055", &["MD055.style='leading_and_trailing'"], source),
+        bordered
+    );
+    let short = bordered.replace("a | b |", "a |");
+    assert_eq!(
+        format("mdx", "MD056", &[], &short),
+        bordered.replace("a | b |", "a |  |")
+    );
+}
+
+#[test]
+fn ordered_lists_number_each_marker_on_a_shared_line() {
+    for extension in ["md", "mdx"] {
+        let source = "1. 1. a\n   3. b\n3. c\n";
+        let expected = "1. 1. a\n   2. b\n2. c\n";
+        assert_eq!(format(extension, "MD029", &["MD029.style='ordered'"], source), expected);
+        let wide = "100. 10. x\n         cont\n     11. y\n101. z\n";
+        let narrow = "1. 1. x\n      cont\n   1. y\n1. z\n";
+        assert_eq!(format(extension, "MD029", &["MD029.style='one'"], wide), narrow);
+    }
+}
+
+#[test]
+fn ordered_lists_keep_indented_restarts_separate_and_aligned_siblings_together() {
+    use rumdl_lib::{config::MarkdownFlavor, lint_context::LintContext, rule::Rule, rules::MD029OrderedListPrefix};
+
+    for prefix in ["", "> "] {
+        for source in [
+            "1. a\n  1. x\n  2. y\n2. b\n  1. z\n",
+            " 8. a\n 9. b\n10. c\n",
+            "1. a\n 2. b\n3. c\n",
+            "3. a\n  1. x\n  2. y\n4. b\n",
+            "99. a\n  1. x\n100. b\n",
+            "1. a\n  1. x\n  2. x\n  3. x\n  4. x\n  5. x\n  6. x\n  7. x\n  8. x\n  9. x\n 10. x\n2. b\n",
+        ] {
+            let input: String = source.lines().map(|line| format!("{prefix}{line}\n")).collect();
+            let context = LintContext::new(&input, MarkdownFlavor::Standard, None);
+            let warnings = MD029OrderedListPrefix::default().check(&context).unwrap();
+            assert!(warnings.is_empty(), "{input}: {warnings:?}");
+            assert_eq!(format("md", "MD029", &[], &input), input);
+        }
+    }
+}
+
+#[test]
+fn md060_padded_empty_cells_preserve_the_jsx_container() {
+    let source = "<Note>\n  | A | B |\n  | --- | --- |\n  | x | |\n</Note>\n";
+    let expected = source.replace("| x | |", "| x |  |");
+    let options = [
+        "MD060.enabled=true",
+        "MD060.style='compact'",
+        "MD060.empty-cell='padded'",
+    ];
+    assert_eq!(format("mdx", "MD060", &options, source), expected);
+    assert_eq!(format("mdx", "MD060", &options, &expected), expected);
+}
+
+// Expected outputs follow @mdx-js/mdx, where a list or thematic break indented
+// four or more spaces under a paragraph line is a block, not paragraph text.
+#[test]
+fn mdx_md013_keeps_blocks_indented_under_a_paragraph() {
+    let options = [
+        "MD013.line-length = 0",
+        "MD013.reflow = true",
+        "MD013.reflow-mode = 'normalize'",
+    ];
+    for input in [
+        "Text:\n    - a\n    - b\n",
+        "Text:\n    - a\n    - b\n    - c\n",
+        "Text:\n    * a\n    * b\n",
+        "Text:\n    1. a\n    2. b\n",
+        "Text:\n        - a\n        - b\n",
+        "- Text:\n      - a\n      - b\n",
+        "Text:\n    ***\n",
+        "Text:\n    ***\nAfter\n",
+        "Text:\n    - a\n    ***\nAfter\n",
+        "Text:\n\n    ** *\nAfter\n",
+        "Text:\n   - a\n   - b\n",
+        "Text:\n\n    - a\n    - b\n",
+        "<div />\nText:\n    - a\n    - b\n",
+    ] {
+        let once = format("mdx", "MD013", &options, input);
+        assert_eq!(once, input, "{input:?}");
+        assert_eq!(format("mdx", "MD013", &options, &once), once, "idempotence {input:?}");
+    }
+    // `7.` cannot interrupt a paragraph, so it stays text and is joined.
+    assert_eq!(
+        format("mdx", "MD013", &options, "Text:\n    7. a\n    8. b\n"),
+        "Text: 7. a 8. b\n"
+    );
+    // Wrapped item text inside the block is still reflowed.
+    assert_eq!(
+        format("mdx", "MD013", &options, "Text:\n    - a\n      wrapped\n    - b\n"),
+        "Text:\n    - a wrapped\n    - b\n"
+    );
+    // Positive control: plain paragraph lines are joined.
+    assert_eq!(format("mdx", "MD013", &options, "Text\nwrapped\n"), "Text wrapped\n");
+}
+
+#[test]
+fn standard_md013_still_reads_indented_markers_as_paragraph_text() {
+    let options = [
+        "MD013.line-length = 0",
+        "MD013.reflow = true",
+        "MD013.reflow-mode = 'normalize'",
+    ];
+    assert_eq!(
+        format("md", "MD013", &options, "Text:\n    - a\n    - b\n"),
+        "Text:\n    - a - b\n"
+    );
+}
+
+#[test]
+fn mdx_md090_keeps_a_footnote_whose_body_is_a_break() {
+    let input = "See [^a].\n\n[^a]: ***\n\n# Next\n";
+    assert_eq!(format("mdx", "MD090", &[], input), input);
+}
+
+// MDX has no footnotes and no indented code, so an indented break after a
+// definition is a top-level break and MD090 removes it before the heading.
+#[test]
+fn mdx_md090_removes_an_indented_break_before_a_heading() {
+    assert_eq!(
+        format("mdx", "MD090", &[], "o\n\n        ***\n\n# Next\n"),
+        "o\n\n# Next\n"
+    );
+}
+
+#[test]
+fn mdx_fixes_leave_text_the_bundled_tree_reads_as_blocks() {
+    // @mdx-js/mdx has no footnotes: this line is paragraph text.
+    let input = "[^a]: *   foo\n";
+    assert_eq!(format("mdx", "MD004", &["MD004.style = 'dash'"], input), input);
+    assert_eq!(format("mdx", "MD004", &["MD004.style = 'dash'"], "* foo\n"), "- foo\n");
+    // The break belongs to the tab-indented item, so MD090 keeps it.
+    let input = "Text:\n\t- a\n\n      ***\n\n# Next\n";
+    assert_eq!(format("mdx", "MD090", &[], input), input);
+}
+
+#[test]
+fn mdx_md004_leaves_a_list_holding_a_tab_indented_item_whole() {
+    let options = ["MD004.style = 'dash'"];
+    // @mdx-js/mdx reads each of these as one list, so rewriting only the
+    // space-indented markers would split it in two.
+    for input in [
+        "Text:\n    * foo\n\t* b\n",
+        "Text:\n\t* b\n    * foo\n",
+        "Text:\n    * foo\n\t\t* b\n",
+    ] {
+        assert_eq!(format("mdx", "MD004", &options, input), input, "{input:?}");
+    }
+    // Control: the same list without a tab is rewritten.
+    assert_eq!(
+        format("mdx", "MD004", &options, "Text:\n    * foo\n    * b\n"),
+        "Text:\n    - foo\n    - b\n"
+    );
+}

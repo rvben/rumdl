@@ -144,34 +144,22 @@ impl RumdlLanguageServer {
         start_col: u32,
         position: Position,
     ) -> Vec<CompletionItem> {
-        // Resolve config for this file to get MD040 settings
-        let file_path = super::resolve_uri(uri);
-        let config = if let Some(ref path) = file_path {
-            self.resolve_config_for_file(path).await
-        } else {
-            self.rumdl_config.read().await.clone()
-        };
+        // MD040 settings from the configuration diagnostics use, editor
+        // settings, `configurationPreference` and the document's own
+        // `rumdl-configure-file` overrides included, so completion offers what
+        // the linter accepts.
+        let (path, file_config) = self.document_config(uri).await;
+        let lsp_config = self.config.read().await.clone();
+        let mut config = self.merge_lsp_settings(file_config, &lsp_config);
+        if let Some(text) = self.get_document_content(uri).await {
+            config = super::linting::with_inline_overrides(config, &text, path.as_deref());
+        }
 
         // Load MD040 config
         let md040_config: MD040Config = load_rule_config(&config);
 
         let mut items = Vec::new();
         let current_lower = current_text.to_lowercase();
-
-        // A language the configuration rules out is never offered, whichever list
-        // it is defined in.
-        let is_offered = |language: &str| {
-            let allowed = md040_config.allowed_languages.is_empty()
-                || md040_config
-                    .allowed_languages
-                    .iter()
-                    .any(|a| a.eq_ignore_ascii_case(language));
-            let disallowed = md040_config
-                .disallowed_languages
-                .iter()
-                .any(|d| d.eq_ignore_ascii_case(language));
-            allowed && !disallowed
-        };
 
         // Collect all canonical languages and their aliases
         let mut language_entries: Vec<LanguageCandidate> = Vec::new();
@@ -180,7 +168,7 @@ impl RumdlLanguageServer {
         // the labels a project defined for itself. Each has one entry, since a
         // custom language has no aliases.
         for declared in &md040_config.custom_languages {
-            if declared.trim().is_empty() || !is_offered(declared) {
+            if declared.trim().is_empty() || !md040_config.permits(declared) {
                 continue;
             }
             language_entries.push(LanguageCandidate::custom(
@@ -190,7 +178,7 @@ impl RumdlLanguageServer {
         }
 
         for (canonical, aliases) in CANONICAL_TO_ALIASES.iter() {
-            if !is_offered(canonical) {
+            if !md040_config.permits(canonical) {
                 continue;
             }
 

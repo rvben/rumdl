@@ -1376,6 +1376,65 @@ enable = ["MD051"]
     );
 }
 
+/// Regression test: MD007 applies the MkDocs indentation requirements to a file
+/// `per-file-flavor` hands to MkDocs, not only under a global MkDocs flavor.
+///
+/// Python-Markdown nests a list item only when it is indented four spaces past its
+/// parent. Re-indenting the nested item below to two spaces turns it into a sibling
+/// in the rendered page, so it must be clean under MkDocs and left untouched by
+/// `fmt`, while the same file outside the glob still follows the standard flavor.
+#[test]
+fn test_per_file_flavor_selects_md007_mkdocs_indentation() {
+    let temp_dir = tempdir().unwrap();
+
+    let config_content = r#"
+[global]
+enable = ["MD007"]
+
+[per-file-flavor]
+"docs/**/*.md" = "mkdocs"
+"#;
+    fs::write(temp_dir.path().join(".rumdl.toml"), config_content).unwrap();
+
+    let content = "# Title\n\n- item\n    - nested\n        - deeper\n";
+    let docs_dir = temp_dir.path().join("docs");
+    fs::create_dir(&docs_dir).unwrap();
+    let docs_page = docs_dir.join("page.md");
+    fs::write(&docs_page, content).unwrap();
+    // Control: the same file outside the per-file-flavor glob.
+    let root_page = temp_dir.path().join("page.md");
+    fs::write(&root_page, content).unwrap();
+
+    let (_, stdout, stderr) = run_rumdl(temp_dir.path(), &["check", "--no-cache", "."]);
+    let md007_lines = |in_docs: bool| -> Vec<&str> {
+        stdout
+            .lines()
+            .filter(|line| line.contains("MD007") && line.contains("docs") == in_docs)
+            .collect()
+    };
+    assert!(
+        md007_lines(true).is_empty(),
+        "4-space nesting is what Python-Markdown requires in a mkdocs file.\nstdout: {stdout}\nstderr: {stderr}"
+    );
+    assert_eq!(
+        md007_lines(false).len(),
+        2,
+        "the standard flavor still expects 2-space nesting.\nstdout: {stdout}\nstderr: {stderr}"
+    );
+
+    let (_, stdout, stderr) = run_rumdl(temp_dir.path(), &["fmt", "--no-cache", "."]);
+    assert_eq!(
+        fs::read_to_string(&docs_page).unwrap(),
+        content,
+        "fmt must not re-indent a mkdocs file.\nstdout: {stdout}\nstderr: {stderr}"
+    );
+    assert_eq!(
+        fs::read_to_string(&root_page).unwrap(),
+        "# Title\n\n- item\n  - nested\n    - deeper\n",
+        "stdout: {stdout}\nstderr: {stderr}"
+    );
+}
+
 /// Issue #868: `--fix` wrapped a bare URL in angle brackets in a `.mdx` file, where
 /// `<` opens JSX, so the "fixed" document no longer compiled. The extension alone
 /// has to select the link form, so this goes through the CLI rather than a

@@ -356,3 +356,105 @@ fn reflow_keeps_a_target_after_a_footnote_code_block_and_disabled_lines() {
     );
     assert!(once.lines().any(|line| line == "(label)="), "{once}");
 }
+
+const MYST_BLOCK_SPACING: &str = "[global]\nenable = [\"MD031\", \"MD058\"]\n";
+
+#[test]
+fn myst_block_spacing_precedes_the_first_attached_target() {
+    for block in [
+        "```py\nx\n```\n",
+        "~~~py\nx\n~~~\n",
+        ":::{note}\nbody\n:::\n",
+        "| A | B |\n| --- | --- |\n| 1 | 2 |\n",
+    ] {
+        let labelled = format!("(first)=\n(second)=\n{block}");
+        let input = format!("Intro.\n{labelled}");
+        let expected = format!("Intro.\n\n{labelled}");
+        let (output, _) = run(&input, MYST_BLOCK_SPACING, "myst", &["check"]);
+        assert_eq!(output.status.code(), Some(1), "{input}: {output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("doc.md:2:1"),
+            "{output:?}"
+        );
+        let (output, fixed) = run(&input, MYST_BLOCK_SPACING, "myst", &["check", "--fix"]);
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(fixed, expected);
+        for clean in [&expected, &labelled] {
+            assert!(
+                run(clean, MYST_BLOCK_SPACING, "myst", &["check"]).0.status.success(),
+                "{clean}"
+            );
+            assert_eq!(fmt(clean, MYST_BLOCK_SPACING), *clean);
+        }
+        assert_eq!(fmt(&input, MYST_BLOCK_SPACING), expected);
+        assert_eq!(
+            fmt(&format!("Intro.\n{block}"), MYST_BLOCK_SPACING),
+            format!("Intro.\n\n{block}")
+        );
+    }
+}
+
+#[test]
+fn myst_block_spacing_respects_table_minimum_and_container_boundaries() {
+    let table = "| A | B |\n| --- | --- |\n";
+    let config = format!("{MYST_BLOCK_SPACING}[MD058]\nminimum-before = 2\n");
+    assert_eq!(
+        fmt(&format!("Intro.\n\n(t)=\n{table}"), &config),
+        format!("Intro.\n\n\n(t)=\n{table}")
+    );
+    for block in ["~~~\nx\n~~~\n", table] {
+        let input = format!("(label)=\n{block}");
+        let (output, fixed) = run(&input, MYST_BLOCK_SPACING, "standard", &["check", "--fix"]);
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(fixed, format!("(label)=\n\n{block}"));
+    }
+}
+
+#[test]
+fn myst_block_spacing_keeps_targets_with_their_own_block() {
+    for (input, expected) in [
+        ("- Item.\n\n  (t)=\n~~~\nx\n~~~\n", "- Item.\n\n  (t)=\n\n~~~\nx\n~~~\n"),
+        (
+            "- Item.\n  (t)=\n  | A | B |\n  | --- | --- |\n",
+            "- Item.\n\n  (t)=\n  | A | B |\n  | --- | --- |\n",
+        ),
+        ("Intro.\n> (t)=\n~~~\nx\n~~~\n", "Intro.\n> (t)=\n\n~~~\nx\n~~~\n"),
+        ("- Item.\n(t)=\n~~~\nx\n~~~\n", "- Item.\n\n(t)=\n~~~\nx\n~~~\n"),
+        (
+            "- Item.\n  (t)=\n  ~~~\n  x\n  ~~~\n",
+            "- Item.\n\n  (t)=\n  ~~~\n  x\n  ~~~\n",
+        ),
+        ("~~~\nx\n~~~\n(t)=\n~~~\ny\n~~~\n", "~~~\nx\n~~~\n\n(t)=\n~~~\ny\n~~~\n"),
+    ] {
+        assert_eq!(fmt(input, MYST_BLOCK_SPACING), expected, "{input}");
+    }
+}
+
+#[test]
+fn targets_inside_markdown_directive_bodies_stay_attached() {
+    for (outer, block) in [
+        (":::", "~~~\nx\n~~~"),
+        (":::", "| A | B |\n| --- | --- |"),
+        ("````", "| A | B |\n| --- | --- |"),
+    ] {
+        let input = format!("{outer}{{note}}\nIntro.\n(a)=\n(b)=\n{block}\n\n{outer}\n");
+        let expected = input.replace("Intro.\n", "Intro.\n\n");
+        assert_eq!(fmt(&input, MYST_BLOCK_SPACING), expected);
+        let (output, fixed) = run(&input, MYST_BLOCK_SPACING, "myst", &["check", "--fix"]);
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(fixed, expected);
+        assert!(
+            run(&expected, MYST_BLOCK_SPACING, "myst", &["check"])
+                .0
+                .status
+                .success()
+        );
+    }
+}
+
+#[test]
+fn nested_directive_without_closer_has_no_trailing_spacing_fix() {
+    let input = "````{note}\nIntro.\n\n:::{raw}\n(literal)=\n````\n";
+    assert!(run(input, MYST_BLOCK_SPACING, "myst", &["check"]).0.status.success());
+    assert_eq!(fmt(input, MYST_BLOCK_SPACING), input);
+}

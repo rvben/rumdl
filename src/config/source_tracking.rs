@@ -376,6 +376,9 @@ pub struct SourcedConfig<State = ConfigLoaded> {
     pub discovery_trace: super::discovery_trace::DiscoveryTrace,
     /// Validation warnings (populated after validate() is called)
     pub validation_warnings: Vec<ConfigValidationWarning>,
+    /// Set by `--no-config`/`--isolated`: the run ignores everything in the
+    /// project that would configure it, MkDocs/Zensical site configs included.
+    pub isolated: bool,
     /// Phantom data for the state type parameter
     pub(super) _state: PhantomData<State>,
 }
@@ -398,6 +401,7 @@ impl Default for SourcedConfig<ConfigLoaded> {
             discovery_warnings: Vec::new(),
             discovery_trace: super::discovery_trace::DiscoveryTrace::default(),
             validation_warnings: Vec::new(),
+            isolated: false,
             _state: PhantomData,
         }
     }

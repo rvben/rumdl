@@ -272,8 +272,9 @@ fn mdx_lazy_lines_are_fixed_when_the_mdx_structure_is_kept() {
         for (place, source) in [("top", text.to_string()), ("quote", quote), ("item", item)] {
             let fixed = run_fix(&source, &["--flavor", "mdx", "--enable", "MD027"]);
             assert_eq!(mdx_tree(&fixed), mdx_tree(&source), "{name} {place}: {source:?}");
-            // A quoted shape other than the fence is reported and fixed.
-            if place == "quote" && name != "fence" {
+            // A quoted shape other than the fence is reported and fixed. An
+            // ordered item is a list item in MDX, which MD027 leaves indented.
+            if place == "quote" && name != "fence" && name != "ordered" {
                 assert_ne!(fixed, source, "{name} {place}: the fix must apply to {source:?}");
             }
         }

@@ -127,7 +127,7 @@ fn test_is_valid_rule_name() {
     // Invalid rule names - not in alias map
     assert!(!is_valid_rule_name("MD000")); // doesn't exist
     assert!(!is_valid_rule_name("MD999")); // doesn't exist
-    assert!(!is_valid_rule_name("MD100")); // doesn't exist
+    assert!(!is_valid_rule_name("MD101")); // doesn't exist
     assert!(!is_valid_rule_name("INVALID"));
     assert!(!is_valid_rule_name("not-a-rule"));
     assert!(!is_valid_rule_name(""));
@@ -469,6 +469,50 @@ async fn test_untitled_buffer_per_file_ignore_switches_off_the_conflict_guard() 
     assert_ne!(original, formatted, "the ignored guard must not block formatting");
     let (original, formatted) = server.format_document(&other, &options).await.unwrap();
     assert_eq!(original, formatted, "the guard blocks formatting a conflicted buffer");
+}
+
+/// Under `editorOnly` a discovered config selects no files either: its
+/// `exclude` neither hides a document from diagnostics nor a file from the
+/// workspace scan, as under `--no-config`.
+#[tokio::test]
+async fn editor_only_selects_files_without_the_discovered_config() {
+    use crate::lsp::types::ConfigurationPreference;
+
+    let temp_dir = tempfile::tempdir().unwrap();
+    let root = temp_dir.path().resolve_like_server();
+    let excluded = root.join("excluded.md");
+    std::fs::write(&excluded, "no heading here\n").unwrap();
+    std::fs::write(root.join(".rumdl.toml"), "[global]\nexclude = [\"excluded.md\"]\n").unwrap();
+    let uri = Url::from_file_path(&excluded).unwrap();
+
+    let server = create_test_server();
+    server.workspace_roots.write().await.push(root.clone());
+    server.load_configuration(false).await;
+    let scan_excludes = async || {
+        !server
+            .config_resolver
+            .workspace_config()
+            .await
+            .global
+            .exclude
+            .is_empty()
+    };
+    assert!(server.should_exclude_uri(&uri).await, "control");
+    assert!(scan_excludes().await, "control");
+
+    server.config.write().await.configuration_preference = ConfigurationPreference::EditorOnly;
+    server.config_cache.write().await.clear();
+    server.load_configuration(false).await;
+    assert!(!server.should_exclude_uri(&uri).await);
+    assert!(!scan_excludes().await);
+    assert!(
+        !server
+            .lint_document(&uri, "no heading here\n", false)
+            .await
+            .unwrap()
+            .is_empty(),
+        "the document is linted"
+    );
 }
 
 /// `exclude` patterns match an untitled buffer by its URI too.
@@ -2784,6 +2828,168 @@ async fn test_completion_empty_prefix_returns_all() {
     // Should have many items (up to the limit of 100)
     assert!(items.len() >= 10, "Should return multiple language options");
     assert!(items.len() <= 100, "Should be limited to 100 items");
+}
+
+/// Fence completion reads MD040 from the configuration diagnostics use: under
+/// `editorOnly` the discovered config does not narrow it, and editor rule
+/// settings do.
+#[tokio::test]
+async fn completion_follows_the_md040_settings_diagnostics_use() {
+    use crate::lsp::types::{ConfigurationPreference, LspRuleSettings};
+
+    let temp_dir = tempfile::tempdir().unwrap();
+    let root = temp_dir.path().resolve_like_server();
+    let test_file = root.join("test.md");
+    std::fs::write(&test_file, "```\ncode\n```").unwrap();
+    std::fs::write(root.join(".rumdl.toml"), "[MD040]\nallowed-languages = [\"Python\"]\n").unwrap();
+    let uri = Url::from_file_path(&test_file).unwrap();
+    let offered = |items: &[CompletionItem], language: &str| {
+        items.iter().any(|item| {
+            item.detail
+                .as_deref()
+                .is_some_and(|d| d.starts_with(&format!("{language} (")))
+        })
+    };
+
+    let server = create_test_server();
+    server.workspace_roots.write().await.push(root.clone());
+    // A prefix per language, so the result cap cannot decide the answer.
+    let offers = async |language: &str| {
+        let prefix = language[..2].to_lowercase();
+        let position = Position { line: 0, character: 5 };
+        offered(
+            &server.get_language_completions(&uri, &prefix, 3, position).await,
+            language,
+        )
+    };
+    assert!(offers("Python").await && !offers("JavaScript").await, "control");
+
+    server.config.write().await.configuration_preference = ConfigurationPreference::EditorOnly;
+    assert!(
+        offers("JavaScript").await,
+        "editorOnly ignores the discovered allowlist"
+    );
+
+    let mut settings = LspRuleSettings::default();
+    settings
+        .rules
+        .insert("MD040".to_string(), serde_json::json!({ "allowedLanguages": ["Rust"] }));
+    server.config.write().await.settings = Some(settings);
+    assert!(
+        offers("Rust").await && !offers("JavaScript").await,
+        "editor settings apply"
+    );
+}
+
+/// Fence completion offers what MD040 accepts: a non-empty allowlist decides
+/// alone, also when the denylist comes from the editor and the allowlist from
+/// the project's config.
+#[tokio::test]
+async fn completion_gives_the_md040_allowlist_precedence() {
+    use crate::lsp::types::LspRuleSettings;
+
+    let temp_dir = tempfile::tempdir().unwrap();
+    let root = temp_dir.path().resolve_like_server();
+    let test_file = root.join("test.md");
+    std::fs::write(&test_file, "```python\ncode\n```\n").unwrap();
+    std::fs::write(root.join(".rumdl.toml"), "[MD040]\nallowed-languages = [\"Python\"]\n").unwrap();
+    let uri = Url::from_file_path(&test_file).unwrap();
+
+    let server = create_test_server();
+    server.workspace_roots.write().await.push(root.clone());
+    let offers_python = async || {
+        let position = Position { line: 0, character: 5 };
+        server
+            .get_language_completions(&uri, "py", 3, position)
+            .await
+            .iter()
+            .any(|item| item.detail.as_deref().is_some_and(|d| d.starts_with("Python (")))
+    };
+    let md040_warnings = async || {
+        server
+            .lint_document(&uri, "```python\ncode\n```\n", true)
+            .await
+            .unwrap()
+            .iter()
+            .filter(|d| matches!(&d.code, Some(NumberOrString::String(code)) if code == "MD040"))
+            .count()
+    };
+    assert!(offers_python().await, "control");
+
+    let mut settings = LspRuleSettings::default();
+    settings.rules.insert(
+        "MD040".to_string(),
+        serde_json::json!({ "disallowedLanguages": ["Python"] }),
+    );
+    server.config.write().await.settings = Some(settings);
+    assert_eq!(md040_warnings().await, 0, "MD040 accepts Python");
+    assert!(offers_python().await, "so completion offers it");
+}
+
+/// Fence completion applies the document's own `rumdl-configure-file` MD040
+/// overrides, as its diagnostics do, found by the document's flavor: in a
+/// MkDocs page a directive in an admonition body counts.
+#[tokio::test]
+async fn completion_follows_the_documents_inline_md040_overrides() {
+    use crate::lsp::types::LspRuleSettings;
+
+    let directive = "<!-- rumdl-configure-file { \"MD040\": { \"allowed_languages\": [\"Python\"] } } -->";
+    let cases = [
+        ("top level", "", format!("{directive}\n")),
+        (
+            "MkDocs admonition",
+            "[global]\nflavor = \"mkdocs\"\n",
+            format!("# Page\n\n!!! note\n\n    {directive}\n"),
+        ),
+        (
+            "MkDocs admonition after a BOM",
+            "[global]\nflavor = \"mkdocs\"\n",
+            format!("\u{feff}!!! note\n\n    {directive}\n"),
+        ),
+    ];
+    for (case, project_config, preamble) in cases {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let root = temp_dir.path().resolve_like_server();
+        let test_file = root.join("test.md");
+        let fence = |language: &str| format!("{preamble}\n```{language}\ncode\n```\n");
+        std::fs::write(&test_file, fence("")).unwrap();
+        std::fs::write(root.join(".rumdl.toml"), project_config).unwrap();
+        let uri = Url::from_file_path(&test_file).unwrap();
+
+        let server = create_test_server();
+        server.workspace_roots.write().await.push(root.clone());
+        let mut settings = LspRuleSettings::default();
+        settings
+            .rules
+            .insert("MD040".to_string(), serde_json::json!({ "allowedLanguages": ["Rust"] }));
+        server.config.write().await.settings = Some(settings);
+
+        let md040_warnings = async |language: &str| {
+            server
+                .lint_document(&uri, &fence(language), true)
+                .await
+                .unwrap()
+                .iter()
+                .filter(|d| matches!(&d.code, Some(NumberOrString::String(code)) if code == "MD040"))
+                .count()
+        };
+        let offers = async |language: &str| {
+            let prefix = language[..2].to_lowercase();
+            let position = Position { line: 0, character: 5 };
+            server
+                .get_language_completions(&uri, &prefix, 3, position)
+                .await
+                .iter()
+                .any(|item| {
+                    item.detail
+                        .as_deref()
+                        .is_some_and(|d| d.starts_with(&format!("{language} (")))
+                })
+        };
+        assert_eq!(md040_warnings("python").await, 0, "{case}: the buffer allows Python");
+        assert_eq!(md040_warnings("rust").await, 1, "{case}: and not Rust");
+        assert!(offers("Python").await && !offers("Rust").await, "{case}");
+    }
 }
 
 #[tokio::test]
@@ -13666,6 +13872,63 @@ async fn test_reflow_action_honours_inline_configure_file() {
     );
 }
 
+/// The reflow action finds `rumdl-configure-file` directives by the document's
+/// flavor, as linting does: in a MkDocs page one in an admonition body counts,
+/// also in an admonition that opens the document after a BOM.
+#[tokio::test]
+async fn test_reflow_action_honours_inline_configure_file_in_mkdocs_admonition() {
+    let directive = "<!-- rumdl-configure-file {\"MD013\": {\"line-length\": 40, \"reflow-mode\": \"normalize\"}} -->";
+    let paragraph = "This is a long paragraph with enough words to exceed forty columns easily.";
+    let cases = [
+        (
+            "after a heading",
+            format!("# T\n\n!!! note\n\n    {directive}\n\n{paragraph}\n"),
+            6,
+        ),
+        (
+            "after a BOM",
+            format!("\u{feff}!!! note\n\n    {directive}\n\n{paragraph}\n"),
+            4,
+        ),
+    ];
+    for (case, text, paragraph_line) in cases {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let root = temp_dir.path().resolve_like_server();
+        std::fs::write(root.join(".rumdl.toml"), "[global]\nflavor = \"mkdocs\"\n").unwrap();
+        let test_file = root.join("page.md");
+        std::fs::write(&test_file, &text).unwrap();
+        let uri = Url::from_file_path(&test_file).unwrap();
+
+        let server = create_test_server();
+        server.workspace_roots.write().await.push(root.clone());
+        let cursor = Position {
+            line: paragraph_line,
+            character: 0,
+        };
+        let actions = server
+            .get_code_actions(
+                &uri,
+                &text,
+                Range {
+                    start: cursor,
+                    end: cursor,
+                },
+            )
+            .await
+            .unwrap();
+        let action = actions
+            .into_iter()
+            .find(|a| a.title == "Reflow paragraph")
+            .unwrap_or_else(|| panic!("{case}: MD013 must offer the reflow action on the over-long line"));
+        let edits = action.edit.unwrap().changes.unwrap().remove(&uri).unwrap();
+        assert_eq!(edits.len(), 1, "{case}");
+        assert_eq!(
+            edits[0].new_text, "This is a long paragraph with enough\nwords to exceed forty columns easily.\n",
+            "{case}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn test_merge_conflict_blocks_formatting_options_and_code_actions() {
     let server = create_test_server();
@@ -15514,5 +15777,813 @@ async fn md048_quick_fix_leaves_unpaired_and_exempt_fences_as_they_were() {
     assert_eq!(
         apply_code_action(&actions[0], &uri, text),
         "Before.\n\n````text\n```\ncode\n"
+    );
+}
+
+/// A list nested four spaces deep: what MkDocs requires, and an MD007 warning
+/// in standard Markdown, which indents nested items by two.
+const MKDOCS_NESTED_LIST: &str = "# Title\n\n- item\n    - nested\n";
+
+fn site_config_event(path: &std::path::Path, typ: FileChangeType) -> DidChangeWatchedFilesParams {
+    DidChangeWatchedFilesParams {
+        changes: vec![FileEvent {
+            uri: Url::from_file_path(path).unwrap(),
+            typ,
+        }],
+    }
+}
+
+async fn md007_count(server: &RumdlLanguageServer, page: &std::path::Path) -> usize {
+    let uri = Url::from_file_path(page).unwrap();
+    server
+        .lint_document(&uri, MKDOCS_NESTED_LIST, false)
+        .await
+        .unwrap()
+        .iter()
+        .filter(|d| matches!(&d.code, Some(NumberOrString::String(code)) if code == "MD007"))
+        .count()
+}
+
+/// A server initialized on `project` the way `initialize` does it, with the
+/// user config isolated from the machine running the test.
+async fn site_server(project: &std::path::Path) -> RumdlLanguageServer {
+    let isolated = project.join(".isolated");
+    std::fs::create_dir_all(&isolated).unwrap();
+    let server = create_test_server();
+    server.workspace_roots.write().await.push(project.to_path_buf());
+    server
+        .load_configuration_impl(false, Some(&isolated), Some(&isolated))
+        .await;
+    server
+}
+
+fn site_project() -> (tempfile::TempDir, PathBuf) {
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path().resolve_like_server();
+    std::fs::create_dir(project.join("docs")).unwrap();
+    std::fs::write(project.join("docs/index.md"), MKDOCS_NESTED_LIST).unwrap();
+    std::fs::write(project.join("README.md"), MKDOCS_NESTED_LIST).unwrap();
+    (temp, project)
+}
+
+/// The editor lints a page of an MkDocs site the way the CLI does: with the
+/// flavor its `mkdocs.yml` implies, while a file outside the docs directory
+/// stays standard.
+#[tokio::test]
+async fn a_page_of_an_mkdocs_site_is_linted_with_the_mkdocs_flavor() {
+    let (_temp, project) = site_project();
+    std::fs::write(project.join("mkdocs.yml"), "site_name: x\n").unwrap();
+    let server = site_server(&project).await;
+
+    assert_eq!(md007_count(&server, &project.join("docs/index.md")).await, 0);
+    assert_eq!(
+        md007_count(&server, &project.join("README.md")).await,
+        1,
+        "a file outside the docs directory is not a page of the site"
+    );
+}
+
+/// `rumdl server --no-config` reads no config file: not the site config that
+/// would choose the flavor, not a discovered rumdl config, and not a
+/// `configPath` the client sends, as `rumdl check --no-config` reads none.
+#[tokio::test]
+async fn a_server_started_without_config_files_reads_none() {
+    let (_temp, project) = site_project();
+    std::fs::write(project.join("mkdocs.yml"), "site_name: x\n").unwrap();
+    std::fs::write(project.join(".rumdl.toml"), "[global]\ndisable = [\"MD041\"]\n").unwrap();
+    let given = project.join("given.toml");
+    std::fs::write(&given, "[global]\nflavor = \"mkdocs\"\n").unwrap();
+    let page = project.join("docs/index.md");
+
+    let discovering = site_server(&project).await;
+    assert_eq!(
+        md007_count(&discovering, &page).await,
+        0,
+        "control: the site is detected"
+    );
+
+    let (service, _socket) = LspService::new(RumdlLanguageServer::without_config_files);
+    let server = service.inner().clone();
+    server.workspace_roots.write().await.push(project.clone());
+    for client_config_path in [None, Some(given.to_str().unwrap().to_string())] {
+        let case = format!("configPath {client_config_path:?}");
+        server.config.write().await.config_path = client_config_path;
+        server.config_cache.write().await.clear();
+        server.load_configuration(false).await;
+        assert_eq!(md007_count(&server, &page).await, 1, "{case}");
+        let effective = server.config_resolver.resolve_effective_config_for_file(&page).await;
+        assert!(!effective.global.disable.contains(&"MD041".to_string()), "{case}");
+        assert_eq!(
+            effective.get_flavor_for_file(&page),
+            crate::config::MarkdownFlavor::Standard,
+            "{case}"
+        );
+    }
+}
+
+/// A server that reads no config file throws nothing away when one changes:
+/// the change cannot alter a result, so it re-lints and rescans nothing.
+#[tokio::test]
+async fn a_server_without_config_files_ignores_their_changes() {
+    use tower_lsp::LanguageServer;
+
+    let (_temp, project) = site_project();
+    std::fs::write(project.join("mkdocs.yml"), "site_name: x\n").unwrap();
+    std::fs::write(project.join(".rumdl.toml"), "[global]\n").unwrap();
+    let changed = |name: &str| DidChangeWatchedFilesParams {
+        changes: vec![FileEvent {
+            uri: Url::from_file_path(project.join(name)).unwrap(),
+            typ: FileChangeType::CHANGED,
+        }],
+    };
+
+    let (service, _socket) = LspService::new(RumdlLanguageServer::without_config_files);
+    let without = service.inner().clone();
+    without.workspace_roots.write().await.push(project.clone());
+    let discovering = site_server(&project).await;
+    for name in [".rumdl.toml", "mkdocs.yml"] {
+        for (server, reads) in [(&discovering, true), (&without, false)] {
+            // A reload replaces the loaded config, sentinel and all.
+            let sentinel = "reload-sentinel".to_string();
+            server.rumdl_config.write().await.global.disable = vec![sentinel.clone()];
+            server.did_change_watched_files(changed(name)).await;
+            assert_eq!(
+                !server.rumdl_config.read().await.global.disable.contains(&sentinel),
+                reads,
+                "{name}: reloaded only by a server that reads it"
+            );
+        }
+    }
+}
+
+/// Creating the site config turns its pages into MkDocs pages without a
+/// restart, and deleting it turns them back.
+#[tokio::test]
+async fn creating_and_deleting_mkdocs_yml_switches_the_flavor_of_its_pages() {
+    use tower_lsp::LanguageServer;
+
+    let (_temp, project) = site_project();
+    let page = project.join("docs/index.md");
+    let site_config = project.join("mkdocs.yml");
+    let server = site_server(&project).await;
+
+    assert_eq!(md007_count(&server, &page).await, 1, "no site config, so standard");
+
+    std::fs::write(&site_config, "site_name: x\n").unwrap();
+    server
+        .did_change_watched_files(site_config_event(&site_config, FileChangeType::CREATED))
+        .await;
+    assert_eq!(
+        md007_count(&server, &page).await,
+        0,
+        "the new site config makes it a page"
+    );
+
+    std::fs::remove_file(&site_config).unwrap();
+    server
+        .did_change_watched_files(site_config_event(&site_config, FileChangeType::DELETED))
+        .await;
+    assert_eq!(md007_count(&server, &page).await, 1, "the site config is gone");
+}
+
+/// A page opened through a directory symlink in the docs directory that leads
+/// out of the site tree is a page, as MkDocs builds it: the server identifies
+/// the document by its resolved directory, but detects the site by the path
+/// the editor named. Fixing it leaves the four-space nesting alone. The path
+/// the editor named counts for that document only.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_page_opened_through_a_directory_symlink_out_of_the_site_is_a_page() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().resolve_like_server();
+    let project = root.join("site");
+    std::fs::create_dir_all(project.join("docs")).unwrap();
+    std::fs::write(project.join("mkdocs.yml"), "site_name: x\n").unwrap();
+    std::fs::create_dir(root.join("shared")).unwrap();
+    std::fs::write(root.join("shared/page.md"), MKDOCS_NESTED_LIST).unwrap();
+    std::os::unix::fs::symlink("../../shared", project.join("docs/shared")).unwrap();
+    let server = site_server(&project).await;
+
+    assert_eq!(
+        md007_count(&server, &root.join("shared/page.md")).await,
+        1,
+        "the control: named by its own path, the file is no page"
+    );
+    let page = project.join("docs/shared/page.md");
+    assert_eq!(md007_count(&server, &page).await, 0, "a page of the site");
+    let uri = Url::from_file_path(&page).unwrap();
+    let fixed = server.apply_all_fixes(&uri, MKDOCS_NESTED_LIST).await.unwrap();
+    assert!(
+        fixed.as_deref().is_none_or(|text| text == MKDOCS_NESTED_LIST),
+        "{fixed:?}"
+    );
+    assert_eq!(
+        md007_count(&server, &root.join("shared/page.md")).await,
+        1,
+        "opened through the docs directory before, the file is still no page by its own path"
+    );
+    assert_eq!(
+        server.resolve_flavor_for_uri(&uri).await,
+        crate::config::MarkdownFlavor::MkDocs,
+        "its symbols parse the page as it is linted"
+    );
+    assert_eq!(
+        server
+            .resolve_flavor_for_uri(&Url::from_file_path(root.join("shared/page.md")).unwrap())
+            .await,
+        crate::config::MarkdownFlavor::Standard,
+        "and the file by its own path as it is linted"
+    );
+}
+
+/// On a case-insensitive filesystem the client can report the site config
+/// under another spelling of its name, which still reloads.
+#[tokio::test]
+async fn a_site_config_event_in_another_case_reloads() {
+    use tower_lsp::LanguageServer;
+
+    let (_temp, project) = site_project();
+    let page = project.join("docs/index.md");
+    let server = site_server(&project).await;
+    assert_eq!(md007_count(&server, &page).await, 1, "no site config, so standard");
+
+    std::fs::write(project.join("mkdocs.yml"), "site_name: x\n").unwrap();
+    server
+        .did_change_watched_files(site_config_event(&project.join("MKDOCS.yml"), FileChangeType::CREATED))
+        .await;
+    assert_eq!(
+        md007_count(&server, &page).await,
+        0,
+        "the event names the site config, so it reloads"
+    );
+}
+
+/// A file `mkdocs.yml` inherits from is part of the site config: editing it
+/// can move the docs directory, so it reloads like the config itself. Any
+/// other YAML file in the workspace does not.
+#[tokio::test]
+async fn an_edit_to_an_inherited_site_config_reloads_and_an_unrelated_yaml_does_not() {
+    use tower_lsp::LanguageServer;
+
+    let (_temp, project) = site_project();
+    std::fs::create_dir(project.join("pages")).unwrap();
+    std::fs::write(project.join("pages/index.md"), MKDOCS_NESTED_LIST).unwrap();
+    let base = project.join("base.yml");
+    std::fs::write(&base, "docs_dir: docs\n").unwrap();
+    std::fs::write(project.join("mkdocs.yml"), "INHERIT: base.yml\nsite_name: x\n").unwrap();
+    let unrelated = project.join("unrelated.yml");
+    std::fs::write(&unrelated, "key: value\n").unwrap();
+    let server = site_server(&project).await;
+
+    assert_eq!(md007_count(&server, &project.join("docs/index.md")).await, 0);
+    assert_eq!(md007_count(&server, &project.join("pages/index.md")).await, 1);
+
+    std::fs::write(&unrelated, "key: other\n").unwrap();
+    server
+        .did_change_watched_files(site_config_event(&unrelated, FileChangeType::CHANGED))
+        .await;
+    assert!(
+        !server.config_cache.read().await.is_empty(),
+        "a YAML file no site config reads cannot invalidate anything"
+    );
+
+    std::fs::write(&base, "docs_dir: pages\n").unwrap();
+    server
+        .did_change_watched_files(site_config_event(&base, FileChangeType::CHANGED))
+        .await;
+    assert_eq!(md007_count(&server, &project.join("pages/index.md")).await, 0);
+    assert_eq!(
+        md007_count(&server, &project.join("docs/index.md")).await,
+        1,
+        "the docs directory moved away"
+    );
+}
+
+/// A client can report only the directory when one holding an inherited site
+/// config is renamed or removed; that reloads too, and the removal of a
+/// directory holding no site config does not.
+#[tokio::test]
+async fn removing_the_directory_of_an_inherited_site_config_reloads() {
+    use tower_lsp::LanguageServer;
+
+    let (_temp, project) = site_project();
+    std::fs::create_dir(project.join("pages")).unwrap();
+    std::fs::write(project.join("pages/index.md"), MKDOCS_NESTED_LIST).unwrap();
+    std::fs::create_dir(project.join("shared")).unwrap();
+    std::fs::write(project.join("shared/base.yml"), "docs_dir: pages\n").unwrap();
+    std::fs::write(project.join("mkdocs.yml"), "INHERIT: shared/base.yml\n").unwrap();
+    std::fs::create_dir(project.join("other")).unwrap();
+    let server = site_server(&project).await;
+    assert_eq!(md007_count(&server, &project.join("pages/index.md")).await, 0);
+
+    std::fs::remove_dir(project.join("other")).unwrap();
+    server
+        .did_change_watched_files(site_config_event(&project.join("other"), FileChangeType::DELETED))
+        .await;
+    assert!(
+        !server.config_cache.read().await.is_empty(),
+        "a directory no site config reads from cannot invalidate anything"
+    );
+
+    std::fs::rename(project.join("shared"), project.join("moved")).unwrap();
+    server
+        .did_change_watched_files(site_config_event(&project.join("shared"), FileChangeType::DELETED))
+        .await;
+    assert_eq!(
+        md007_count(&server, &project.join("pages/index.md")).await,
+        1,
+        "the inherited config is gone, so the site config cannot be read"
+    );
+}
+
+/// A project that reads `.editorconfig` layers it onto each file's config;
+/// the site files that layered config reads must still count as config, or
+/// an edit to an inherited one leaves diagnostics stale.
+#[tokio::test]
+async fn an_inherited_site_config_read_under_editorconfig_settings_reloads() {
+    use tower_lsp::LanguageServer;
+
+    let (_temp, project) = site_project();
+    std::fs::write(project.join(".rumdl.toml"), "[global]\neditorconfig = true\n").unwrap();
+    std::fs::write(
+        project.join(".editorconfig"),
+        "root = true\n[*.md]\nmax_line_length = 120\n",
+    )
+    .unwrap();
+    let base = project.join("base.yml");
+    std::fs::write(&base, "docs_dir: docs\n").unwrap();
+    std::fs::write(project.join("mkdocs.yml"), "INHERIT: base.yml\nsite_name: x\n").unwrap();
+    let server = site_server(&project).await;
+
+    assert_eq!(md007_count(&server, &project.join("docs/index.md")).await, 0);
+    assert!(!server.config_cache.read().await.is_empty());
+    assert!(server.reads_site_config(&base.resolve_like_server()).await);
+
+    server
+        .did_change_watched_files(site_config_event(&base, FileChangeType::CHANGED))
+        .await;
+    assert!(
+        server.config_cache.read().await.is_empty(),
+        "an edit to the inherited site config is a config change"
+    );
+}
+
+/// A file is a page while a symlink in the docs directory leads to it, so
+/// removing that link, or pointing it elsewhere in place, is a config change:
+/// the file stops being a page without a reload of the window.
+#[cfg(unix)]
+#[tokio::test]
+async fn removing_or_replacing_a_docs_symlink_reloads() {
+    let (_temp, project) = site_project();
+    std::fs::write(project.join("mkdocs.yml"), "site_name: x\n").unwrap();
+    std::fs::write(project.join("CHANGELOG.md"), MKDOCS_NESTED_LIST).unwrap();
+    let alias = project.join("docs/alias.md");
+    std::os::unix::fs::symlink(project.join("README.md"), &alias).unwrap();
+    let server = site_server(&project).await;
+    let readme = project.join("README.md");
+    assert_eq!(
+        md007_count(&server, &readme).await,
+        0,
+        "the link makes README.md a page"
+    );
+
+    std::fs::remove_file(&alias).unwrap();
+    server
+        .did_change_watched_files(site_config_event(&alias, FileChangeType::DELETED))
+        .await;
+    assert_eq!(md007_count(&server, &readme).await, 1, "the link is gone");
+
+    std::os::unix::fs::symlink(project.join("README.md"), &alias).unwrap();
+    server.config_cache.write().await.clear();
+    server.reload_configuration().await;
+    assert_eq!(md007_count(&server, &readme).await, 0, "the control: a page again");
+
+    let replacement = project.join("docs/alias.tmp");
+    std::os::unix::fs::symlink(project.join("CHANGELOG.md"), &replacement).unwrap();
+    std::fs::rename(&replacement, &alias).unwrap();
+    server
+        .did_change_watched_files(site_config_event(&alias, FileChangeType::CHANGED))
+        .await;
+    assert_eq!(md007_count(&server, &readme).await, 1, "the link leads elsewhere");
+}
+
+/// A site config written before its docs directory exists takes effect once
+/// the directory appears. Editors report no event for a new directory, so the
+/// server cannot wait for one.
+#[tokio::test]
+async fn a_docs_directory_created_after_its_site_config_is_found() {
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path().resolve_like_server();
+    std::fs::write(project.join("mkdocs.yml"), "site_name: x\n").unwrap();
+    std::fs::write(project.join("README.md"), MKDOCS_NESTED_LIST).unwrap();
+    let server = site_server(&project).await;
+    assert_eq!(md007_count(&server, &project.join("README.md")).await, 1);
+
+    std::fs::create_dir(project.join("docs")).unwrap();
+    std::fs::write(project.join("docs/index.md"), MKDOCS_NESTED_LIST).unwrap();
+
+    assert_eq!(md007_count(&server, &project.join("docs/index.md")).await, 0);
+}
+
+/// A site config rumdl cannot read leaves its pages standard, which the user
+/// has to hear about once, not on every keystroke, and again after a reload.
+#[tokio::test]
+async fn an_unreadable_site_config_is_reported_once_per_configuration_load() {
+    let (_temp, project) = site_project();
+    std::fs::write(project.join("mkdocs.yml"), "site_name: [unclosed\n").unwrap();
+    let page = project.join("docs/index.md");
+    let server = site_server(&project).await;
+
+    assert_eq!(
+        md007_count(&server, &page).await,
+        1,
+        "an unreadable config means standard"
+    );
+    md007_count(&server, &page).await;
+    let reported: Vec<String> = server.reported_site_problems.lock().unwrap().iter().cloned().collect();
+    assert_eq!(reported.len(), 1, "{reported:?}");
+    assert!(reported[0].contains("mkdocs.yml"), "{reported:?}");
+    assert!(reported[0].contains("standard Markdown"), "{reported:?}");
+
+    server.reload_configuration().await;
+    assert!(
+        server.reported_site_problems.lock().unwrap().is_empty(),
+        "a reload reports every problem again"
+    );
+}
+
+/// The client only sends the events it was asked for, so the registered
+/// globs have to cover every config file discovery reads, every site config
+/// name and the YAML files a `mkdocs.yml` can inherit from, at any depth.
+#[test]
+fn the_watched_config_globs_cover_config_files_site_configs_and_inherited_yaml() {
+    let mut builder = globset::GlobSetBuilder::new();
+    for glob in super::WATCHED_CONFIG_GLOBS {
+        builder.add(globset::Glob::new(glob).unwrap());
+    }
+    let globs = builder.build().unwrap();
+    for name in crate::utils::docs_project::SITE_CONFIG_FILES {
+        assert!(globs.is_match(name), "{name}");
+        assert!(globs.is_match(format!("sub/site/{name}")), "{name}");
+    }
+    for inherited in ["base.yml", "config/shared.yaml"] {
+        assert!(globs.is_match(inherited), "{inherited}");
+    }
+    // And every config file discovery reads, so an edit to one is reported.
+    for name in crate::config::RUMDL_CONFIG_FILES
+        .iter()
+        .chain(crate::config::MARKDOWNLINT_CONFIG_FILES)
+    {
+        assert!(globs.is_match(name), "{name}");
+        assert!(globs.is_match(format!("sub/{name}")), "{name}");
+    }
+    assert!(!globs.is_match("notes.txt"), "the negative control must not match");
+}
+
+/// A document's symbols are parsed with the flavor its workspace index entry
+/// uses, so the outline and workspace search agree. Under `editorOnly` without
+/// editor settings, that is the defaults' flavor, not the filesystem config's.
+#[tokio::test]
+async fn test_document_flavor_follows_the_configuration_preference() {
+    use crate::lsp::types::ConfigurationPreference;
+    use std::fs;
+    use tempfile::tempdir;
+
+    let temp = tempdir().unwrap();
+    let root = temp.path().resolve_like_server();
+    let user_config_dir = root.join("userconfig");
+    let home_dir = root.join("fakehome");
+    fs::create_dir_all(&user_config_dir).unwrap();
+    fs::create_dir_all(&home_dir).unwrap();
+    fs::write(root.join(".rumdl.toml"), "[global]\nflavor = \"mkdocs\"\n").unwrap();
+    let doc_path = root.join("guide.md");
+    fs::write(&doc_path, "# Guide\n").unwrap();
+    let uri = Url::from_file_path(&doc_path).unwrap();
+
+    for (preference, expected) in [
+        (
+            ConfigurationPreference::EditorOnly,
+            crate::config::MarkdownFlavor::Standard,
+        ),
+        (
+            ConfigurationPreference::FilesystemFirst,
+            crate::config::MarkdownFlavor::MkDocs,
+        ),
+    ] {
+        let server = create_test_server();
+        *server.workspace_roots.write().await = vec![root.clone()];
+        server.config.write().await.configuration_preference = preference;
+        server
+            .load_configuration_impl(false, Some(&user_config_dir), Some(&home_dir))
+            .await;
+
+        let indexed = server
+            .config_resolver
+            .resolve_effective_config_for_file(&doc_path)
+            .await
+            .get_flavor_for_file(&doc_path);
+        assert_eq!(indexed, expected, "{preference:?}: the index's flavor");
+        assert_eq!(
+            server.resolve_flavor_for_uri(&uri).await,
+            expected,
+            "{preference:?}: the document's flavor"
+        );
+    }
+}
+
+/// Under `editorOnly` without editor settings an MkDocs site chooses no
+/// flavor either, as under `--no-config`: diagnostics and symbols both take
+/// its page as standard Markdown.
+#[tokio::test]
+async fn editor_only_without_settings_turns_site_detection_off() {
+    use crate::config::MarkdownFlavor;
+    use crate::lsp::types::ConfigurationPreference;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().resolve_like_server();
+    let isolated = root.join(".isolated");
+    std::fs::create_dir_all(&isolated).unwrap();
+    std::fs::create_dir(root.join("docs")).unwrap();
+    std::fs::write(root.join("mkdocs.yml"), "site_name: x\n").unwrap();
+    let page = root.join("docs/page.md");
+    std::fs::write(&page, MKDOCS_NESTED_LIST).unwrap();
+    let uri = Url::from_file_path(&page).unwrap();
+
+    for (preference, flavor) in [
+        (ConfigurationPreference::EditorOnly, MarkdownFlavor::Standard),
+        (ConfigurationPreference::FilesystemFirst, MarkdownFlavor::MkDocs),
+    ] {
+        let server = create_test_server();
+        server.workspace_roots.write().await.push(root.clone());
+        server.config.write().await.configuration_preference = preference;
+        server
+            .load_configuration_impl(false, Some(&isolated), Some(&isolated))
+            .await;
+        assert_eq!(
+            md007_count(&server, &page).await,
+            usize::from(flavor == MarkdownFlavor::Standard),
+            "{preference:?}: diagnostics"
+        );
+        assert_eq!(
+            server.resolve_flavor_for_uri(&uri).await,
+            flavor,
+            "{preference:?}: symbols"
+        );
+    }
+}
+
+/// `editorOnly` drops the discovered configuration, not one the server was
+/// given: a `rumdl server --config` ruleset, or the client's `configPath`,
+/// stays the base whether or not the editor sends rule settings.
+#[tokio::test]
+async fn test_editor_only_keeps_a_given_config() {
+    use crate::lsp::types::{ConfigurationPreference, LspRuleSettings};
+    use std::fs;
+    use tempfile::tempdir;
+
+    let temp = tempdir().unwrap();
+    let root = temp.path().resolve_like_server();
+    let project = root.join("project");
+    fs::create_dir(&project).unwrap();
+    fs::write(project.join(".rumdl.toml"), "[MD013]\nline-length = 50\n").unwrap();
+    let given = root.join("given.toml");
+    fs::write(&given, "[global]\nflavor = \"mkdocs\"\n\n[MD013]\nline-length = 200\n").unwrap();
+    let doc_path = project.join("doc.md");
+    fs::write(&doc_path, "# Doc\n").unwrap();
+    let given = given.to_str().unwrap().to_string();
+
+    for via_cli in [true, false] {
+        for settings in [
+            None,
+            Some(LspRuleSettings {
+                disable: Some(vec!["MD041".to_string()]),
+                ..Default::default()
+            }),
+        ] {
+            let server = if via_cli {
+                create_test_server_with_cli_config(&given)
+            } else {
+                let server = create_test_server();
+                server.config.write().await.config_path = Some(given.clone());
+                server
+            };
+            *server.workspace_roots.write().await = vec![project.clone()];
+            {
+                let mut config = server.config.write().await;
+                config.configuration_preference = ConfigurationPreference::EditorOnly;
+                config.settings = settings.clone();
+            }
+            server.load_configuration(false).await;
+
+            let effective = server
+                .config_resolver
+                .resolve_effective_config_for_file(&doc_path)
+                .await;
+            let case = format!("via_cli={via_cli} settings={}", settings.is_some());
+            let md013: crate::rules::md013_line_length::MD013Config =
+                crate::rule_config_serde::load_rule_config(&effective);
+            assert_eq!(md013.line_length.get(), 200, "{case}");
+            assert_eq!(
+                effective.get_flavor_for_file(&doc_path),
+                crate::config::MarkdownFlavor::MkDocs,
+                "{case}"
+            );
+            let uri = Url::from_file_path(&doc_path).unwrap();
+            assert_eq!(
+                server.resolve_flavor_for_uri(&uri).await,
+                crate::config::MarkdownFlavor::MkDocs,
+                "{case}"
+            );
+            if settings.is_some() {
+                assert!(effective.global.disable.contains(&"MD041".to_string()), "{case}");
+            }
+        }
+    }
+}
+
+/// Editing any markdownlint config rumdl discovers applies without a restart:
+/// the change invalidates the configuration the server cached for it. Every
+/// name discovery reads is covered, so the list the watcher checks cannot fall
+/// behind the list discovery uses.
+#[tokio::test]
+async fn editing_any_discovered_markdownlint_config_applies_without_a_restart() {
+    use tower_lsp::LanguageServer;
+
+    for name in crate::config::MARKDOWNLINT_CONFIG_FILES {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().resolve_like_server();
+        let config_path = project.join(name);
+        let page = project.join("a.md");
+        std::fs::write(&page, "# A\n").unwrap();
+        let (json, yaml) = (
+            name.ends_with(".json") || name.ends_with(".jsonc"),
+            name.ends_with(".yml") || name.ends_with(".yaml"),
+        );
+        assert!(json || yaml, "{name}: neither JSON nor YAML");
+        let cli2 = name.starts_with(".markdownlint-cli2");
+        let contents = |disabled: bool| match (json, cli2) {
+            (true, false) => format!("{{\"MD013\": {}}}", !disabled),
+            (true, true) => format!("{{\"config\": {{\"MD013\": {}}}}}", !disabled),
+            (false, false) => format!("MD013: {}\n", !disabled),
+            (false, true) => format!("config:\n  MD013: {}\n", !disabled),
+        };
+        std::fs::write(&config_path, contents(false)).unwrap();
+
+        let (service, _socket) = LspService::new(|client| RumdlLanguageServer::new(client, None));
+        let server = service.inner().clone();
+        server.workspace_roots.write().await.push(project.clone());
+        server.load_configuration(false).await;
+        let disables_md013 = |config: &crate::config::Config| config.global.disable.iter().any(|rule| rule == "MD013");
+        assert!(
+            !disables_md013(&server.resolve_config_for_file(&page).await),
+            "{name}: control, MD013 starts enabled"
+        );
+
+        std::fs::write(&config_path, contents(true)).unwrap();
+        server
+            .did_change_watched_files(DidChangeWatchedFilesParams {
+                changes: vec![FileEvent {
+                    uri: Url::from_file_path(&config_path).unwrap(),
+                    typ: FileChangeType::CHANGED,
+                }],
+            })
+            .await;
+        assert!(
+            disables_md013(&server.resolve_config_for_file(&page).await),
+            "{name}: the edit applies"
+        );
+    }
+}
+
+/// Editing a config named with `--config` applies without a restart, whatever
+/// its name: the change invalidates the configuration the server cached.
+#[tokio::test]
+async fn editing_an_explicit_config_of_any_name_applies_without_a_restart() {
+    use tower_lsp::LanguageServer;
+
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path().resolve_like_server();
+    let config_path = project.join("lint-policy.toml");
+    let page = project.join("a.md");
+    std::fs::write(&page, "# A\n").unwrap();
+    std::fs::write(&config_path, "[global]\n").unwrap();
+
+    let explicit = config_path.to_string_lossy().into_owned();
+    let (service, _socket) = LspService::new(|client| RumdlLanguageServer::new(client, Some(&explicit)));
+    let server = service.inner().clone();
+    server.workspace_roots.write().await.push(project.clone());
+    server.load_configuration(false).await;
+    let disables_md013 = |config: &crate::config::Config| config.global.disable.iter().any(|rule| rule == "MD013");
+    assert!(
+        !disables_md013(&server.resolve_config_for_file(&page).await),
+        "control: MD013 starts enabled"
+    );
+
+    std::fs::write(&config_path, "[global]\ndisable = [\"MD013\"]\n").unwrap();
+    server
+        .did_change_watched_files(DidChangeWatchedFilesParams {
+            changes: vec![FileEvent {
+                uri: Url::from_file_path(&config_path).unwrap(),
+                typ: FileChangeType::CHANGED,
+            }],
+        })
+        .await;
+    assert!(
+        disables_md013(&server.resolve_config_for_file(&page).await),
+        "the edit applies"
+    );
+}
+
+/// A project beside an empty user-config directory and home, with a
+/// discovering server loaded for it, so the machine's own configs cannot answer.
+async fn isolated_discovering_server(
+    temp: &tempfile::TempDir,
+) -> (
+    RumdlLanguageServer,
+    std::path::PathBuf,
+    std::path::PathBuf,
+    std::path::PathBuf,
+) {
+    let base = temp.path().resolve_like_server();
+    let (project, user_config_dir, home) = (base.join("project"), base.join("userconfig"), base.join("home"));
+    for dir in [&project, &user_config_dir, &home] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let (service, _socket) = LspService::new(|client| RumdlLanguageServer::new(client, None));
+    let server = service.inner().clone();
+    *server.workspace_roots.write().await = vec![project.clone()];
+    server
+        .load_configuration_impl(false, Some(&user_config_dir), Some(&home))
+        .await;
+    (server, project, user_config_dir, home)
+}
+
+/// Entries resolved before a reload do not outlive it: a fallback entry
+/// copies the configuration the reload replaces.
+#[tokio::test]
+async fn a_reload_leaves_no_entry_resolved_before_it() {
+    let temp = tempfile::tempdir().unwrap();
+    let (server, project, ucd, home) = isolated_discovering_server(&temp).await;
+    let file = project.join("docs/a.md");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, "# A\n").unwrap();
+    let _ = server
+        .config_resolver
+        .resolve_config_for_file_impl(&file, Some(&ucd), Some(&home))
+        .await;
+    assert!(
+        !server.config_resolver.config_cache.read().await.is_empty(),
+        "control: the resolve cached an entry"
+    );
+
+    server.load_configuration_impl(false, Some(&ucd), Some(&home)).await;
+    assert!(server.config_resolver.config_cache.read().await.is_empty());
+}
+
+/// A resolve under way when the cache is invalidated does not store its
+/// answer afterwards: it may have read the configuration being replaced.
+#[tokio::test]
+async fn a_resolve_that_straddles_an_invalidation_caches_nothing() {
+    let temp = tempfile::tempdir().unwrap();
+    let (server, project, ucd, home) = isolated_discovering_server(&temp).await;
+    std::fs::write(project.join(".rumdl.toml"), "").unwrap();
+    let file = project.join("docs/a.md");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, "# A\n").unwrap();
+    let resolver = server.config_resolver.clone();
+
+    // Holding the cache stops the resolve at its first look at it, after it
+    // has started; on this single-threaded runtime it runs only when this
+    // task yields.
+    let mut cache = resolver.config_cache.write().await;
+    let resolving = tokio::spawn({
+        let resolver = resolver.clone();
+        let (file, ucd, home) = (file.clone(), ucd.clone(), home.clone());
+        async move {
+            resolver
+                .resolve_config_for_file_impl(&file, Some(&ucd), Some(&home))
+                .await
+        }
+    });
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    assert!(!resolving.is_finished(), "control: the resolve waits for the cache");
+    // What `invalidate_cache` does, with the lock this test already holds.
+    resolver
+        .config_cache_epoch
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    cache.clear();
+    drop(cache);
+
+    resolving.await.unwrap();
+    assert!(resolver.config_cache.read().await.is_empty());
+    let _ = resolver
+        .resolve_config_for_file_impl(&file, Some(&ucd), Some(&home))
+        .await;
+    assert_eq!(
+        resolver.config_cache.read().await.len(),
+        1,
+        "control: a later resolve caches"
     );
 }

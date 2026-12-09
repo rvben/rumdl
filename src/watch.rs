@@ -3,9 +3,11 @@
 use crate::check_runner::{CheckRunContext, perform_check_run};
 use chrono::Local;
 use colored::*;
+use notify::event::ModifyKind;
 use notify::{Config as NotifyConfig, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use rumdl_lib::config as rumdl_config;
 use rumdl_lib::config::MARKDOWNLINT_CONFIG_FILES;
+use rumdl_lib::utils::docs_project::{is_site_config_name, site_search_dirs, too_broad_to_watch};
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::io::{self, Write};
@@ -25,6 +27,14 @@ pub struct WatchScope {
     /// supplies settings only while a config opts into reading it, so a project
     /// that never opted in is not re-linted for an edit that cannot matter.
     pub reads_editorconfig: bool,
+    /// The MkDocs/Zensical config files the last run read to decide flavors.
+    /// Those not named like a site config (`INHERIT` parents) are recognised
+    /// only through this list.
+    pub site_config_sources: BTreeSet<PathBuf>,
+    /// The directories of site config sources that do not exist yet, such as
+    /// an `INHERIT` parent's. Only their nearest existing ancestor can be
+    /// subscribed, so creating a directory on the way to one is a change.
+    missing_site_dirs: BTreeSet<PathBuf>,
     /// Directories subscribed for the configs they hold rather than for their
     /// contents, because they sit above the paths the run was given.
     config_dirs: BTreeSet<PathBuf>,
@@ -32,9 +42,47 @@ pub struct WatchScope {
     /// live in a configuration directory, and it is still part of the run even
     /// though its neighbours there are not.
     watched_files: BTreeSet<PathBuf>,
+    /// The paths the run was pointed at that are directories, canonical, each
+    /// subscribed recursively.
+    watched_dirs: BTreeSet<PathBuf>,
 }
 
 impl WatchScope {
+    /// Whether `path` is a site config file the last run read, also once removed.
+    fn reads_site_config(&self, path: &Path) -> bool {
+        !self.site_config_sources.is_empty()
+            && (self.site_config_sources.contains(path)
+                || self
+                    .site_config_sources
+                    .contains(&rumdl_lib::discovery::resolve_for_matching(path)))
+    }
+
+    /// Whether `path` is a directory holding a site config file the last run
+    /// read. When such a directory is removed or renamed, the event can name
+    /// only the directory, never the file it took along.
+    fn holds_site_config(&self, path: &Path) -> bool {
+        if self.site_config_sources.is_empty() {
+            return false;
+        }
+        let resolved = rumdl_lib::discovery::resolve_for_matching(path);
+        self.site_config_sources
+            .iter()
+            .any(|source| source.starts_with(path) || source.starts_with(&resolved))
+    }
+
+    /// Whether `path` is a directory on the way to a missing site config
+    /// directory, or that directory itself, as opposed to a directory already
+    /// subscribed on the way there, whose own events say nothing about it.
+    fn leads_to_missing_site_dir(&self, path: &Path) -> bool {
+        if self.missing_site_dirs.is_empty() || self.config_dirs.contains(path) || self.watched_dirs.contains(path) {
+            return false;
+        }
+        let resolved = rumdl_lib::discovery::resolve_for_matching(path);
+        self.missing_site_dirs
+            .iter()
+            .any(|missing| missing.starts_with(path) || missing.starts_with(&resolved))
+    }
+
     /// Whether a path is one this run only reads configuration from.
     ///
     /// The directories are canonical, so a path in another representation simply
@@ -61,7 +109,18 @@ pub fn change_detected(event: &Event, scope: &WatchScope) -> Option<ChangeKind> 
         if let Some(file_name) = path.file_name().and_then(|n| n.to_str())
             && (matches!(file_name, ".rumdl.toml" | "rumdl.toml" | "pyproject.toml")
                 || MARKDOWNLINT_CONFIG_FILES.contains(&file_name)
+                || is_site_config_name(file_name)
                 || (scope.reads_editorconfig && file_name == ".editorconfig"))
+        {
+            return Some(ChangeKind::Configuration);
+        }
+        if scope.reads_site_config(path) || scope.leads_to_missing_site_dir(path) {
+            return Some(ChangeKind::Configuration);
+        }
+        if matches!(
+            event.kind,
+            EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(_))
+        ) && scope.holds_site_config(path)
         {
             return Some(ChangeKind::Configuration);
         }
@@ -83,27 +142,50 @@ pub fn change_detected(event: &Event, scope: &WatchScope) -> Option<ChangeKind> 
 }
 
 /// The directories to subscribe to beyond the watched paths themselves, and the
-/// watched paths that are single files.
+/// watched paths that are directories and those that are single files.
 ///
 /// A run reads the configs above the paths it was given, so watching a
 /// subdirectory or a single file still has to notice an edit to a config that
 /// sits higher up. Those directories are subscribed non-recursively, up to and
-/// including the project root; without a project root only the directory holding
+/// including `root`: the project root, or the enclosing repository when there
+/// is no rumdl config, since an MkDocs or Zensical site config anywhere up to
+/// it can decide a file's flavor. Without either only the directory holding
 /// each watched path is, since nothing says how far up the project reaches.
+/// Every directory a site lookup probes is subscribed too, since a site
+/// config created there decides the flavor of the files below it.
 ///
-/// The files come back canonicalized because one of them can sit in a directory
-/// subscribed this way, where it is the only thing the run lints.
-fn config_directories(watch_paths: &[String], project_root: Option<&Path>) -> (BTreeSet<PathBuf>, BTreeSet<PathBuf>) {
-    let root = project_root.and_then(|root| root.canonicalize().ok());
+/// The paths come back canonicalized because a watched file can sit in a
+/// directory subscribed this way, where it is the only thing the run lints.
+fn config_directories(
+    watch_paths: &[String],
+    root: Option<&Path>,
+) -> (BTreeSet<PathBuf>, BTreeSet<PathBuf>, BTreeSet<PathBuf>) {
+    let root = root.and_then(|root| root.canonicalize().ok());
 
-    let mut watched_dirs: Vec<PathBuf> = Vec::new();
+    let mut watched_dirs: BTreeSet<PathBuf> = BTreeSet::new();
     let mut watched_files: BTreeSet<PathBuf> = BTreeSet::new();
+    // A path named through a symlink lies in the site its name lies in, so
+    // the directories it was named in are searched as well as the one it
+    // resolves into: each directory on its named path that does not hold it
+    // once resolved, as the docs directory holding a link to it, or to a
+    // directory on its way, does not.
+    let mut named_in: BTreeSet<PathBuf> = BTreeSet::new();
     for path in watch_paths {
-        let Ok(canonical) = Path::new(path).canonicalize() else {
+        let named = Path::new(path);
+        let Ok(canonical) = named.canonicalize() else {
             continue;
         };
+        let named = std::path::absolute(named).unwrap_or_else(|_| named.to_path_buf());
+        let named = rumdl_lib::workspace_index::normalize_relative_path(&named);
+        named_in.extend(
+            named
+                .ancestors()
+                .skip(1)
+                .filter_map(|dir| dir.canonicalize().ok())
+                .filter(|dir| !canonical.starts_with(dir)),
+        );
         if canonical.is_dir() {
-            watched_dirs.push(canonical);
+            watched_dirs.insert(canonical);
         } else {
             watched_files.insert(canonical);
         }
@@ -113,9 +195,11 @@ fn config_directories(watch_paths: &[String], project_root: Option<&Path>) -> (B
     let starts = watched_dirs
         .iter()
         .map(PathBuf::as_path)
-        .chain(watched_files.iter().filter_map(|file| file.parent()));
+        .chain(watched_files.iter().filter_map(|file| file.parent()))
+        .chain(named_in.iter().map(PathBuf::as_path));
     for start in starts {
         subscribe.extend(ancestors_up_to(start, root.as_deref()));
+        subscribe.extend(site_search_dirs(start));
     }
     // A project can keep its config in a `.config` subdirectory, which a
     // non-recursive subscription to the directory above it does not reach.
@@ -133,7 +217,58 @@ fn config_directories(watch_paths: &[String], project_root: Option<&Path>) -> (B
     // created there later from being watched at all.
     subscribe.retain(|dir| !watched_dirs.iter().any(|watched| dir.starts_with(watched)));
 
-    (subscribe, watched_files)
+    (subscribe, watched_dirs, watched_files)
+}
+
+/// The directories holding site configs the last run read that no
+/// subscription reaches yet: an `INHERIT` parent beside the project, or a
+/// `mkdocs.yml` above a root the walk to [`config_directories`] stopped at.
+/// A missing source's directory is watched too, since creating the file
+/// changes the answer; while that directory is missing as well, its nearest
+/// existing ancestor stands in, unless that is [`too_broad_to_watch`].
+///
+/// Returns the directories to subscribe and the missing source directories.
+fn unwatched_site_config_dirs(scope: &WatchScope) -> (BTreeSet<PathBuf>, BTreeSet<PathBuf>) {
+    let mut subscribe = BTreeSet::new();
+    let mut missing = BTreeSet::new();
+    for dir in scope.site_config_sources.iter().filter_map(|source| source.parent()) {
+        let Some(existing) = dir.ancestors().find(|ancestor| ancestor.is_dir()) else {
+            continue;
+        };
+        // Canonical, as event paths and the other subscriptions are.
+        let canonical = existing.canonicalize().unwrap_or_else(|_| existing.to_path_buf());
+        if let Ok(rest) = dir.strip_prefix(existing)
+            && !rest.as_os_str().is_empty()
+        {
+            missing.insert(canonical.join(rest));
+        }
+        if !scope.config_dirs.contains(&canonical)
+            && !scope.watched_dirs.iter().any(|watched| canonical.starts_with(watched))
+            && !too_broad_to_watch(&canonical)
+        {
+            subscribe.insert(canonical);
+        }
+    }
+    (subscribe, missing)
+}
+
+/// Subscribe to the directories of [`unwatched_site_config_dirs`].
+fn subscribe_site_config_dirs(watcher: &mut RecommendedWatcher, scope: &mut WatchScope) {
+    let (subscribe, missing) = unwatched_site_config_dirs(scope);
+    scope.missing_site_dirs = missing;
+    for dir in subscribe {
+        match watcher.watch(&dir, RecursiveMode::NonRecursive) {
+            Ok(()) => {
+                scope.config_dirs.insert(dir);
+            }
+            Err(e) => eprintln!(
+                "{}: Failed to watch {}: {}",
+                "Warning".yellow().bold(),
+                dir.display(),
+                e
+            ),
+        }
+    }
 }
 
 /// The `.config` directories an event brought into scope: ones that now exist
@@ -269,15 +404,22 @@ pub fn run_watch_mode(
     };
 
     for path_str in &watch_paths {
+        // Subscribed canonical, so events name paths as the watch scope does:
+        // a path given as `.` would have them come back as `./docs`, which
+        // matches no site config source.
         let path = Path::new(path_str);
-        if let Err(e) = watcher.watch(path, RecursiveMode::Recursive) {
+        let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        if let Err(e) = watcher.watch(&path, RecursiveMode::Recursive) {
             eprintln!("{}: Failed to watch {}: {}", "Warning".yellow().bold(), path_str, e);
         }
     }
 
     // And the directories above them, which hold configs the run reads without
     // linting anything in them.
-    let (config_dirs, watched_files) = config_directories(&watch_paths, project_root.as_deref());
+    let grouping_root = project_root
+        .clone()
+        .or_else(|| crate::resolution::enclosing_repository_root(None));
+    let (config_dirs, watched_dirs, watched_files) = config_directories(&watch_paths, grouping_root.as_deref());
     for dir in &config_dirs {
         if let Err(e) = watcher.watch(dir, RecursiveMode::NonRecursive) {
             eprintln!(
@@ -304,9 +446,6 @@ pub fn run_watch_mode(
     println!();
 
     let explicit_config = global_config_path.is_some();
-    let grouping_root = project_root
-        .clone()
-        .or_else(|| crate::resolution::enclosing_repository_root(None));
     let outcome = perform_check_run(&CheckRunContext {
         args,
         config: &config,
@@ -333,9 +472,13 @@ pub fn run_watch_mode(
     // linted nothing answers for no subdirectory.
     let mut scope = WatchScope {
         reads_editorconfig: config.global.editorconfig || outcome.reads_editorconfig,
+        site_config_sources: outcome.site_config_sources,
+        missing_site_dirs: BTreeSet::new(),
         config_dirs,
         watched_files,
+        watched_dirs,
     };
+    subscribe_site_config_dirs(&mut watcher, &mut scope);
 
     // Main watch loop with improved debouncing
     let debounce_duration = Duration::from_millis(100); // 100ms debounce - responsive while catching most duplicate events
@@ -445,6 +588,8 @@ pub fn run_watch_mode(
                             external_config_warning: false,
                         });
                         scope.reads_editorconfig = config.global.editorconfig || outcome.reads_editorconfig;
+                        scope.site_config_sources = outcome.site_config_sources;
+                        subscribe_site_config_dirs(&mut watcher, &mut scope);
                         if !quiet {
                             println!("\n{}", "Watching for file changes...".cyan());
                         }
@@ -465,7 +610,7 @@ pub fn run_watch_mode(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use notify::event::{CreateKind, ModifyKind, RenameMode};
+    use notify::event::{CreateKind, RemoveKind, RenameMode};
     use std::path::PathBuf;
 
     fn modified(path: &str) -> Event {
@@ -490,6 +635,107 @@ mod tests {
             reads_editorconfig: true,
             config_dirs: BTreeSet::from([PathBuf::from(dir)]),
             watched_files: watched_files.iter().map(PathBuf::from).collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_site_config_edit_is_a_configuration_change() {
+        // A case-insensitive filesystem opens `MKDOCS.yml` as `mkdocs.yml`.
+        for name in [
+            "mkdocs.yml",
+            "mkdocs.yaml",
+            "zensical.toml",
+            "MKDOCS.yml",
+            "Zensical.TOML",
+        ] {
+            assert!(
+                matches!(
+                    change_detected(&modified(&format!("/project/{name}")), &scope(false)),
+                    Some(ChangeKind::Configuration)
+                ),
+                "{name}"
+            );
+        }
+        for name in ["mkdocs.yml.bak", "my-mkdocs.yml", "zensical.tom"] {
+            assert!(
+                !matches!(
+                    change_detected(&modified(&format!("/project/{name}")), &scope(false)),
+                    Some(ChangeKind::Configuration)
+                ),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_inherited_site_config_is_a_configuration_change_only_once_read() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap().join("base.yml");
+        std::fs::write(&base, "docs_dir: pages\n").unwrap();
+        let event = modified(base.to_str().unwrap());
+        assert!(change_detected(&event, &scope(false)).is_none());
+        let reading = WatchScope {
+            site_config_sources: BTreeSet::from([base.clone()]),
+            ..Default::default()
+        };
+        assert!(matches!(
+            change_detected(&event, &reading),
+            Some(ChangeKind::Configuration)
+        ));
+        // Removed: the event still names it.
+        std::fs::remove_file(&base).unwrap();
+        assert!(matches!(
+            change_detected(&event, &reading),
+            Some(ChangeKind::Configuration)
+        ));
+        let other = modified(temp.path().join("other.yml").to_str().unwrap());
+        assert!(change_detected(&other, &reading).is_none());
+    }
+
+    /// Removing or renaming a directory reports only the directory, so one
+    /// that took a site config source along is a configuration change.
+    #[test]
+    fn removing_the_directory_of_an_inherited_site_config_is_a_configuration_change() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let reading = WatchScope {
+            site_config_sources: BTreeSet::from([root.join("shared/base/base.yml")]),
+            ..Default::default()
+        };
+        let event = |kind: EventKind, path: &Path| Event {
+            kind,
+            paths: vec![path.to_path_buf()],
+            attrs: Default::default(),
+        };
+        // The paths are gone by the time the event is read, as here.
+        for dir in [root.join("shared/base"), root.join("shared")] {
+            for kind in [
+                EventKind::Remove(RemoveKind::Any),
+                EventKind::Remove(RemoveKind::Folder),
+                EventKind::Modify(ModifyKind::Name(RenameMode::From)),
+                EventKind::Modify(ModifyKind::Name(RenameMode::Any)),
+            ] {
+                assert!(
+                    matches!(
+                        change_detected(&event(kind, &dir), &reading),
+                        Some(ChangeKind::Configuration)
+                    ),
+                    "{kind:?} {}",
+                    dir.display()
+                );
+            }
+        }
+        // A directory beside the source, or a change inside the directory that
+        // leaves it in place, says nothing about the source.
+        let unrelated = [
+            event(EventKind::Remove(RemoveKind::Folder), &root.join("shared/other")),
+            event(EventKind::Remove(RemoveKind::Folder), &root.join("shared/bas")),
+            event(EventKind::Modify(ModifyKind::Any), &root.join("shared/base")),
+            event(EventKind::Create(CreateKind::Folder), &root.join("shared/base")),
+        ];
+        for unrelated in unrelated {
+            assert!(change_detected(&unrelated, &reading).is_none(), "{unrelated:?}");
         }
     }
 
@@ -581,13 +827,23 @@ mod tests {
         );
     }
 
-    #[test]
-    fn the_directories_watched_for_configs_reach_the_project_root() {
+    /// A temporary directory marked as a repository root, so a site lookup's
+    /// walk stops there. Unmarked, the directories it probes above the fixture
+    /// depend on where the system keeps temporary directories: inside a
+    /// repository or the home directory, they include directories above it.
+    fn repository() -> (tempfile::TempDir, PathBuf) {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join(".git")).unwrap();
+        (temp, root)
+    }
+
+    #[test]
+    fn the_directories_watched_for_configs_reach_the_project_root() {
+        let (_temp, root) = repository();
         std::fs::create_dir_all(root.join("docs/guide")).unwrap();
 
-        let (subscribe, watched_files) =
+        let (subscribe, _, watched_files) =
             config_directories(&[root.join("docs/guide").to_string_lossy().into_owned()], Some(&root));
 
         assert_eq!(
@@ -609,7 +865,7 @@ mod tests {
         std::fs::create_dir_all(root.join(".config")).unwrap();
         std::fs::write(root.join(".config/rumdl.toml"), "").unwrap();
 
-        let (subscribe, _) = config_directories(&[root.join("docs").to_string_lossy().into_owned()], Some(&root));
+        let (subscribe, _, _) = config_directories(&[root.join("docs").to_string_lossy().into_owned()], Some(&root));
 
         assert!(
             subscribe.contains(&root.join(".config")),
@@ -622,14 +878,13 @@ mod tests {
     /// stop subdirectories created there later from being watched at all.
     #[test]
     fn nothing_inside_a_watched_tree_is_subscribed_again() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().canonicalize().unwrap();
+        let (_temp, root) = repository();
         std::fs::create_dir_all(root.join("docs/guide")).unwrap();
         std::fs::create_dir_all(root.join("docs/.config")).unwrap();
         std::fs::write(root.join("docs/guide/doc.md"), "# Title\n").unwrap();
 
         for below in ["docs/guide", "docs/guide/doc.md"] {
-            let (subscribe, _) = config_directories(
+            let (subscribe, _, _) = config_directories(
                 &[
                     root.join("docs").to_string_lossy().into_owned(),
                     root.join(below).to_string_lossy().into_owned(),
@@ -689,11 +944,10 @@ mod tests {
 
     #[test]
     fn the_directory_holding_a_watched_file_is_watched_and_the_file_stays_in_scope() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().canonicalize().unwrap();
+        let (_temp, root) = repository();
         std::fs::write(root.join("doc.md"), "# Title\n").unwrap();
 
-        let (subscribe, watched_files) =
+        let (subscribe, _, watched_files) =
             config_directories(&[root.join("doc.md").to_string_lossy().into_owned()], None);
 
         assert_eq!(
@@ -708,13 +962,216 @@ mod tests {
         );
     }
 
+    /// A file named through a symlink in a site's docs directory is a page of
+    /// that site, so a site config created or edited there has to be noticed,
+    /// although the file itself lives elsewhere.
+    #[cfg(unix)]
     #[test]
-    fn a_nested_watched_directory_adds_no_subscription_of_its_own() {
+    fn the_site_a_watched_file_is_named_in_is_watched() {
+        let (_temp, root) = repository();
+        std::fs::create_dir_all(root.join("site/docs")).unwrap();
+        std::fs::create_dir_all(root.join("shared")).unwrap();
+        std::fs::write(root.join("shared/link.md"), "# Title\n").unwrap();
+        std::os::unix::fs::symlink(root.join("shared/link.md"), root.join("site/docs/link.md")).unwrap();
+
+        let (subscribe, _, watched_files) = config_directories(
+            &[root.join("site/docs/link.md").to_string_lossy().into_owned()],
+            Some(&root),
+        );
+
+        assert_eq!(
+            subscribe,
+            BTreeSet::from([
+                root.clone(),
+                root.join("shared"),
+                root.join("site"),
+                root.join("site/docs")
+            ]),
+            "the site the file is named in decides its flavor, and its own directory holds its edits"
+        );
+        assert_eq!(watched_files, BTreeSet::from([root.join("shared/link.md")]));
+    }
+
+    /// A directory named through a symlink in a site's docs directory holds
+    /// pages of that site, so that site's config is watched, as for a file.
+    #[cfg(unix)]
+    #[test]
+    fn the_site_a_watched_directory_is_named_in_is_watched() {
+        let (_temp, root) = repository();
+        std::fs::create_dir_all(root.join("site/docs")).unwrap();
+        std::fs::create_dir_all(root.join("shared/pages")).unwrap();
+        std::os::unix::fs::symlink(root.join("shared/pages"), root.join("site/docs/linked")).unwrap();
+
+        let (subscribe, watched_dirs, _) = config_directories(
+            &[root.join("site/docs/linked").to_string_lossy().into_owned()],
+            Some(&root),
+        );
+
+        assert_eq!(
+            subscribe,
+            BTreeSet::from([
+                root.clone(),
+                root.join("shared"),
+                root.join("site"),
+                root.join("site/docs")
+            ]),
+            "the site the directory is named in decides the flavor of its files"
+        );
+        assert_eq!(watched_dirs, BTreeSet::from([root.join("shared/pages")]));
+    }
+
+    /// A file named through a symlink to a directory on its way, as
+    /// `docs/shared/index.md` with `docs/shared` linking out of the docs
+    /// directory, is a page of the site it is named in, as for a link to the
+    /// file itself.
+    #[cfg(unix)]
+    #[test]
+    fn the_site_a_watched_file_is_named_in_through_a_linked_directory_is_watched() {
+        let (_temp, root) = repository();
+        std::fs::create_dir_all(root.join("site/docs")).unwrap();
+        std::fs::create_dir_all(root.join("shared")).unwrap();
+        std::fs::write(root.join("shared/index.md"), "# Title\n").unwrap();
+        std::os::unix::fs::symlink(root.join("shared"), root.join("site/docs/shared")).unwrap();
+
+        let (subscribe, _, watched_files) = config_directories(
+            &[root.join("site/docs/shared/index.md").to_string_lossy().into_owned()],
+            Some(&root),
+        );
+
+        assert_eq!(
+            subscribe,
+            BTreeSet::from([
+                root.clone(),
+                root.join("shared"),
+                root.join("site"),
+                root.join("site/docs")
+            ]),
+            "the site the file is named in decides its flavor"
+        );
+        assert_eq!(watched_files, BTreeSet::from([root.join("shared/index.md")]));
+    }
+
+    /// A site config the run read is watched wherever it lives, except where
+    /// a subscription already reaches it.
+    #[test]
+    fn the_directory_of_every_site_config_read_is_watched() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
+        for dir in ["site/docs", "shared", "above"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        let scope = WatchScope {
+            site_config_sources: BTreeSet::from([
+                root.join("site/mkdocs.yml"),
+                root.join("shared/base.yml"),
+                root.join("site/docs/nested.yml"),
+                root.join("above/mkdocs.yml"),
+                root.join("gone/base.yml"),
+            ]),
+            config_dirs: BTreeSet::from([root.join("above")]),
+            watched_dirs: BTreeSet::from([root.join("site/docs")]),
+            ..Default::default()
+        };
+        let (subscribe, missing) = unwatched_site_config_dirs(&scope);
+        assert_eq!(
+            subscribe,
+            BTreeSet::from([root.clone(), root.join("site"), root.join("shared")]),
+            "subscribed already: above (a config directory), site/docs (watched); \
+             gone does not exist, so the root above it stands in"
+        );
+        assert_eq!(missing, BTreeSet::from([root.join("gone")]));
+    }
+
+    /// An `INHERIT` parent can name a directory that does not exist yet. The
+    /// nearest existing directory is watched in its place, and each directory
+    /// created on the way there is a change, whose re-run then watches it.
+    #[test]
+    fn a_directory_created_on_the_way_to_a_missing_site_config_is_a_change() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let mut scope = WatchScope {
+            site_config_sources: BTreeSet::from([root.join("shared/base/base.yml")]),
+            ..Default::default()
+        };
+        let (subscribe, missing) = unwatched_site_config_dirs(&scope);
+        assert_eq!(subscribe, BTreeSet::from([root.clone()]));
+        assert_eq!(missing, BTreeSet::from([root.join("shared/base")]));
+        scope.missing_site_dirs = missing;
+        scope.config_dirs = subscribe;
+
+        let created = |path: PathBuf| Event {
+            kind: EventKind::Create(CreateKind::Folder),
+            paths: vec![path],
+            attrs: Default::default(),
+        };
+        for on_the_way in ["shared", "shared/base"] {
+            assert!(
+                matches!(
+                    change_detected(&created(root.join(on_the_way)), &scope),
+                    Some(ChangeKind::Configuration)
+                ),
+                "{on_the_way} leads to the missing parent config"
+            );
+        }
+        for elsewhere in [root.join("other"), root.join("shared/other"), root.clone()] {
+            assert!(
+                change_detected(&created(elsewhere.clone()), &scope).is_none(),
+                "{} leads nowhere the run reads from",
+                elsewhere.display()
+            );
+        }
+
+        std::fs::create_dir(root.join("shared")).unwrap();
+        let (subscribe, missing) = unwatched_site_config_dirs(&scope);
+        assert_eq!(
+            (subscribe, missing),
+            (
+                BTreeSet::from([root.join("shared")]),
+                BTreeSet::from([root.join("shared/base")])
+            ),
+            "the re-run watches the new directory, closer to the parent config"
+        );
+    }
+
+    /// A site config created anywhere a site lookup probes decides the flavor
+    /// of the files below it, also above the project root, up to the
+    /// repository root.
+    #[test]
+    fn the_directories_a_site_lookup_probes_are_watched() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().canonicalize().unwrap().join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(repo.join("project/docs")).unwrap();
+
+        let (subscribe, _, _) = config_directories(
+            &[repo.join("project/docs").to_string_lossy().into_owned()],
+            Some(&repo.join("project")),
+        );
+        assert_eq!(
+            subscribe,
+            BTreeSet::from([repo.clone(), repo.join("project")]),
+            "the repository root above the project root is probed for a site config"
+        );
+    }
+
+    /// Without a rumdl config the walk for configs reaches the enclosing
+    /// repository, where an MkDocs site config can sit above the watched path.
+    #[test]
+    fn the_directories_watched_for_configs_reach_the_given_root() {
+        let (_temp, root) = repository();
+        std::fs::create_dir_all(root.join("docs")).unwrap();
+        let docs = [root.join("docs").to_string_lossy().into_owned()];
+        let (subscribe, watched_dirs, _) = config_directories(&docs, Some(&root));
+        assert_eq!(subscribe, BTreeSet::from([root.clone()]));
+        assert_eq!(watched_dirs, BTreeSet::from([root.join("docs")]));
+    }
+
+    #[test]
+    fn a_nested_watched_directory_adds_no_subscription_of_its_own() {
+        let (_temp, root) = repository();
         std::fs::create_dir_all(root.join("docs")).unwrap();
 
-        let (subscribe, watched_files) = config_directories(
+        let (subscribe, _, watched_files) = config_directories(
             &[
                 root.to_string_lossy().into_owned(),
                 root.join("docs").to_string_lossy().into_owned(),

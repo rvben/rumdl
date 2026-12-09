@@ -201,33 +201,34 @@ impl Rule for MD058BlanksAroundTables {
                     continue;
                 }
             }
+            let anchor = ctx.myst_block_start(table_block.start_line);
             // Check for sufficient blank lines before table
             // A table that is the content of a bare marker's item has no line to put
             // a blank before. Only a marker the parser reads as an item counts: an
             // empty item cannot interrupt a paragraph, so under paragraph text the
             // marker underlines it as a setext heading and the table follows it.
             let item_content = table_block.list_context.is_some()
-                && table_block.start_line > 0
-                && is_bare_list_marker_line(lines[table_block.start_line - 1])
-                && ctx.list_item_on_line(table_block.start_line).is_some();
+                && anchor > 0
+                && is_bare_list_marker_line(lines[anchor - 1])
+                && ctx.list_item_on_line(anchor).is_some();
             // The opening tag of a `markdown="1"` element starts the block its content
             // belongs to, so a table right under it follows no other block.
             // In MDX `markdown` is an ordinary JSX prop and opens nothing.
-            let opens_container = table_block.start_line > 0
+            let opens_container = anchor > 0
                 && ctx.flavor != crate::config::MarkdownFlavor::MDX
-                && ctx.lines[table_block.start_line - 1].in_mkdocs_html_markdown
-                && crate::utils::mkdocs_html_markdown::opens_markdown_block_alone(lines[table_block.start_line - 1]);
+                && ctx.lines[anchor - 1].in_mkdocs_html_markdown
+                && crate::utils::mkdocs_html_markdown::opens_markdown_block_alone(lines[anchor - 1]);
             // The first line of an admonition body has no blank line to put before it:
             // the opener line is the container edge, and the table renders inside it.
             let admonition_first_line = ctx.flavor == crate::config::MarkdownFlavor::MkDocs
-                && table_block.start_line > 0
-                && crate::utils::mkdocs_admonitions::is_admonition_start(lines[table_block.start_line - 1])
+                && anchor > 0
+                && crate::utils::mkdocs_admonitions::is_admonition_start(lines[anchor - 1])
                 && crate::utils::mkdocs_admonitions::is_admonition_content(
-                    lines[table_block.start_line],
-                    lines[table_block.start_line - 1].len() - lines[table_block.start_line - 1].trim_start().len(),
+                    lines[anchor],
+                    lines[anchor - 1].len() - lines[anchor - 1].trim_start().len(),
                 );
-            if table_block.start_line > 0 && !item_content && !opens_container && !admonition_first_line {
-                let blank_lines_before = self.count_blank_lines_before(lines, table_block.start_line);
+            if anchor > 0 && !item_content && !opens_container && !admonition_first_line {
+                let blank_lines_before = self.count_blank_lines_before(lines, anchor);
                 if blank_lines_before < self.config.minimum_before {
                     let needed = self.config.minimum_before - blank_lines_before;
                     let message = if self.config.minimum_before == 1 {
@@ -236,7 +237,7 @@ impl Rule for MD058BlanksAroundTables {
                         format!("Missing {needed} blank lines before table")
                     };
 
-                    let bq_prefix = ctx.blockquote_prefix_for_blank_line(table_block.start_line);
+                    let bq_prefix = ctx.blockquote_prefix_for_blank_line(anchor);
                     let replacement = format!("{bq_prefix}\n").repeat(needed);
                     let fix = (ctx.flavor == crate::config::MarkdownFlavor::MDG
                         || !crate::utils::table_utils::TableUtils::header_is_indented_as_code(
@@ -244,13 +245,13 @@ impl Rule for MD058BlanksAroundTables {
                             lines[table_block.delimiter_line],
                             table_block,
                         ))
-                    .then(|| Fix::new(ctx.line_column_byte_range(table_block.start_line + 1, 1), replacement));
+                    .then(|| Fix::new(ctx.line_column_byte_range(anchor + 1, 1), replacement));
                     warnings.push(LintWarning {
                         rule_name: Some(self.name().to_string()),
                         message,
-                        line: table_block.start_line + 1,
+                        line: anchor + 1,
                         column: 1,
-                        end_line: table_block.start_line + 1,
+                        end_line: anchor + 1,
                         end_column: 2,
                         severity: Severity::Warning,
                         fix,

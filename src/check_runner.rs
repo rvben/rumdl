@@ -64,6 +64,9 @@ pub struct CheckRunOutcome {
     /// opt-in can come from a subdirectory config, which only per-file
     /// resolution knows about, so watch mode learns it from the run it just did.
     pub reads_editorconfig: bool,
+    /// The MkDocs/Zensical config files the run read to decide flavors,
+    /// `INHERIT` parents included, canonical. Watch mode reloads when one changes.
+    pub site_config_sources: std::collections::BTreeSet<PathBuf>,
 }
 
 impl CheckRunOutcome {
@@ -77,6 +80,7 @@ impl CheckRunOutcome {
             had_tool_error: false,
             config_warning: false,
             reads_editorconfig: false,
+            site_config_sources: std::collections::BTreeSet::new(),
         }
     }
 
@@ -410,7 +414,11 @@ pub fn perform_check_run(ctx: &CheckRunContext<'_>) -> CheckRunOutcome {
     let mut selected = std::collections::HashSet::new();
     let mut canonical_sources = std::collections::HashSet::new();
     let mut skipped = std::collections::BTreeSet::new();
-    for group in &mut config_groups {
+    // Every path a file was given as counts for its site detection, also one
+    // given in a group that does not process it.
+    let mut given_as: HashMap<PathBuf, Vec<PathBuf>> = HashMap::new();
+    let mut processed_by: Vec<(usize, PathBuf)> = Vec::new();
+    for (group_index, group) in config_groups.iter_mut().enumerate() {
         group.files = group
             .files
             .iter()
@@ -429,14 +437,24 @@ pub fn perform_check_run(ctx: &CheckRunContext<'_>) -> CheckRunOutcome {
                 let path = match canonical {
                     Ok(path) => {
                         canonical_sources.insert(path.clone());
+                        given_as.entry(path.clone()).or_default().push(PathBuf::from(file));
                         path
                     }
                     Err(_) => Path::new(file).to_path_buf(),
                 };
-                let path = path.to_string_lossy().into_owned();
-                selected.insert(path.clone()).then_some(path)
+                let name = path.to_string_lossy().into_owned();
+                if !selected.insert(name.clone()) {
+                    return None;
+                }
+                processed_by.push((group_index, path));
+                Some(name)
             })
             .collect();
+    }
+    for (group_index, path) in processed_by {
+        for given in given_as.get(&path).into_iter().flatten() {
+            config_groups[group_index].config.name_file(&path, given);
+        }
     }
     config_groups.retain(|group| !group.files.is_empty());
     report_source_code_skipped(args, &skipped.into_iter().collect::<Vec<_>>());
@@ -504,7 +522,8 @@ pub fn perform_check_run(ctx: &CheckRunContext<'_>) -> CheckRunOutcome {
 
     let resolution_config_warning = resolution_config_warning
         | crate::resolution::report_only_mode_without_tools(&config_groups, args)
-        | crate::resolution::report_missing_tool_binaries(&config_groups, args);
+        | crate::resolution::report_missing_tool_binaries(&config_groups, args)
+        | crate::resolution::report_site_config_problems(&config_groups, args);
 
     // A subdirectory config can opt in on its own, so the answer is only known
     // once every file has been resolved.
@@ -1266,6 +1285,11 @@ pub fn perform_check_run(ctx: &CheckRunContext<'_>) -> CheckRunOutcome {
         std::panic::resume_unwind(panic);
     }
 
+    // Read once every file is linted: by then each flavor has been resolved.
+    let site_config_sources = config_groups
+        .iter()
+        .flat_map(|group| group.config.site_config_sources())
+        .collect();
     CheckRunOutcome {
         has_issues,
         has_warnings,
@@ -1274,6 +1298,7 @@ pub fn perform_check_run(ctx: &CheckRunContext<'_>) -> CheckRunOutcome {
         had_tool_error,
         config_warning,
         reads_editorconfig,
+        site_config_sources,
     }
 }
 

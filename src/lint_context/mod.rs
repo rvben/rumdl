@@ -31,7 +31,7 @@ mod native_structure;
 pub(crate) use native_structure::{NativeListSource, NativePreparedStructure};
 mod scratch;
 mod source_positions;
-pub(crate) use mdx::{leaf_block_ranges as mdx_leaf_block_ranges, structure_signature as mdx_structure_signature};
+pub(crate) use mdx::structure_signature as mdx_structure_signature;
 pub(crate) use source_positions::SourcePositions;
 mod table_confirm;
 #[cfg(test)]
@@ -315,38 +315,6 @@ macro_rules! profile_section {
     }};
 }
 
-fn build_commonmark_ordered_lists(
-    lines: &[LineInfo],
-    line_to_list: &crate::utils::code_block_utils::LineToListMap,
-    list_start_values: &crate::utils::code_block_utils::ListStartValues,
-) -> Vec<CommonMarkOrderedListInfo> {
-    let mut grouped_lines: HashMap<usize, Vec<usize>> = HashMap::new();
-
-    for (&line_num, &list_id) in line_to_list {
-        let is_ordered_item = line_num
-            .checked_sub(1)
-            .and_then(|index| lines.get(index))
-            .and_then(|line| line.list_item.as_deref())
-            .is_some_and(|item| item.is_ordered);
-        if is_ordered_item {
-            grouped_lines.entry(list_id).or_default().push(line_num);
-        }
-    }
-
-    let mut lists: Vec<_> = grouped_lines
-        .into_iter()
-        .map(|(list_id, mut item_lines)| {
-            item_lines.sort_unstable();
-            CommonMarkOrderedListInfo {
-                start_value: list_start_values.get(&list_id).copied().unwrap_or(1),
-                item_lines,
-            }
-        })
-        .collect();
-    lists.sort_by_key(|list| list.item_lines.first().copied().unwrap_or(0));
-    lists
-}
-
 #[cfg(target_arch = "wasm32")]
 macro_rules! profile_section {
     ($name:expr, $profile:expr, $code:expr) => {{ $code }};
@@ -365,7 +333,7 @@ pub(super) struct SkipByteRanges<'a> {
 use std::sync::{Arc, OnceLock};
 
 /// Map from line byte offset to list item data: (is_ordered, marker, marker_column, content_column, number)
-pub(super) type ListItemMap = std::collections::HashMap<usize, (bool, String, usize, usize, Option<usize>)>;
+pub(super) type ListItemMap = std::collections::HashMap<usize, ListItemInfo>;
 
 /// Type alias for byte ranges used in JSX expression and MDX comment detection
 pub(super) type ByteRanges = Vec<(usize, usize)>;
@@ -385,6 +353,7 @@ pub struct LintContext<'a> {
 
     native_list_spacing_plan: OnceLock<NativeListSpacingPlan>,
 
+    mdx_guard_sources: [OnceLock<Option<mdx::MdxGuardSource>>; 2],
     list_guard_parse: OnceLock<crate::utils::list_fix_guard::Parsed<'static>>,
     parser_blocks: OnceLock<document_parser::blocks::BlockFacts>,
 
@@ -398,13 +367,13 @@ pub struct LintContext<'a> {
     pub code_blocks: Vec<(usize, usize)>, // Cached code block ranges (not including inline code spans)
     pub code_block_details: Vec<CodeBlockDetail>, // Per-block metadata (fenced/indented, info string)
     pub strong_spans: Vec<crate::utils::code_block_utils::StrongSpanDetail>, // Pre-computed strong emphasis spans
-    line_to_list: crate::utils::code_block_utils::LineToListMap, // Private CommonMark membership input
     list_start_values: crate::utils::code_block_utils::ListStartValues, // Private CommonMark start-value input
     definition_lists: DefinitionListLines, // Parser-detected definition lists, in lines
     colon_definition_lines: Vec<(usize, usize)>, // See `in_colon_definition`
+    mdx_ordered_lists: Option<Vec<CommonMarkOrderedListInfo>>,
     commonmark_ordered_lists_cache: OnceLock<Vec<CommonMarkOrderedListInfo>>, // Lazy source-ordered view
-    pub lines: Vec<LineInfo>,             // Pre-computed line information
-    blockquote_headings: Vec<Option<Box<HeadingInfo>>>, // Container headings, parallel to `lines`
+    pub lines: Vec<LineInfo>,                                                 // Pre-computed line information
+    blockquote_headings: Vec<Option<Box<HeadingInfo>>>,                       // Container headings, parallel to `lines`
     document_anchors_cache: OnceLock<anchors::DocumentAnchors>,
     link_destinations_cache: OnceLock<link_destinations::LinkDestinations>,
     html_comment_links_cache: OnceLock<Vec<comment_links::CommentLink>>,
@@ -529,6 +498,17 @@ impl<'a> LintContext<'a> {
     pub(crate) fn list_guard_parse(&self) -> &crate::utils::list_fix_guard::Parsed<'_> {
         self.list_guard_parse
             .get_or_init(|| crate::utils::list_fix_guard::Parsed::new(self.content).into_owned())
+    }
+
+    pub(crate) fn mdx_guard_source(&self, allow_list_start: bool) -> Option<&mdx::MdxGuardSource> {
+        self.mdx_guard_sources[usize::from(allow_list_start)]
+            .get_or_init(|| {
+                let start = self
+                    .line_start_byte(self.front_matter_end_line() + 1)
+                    .unwrap_or(self.content.len());
+                mdx::guard_source(&self.content[start..], start, allow_list_start)
+            })
+            .as_ref()
     }
 
     pub(crate) fn parser_blocks(&self) -> &document_parser::blocks::BlockFacts {
@@ -721,7 +701,6 @@ impl<'a> LintContext<'a> {
             parse_result.code_block_details
         };
         let strong_spans = parse_result.strong_spans;
-        let line_to_list = parse_result.line_to_list;
         let list_start_values = parse_result.list_start_values;
         let html_blocks = parse_result.html_blocks;
         let definition_lists = DefinitionListLines::new(
@@ -953,7 +932,7 @@ impl<'a> LintContext<'a> {
 
         let mdx_esm_ranges = mdx_context.as_ref().map_or_else(Vec::new, |mdx| mdx.esm.clone());
         let (jsx_expression_ranges, mdx_comment_ranges) = if let Some(mdx) = &mdx_context {
-            mdx.apply_lines(&mut lines);
+            mdx.apply_lines(content, &mut lines, &parser_code_blocks);
             (mdx.expressions.clone(), mdx.comments.clone())
         } else {
             (jsx_expression_ranges, mdx_comment_ranges)
@@ -1165,10 +1144,11 @@ impl<'a> LintContext<'a> {
 
         // Detect MyST colon directives (:::{name} ... :::) — these are structural
         // containers, NOT code blocks. Content inside is linted as markdown.
+        let mut myst_target_exclusions = Vec::new();
         let myst_directive_ranges = profile_section!(
             "MyST colon directives",
             profile,
-            flavor_detection::detect_myst_colon_directives(content, &mut lines, flavor)
+            flavor_detection::detect_myst_colon_directives(content, &mut lines, flavor, &mut myst_target_exclusions)
         );
 
         // Detect MyST % comments
@@ -1188,7 +1168,8 @@ impl<'a> LintContext<'a> {
                 &mut lines,
                 flavor,
                 &code_block_details,
-                &line_offsets
+                &line_offsets,
+                &mut myst_target_exclusions
             )
         );
 
@@ -1360,7 +1341,13 @@ impl<'a> LintContext<'a> {
         profile_section!(
             "MyST targets",
             profile,
-            flavor_detection::detect_myst_targets(content, &mut lines, flavor, &html_block_lines)
+            flavor_detection::detect_myst_targets(
+                content,
+                &mut lines,
+                flavor,
+                &html_block_lines,
+                myst_target_exclusions
+            )
         );
 
         // Now detect headings and blockquotes
@@ -1434,6 +1421,11 @@ impl<'a> LintContext<'a> {
             for line in &mut lines[spanned] {
                 line.is_horizontal_rule = false;
             }
+        }
+        // The MDX tree has no indented code, so a break it reads stands wherever
+        // the CommonMark reading above cleared it.
+        if let Some(mdx) = &mdx_context {
+            mdx.apply_thematic_breaks(content, &mut lines, &parser_code_blocks);
         }
         for line in &mut lines {
             if line.is_horizontal_rule
@@ -1962,6 +1954,7 @@ impl<'a> LintContext<'a> {
                 native_list_spacing_plan: OnceLock::new(),
 
                 list_guard_parse: OnceLock::new(),
+                mdx_guard_sources: Default::default(),
 
                 parser_blocks: parser_blocks.map_or_else(OnceLock::new, OnceLock::from),
 
@@ -1975,10 +1968,10 @@ impl<'a> LintContext<'a> {
                 code_blocks,
                 code_block_details,
                 strong_spans,
-                line_to_list,
                 list_start_values,
                 definition_lists,
                 colon_definition_lines,
+                mdx_ordered_lists: mdx_context.as_ref().map(|mdx| mdx.ordered_lists(content, &lines)),
                 commonmark_ordered_lists_cache: OnceLock::new(),
                 lines,
                 blockquote_headings,
@@ -2895,6 +2888,36 @@ impl<'a> LintContext<'a> {
             .unwrap_or(HeadingContainer::Unknown)
     }
 
+    /// First line of a table or fence together with any MyST targets attached to it.
+    /// A target in a list cannot label a block outside that item, or vice versa.
+    pub(crate) fn myst_block_start(&self, opening: usize) -> usize {
+        let lines = &self.lines;
+        if opening == 0 || !lines[opening - 1].is_myst_target {
+            return opening;
+        }
+        let block = &lines[opening];
+        if block.blockquote.is_some() || block.list_item.is_some() {
+            return opening;
+        }
+        // A target has at most three leading spaces, so it can continue a
+        // top-level list item but cannot be nested two items deep. CommonMark
+        // can read an outdented target as lazy paragraph text; MyST targets
+        // are blocks and must reach the item's content column to belong to it.
+        let item_at = |line: &LineInfo| {
+            let start = line.byte_offset + line.indent;
+            let item = self.parser_blocks().outer_item_overlapping(start..start + 1)?;
+            let marker = self.line_offsets.partition_point(|&offset| offset <= item.start) - 1;
+            let column = self.lines[marker].list_item.as_deref()?.content_column;
+            (line.visual_indent >= column).then_some(item.start)
+        };
+        let container = item_at(block);
+        let mut anchor = opening;
+        while anchor > 0 && lines[anchor - 1].is_myst_target && item_at(&lines[anchor - 1]) == container {
+            anchor -= 1;
+        }
+        anchor
+    }
+
     /// Check if a line is part of a list block
     pub fn is_in_list_block(&self, line_num: usize) -> bool {
         if line_num == 0 || line_num > self.lines.len() {
@@ -3531,12 +3554,56 @@ impl<'a> LintContext<'a> {
         self.document_lines().has_unordered_items
     }
 
+    pub(crate) fn ordered_lists_for_lint(&self) -> CommonMarkOrderedLists<'_> {
+        match &self.mdx_ordered_lists {
+            Some(lists) => CommonMarkOrderedLists::new(lists, &self.lines),
+            None => self.commonmark_ordered_lists(),
+        }
+    }
+
     /// Borrow ordered lists using the membership and start values determined by CommonMark.
     #[must_use]
     pub fn commonmark_ordered_lists(&self) -> CommonMarkOrderedLists<'_> {
-        let lists = self
-            .commonmark_ordered_lists_cache
-            .get_or_init(|| build_commonmark_ordered_lists(&self.lines, &self.line_to_list, &self.list_start_values));
+        let lists = self.commonmark_ordered_lists_cache.get_or_init(|| {
+            use document_parser::blocks::BlockKind;
+            let mut lists = Vec::new();
+            if self.list_start_values.is_empty() {
+                return lists;
+            }
+            // List IDs are assigned in opening-event order. Each item event
+            // belongs to the innermost open list, even on a shared source line.
+            let mut next_list_id = 0;
+            let mut stack = Vec::new();
+            for (kind, range) in &self.parser_blocks().events {
+                match kind {
+                    BlockKind::ListStart => {
+                        stack.push(self.list_start_values.get(&next_list_id).map(|&start_value| {
+                            let index = lists.len();
+                            lists.push(CommonMarkOrderedListInfo {
+                                start_value,
+                                items: Vec::new(),
+                            });
+                            index
+                        }));
+                        next_list_id += 1;
+                    }
+                    BlockKind::ListEnd => {
+                        stack.pop();
+                    }
+                    BlockKind::ItemStart => {
+                        if let Some(&Some(index)) = stack.last()
+                            && let Some(item) = OrderedItemSource::at(self.content, &self.lines, range.start)
+                            && self.lines[item.line_num - 1].list_item.is_some()
+                        {
+                            lists[index].items.push(item);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            lists.retain(|list| !list.items.is_empty());
+            lists
+        });
         CommonMarkOrderedLists::new(lists, &self.lines)
     }
 

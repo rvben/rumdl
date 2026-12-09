@@ -86,6 +86,10 @@ mod md093_no_formatting_in_headings;
 mod md095_link_confusables;
 mod md096_table_sort;
 mod md097_no_formatting_in_table_headers;
+mod md098_blanket_disable;
+mod md099_literal_unicode;
+mod md100_unnecessary_escape;
+mod prose_guard;
 
 pub use code_fence_utils::CodeFenceStyle;
 pub use md001_heading_increment::MD001HeadingIncrement;
@@ -135,9 +139,7 @@ pub use md055_table_pipe_style::MD055TablePipeStyle;
 pub use md056_table_column_count::MD056TableColumnCount;
 pub use md058_blanks_around_tables::MD058BlanksAroundTables;
 pub use md059_link_text::MD059LinkText;
-pub use md060_table_format::ColumnAlign;
-pub use md060_table_format::MD060Config;
-pub use md060_table_format::MD060TableFormat;
+pub use md060_table_format::{ColumnAlign, EmptyCell, MD060Config, MD060TableFormat};
 pub use md061_forbidden_terms::MD061ForbiddenTerms;
 pub use md062_link_destination_whitespace::MD062LinkDestinationWhitespace;
 pub use md063_heading_capitalization::MD063HeadingCapitalization;
@@ -173,6 +175,9 @@ pub use md093_no_formatting_in_headings::MD093NoFormattingInHeadings;
 pub use md095_link_confusables::MD095LinkConfusables;
 pub use md096_table_sort::MD096TableSort;
 pub use md097_no_formatting_in_table_headers::MD097NoFormattingInTableHeaders;
+pub use md098_blanket_disable::MD098BlanketDisable;
+pub use md099_literal_unicode::MD099LiteralUnicode;
+pub use md100_unnecessary_escape::MD100UnnecessaryEscape;
 
 mod md012_no_multiple_blanks;
 pub use md012_no_multiple_blanks::MD012NoMultipleBlanks;
@@ -765,6 +770,24 @@ const RULES: &[RuleEntry] = &[
         name: "MD097",
         primary_alias: "no-formatting-in-table-headers",
         ctor: MD097NoFormattingInTableHeaders::from_config,
+        opt_in: true,
+    },
+    RuleEntry {
+        name: "MD098",
+        primary_alias: "blanket-disable",
+        ctor: MD098BlanketDisable::from_config,
+        opt_in: true,
+    },
+    RuleEntry {
+        name: "MD099",
+        primary_alias: "literal-unicode",
+        ctor: MD099LiteralUnicode::from_config,
+        opt_in: true,
+    },
+    RuleEntry {
+        name: "MD100",
+        primary_alias: "unnecessary-escape",
+        ctor: MD100UnnecessaryEscape::from_config,
         opt_in: true,
     },
 ];

@@ -68,7 +68,15 @@ This is another very long line that exceeds 80 characters and should trigger MD0
     .unwrap();
 
     // All warnings should be from lines after the enable comment (line 8+)
-    for warning in &warnings {
+    assert_eq!(
+        warnings
+            .iter()
+            .filter(|w| w.rule_name.as_deref() == Some("MD098"))
+            .map(|w| w.line)
+            .collect::<Vec<_>>(),
+        [3]
+    );
+    for warning in warnings.iter().filter(|w| w.rule_name.as_deref() != Some("MD098")) {
         assert!(
             warning.line >= 8,
             "Warning on line {} should have been disabled (before line 8)",
@@ -308,7 +316,15 @@ This is a very long line that exceeds 80 characters and should trigger MD013 bec
     .unwrap();
 
     // All warnings should be from line 9 or later
-    for warning in &warnings {
+    assert_eq!(
+        warnings
+            .iter()
+            .filter(|w| w.rule_name.as_deref() == Some("MD098"))
+            .map(|w| w.line)
+            .collect::<Vec<_>>(),
+        [5]
+    );
+    for warning in warnings.iter().filter(|w| w.rule_name.as_deref() != Some("MD098")) {
         assert!(
             warning.line >= 9,
             "Warning on line {} should have been disabled",
@@ -462,8 +478,10 @@ Trailing spaces here
     )
     .unwrap();
 
-    // Should have no warnings at all
-    assert_eq!(warnings.len(), 0, "Expected no warnings, got {}", warnings.len());
+    // Only the explicitly activated blanket-disable policy remains.
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert_eq!(warnings[0].rule_name.as_deref(), Some("MD098"));
+    assert_eq!(warnings[0].line, 3);
 }
 
 #[test]

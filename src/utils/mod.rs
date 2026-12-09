@@ -9,6 +9,7 @@ pub mod blank_lines;
 pub mod blockquote;
 pub mod bom;
 pub mod code_block_utils;
+pub mod docs_project;
 pub mod emphasis_utils;
 pub mod fence_language;
 pub mod fix_utils;

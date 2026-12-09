@@ -20,12 +20,13 @@ impl MD056TableColumnCount {
     fn fix_table_row_content(
         &self,
         expected_count: usize,
-        flavor: crate::config::MarkdownFlavor,
+        ctx: &crate::lint_context::LintContext,
         table_block: &crate::utils::table_utils::TableBlock,
         line_index: usize,
         original_line: &str,
         header: &str,
     ) -> Option<String> {
+        let flavor = ctx.flavor;
         let row_content = TableUtils::extract_table_row_content(original_line, table_block, line_index);
         let current_count = TableUtils::count_cells_with_flavor(row_content, flavor);
 
@@ -35,6 +36,10 @@ impl MD056TableColumnCount {
 
         let is_delimiter = line_index == 1;
         let fixed = self.fix_row_cell_count(row_content, expected_count, is_delimiter, flavor)?;
+        if table_block.inside_jsx(ctx) {
+            let prefix = TableUtils::jsx_row_prefix(original_line, row_content);
+            return Some(format!("{prefix}{fixed}"));
+        }
         Some(self.restore_prefixes(&fixed, table_block, line_index, original_line, header))
     }
 
@@ -209,7 +214,7 @@ impl Rule for MD056TableColumnCount {
                     let fix = self
                         .fix_table_row_content(
                             expected_count,
-                            flavor,
+                            ctx,
                             table_block,
                             i,
                             line,

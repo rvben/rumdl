@@ -77,7 +77,7 @@ pub(super) fn compute_basic_line_info(
     };
 
     // Consume shared list/emphasis facts when the input has the same reading.
-    let (list_item_map, emphasis_spans) = pending_lines.finish(
+    let (mut list_item_map, emphasis_spans) = pending_lines.finish(
         pulldown_input,
         line_offsets,
         front_matter_end,
@@ -131,18 +131,7 @@ pub(super) fn compute_basic_line_info(
         let list_item = if in_math_block || in_front_matter || in_html_comment || in_mkdocstrings {
             None
         } else {
-            list_item_map
-                .get(&byte_offset)
-                .map(|(is_ordered, marker, marker_column, content_column, number)| {
-                    Box::new(ListItemInfo {
-                        marker: marker.clone(),
-                        is_ordered: *is_ordered,
-                        number: *number,
-                        marker_column: *marker_column,
-                        content_column: *content_column,
-                        commonmark_items: Vec::new(),
-                    })
-                })
+            list_item_map.remove(&byte_offset).map(Box::new)
         };
         let is_hr = !in_code_block && !in_front_matter && is_horizontal_rule_line(line);
 
@@ -575,36 +564,8 @@ pub(super) fn collect_list_items_and_emphasis(
                         (0, line)
                     };
 
-                    if current_list_is_ordered {
-                        if let Some((leading_spaces, number_str, delimiter, spacing, _content)) =
-                            parse_ordered_list(line_to_parse)
-                        {
-                            let marker = format!("{number_str}{delimiter}");
-                            let marker_column = blockquote_prefix_len + leading_spaces.len();
-                            let content_column = marker_column + marker.len() + spacing.len();
-                            let number = number_str.parse().ok();
-
-                            list_items.entry(line_start_byte).or_insert((
-                                true,
-                                marker,
-                                marker_column,
-                                content_column,
-                                number,
-                            ));
-                        }
-                    } else if let Some((leading_spaces, marker, spacing, _content)) =
-                        parse_unordered_list(line_to_parse)
-                    {
-                        let marker_column = blockquote_prefix_len + leading_spaces.len();
-                        let content_column = marker_column + 1 + spacing.len();
-
-                        list_items.entry(line_start_byte).or_insert((
-                            false,
-                            marker.to_string(),
-                            marker_column,
-                            content_column,
-                            None,
-                        ));
+                    if let Some(item) = list_item_info(line_to_parse, blockquote_prefix_len, current_list_is_ordered) {
+                        list_items.entry(line_start_byte).or_insert(item);
                     }
                 }
             }
@@ -613,6 +574,26 @@ pub(super) fn collect_list_items_and_emphasis(
     }
 
     (list_items, emphasis_spans)
+}
+
+/// Read the marker and padding of an item the document parser has identified.
+pub(super) fn list_item_info(line: &str, prefix_len: usize, ordered: bool) -> Option<ListItemInfo> {
+    let (leading, marker, spacing, number) = if ordered {
+        let (leading, digits, delimiter, spacing, _) = parse_ordered_list(line)?;
+        (leading, format!("{digits}{delimiter}"), spacing, digits.parse().ok())
+    } else {
+        let (leading, marker, spacing, _) = parse_unordered_list(line)?;
+        (leading, marker.to_string(), spacing, None)
+    };
+    let marker_column = prefix_len + leading.len();
+    Some(ListItemInfo {
+        content_column: marker_column + marker.len() + spacing.len(),
+        marker_column,
+        marker,
+        is_ordered: ordered,
+        number,
+        commonmark_items: Vec::new(),
+    })
 }
 
 /// Source locations and ASCII marker counts from one reading of the bytes.

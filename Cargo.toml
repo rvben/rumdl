@@ -1,6 +1,6 @@
 [package]
 name = "rumdl"
-version = "0.3.11"
+version = "0.4.1"
 edition = "2024"
 rust-version = "1.98.0"
 description = "A fast Markdown linter and formatter written in Rust"
@@ -56,7 +56,7 @@ fancy-regex = "0.20.2"
 ignore = "0.4.35"
 rayon = { version = "1.12.0", optional = true }
 serde = { version = "1.0", features = ["derive"] }
-serde_json = { version = "1.0", features = ["preserve_order"] }
+serde_json = { version = "1.0.157", features = ["preserve_order"] }
 serde-saphyr = "2.2.0"
 toml = "1.2"
 thiserror = "2.0.21"

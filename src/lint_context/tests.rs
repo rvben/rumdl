@@ -7280,3 +7280,295 @@ mod reference_definitions {
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 }
+
+// ---------------------------------------------------------------------------
+// A definition indented four or more columns inside a list item, or written
+// on the list-marker line, is a definition the parser reads. Text that only
+// looks like one is not listed.
+mod container_definitions {
+    use super::*;
+
+    /// Each listed definition as (line, id, written text).
+    fn listed(content: &str) -> Vec<(usize, String, String)> {
+        let ctx = LintContext::new(content, MarkdownFlavor::Standard, None);
+        ctx.reference_definitions()
+            .iter()
+            .map(|def| {
+                (
+                    def.line,
+                    def.id.clone(),
+                    content[def.byte_offset..def.byte_end].to_string(),
+                )
+            })
+            .collect()
+    }
+
+    fn definition(line: usize, id: &str, text: &str) -> (usize, String, String) {
+        (line, id.to_string(), text.to_string())
+    }
+
+    #[test]
+    fn list_shaped_text_in_front_matter_is_not_a_definition() {
+        for content in [
+            "---\nsummary: |\n  - [a]: /u\n---\n\n[look](/u)\n",
+            "---\nsummary: |\n    [a]: /u\n---\n",
+        ] {
+            assert_eq!(listed(content), vec![], "{content:?}");
+        }
+        // Control: the same text in the body is a definition.
+        assert_eq!(
+            listed("---\ntitle: x\n---\n\n- [a]: /u\n"),
+            vec![definition(5, "a", "[a]: /u")]
+        );
+    }
+
+    #[test]
+    fn deeply_indented_and_marker_line_definitions_are_listed() {
+        for (content, expected) in [
+            (
+                "# T\n\n- a\n  - b\n\n    [u]: https://example.com\n",
+                definition(6, "u", "[u]: https://example.com"),
+            ),
+            (
+                "# T\n\n1. a\n   - b\n\n     [u]: https://example.com \"t\"\n",
+                definition(6, "u", "[u]: https://example.com \"t\""),
+            ),
+            (
+                "# T\n\n- a\n\n\t[u]: https://example.com\n",
+                definition(5, "u", "[u]: https://example.com"),
+            ),
+            (
+                "# T\n\n- a\n  - b\n\n    [u]:\n    https://example.com\n",
+                definition(6, "u", "[u]:\n    https://example.com"),
+            ),
+            (
+                "# T\n\n- [u]: https://example.com\n",
+                definition(3, "u", "[u]: https://example.com"),
+            ),
+            (
+                "# T\n\n> - [u]: https://example.com\n",
+                definition(3, "u", "[u]: https://example.com"),
+            ),
+            (
+                "# T\n\n- > [u]: https://example.com\n",
+                definition(3, "u", "[u]: https://example.com"),
+            ),
+            (
+                "# T\n\n- a\n  - b\n\n    [u]: https://example.com\n    \"t\"\n",
+                definition(6, "u", "[u]: https://example.com\n    \"t\""),
+            ),
+        ] {
+            assert_eq!(listed(content), vec![expected], "{content:?}");
+        }
+    }
+
+    #[test]
+    fn a_repeated_deep_label_is_listed_each_time() {
+        let content = "# T\n\n- a\n  - b\n\n    [u]: /a\n\n    [u]: /b\n";
+        assert_eq!(
+            listed(content),
+            vec![definition(6, "u", "[u]: /a"), definition(8, "u", "[u]: /b")]
+        );
+    }
+
+    #[test]
+    fn indented_text_the_parser_does_not_read_as_a_definition_is_not_listed() {
+        for content in [
+            // A paragraph continuation and an indented code block.
+            "text\n    [u]: /a\n",
+            "# T\n\n    [u]: /a\n",
+            // A blank label is no definition, and must not turn a neighbour into one.
+            "- a\n\n  [ ]: /a\n    [u]: /b\n",
+            "[ ]: /a\n",
+            // The parser reads nothing here until the Jinja control lines are masked.
+            "- a\n  - b\n\n    {% if ok %}\n    [u]: /url\n    {% endif %}\n",
+        ] {
+            assert!(
+                pulldown_cmark::Parser::new_ext(content, crate::utils::rumdl_parser_options_for(content))
+                    .reference_definitions()
+                    .iter()
+                    .next()
+                    .is_none(),
+                "the parser reads no definition: {content:?}"
+            );
+            assert_eq!(listed(content), vec![], "{content:?}");
+        }
+    }
+}
+
+/// The line numbers (1-based) holding a list item and the thematic breaks the
+/// context reads, for one flavor.
+fn list_and_break_lines(content: &str, flavor: MarkdownFlavor) -> (Vec<usize>, Vec<usize>) {
+    let ctx = LintContext::new(content, flavor, None);
+    let items = ctx
+        .lines
+        .iter()
+        .enumerate()
+        .filter(|(_, line)| line.list_item.is_some())
+        .map(|(i, _)| i + 1)
+        .collect();
+    let breaks = ctx
+        .lines
+        .iter()
+        .enumerate()
+        .filter(|(_, line)| line.is_horizontal_rule)
+        .map(|(i, _)| i + 1)
+        .collect();
+    (items, breaks)
+}
+
+#[test]
+fn test_mdx_list_indented_under_a_paragraph_is_a_list() {
+    // MDX has no indented code, so a list indented four or more columns under
+    // a paragraph line is a list (compiled with @mdx-js/mdx: paragraph + list).
+    for (content, expected) in [
+        ("Text:\n    - a\n    - b\n", vec![2, 3]),
+        ("Text:\n    * a\n    * b\n", vec![2, 3]),
+        ("Text:\n    + a\n    + b\n", vec![2, 3]),
+        ("Text:\n        - a\n        - b\n", vec![2, 3]),
+        ("Text:\n    - a\n    - b\n    - c\n", vec![2, 3, 4]),
+        ("Text:\n    1. a\n    2. b\n", vec![2, 3]),
+        ("Text:\n    1) a\n    2) b\n", vec![2, 3]),
+        ("- Text:\n      - a\n      - b\n", vec![1, 2, 3]),
+        ("1. Text:\n       - a\n       - b\n", vec![1, 2, 3]),
+        ("> Text:\n>     - a\n>     - b\n", vec![2, 3]),
+        ("<div />\nText:\n    - a\n    - b\n", vec![3, 4]),
+    ] {
+        let (items, _) = list_and_break_lines(content, MarkdownFlavor::MDX);
+        assert_eq!(items, expected, "{content:?}");
+    }
+}
+
+#[test]
+fn test_mdx_list_indented_under_a_paragraph_keeps_its_controls() {
+    // A marker an ordered list cannot interrupt a paragraph with stays text.
+    assert!(
+        list_and_break_lines("Text:\n    7. a\n    8. b\n", MarkdownFlavor::MDX)
+            .0
+            .is_empty()
+    );
+    // Three spaces and a blank line were lists before and still are.
+    assert_eq!(
+        list_and_break_lines("Text:\n   - a\n   - b\n", MarkdownFlavor::MDX).0,
+        vec![2, 3]
+    );
+    assert_eq!(
+        list_and_break_lines("Text:\n\n    - a\n    - b\n", MarkdownFlavor::MDX).0,
+        vec![3, 4]
+    );
+    // Standard flavor reads the four-space lines as the paragraph's text.
+    assert!(
+        list_and_break_lines("Text:\n    - a\n    - b\n", MarkdownFlavor::Standard)
+            .0
+            .is_empty()
+    );
+    assert!(
+        list_and_break_lines("Text:\n    1. a\n    2. b\n", MarkdownFlavor::Standard)
+            .0
+            .is_empty()
+    );
+}
+
+#[test]
+fn test_mdx_tab_indented_list_under_a_paragraph_keeps_the_commonmark_reading() {
+    // The MDX tree nests the second item of `Text:\n\t- a\n\t- b` inside the
+    // first, where @mdx-js/mdx makes them siblings, so the lines are not
+    // placed from it: MD005 and MD007 would otherwise rewrite them into a list
+    // that renders differently.
+    for content in [
+        "Text:\n\t- a\n\t- b\n",
+        "Text:\n\t1. a\n\t2. b\n",
+        "Text:\n  \t- a\n  \t- b\n",
+    ] {
+        let (items, _) = list_and_break_lines(content, MarkdownFlavor::MDX);
+        assert!(items.is_empty(), "{content:?}: {items:?}");
+    }
+}
+
+#[test]
+fn test_mdx_list_in_a_jsx_element_keeps_the_commonmark_reading() {
+    // The children of a JSX element are not lifted to a list by this reading.
+    let (items, _) = list_and_break_lines("<div>\nText:\n    - a\n    - b\n</div>\n", MarkdownFlavor::MDX);
+    assert!(items.is_empty(), "{items:?}");
+}
+
+#[test]
+fn test_mdx_thematic_break_indented_under_a_paragraph() {
+    // Compiled with @mdx-js/mdx: paragraph + <hr/>.
+    for (content, line) in [
+        ("Text:\n    ***\n", 2),
+        ("Text:\n        ***\n", 2),
+        ("Text:\n\t***\n", 2),
+        ("- Text:\n\n      ***\n", 3),
+        ("[^a]: o\n\n        ***\n\nref[^a]\n", 3),
+        ("<div />\nText:\n    ***\n", 3),
+    ] {
+        let (_, breaks) = list_and_break_lines(content, MarkdownFlavor::MDX);
+        assert_eq!(breaks, vec![line], "{content:?}");
+    }
+}
+
+#[test]
+fn test_mdx_indented_dashes_under_a_paragraph_underline_it() {
+    // Compiled with @mdx-js/mdx: <h2>Text:</h2>, not a break.
+    let (_, breaks) = list_and_break_lines("Text:\n    ---\n", MarkdownFlavor::MDX);
+    assert!(breaks.is_empty(), "{breaks:?}");
+}
+
+#[test]
+fn test_mdx_thematic_break_flag_stands_for_the_whole_line() {
+    // A break sharing its line with a container marker is not a flagged line,
+    // since a fix that deletes the line would delete the marker with it.
+    for content in ["See [^a].\n\n[^a]: ***\n\n# Next\n", "- ***\n", "- a\n\n  - ***\n"] {
+        let (_, breaks) = list_and_break_lines(content, MarkdownFlavor::MDX);
+        assert!(breaks.is_empty(), "{content:?}: {breaks:?}");
+    }
+}
+
+#[test]
+fn test_thematic_break_indented_under_a_paragraph_is_text_outside_mdx() {
+    for flavor in [MarkdownFlavor::Standard, MarkdownFlavor::MkDocs] {
+        let (_, breaks) = list_and_break_lines("Text:\n    ***\n", flavor);
+        assert!(breaks.is_empty(), "{flavor:?}");
+    }
+}
+
+#[test]
+fn test_mdx_footnote_text_is_not_a_list_item() {
+    // @mdx-js/mdx has no footnotes, so `[^a]: *   foo` is paragraph text, while
+    // the bundled tree reads an item in the definition.
+    for content in ["[^a]: *   foo\n", "[^a]: 1. foo\n"] {
+        let (items, _) = list_and_break_lines(content, MarkdownFlavor::MDX);
+        assert!(items.is_empty(), "{content:?}: {items:?}");
+    }
+}
+
+#[test]
+fn test_mdx_break_inside_an_unplaced_tab_item_is_not_flagged() {
+    // The break belongs to the tab-indented item, which is left unplaced, so
+    // the break must not read as a top-level one.
+    let (items, breaks) = list_and_break_lines("Text:\n\t- a\n\n      ***\n\n# Next\n", MarkdownFlavor::MDX);
+    assert!(items.is_empty(), "{items:?}");
+    assert!(breaks.is_empty(), "{breaks:?}");
+}
+
+#[test]
+fn test_mdx_a_tab_in_one_item_keeps_the_commonmark_reading_of_the_whole_list() {
+    // @mdx-js/mdx reads these as one list. The bundled tree nests the tab
+    // item, so placing only the space-indented items would split the list.
+    for content in [
+        "Text:\n    * foo\n\t* b\n",
+        "Text:\n\t* b\n    * foo\n",
+        "Text:\n    * foo\n\t\t* b\n",
+        "Text:\n    * foo\n    * c\n\t* b\n",
+    ] {
+        let (items, _) = list_and_break_lines(content, MarkdownFlavor::MDX);
+        assert!(items.is_empty(), "{content:?}: {items:?}");
+    }
+    // Control: without a tab the same list is placed.
+    let (items, _) = list_and_break_lines("Text:\n    * foo\n    * b\n", MarkdownFlavor::MDX);
+    assert_eq!(items, vec![2, 3]);
+    // A separate list in the same document is unaffected.
+    let (items, _) = list_and_break_lines("Text:\n\t* b\n\nMore:\n\n    * x\n    * y\n", MarkdownFlavor::MDX);
+    assert_eq!(items, vec![6, 7]);
+}

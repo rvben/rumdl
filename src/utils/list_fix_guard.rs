@@ -64,6 +64,14 @@ pub(crate) fn protect_literal_code(ctx: &LintContext, warnings: &mut Vec<LintWar
 /// the rest are applied and compared again, so a document with many broken
 /// lists costs a parse per round rather than per list.
 pub(crate) fn drop_structure_changing_fixes(ctx: &LintContext, warnings: &mut [LintWarning], allowed: Allowed) {
+    if ctx.flavor == crate::config::MarkdownFlavor::MDX {
+        drop_mdx_structure_changing_fixes(ctx, warnings, allowed);
+    } else {
+        drop_commonmark_structure_changing_fixes(ctx, warnings, allowed);
+    }
+}
+
+fn drop_commonmark_structure_changing_fixes(ctx: &LintContext, warnings: &mut [LintWarning], allowed: Allowed) {
     let content = ctx.content;
     if warnings.iter().all(|w| w.fix.is_none()) {
         return;
@@ -169,27 +177,32 @@ const MAX_FIXES_TO_SEPARATE: usize = 16;
 
 /// Remove the fixes that would change what the document parses to as MDX.
 ///
-/// MDX has no indented code and reads other constructs differently from
-/// CommonMark, so the CommonMark parse cannot say whether a fix preserves the
-/// structure. This compares MDX syntax trees instead. Each fix is judged within
-/// the innermost block it edits, so the cost stays linear however many fixes
-/// are withheld (a block with more than a handful is kept or dropped whole), and the fixes kept are applied to the whole document and
-/// compared once more. A document that does not parse as MDX falls back to the
-/// CommonMark comparison.
-pub(crate) fn drop_mdx_structure_changing_fixes(ctx: &LintContext, warnings: &mut [LintWarning]) {
+/// Compare the complete edit using MDX syntax and the rule's allowed changes.
+/// When it changes the tree, test fixes within their source blocks and verify the
+/// survivors together. Unparseable MDX uses the CommonMark recovery comparison.
+fn drop_mdx_structure_changing_fixes(ctx: &LintContext, warnings: &mut [LintWarning], allowed: Allowed) {
     let content = ctx.content;
     if warnings.iter().all(|w| w.fix.is_none()) {
         return;
     }
-    let (Some(before), Some(blocks)) = (
-        crate::lint_context::mdx_structure_signature(content),
-        crate::lint_context::mdx_leaf_block_ranges(content),
-    ) else {
-        // Without an MDX tree to compare, the CommonMark reading is the only
-        // evidence there is.
-        drop_structure_changing_fixes(ctx, warnings, Allowed::Nothing);
+    let signature = |source: &str| crate::lint_context::mdx_structure_signature(source, allowed == Allowed::ListStart);
+    let Some(source) = ctx.mdx_guard_source(allowed == Allowed::ListStart) else {
+        drop_commonmark_structure_changing_fixes(ctx, warnings, allowed);
         return;
     };
+    let metadata = &content[..source.body_start];
+    let whole_signature = |source: &str| source.strip_prefix(metadata).and_then(signature);
+    // A list's marker and the lines it owns can span multiple leaf blocks.
+    // Compare the complete edit first, in its actual container.
+    if apply_warning_fixes(content, warnings)
+        .ok()
+        .and_then(|fixed| whole_signature(&fixed))
+        .as_ref()
+        == Some(&source.signature)
+    {
+        return;
+    }
+    let blocks = &source.blocks;
     let block_of = |offset: usize| {
         blocks
             .partition_point(|block| block.start <= offset)
@@ -220,7 +233,7 @@ pub(crate) fn drop_mdx_structure_changing_fixes(ctx: &LintContext, warnings: &mu
         let range = &blocks[*block];
         let slice = &content[range.clone()];
         let start = range.start;
-        let slice_before = crate::lint_context::mdx_structure_signature(slice);
+        let slice_before = signature(slice);
         let shifted = |i: usize| {
             let mut warning = warnings[i].clone();
             if let Some(fix) = warning.fix.as_mut() {
@@ -235,7 +248,7 @@ pub(crate) fn drop_mdx_structure_changing_fixes(ctx: &LintContext, warnings: &mu
             slice_before.is_some()
                 && apply_warning_fixes(slice, &subset)
                     .ok()
-                    .and_then(|fixed| crate::lint_context::mdx_structure_signature(&fixed))
+                    .and_then(|fixed| signature(&fixed))
                     == slice_before
         };
         let positions: Vec<usize> = (0..members.len()).collect();
@@ -254,8 +267,8 @@ pub(crate) fn drop_mdx_structure_changing_fixes(ctx: &LintContext, warnings: &mu
         let subset: Vec<LintWarning> = chosen.iter().map(|&i| warnings[i].clone()).collect();
         apply_warning_fixes(content, &subset)
             .ok()
-            .and_then(|fixed| crate::lint_context::mdx_structure_signature(&fixed))
-            .is_some_and(|after| after == before)
+            .and_then(|fixed| whole_signature(&fixed))
+            .is_some_and(|after| after == source.signature)
     };
     let with_unplaced: Vec<usize> = kept.iter().chain(&unplaced).copied().collect();
     if preserves_whole(&with_unplaced) {
@@ -1050,7 +1063,7 @@ mod tests {
 
     fn mdx_guard(content: &str, warnings: &mut [LintWarning]) {
         let ctx = LintContext::new(content, MarkdownFlavor::MDX, None);
-        drop_mdx_structure_changing_fixes(&ctx, warnings);
+        drop_structure_changing_fixes(&ctx, warnings, Allowed::Nothing);
     }
 
     #[test]

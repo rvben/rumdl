@@ -307,17 +307,17 @@ impl Rule for MD031BlanksAroundFences {
             // Skip if right after frontmatter
             // Skip if right after a Pandoc/Quarto div marker in Pandoc-compatible flavor
             // Use is_effectively_empty_line to handle blockquote blank lines (issue #284)
-            let prev_line_is_pandoc_marker = *opening_line > 0 && is_pandoc_div_marker(lines[*opening_line - 1]);
-            if *opening_line > 0
-                && !Self::is_effectively_empty_line(*opening_line - 1, lines, ctx)
-                && !Self::is_right_after_frontmatter(*opening_line, ctx)
+            let anchor = ctx.myst_block_start(*opening_line);
+            let prev_line_is_pandoc_marker = anchor > 0 && is_pandoc_div_marker(lines[anchor - 1]);
+            if anchor > 0
+                && !Self::is_effectively_empty_line(anchor - 1, lines, ctx)
+                && !Self::is_right_after_frontmatter(anchor, ctx)
                 && !prev_line_is_pandoc_marker
-                && !Self::begins_bare_item(ctx, &bare_items, *opening_line)
+                && !Self::begins_bare_item(ctx, &bare_items, anchor)
             {
-                let (start_line, start_col, end_line, end_col) =
-                    calculate_line_range(*opening_line + 1, lines[*opening_line]);
+                let (start_line, start_col, end_line, end_col) = calculate_line_range(anchor + 1, lines[anchor]);
 
-                let bq_prefix = ctx.blockquote_prefix_for_blank_line(*opening_line);
+                let bq_prefix = ctx.blockquote_prefix_for_blank_line(anchor);
                 warnings.push(LintWarning {
                     rule_name: Some(self.name().to_string()),
                     line: start_line,
@@ -327,7 +327,7 @@ impl Rule for MD031BlanksAroundFences {
                     message: "No blank line before fenced code block".to_string(),
                     severity: Severity::Warning,
                     fix: Some(Fix::new(
-                        ctx.line_column_byte_range_with_length(*opening_line + 1, 1, 0),
+                        ctx.line_column_byte_range_with_length(anchor + 1, 1, 0),
                         format!("{bq_prefix}\n"),
                     )),
                 });
@@ -425,15 +425,15 @@ impl Rule for MD031BlanksAroundFences {
             let myst_blocks = Self::myst_directive_line_ranges(ctx);
             for (opening_line, closing_line) in &myst_blocks {
                 // Check for blank line before opener
-                if *opening_line > 0
-                    && !Self::is_effectively_empty_line(*opening_line - 1, lines, ctx)
-                    && !Self::is_right_after_frontmatter(*opening_line, ctx)
+                let anchor = ctx.myst_block_start(*opening_line);
+                if anchor > 0
+                    && !Self::is_effectively_empty_line(anchor - 1, lines, ctx)
+                    && !Self::is_right_after_frontmatter(anchor, ctx)
                     && should_require_blank_line(*opening_line)
-                    && !Self::begins_bare_item(ctx, &bare_items, *opening_line)
+                    && !Self::begins_bare_item(ctx, &bare_items, anchor)
                 {
-                    let (start_line, start_col, end_line, end_col) =
-                        calculate_line_range(*opening_line + 1, lines[*opening_line]);
-                    let bq_prefix = ctx.blockquote_prefix_for_blank_line(*opening_line);
+                    let (start_line, start_col, end_line, end_col) = calculate_line_range(anchor + 1, lines[anchor]);
+                    let bq_prefix = ctx.blockquote_prefix_for_blank_line(anchor);
                     warnings.push(LintWarning {
                         rule_name: Some(self.name().to_string()),
                         line: start_line,
@@ -443,7 +443,7 @@ impl Rule for MD031BlanksAroundFences {
                         message: "No blank line before MyST directive".to_string(),
                         severity: Severity::Warning,
                         fix: Some(Fix::new(
-                            ctx.line_column_byte_range_with_length(*opening_line + 1, 1, 0),
+                            ctx.line_column_byte_range_with_length(anchor + 1, 1, 0),
                             format!("{bq_prefix}\n"),
                         )),
                     });
@@ -604,6 +604,11 @@ impl Rule for MD031BlanksAroundFences {
     /// Get the category of this rule for selective processing
     fn category(&self) -> RuleCategory {
         RuleCategory::CodeBlock
+    }
+
+    // Colon directives and admonitions can occur in documents with no code syntax.
+    fn skippable_by_category(&self) -> bool {
+        false
     }
 
     /// Check if this rule should be skipped

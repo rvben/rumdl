@@ -181,7 +181,15 @@ This is another very long line that exceeds 80 characters and should trigger MD0
     .unwrap();
 
     // All warnings should be from lines after the enable comment
-    for warning in &warnings {
+    assert_eq!(
+        warnings
+            .iter()
+            .filter(|w| w.rule_name.as_deref() == Some("MD098"))
+            .map(|w| w.line)
+            .collect::<Vec<_>>(),
+        [3]
+    );
+    for warning in warnings.iter().filter(|w| w.rule_name.as_deref() != Some("MD098")) {
         assert!(
             warning.line >= 11,
             "Warning on line {} should have been disabled",

@@ -106,7 +106,7 @@ Add to `.pre-commit-config.yaml`:
 ```yaml
 repos:
   - repo: https://github.com/rvben/rumdl-pre-commit
-    rev: v0.3.11  # Use latest version
+    rev: v0.4.1  # Use latest version
     hooks:
       - id: rumdl
 ```
@@ -156,5 +156,5 @@ Each line shows:
 ## Next Steps
 
 - [CLI Commands](../usage/cli.md) - Full command reference
-- [Rules Reference](../rules.md) - Explore all <!-- RULE_COUNT -->91<!-- /RULE_COUNT --> rules
+- [Rules Reference](../rules.md) - Explore all <!-- RULE_COUNT -->94<!-- /RULE_COUNT --> rules
 - [Configuration](../global-settings.md) - Advanced configuration options

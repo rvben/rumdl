@@ -328,6 +328,8 @@ fn pass_stdin_through(args: &crate::CheckArgs) -> Option<bool> {
 /// discovery config warning was already seen (the classes decided in
 /// `run_check`); combined with inline-comment detection here it drives the
 /// `--deny-config-warnings` exit, which this function owns for the stdin path.
+/// `config` is the one [`crate::resolution::resolve_stdin_config`] resolved for
+/// the `--stdin-filename`, with that name recorded for site detection.
 pub fn process_stdin(
     rules: &[Box<dyn Rule>],
     args: &crate::CheckArgs,

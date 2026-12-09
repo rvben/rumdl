@@ -52,6 +52,16 @@ impl<'de> Deserialize<'de> for ColumnAlign {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum EmptyCell {
+    /// Use one space between pipes when the padding width is one.
+    #[default]
+    Single,
+    /// Apply the full padding on both sides of empty content.
+    Padded,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, schemars::JsonSchema)]
 pub struct MD060Config {
     #[serde(default = "default_enabled")]
@@ -190,6 +200,12 @@ pub struct MD060Config {
     /// ```
     #[serde(default, rename = "pad-width", deserialize_with = "deserialize_pad_width")]
     pub pad_width: Option<usize>,
+
+    /// Empty cells in unaligned rows with one space of cell padding.
+    /// Use `single` for one space between pipes (mdformat), or `padded`
+    /// for two (Mintlify). Other padding widths use the full padding on both sides.
+    #[serde(default, rename = "empty-cell")]
+    pub empty_cell: EmptyCell,
 }
 
 fn deserialize_pad_width<'de, D>(deserializer: D) -> Result<Option<usize>, D::Error>
@@ -215,6 +231,7 @@ impl Default for MD060Config {
             loose_last_column: false,
             aligned_delimiter: false,
             pad_width: None,
+            empty_cell: EmptyCell::default(),
         }
     }
 }

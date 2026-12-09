@@ -1541,6 +1541,7 @@ impl SourcedConfig<ConfigLoaded> {
             Self::load_explicit_config(&mut sourced_config, path, inheritance_base.or(start_dir))?;
         } else if skip_auto_discovery {
             log::debug!("[rumdl-config] Skipping config discovery due to --no-config/--isolated flag");
+            sourced_config.isolated = true;
             for stage in [SearchStage::Project, SearchStage::User] {
                 sourced_config.discovery_trace.record(TraceEvent::Skipped {
                     stage,
@@ -1716,6 +1717,7 @@ impl SourcedConfig<ConfigLoaded> {
             discovery_warnings: self.discovery_warnings,
             discovery_trace: self.discovery_trace,
             validation_warnings: warnings,
+            isolated: self.isolated,
             _state: PhantomData,
         })
     }
@@ -1754,6 +1756,7 @@ impl SourcedConfig<ConfigLoaded> {
             discovery_warnings: self.discovery_warnings,
             discovery_trace: self.discovery_trace,
             validation_warnings: Vec::new(),
+            isolated: self.isolated,
             _state: PhantomData,
         }
     }
@@ -1900,6 +1903,14 @@ impl From<SourcedConfig<ConfigValidated>> for Config {
         }
         // Enable is "explicit" if it was set by something other than the Default source
         let enable_is_explicit = sourced.global.enable.source != ConfigSource::Default;
+        // A site decides the flavor of its pages only when nothing else was asked
+        // for: a `flavor` set anywhere, even to `standard`, is the user's choice.
+        // Sites are read from the filesystem, so only the builds that have one
+        // look for them: native and WASI, not the browser.
+        let docs_projects = (cfg!(any(feature = "native", feature = "wasi"))
+            && !sourced.isolated
+            && sourced.global.flavor.source == ConfigSource::Default)
+            .then(Arc::default);
 
         #[allow(deprecated)]
         let global = GlobalConfig {
@@ -1935,6 +1946,8 @@ impl From<SourcedConfig<ConfigValidated>> for Config {
             project_root: sourced.project_root,
             per_file_ignores_cache: Arc::new(OnceLock::new()),
             per_file_flavor_cache: Arc::new(OnceLock::new()),
+            docs_projects,
+            given_as: Default::default(),
             canonical_project_root_cache: Arc::new(OnceLock::new()),
         };
 

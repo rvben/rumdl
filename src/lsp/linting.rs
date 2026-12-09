@@ -17,6 +17,28 @@ use super::server::RumdlLanguageServer;
 use super::types::{IndexState, warning_to_code_actions_with_md013_config, warnings_to_diagnostics};
 use crate::rules::md013_line_length::MD013Config;
 
+/// `config` with the document's own `rumdl-configure-file` overrides applied.
+///
+/// The directives are found the way linting finds them, in the text after any
+/// BOM and by the document's flavor: one in a MkDocs admonition counts, one in
+/// a code block does not.
+pub(super) fn with_inline_overrides(
+    config: crate::config::Config,
+    text: &str,
+    path: Option<&std::path::Path>,
+) -> crate::config::Config {
+    if !text.contains("configure-file") {
+        return config;
+    }
+    let flavor = match path {
+        Some(path) => config.get_flavor_for_file(path),
+        None => config.markdown_flavor(),
+    };
+    let text = crate::utils::bom::strip_bom(text);
+    let ctx = crate::lint_context::LintContext::new(text, flavor, path.map(std::path::Path::to_path_buf));
+    config.merge_with_inline_config(ctx.inline_config())
+}
+
 impl RumdlLanguageServer {
     /// The configuration governing a document: the one discovered for its path,
     /// or the server's own when the document names no file.
@@ -110,16 +132,13 @@ impl RumdlLanguageServer {
         }
 
         // Resolve configuration for this specific file
-        let file_path = super::resolve_uri(uri);
-        let file_config = if let Some(ref path) = file_path {
-            self.resolve_config_for_file(path).await
-        } else {
-            // Fallback to global config for non-file URIs
-            (*self.rumdl_config.read().await).clone()
-        };
+        let (file_path, file_config) = self.document_config(uri).await;
 
         // Merge LSP settings with file config based on configuration_preference
         let rumdl_config = self.merge_lsp_settings(file_config, &lsp_config);
+        if let Some(path) = &file_path {
+            self.report_site_config_problem(&rumdl_config, path).await;
+        }
 
         let all_rules = rules::all_rules(&rumdl_config);
         // Use the standard filter_rules function which respects config's disabled rules
@@ -290,17 +309,35 @@ impl RumdlLanguageServer {
             return false;
         }
         let lsp_config = self.config.read().await.clone();
-        let file_path = super::resolve_uri(uri);
-        let file_config = if let Some(path) = &file_path {
-            self.resolve_config_for_file(path).await
-        } else {
-            (*self.rumdl_config.read().await).clone()
-        };
+        let (_, file_config) = self.document_config(uri).await;
         let config = self.merge_lsp_settings(file_config, &lsp_config);
         let all_rules = rules::all_rules(&config);
         let selected = rules::filter_rules(&all_rules, &config.global);
         let selected = self.apply_lsp_config_overrides(selected, &lsp_config);
         crate::merge_conflict::detect_for_rules(text, &selected, &config, super::match_path(uri).as_deref()).is_some()
+    }
+
+    /// Tell the client, once per configuration load, that the MkDocs or
+    /// Zensical config of the document's site could not be read, so the page
+    /// is linted as standard Markdown. The CLI reports the same problem as a
+    /// config warning; an editor has no exit code, so it goes to the log.
+    pub(super) async fn report_site_config_problem(&self, config: &crate::config::Config, path: &std::path::Path) {
+        if !config.detects_docs_projects() {
+            return;
+        }
+        let Some(problem) = config.resolve_flavor(path).site_problem else {
+            return;
+        };
+        let message = format!("rumdl: {problem}");
+        let newly_seen = self
+            .reported_site_problems
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(message.clone());
+        if newly_seen {
+            log::warn!("{message}");
+            self.client.log_message(MessageType::WARNING, message).await;
+        }
     }
 
     /// Apply all available fixes to a document
@@ -315,13 +352,7 @@ impl RumdlLanguageServer {
         drop(config_guard);
 
         // Resolve configuration for this specific file
-        let file_path = super::resolve_uri(uri);
-        let file_config = if let Some(ref path) = file_path {
-            self.resolve_config_for_file(path).await
-        } else {
-            // Fallback to global config for non-file URIs
-            (*self.rumdl_config.read().await).clone()
-        };
+        let (file_path, file_config) = self.document_config(uri).await;
 
         // Merge LSP settings with file config based on configuration_preference
         let rumdl_config = self.merge_lsp_settings(file_config, &lsp_config);
@@ -565,13 +596,7 @@ impl RumdlLanguageServer {
         drop(config_guard);
 
         // Resolve configuration for this specific file
-        let file_path = super::resolve_uri(uri);
-        let file_config = if let Some(ref path) = file_path {
-            self.resolve_config_for_file(path).await
-        } else {
-            // Fallback to global config for non-file URIs
-            (*self.rumdl_config.read().await).clone()
-        };
+        let (file_path, file_config) = self.document_config(uri).await;
 
         // Merge LSP settings with file config based on configuration_preference
         let rumdl_config = self.merge_lsp_settings(file_config, &lsp_config);
@@ -604,12 +629,8 @@ impl RumdlLanguageServer {
 
         // Extract MD013 config once so the "Reflow paragraph" action respects user settings,
         // including the document's own `rumdl-configure-file` overrides.
-        let md013_config = if text.contains("configure-file") {
-            let inline_config = crate::inline_config::InlineConfig::from_content(text);
-            MD013Config::from_document_config(&rumdl_config.merge_with_inline_config(&inline_config))
-        } else {
-            MD013Config::from_document_config(&rumdl_config)
-        };
+        let md013_config =
+            MD013Config::from_document_config(&with_inline_overrides(rumdl_config.clone(), text, file_path.as_deref()));
 
         let run = crate::document_run::DocumentRun::new(text, &filtered_rules, &rumdl_config);
         let run = match file_path.as_deref() {
