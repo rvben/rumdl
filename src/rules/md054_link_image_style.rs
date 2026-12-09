@@ -2942,6 +2942,59 @@ mod fix_tests {
     }
 
     #[test]
+    fn fix_writes_no_backslash_escape_python_markdown_or_kramdown_keeps() {
+        let fixed = |config: MD054Config, content: &str, flavor| {
+            MD054LinkImageStyle::from_config_struct(config)
+                .fix(&LintContext::new(content, flavor, None))
+                .unwrap()
+        };
+        let to_inline = || MD054Config {
+            full: false,
+            preferred_style: PreferredStyles::from_iter([PreferredStyle::Collapsed, PreferredStyle::Inline]),
+            ..Default::default()
+        };
+        let to_full = || MD054Config {
+            inline: false,
+            preferred_style: PreferredStyles::single(PreferredStyle::Full),
+            ..Default::default()
+        };
+        // Python-Markdown and kramdown keep `\&` in a destination or title,
+        // in an inline link and a definition alike.
+        for flavor in [MarkdownFlavor::MkDocs, MarkdownFlavor::Kramdown] {
+            for content in ["[a][b]\n\n[b]: /url \"A & B\"\n", "[a][b]\n\n[b]: </p?a=1&b=2;c=3>\n"] {
+                assert_eq!(fixed(to_inline(), content, flavor), content, "{flavor:?}");
+            }
+            for content in ["[x](/url \"A & B\")\n", "[x](/p?a=1&b=2;c=3)\n"] {
+                assert_eq!(fixed(to_full(), content, flavor), content, "{flavor:?}");
+            }
+            // Control: nothing to escape.
+            assert_eq!(
+                fixed(to_inline(), "[a][b]\n\n[b]: /url \"A B\"\n", flavor),
+                "[a](/url \"A B\")\n\n[b]: /url \"A B\"\n",
+                "{flavor:?}"
+            );
+            assert_eq!(
+                fixed(to_full(), "[x](/url \"A B\")\n", flavor),
+                "[x][x]\n\n[x]: /url \"A B\"\n",
+                "{flavor:?}"
+            );
+        }
+        // Pandoc and CommonMark drop the backslash.
+        for flavor in [MarkdownFlavor::Standard, MarkdownFlavor::Pandoc] {
+            assert_eq!(
+                fixed(to_inline(), "[a][b]\n\n[b]: /url \"A & B\"\n", flavor),
+                "[a](/url \"A \\& B\")\n\n[b]: /url \"A & B\"\n",
+                "{flavor:?}"
+            );
+            assert_eq!(
+                fixed(to_full(), "[x](/url \"A & B\")\n", flavor),
+                "[x][x]\n\n[x]: /url \"A \\& B\"\n",
+                "{flavor:?}"
+            );
+        }
+    }
+
+    #[test]
     fn fix_keeps_the_definition_of_a_mkdocs_reference_it_restyles() {
         let fixed = |config: MD054Config, content: &str| {
             MD054LinkImageStyle::from_config_struct(config)

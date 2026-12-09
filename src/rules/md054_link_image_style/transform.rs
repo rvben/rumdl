@@ -191,7 +191,8 @@ fn target_styles(source: Style, facts: LinkFacts, cfg: &MD054Config) -> impl Ite
 /// Convert a link or image to the first target style of `target_styles` that
 /// it can take and the flavor reads back as written. A target `convert` cannot
 /// build gives way to the next, and so does one that needs a definition the flavor
-/// cannot read, or in MkDocs one that needs escapes.
+/// cannot read, or in MkDocs and kramdown one that writes a destination or title
+/// with escapes.
 fn convert_to_first_readable(
     ctx: &LintContext,
     source: Style,
@@ -205,6 +206,9 @@ fn convert_to_first_readable(
         if needs_definition(source, target) && unreadable_as_definition(ctx, url, title) {
             continue;
         }
+        if matches!(target, Style::Inline | Style::UrlInline) && writes_kept_escape(ctx, url, title) {
+            continue;
+        }
         // A target this link cannot take, such as a collapsed form whose label is
         // already another destination's, leaves the next one to try.
         let Some((edit, new_ref)) = convert(target, labels) else {
@@ -212,7 +216,7 @@ fn convert_to_first_readable(
         };
         // A new definition that needs escapes is withheld, and so is the label it took.
         if let Some(def) = &new_ref
-            && escaped_in_mkdocs_definition(ctx, &def.url, def.title.as_deref())
+            && writes_kept_escape(ctx, &def.url, def.title.as_deref())
         {
             labels.release(&def.label, &def.url, def.title.as_deref());
             continue;
@@ -651,11 +655,14 @@ fn unreadable_as_definition(ctx: &LintContext, url: &str, title: Option<&str>) -
     }
 }
 
-/// Whether a new MkDocs definition for this destination and title needs a backslash
-/// escape, which Python-Markdown keeps in a definition's destination and title.
-fn escaped_in_mkdocs_definition(ctx: &LintContext, url: &str, title: Option<&str>) -> bool {
-    ctx.flavor == crate::config::MarkdownFlavor::MkDocs
-        && (format_url_destination(url).is_some_and(|dest| dest.contains('\\')) || format_title(title).contains('\\'))
+/// Whether writing this destination and title anew, in an inline link or a
+/// definition, needs a backslash escape the flavor's reader keeps: Python-Markdown
+/// and kramdown keep `\&` in both, where CommonMark and Pandoc drop it.
+fn writes_kept_escape(ctx: &LintContext, url: &str, title: Option<&str>) -> bool {
+    matches!(
+        ctx.flavor,
+        crate::config::MarkdownFlavor::MkDocs | crate::config::MarkdownFlavor::Kramdown
+    ) && (format_url_destination(url).is_some_and(|dest| dest.contains('\\')) || format_title(title).contains('\\'))
 }
 
 /// The label of the definition written in `source`, between its brackets.
