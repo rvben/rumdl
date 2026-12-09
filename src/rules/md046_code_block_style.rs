@@ -4433,4 +4433,27 @@ More text
             vec![(5, "Use fenced code blocks")]
         );
     }
+
+    #[test]
+    fn test_issue_1066_indented_admonition_after_html_comment() {
+        let rule = MD046CodeBlockStyle::new(CodeBlockStyle::Consistent);
+        let content = r#"```py
+```
+
+- foo
+
+    <!-- dprint-ignore -->
+    !!! foo
+
+        asdfasdf"#;
+
+        let ctx = LintContext::new(content, crate::config::MarkdownFlavor::MkDocs, None);
+        let result = rule.check(&ctx).unwrap();
+
+        assert_eq!(
+            result.len(),
+            0,
+            "An indented MkDocs admonition preceded by an HTML comment should not be MD046 code"
+        );
+    }
 }

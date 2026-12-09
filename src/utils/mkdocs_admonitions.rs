@@ -104,6 +104,20 @@ pub(crate) fn opener_lines(lines: &[&str], in_fence: &[bool]) -> Vec<bool> {
     let nested = LazyCell::new(|| {
         // Raw HTML is stashed before Python-Markdown parses lists. A list
         // marker inside it cannot own an indented block after the closing tag.
+        // Keep the stashed line's indentation: an HTML comment written at a
+        // list item's content column is still part of that item, so the
+        // container margin below it still decides whether an indented
+        // directive opener is structural.
+        let placeholders: Vec<Option<String>> = (0..lines.len())
+            .map(|i| {
+                let Some(raw) = raw_html.as_ref() else { return None };
+                if !raw[i] || (i > 0 && raw[i - 1]) {
+                    return None;
+                }
+                let indent = lines[i].len() - lines[i].trim_start_matches([' ', '\t']).len();
+                Some(format!("{}\u{2}html\u{3}", &lines[i][..indent]))
+            })
+            .collect();
         let visible: Vec<_> = lines
             .iter()
             .enumerate()
@@ -114,7 +128,7 @@ pub(crate) fn opener_lines(lines: &[&str], in_fence: &[bool]) -> Vec<bool> {
                 } else if i > 0 && raw[i - 1] {
                     ""
                 } else {
-                    "\u{2}html\u{3}"
+                    placeholders[i].as_deref().unwrap_or("\u{2}html\u{3}")
                 }
             })
             .collect();
