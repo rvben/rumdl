@@ -197,7 +197,8 @@ fn target_styles(source: Style, facts: LinkFacts, cfg: &MD054Config) -> impl Ite
 /// it can take and the flavor reads back as written. A target `convert` cannot
 /// build gives way to the next, and so does one that needs a definition the flavor
 /// cannot read, or in MkDocs and kramdown one that writes a destination or title
-/// with escapes.
+/// with escapes, or in MkDocs one that writes a label with other whitespace than
+/// single spaces between words.
 fn convert_to_first_readable(
     ctx: &LintContext,
     source: Style,
@@ -216,14 +217,19 @@ fn convert_to_first_readable(
         }
         // A target this link cannot take, such as a collapsed form whose label is
         // already another destination's, leaves the next one to try.
+        labels.begin();
         let Some((edit, new_ref)) = convert(target, labels) else {
             continue;
         };
         // A new definition that needs escapes is withheld, and so is the label it took.
+        // So is one Python-Markdown would not match: it finds a label written with
+        // other whitespace than single spaces between words under no reference.
         if let Some(def) = &new_ref
-            && writes_kept_escape(ctx, &def.url, def.title.as_deref())
+            && (writes_kept_escape(ctx, &def.url, def.title.as_deref())
+                || (ctx.flavor == crate::config::MarkdownFlavor::MkDocs
+                    && !label_written_plainly(&format!("[{}]", def.label))))
         {
-            labels.release(&def.label, &def.url, def.title.as_deref());
+            labels.roll_back();
             continue;
         }
         return Some((edit, new_ref));

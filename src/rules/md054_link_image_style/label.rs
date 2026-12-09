@@ -136,8 +136,16 @@ pub(super) struct LabelGenerator {
     /// `(url, title)` pairs that came from existing reference definitions in
     /// the document. Reuses of these do NOT need a new ref def emitted.
     existing_defs: HashSet<DefKey>,
+    /// The entries inserted since `begin`, which `roll_back` removes.
+    inserted: Vec<Inserted>,
     /// Whether the flavor folds the case of a label fully, as CommonMark does.
     folds_case: bool,
+}
+
+/// An entry a conversion added to a `LabelGenerator`.
+enum Inserted {
+    Label(String),
+    Def(DefKey),
 }
 
 impl LabelGenerator {
@@ -191,6 +199,7 @@ impl LabelGenerator {
             by_label,
             by_def,
             existing_defs,
+            inserted: Vec::new(),
             folds_case: false,
         }
     }
@@ -211,6 +220,39 @@ impl LabelGenerator {
         }
     }
 
+    /// Start a conversion attempt that `roll_back` can undo.
+    pub(super) fn begin(&mut self) {
+        self.inserted.clear();
+    }
+
+    /// Undo the labels and destinations taken since `begin`, for a conversion
+    /// that is not written after all. Entries an earlier conversion or an
+    /// existing definition made stay, as the attempt only reused them.
+    pub(super) fn roll_back(&mut self) {
+        for entry in self.inserted.drain(..) {
+            match entry {
+                Inserted::Label(key) => {
+                    self.by_label.remove(&key);
+                }
+                Inserted::Def(key) => {
+                    self.by_def.remove(&key);
+                }
+            }
+        }
+    }
+
+    fn insert_label(&mut self, normalized: String, target: ExistingTarget) {
+        self.inserted.push(Inserted::Label(normalized.clone()));
+        self.by_label.insert(normalized, target);
+    }
+
+    fn insert_def(&mut self, key: DefKey, label: &str) {
+        if let std::collections::hash_map::Entry::Vacant(entry) = self.by_def.entry(key) {
+            self.inserted.push(Inserted::Def(entry.key().clone()));
+            entry.insert(label.to_string());
+        }
+    }
+
     /// Reserve `label` *exactly* (no `-N` suffixing) for `(url, title)`.
     ///
     /// Returns `None` when the normalized label is reserved by template code or
@@ -228,7 +270,7 @@ impl LabelGenerator {
         match self.by_label.get(&normalized) {
             Some(existing) if existing.resolves_to(label, url, title, self.folds_case) => {
                 let is_new = !self.existing_defs.contains(&key);
-                self.by_def.entry(key).or_insert_with(|| label.to_string());
+                self.insert_def(key, label);
                 Some(LabelChoice {
                     label: label.to_string(),
                     is_new,
@@ -236,7 +278,7 @@ impl LabelGenerator {
             }
             Some(_) => None,
             None => {
-                self.by_label.insert(
+                self.insert_label(
                     normalized,
                     ExistingTarget {
                         url: url.to_string(),
@@ -245,24 +287,12 @@ impl LabelGenerator {
                         lowercased: normalize_label(label),
                     },
                 );
-                self.by_def.entry(key).or_insert_with(|| label.to_string());
+                self.insert_def(key, label);
                 Some(LabelChoice {
                     label: label.to_string(),
                     is_new: true,
                 })
             }
-        }
-    }
-
-    /// Forget `label` and its destination, given to a new definition that is not
-    /// written after all. A destination left pointing at the label would hand
-    /// it to a later link after another destination has taken it; one pointing
-    /// at a different label, such as an existing definition's, keeps it.
-    pub(super) fn release(&mut self, label: &str, url: &str, title: Option<&str>) {
-        self.by_label.remove(&fold_reference_label(label));
-        let key: DefKey = (url.to_string(), title.map(str::to_string));
-        if self.by_def.get(&key).is_some_and(|owner| owner == label) {
-            self.by_def.remove(&key);
         }
     }
 
@@ -304,7 +334,7 @@ impl LabelGenerator {
                     // the label came from a pre-existing definition, no new ref
                     // def is needed.
                     let is_new = !self.existing_defs.contains(&key);
-                    self.by_def.insert(key, candidate.clone());
+                    self.insert_def(key, &candidate);
                     return LabelChoice {
                         label: candidate,
                         is_new,
@@ -315,7 +345,7 @@ impl LabelGenerator {
                     suffix += 1;
                 }
                 None => {
-                    self.by_label.insert(
+                    self.insert_label(
                         normalized,
                         ExistingTarget {
                             url: url.to_string(),
@@ -324,7 +354,7 @@ impl LabelGenerator {
                             lowercased: normalize_label(&candidate),
                         },
                     );
-                    self.by_def.insert(key, candidate.clone());
+                    self.insert_def(key, &candidate);
                     return LabelChoice {
                         label: candidate,
                         is_new: true,
@@ -415,10 +445,11 @@ mod tests {
         );
         let mut generator = with_existing(vec![("STRASSE", "/p", None)]);
         assert_eq!(generator.label_for("stra\u{df}e", "/q", None).label, "stra\u{df}e-2");
-        // A released label is free again under the key it was taken by.
+        // A label rolled back is free again under the key it was taken by.
         let mut generator = no_existing();
+        generator.begin();
         assert_eq!(generator.label_for("stra\u{df}e", "/a", None).label, "stra\u{df}e");
-        generator.release("stra\u{df}e", "/a", None);
+        generator.roll_back();
         assert!(
             generator
                 .reserve_exact("stra\u{df}e", "/b", None)

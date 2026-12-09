@@ -1634,6 +1634,25 @@ mod fix_tests {
     }
 
     #[test]
+    fn fix_given_up_keeps_the_labels_earlier_links_took() {
+        // The middle link's collapsed form would need a definition labeled `a  b`,
+        // which MkDocs does not write; giving it up must not free the `a b` the
+        // first link took, or the last link takes it for another destination. A
+        // later pass collapses the middle link onto the definition written here.
+        let config = md054_config::MD054Config {
+            inline: false,
+            preferred_style: PreferredStyles::single(PreferredStyle::Collapsed),
+            ..Default::default()
+        };
+        let rule = MD054LinkImageStyle::from_config_struct(config);
+        let content = "[a b](/one) and [a  b](/one) and [a b](/two)\n";
+        let got = rule
+            .fix(&LintContext::new(content, MarkdownFlavor::MkDocs, None))
+            .unwrap();
+        assert_eq!(got, "[a b][] and [a  b](/one) and [a b](/two)\n\n[a b]: /one\n");
+    }
+
+    #[test]
     fn fix_preferred_style_list_falls_back_to_next_when_first_unreachable() {
         // List `[autolink, full]`: URL is not autolinkable (relative), so the
         // first entry isn't reachable. Must fall back to the second (`full`).
@@ -3019,6 +3038,48 @@ mod fix_tests {
             ))
             .unwrap(),
             "[x][r]\n\n[r]: /p&amp;q\n"
+        );
+    }
+
+    #[test]
+    fn fix_writes_no_mkdocs_definition_with_a_label_python_markdown_misses() {
+        let fixed = |preferred: &[PreferredStyle], content: &str, flavor| {
+            MD054LinkImageStyle::from_config_struct(MD054Config {
+                inline: false,
+                preferred_style: preferred.iter().copied().collect(),
+                ..Default::default()
+            })
+            .fix(&LintContext::new(content, flavor, None))
+            .unwrap()
+        };
+        let shortcut_or_collapsed = [PreferredStyle::Shortcut, PreferredStyle::Collapsed];
+        // Python-Markdown finds no definition whose label holds more than single
+        // spaces between words.
+        for content in [
+            "[a  b](/one)\n",
+            "[a  b](/one)(extra)\n",
+            "[a\tb](/one)\n",
+            "[ a](/one)\n",
+        ] {
+            assert_eq!(
+                fixed(&shortcut_or_collapsed, content, MarkdownFlavor::MkDocs),
+                content,
+                "{content:?}"
+            );
+        }
+        // A full reference takes a generated label instead.
+        assert_eq!(
+            fixed(&[PreferredStyle::Full], "[a  b](/one)\n", MarkdownFlavor::MkDocs),
+            "[a  b][a-b]\n\n[a-b]: /one\n"
+        );
+        // Controls: a plain label in MkDocs, and the same label elsewhere.
+        assert_eq!(
+            fixed(&shortcut_or_collapsed, "[a b](/one)\n", MarkdownFlavor::MkDocs),
+            "[a b]\n\n[a b]: /one\n"
+        );
+        assert_eq!(
+            fixed(&shortcut_or_collapsed, "[a  b](/one)\n", MarkdownFlavor::Kramdown),
+            "[a  b]\n\n[a  b]: /one\n"
         );
     }
 
