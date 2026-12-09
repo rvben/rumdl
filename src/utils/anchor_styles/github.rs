@@ -98,12 +98,13 @@ pub fn heading_to_fragment(heading: &str) -> String {
         // Truncate oversized input to prevent memory exhaustion
         // Use char_indices to ensure we don't split in the middle of a UTF-8 character
         let mut truncated_len = 0;
-        for (byte_index, _) in heading.char_indices() {
-            if byte_index >= MAX_INPUT_LENGTH {
+        for (byte_index, ch) in heading.char_indices() {
+            let char_end = byte_index + ch.len_utf8();
+            if char_end > MAX_INPUT_LENGTH {
                 truncated_len = byte_index;
                 break;
             }
-            truncated_len = byte_index + 1; // Include the current character
+            truncated_len = char_end; // Include the current character
         }
         if truncated_len == 0 {
             truncated_len = MAX_INPUT_LENGTH.min(heading.len());
@@ -692,6 +693,14 @@ mod tests {
     }
 
     // Security Tests
+
+    #[test]
+    fn test_oversized_heading_with_multibyte_char_at_boundary() {
+        let heading = format!("{}世", "a".repeat(MAX_INPUT_LENGTH - 1));
+        let result = heading_to_fragment(&heading);
+        assert!(result.len() <= MAX_INPUT_LENGTH);
+        assert_eq!(result, "a".repeat(MAX_INPUT_LENGTH - 1));
+    }
 
     #[test]
     fn test_security_input_size_limits() {
