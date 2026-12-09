@@ -131,6 +131,10 @@ const SCRIPT_NOTE: &str = "; not fixed automatically because an ASCII quote insi
 /// Appended to the diagnostic of a quote left unfixed because it sits in CSS.
 const STYLE_NOTE: &str = "; not fixed automatically because an ASCII quote inside CSS could end a string";
 
+/// Appended to the diagnostic of a quote left unfixed because it sits in a template
+/// expression or a shortcode, whose parameters are delimited by ASCII quotes.
+const TEMPLATE_NOTE: &str = "; not fixed automatically because an ASCII quote inside template code could end a string";
+
 /// How a flavor reads an attribute list.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum AttributeSyntax {
@@ -1204,6 +1208,8 @@ impl Rule for MD088QuotesDashes {
                     && matches!(replacement, "'" | "\"")
                     && ctx.flavor.supports_jsx()
                     && (line.line_info.in_esm_block || ctx.is_in_jsx_expression(absolute_byte));
+                let quote_in_template =
+                    !report_only && matches!(replacement, "'" | "\"") && ctx.is_inside_template_code(absolute_byte);
                 let fix = if report_only
                     || ctx.is_in_link(absolute_byte)
                     || ctx.is_in_bare_url(absolute_byte)
@@ -1212,6 +1218,7 @@ impl Rule for MD088QuotesDashes {
                     || quote_in_html
                     || quote_in_attribute_list
                     || quote_in_script
+                    || quote_in_template
                     || raw_text_element.is_some()
                 {
                     None
@@ -1249,6 +1256,8 @@ impl Rule for MD088QuotesDashes {
                             message.push_str(STYLE_NOTE);
                         } else if quote_in_html {
                             message.push_str(HTML_NOTE);
+                        } else if quote_in_template {
+                            message.push_str(TEMPLATE_NOTE);
                         } else if quote_in_attribute_list {
                             message.push_str(ATTR_LIST_NOTE);
                         }
@@ -2074,6 +2083,28 @@ This is a ‘quote in fenced code block’
         ] {
             assert_quotes_left_alone_with(content, flavor, ATTR_LIST_NOTE);
         }
+    }
+
+    #[test]
+    fn test_quotes_inside_template_code_are_reported_without_fix() {
+        // An ASCII quote written into a shortcode parameter or a template string
+        // ends it early.
+        for (flavor, content) in [
+            (MarkdownFlavor::Hugo, "{{< widget title=\"Size: 8\u{2036} wide\" >}}\n"),
+            (MarkdownFlavor::Hugo, "{{< widget title=\"Size: 8\u{2033} wide\" >}}\n"),
+            (
+                MarkdownFlavor::Hugo,
+                "Text {{% note title=\"\u{201C}q\u{201D}\" %}} end.\n",
+            ),
+            (MarkdownFlavor::MkDocs, "Size {{ \"8\u{2033}\" }} wide.\n"),
+            (MarkdownFlavor::Standard, "{% set size = \"8\u{2036}\" %}\n"),
+        ] {
+            assert_quotes_left_alone_with(content, flavor, TEMPLATE_NOTE);
+        }
+        let rule = quotes_and_dashes_rule();
+        let content = "{{< widget >}} and \u{201C}q\u{201D} after.\n";
+        let ctx = LintContext::new(content, MarkdownFlavor::Hugo, None);
+        assert_eq!(rule.fix(&ctx).unwrap(), "{{< widget >}} and \"q\" after.\n");
     }
 
     #[test]
