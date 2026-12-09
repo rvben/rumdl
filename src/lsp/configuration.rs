@@ -465,6 +465,23 @@ impl RumdlLanguageServer {
 }
 
 impl ConfigResolver {
+    /// The config file named with `--config` or the client's `configPath`, as
+    /// the server identifies paths (see [`super::resolve_document_path`]), when
+    /// one applies. A relative path is read from the server's working
+    /// directory, so it is resolved against that.
+    pub(crate) async fn explicit_config_file(&self) -> Option<PathBuf> {
+        if self.no_config {
+            return None;
+        }
+        let path = match &self.cli_config_path {
+            Some(path) => path.clone(),
+            None => self.config.read().await.config_path.clone()?,
+        };
+        std::path::absolute(path)
+            .ok()
+            .map(|path| super::resolve_document_path(&path))
+    }
+
     /// Whether the server reads no config file: under `rumdl server
     /// --no-config`, and under the `editorOnly` preference unless the server was
     /// given a config (`--config` or the client's `configPath`), which

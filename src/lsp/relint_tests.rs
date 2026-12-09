@@ -1412,3 +1412,48 @@ async fn test_an_ignore_rule_does_not_evict_a_document_the_editor_has_open() {
         "an ignore rule must not take away a document the editor is showing"
     );
 }
+
+/// The watchers the server registered with the client.
+async fn registered_watchers(client: &LspTestClient) -> Vec<Value> {
+    client
+        .wait_for("the file watcher registration", |messages| {
+            messages
+                .iter()
+                .find(|m| m.get("method").and_then(Value::as_str) == Some("client/registerCapability"))
+                .map(|m| m["params"]["registrations"][0]["registerOptions"]["watchers"].clone())
+        })
+        .await
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// An explicit config is watched by its own path, whatever its name: relative
+/// to its directory for a client that can watch that way (which also covers a
+/// file outside the workspace), by its absolute path otherwise.
+#[tokio::test]
+async fn test_an_explicit_config_of_any_name_is_watched() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = write_workspace(&temp, &[("lint-policy.toml", ""), ("t.md", WARNING_TEXT)]);
+    let explicit = root.join("lint-policy.toml");
+
+    for relative in [true, false] {
+        let client = LspTestClient::start(&explicit);
+        let mut capabilities = pull_capabilities();
+        capabilities["workspace"]["didChangeWatchedFiles"] =
+            json!({"dynamicRegistration": true, "relativePatternSupport": relative});
+        client.initialize(&root, capabilities).await;
+        client.notify("initialized", json!({})).await;
+
+        let expected = if relative {
+            json!({"baseUri": Url::from_directory_path(&root).unwrap(), "pattern": "lint-policy.toml"})
+        } else {
+            json!(explicit.to_string_lossy())
+        };
+        let watchers = registered_watchers(&client).await;
+        assert!(
+            watchers.iter().any(|w| w["globPattern"] == expected),
+            "relative={relative}: {expected} not among {watchers:?}"
+        );
+    }
+}

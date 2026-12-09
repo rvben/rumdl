@@ -16454,3 +16454,42 @@ async fn editing_any_discovered_markdownlint_config_applies_without_a_restart() 
         );
     }
 }
+
+/// Editing a config named with `--config` applies without a restart, whatever
+/// its name: the change invalidates the configuration the server cached.
+#[tokio::test]
+async fn editing_an_explicit_config_of_any_name_applies_without_a_restart() {
+    use tower_lsp::LanguageServer;
+
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path().resolve_like_server();
+    let config_path = project.join("lint-policy.toml");
+    let page = project.join("a.md");
+    std::fs::write(&page, "# A\n").unwrap();
+    std::fs::write(&config_path, "[global]\n").unwrap();
+
+    let explicit = config_path.to_string_lossy().into_owned();
+    let (service, _socket) = LspService::new(|client| RumdlLanguageServer::new(client, Some(&explicit)));
+    let server = service.inner().clone();
+    server.workspace_roots.write().await.push(project.clone());
+    server.load_configuration(false).await;
+    let disables_md013 = |config: &crate::config::Config| config.global.disable.iter().any(|rule| rule == "MD013");
+    assert!(
+        !disables_md013(&server.resolve_config_for_file(&page).await),
+        "control: MD013 starts enabled"
+    );
+
+    std::fs::write(&config_path, "[global]\ndisable = [\"MD013\"]\n").unwrap();
+    server
+        .did_change_watched_files(DidChangeWatchedFilesParams {
+            changes: vec![FileEvent {
+                uri: Url::from_file_path(&config_path).unwrap(),
+                typ: FileChangeType::CHANGED,
+            }],
+        })
+        .await;
+    assert!(
+        disables_md013(&server.resolve_config_for_file(&page).await),
+        "the edit applies"
+    );
+}

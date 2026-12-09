@@ -173,6 +173,9 @@ pub struct RumdlLanguageServer {
     /// When false, `textDocument/documentSymbol` must return the flat
     /// `SymbolInformation[]` form instead of a `DocumentSymbol` tree.
     pub(crate) client_supports_hierarchical_symbols: Arc<RwLock<bool>>,
+    /// Whether the client accepts a watcher relative to a base directory,
+    /// which can watch a file outside the workspace folders.
+    pub(crate) client_supports_relative_watch: Arc<RwLock<bool>>,
     /// Config path supplied via `rumdl server --config <path>`.
     ///
     /// Held in an immutable field (not in `self.config`) so that client-driven
@@ -269,6 +272,7 @@ impl RumdlLanguageServer {
             update_tx: Some(update_tx),
             client_supports_pull_diagnostics: Arc::new(RwLock::new(false)),
             client_supports_hierarchical_symbols: Arc::new(RwLock::new(false)),
+            client_supports_relative_watch: Arc::new(RwLock::new(false)),
             cli_config_path,
             reported_site_problems: Arc::default(),
         };
@@ -503,6 +507,15 @@ impl LanguageServer for RumdlLanguageServer {
             .unwrap_or(false);
         *self.client_supports_hierarchical_symbols.write().await = supports_hierarchical_symbols;
 
+        let supports_relative_watch = params
+            .capabilities
+            .workspace
+            .as_ref()
+            .and_then(|workspace| workspace.did_change_watched_files.as_ref())
+            .and_then(|watched| watched.relative_pattern_support)
+            .unwrap_or(false);
+        *self.client_supports_relative_watch.write().await = supports_relative_watch;
+
         // Extract and store workspace roots
         let mut roots = Vec::new();
         if let Some(workspace_folders) = params.workspace_folders {
@@ -663,7 +676,7 @@ impl LanguageServer for RumdlLanguageServer {
             "**/*.qmd",
             "**/*.rmd",
         ];
-        let watchers: Vec<_> = markdown_patterns
+        let mut watchers: Vec<_> = markdown_patterns
             .iter()
             .chain(WATCHED_CONFIG_GLOBS.iter())
             .map(|pattern| FileSystemWatcher {
@@ -671,6 +684,29 @@ impl LanguageServer for RumdlLanguageServer {
                 kind: Some(WatchKind::all()),
             })
             .collect();
+
+        // An explicit config can have any name and live anywhere, so it is
+        // watched by its own path: relative to its directory where the client
+        // can do that, which also covers a file outside the workspace.
+        if let Some(explicit) = self.config_resolver.explicit_config_file().await {
+            let relative = explicit
+                .parent()
+                .zip(explicit.file_name().and_then(|name| name.to_str()))
+                .and_then(|(dir, name)| Url::from_directory_path(dir).ok().map(|base| (base, name)));
+            let glob_pattern = match relative {
+                Some((base, name)) if *self.client_supports_relative_watch.read().await => {
+                    GlobPattern::Relative(RelativePattern {
+                        base_uri: OneOf::Right(base),
+                        pattern: name.to_string(),
+                    })
+                }
+                _ => GlobPattern::String(explicit.to_string_lossy().into_owned()),
+            };
+            watchers.push(FileSystemWatcher {
+                glob_pattern,
+                kind: Some(WatchKind::all()),
+            });
+        }
 
         let registration = Registration {
             id: "markdown-watcher".to_string(),
@@ -1254,6 +1290,9 @@ impl LanguageServer for RumdlLanguageServer {
         // reading it, so it is a config file here only in a workspace that did.
         let reads_editorconfig = self.reads_editorconfig().await;
         let reads_no_config_file = self.config_resolver.reads_no_config_file().await;
+        // An explicit config replaces discovery, so the files discovery would
+        // read do not count then; the explicit one does, whatever its name.
+        let explicit_config = self.config_resolver.explicit_config_file().await;
 
         for change in &params.changes {
             // Resolved like every other path the server records, so a watch event
@@ -1270,7 +1309,9 @@ impl LanguageServer for RumdlLanguageServer {
                     && !config_changed
                     && match file_name {
                         Some(name) => {
-                            is_config_name(name)
+                            explicit_config
+                                .as_ref()
+                                .map_or_else(|| is_config_name(name), |explicit| *explicit == path)
                                 || crate::utils::docs_project::is_site_config_name(name)
                                 || (reads_editorconfig && name == ".editorconfig")
                                 || self.reads_site_config(&path).await
