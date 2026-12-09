@@ -221,6 +221,10 @@ fn convert_to_first_readable(
         let Some((edit, new_ref)) = convert(target, labels) else {
             continue;
         };
+        if joins_a_neighbouring_bracket(ctx, target, &edit) {
+            labels.roll_back();
+            continue;
+        }
         // A new definition that needs escapes is withheld, and so is the label it took.
         // So is one Python-Markdown would not match: it finds a label written with
         // other whitespace than single spaces between words under no reference.
@@ -235,6 +239,68 @@ fn convert_to_first_readable(
         return Some((edit, new_ref));
     }
     None
+}
+
+/// Whether the reference form `edit` writes would join a bracket beside it into
+/// another reference: after a `]` its first label becomes the label of the
+/// reference that bracket closes, unless that bracket already closed a full or
+/// collapsed reference, and a shortcut followed by `[` takes that bracket as its
+/// own label. MkDocs and kramdown also read the two brackets as one reference
+/// across whitespace (in MkDocs Python's, non-breaking spaces included) and one
+/// line break, with the container markers of the next line. An image starts with
+/// `!`, which no bracket joins.
+fn joins_a_neighbouring_bracket(ctx: &LintContext, target: Style, edit: &SpanEdit) -> bool {
+    use crate::config::MarkdownFlavor::{Kramdown, MkDocs};
+    if !matches!(target, Style::Full | Style::Collapsed | Style::Shortcut) {
+        return false;
+    }
+    let spaced = matches!(ctx.flavor, MkDocs | Kramdown);
+    // Ruby's `\s` and Python's, which also matches U+001C to U+001F, without the
+    // line feed.
+    const RUBY_SPACE: [char; 5] = [' ', '\t', '\u{b}', '\u{c}', '\r'];
+    let space = |c: char| {
+        c != '\n'
+            && if ctx.flavor == Kramdown {
+                RUBY_SPACE.contains(&c)
+            } else {
+                c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c)
+            }
+    };
+    let span = &edit.range;
+    let before = &ctx.content[..span.start];
+    let before = if spaced {
+        let rest = before.trim_end_matches(|c| space(c) || c == '>');
+        rest.strip_suffix('\n')
+            .map_or(rest, |line| line.trim_end_matches(space))
+    } else {
+        before
+    };
+    // In the other flavors a bracket joins only right before the form, so it is
+    // spent when it closes the last link or image that starts before the form, as
+    // a full or collapsed reference.
+    let closes_a_reference = || {
+        let ends_here = |end: usize, link_type: LinkType| {
+            end == span.start && matches!(link_type, LinkType::Reference | LinkType::Collapsed)
+        };
+        let links = ctx.links();
+        let images = ctx.images();
+        let link = links[..links.partition_point(|link| link.byte_offset < span.start)].last();
+        let image = images[..images.partition_point(|image| image.byte_offset < span.start)].last();
+        !spaced
+            && (link.is_some_and(|link| ends_here(link.byte_end, link.link_type))
+                || image.is_some_and(|image| ends_here(image.byte_end, image.link_type)))
+    };
+    if edit.replacement.starts_with('[') && before.ends_with(']') && !closes_a_reference() {
+        return true;
+    }
+    if target != Style::Shortcut || !spaced {
+        return false;
+    }
+    let after = ctx.content[span.end..].trim_start_matches(space);
+    let after = after
+        .strip_prefix('\n')
+        .map_or(after, |line| line.trim_start_matches(|c| space(c) || c == '>'));
+    after.starts_with('[')
 }
 
 /// Whether a (source → target) conversion is implemented, well-defined, and

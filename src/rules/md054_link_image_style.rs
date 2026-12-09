@@ -1999,6 +1999,131 @@ mod fix_tests {
         assert!(fixed.contains("[docs]: https://example.com/x"));
     }
 
+    #[test]
+    fn fix_writes_no_reference_a_neighbouring_bracket_joins() {
+        // A `]` before a reference form makes its first label the label of the
+        // reference before it, and a `[` after a shortcut supplies its label.
+        // MkDocs and kramdown also read the two brackets across whitespace and
+        // one line break, inside a container too; the other flavors do not.
+        use MarkdownFlavor::{Kramdown, MkDocs, Standard};
+        let fix = |flavor, preferred: &[PreferredStyle], full: bool, content: &str| {
+            let config = md054_config::MD054Config {
+                inline: false,
+                full,
+                preferred_style: preferred.iter().copied().collect(),
+                ..Default::default()
+            };
+            let rule = MD054LinkImageStyle::from_config_struct(config);
+            rule.fix(&LintContext::new(content, flavor, None)).unwrap()
+        };
+        let shortcut = [PreferredStyle::Shortcut];
+        let after = "x [a](/one) [b] y\n\n[b]: /two\n";
+        let unchanged = [
+            (MkDocs, &shortcut[..], true, after),
+            (Kramdown, &shortcut, true, after),
+            (Kramdown, &shortcut, true, "x [a](/one)\t[b] y\n\n[b]: /two\n"),
+            (MkDocs, &shortcut, true, "x [a](/one)\n[b] y\n\n[b]: /two\n"),
+            (MkDocs, &shortcut, true, "> x [a](/one)\n> [b] y\n\n[b]: /two\n"),
+            // Python's `\s` matches a non-breaking space too.
+            (MkDocs, &shortcut, true, "x [a](/one)\u{a0}[b] y\n\n[b]: /two\n"),
+            (MkDocs, &shortcut, true, "x [b]\u{a0}[a](/one) y\n\n[b]: /two\n"),
+            (Standard, &shortcut, true, "x [x][a](/one) y\n"),
+            (MkDocs, &shortcut, true, "x [x] [a](/one) y\n"),
+            (Kramdown, &shortcut, true, "x [x]\n[a](/one) y\n"),
+            (Standard, &[PreferredStyle::Collapsed], true, "x [x][a](/one) y\n"),
+            (
+                MkDocs,
+                &[PreferredStyle::Inline, PreferredStyle::Shortcut],
+                false,
+                "[a][a] [b]\n\n[a]: /one\n[a]: /one\n[b]: /two\n",
+            ),
+            (
+                Kramdown,
+                &[PreferredStyle::Inline, PreferredStyle::Shortcut],
+                false,
+                "[a][a] [b]\n\n[a]: /one\n[a]: /one\n[b]: /two\n",
+            ),
+        ];
+        for (flavor, preferred, full, content) in unchanged {
+            assert_eq!(
+                fix(flavor, preferred, full, content),
+                content,
+                "{flavor:?}: {content:?}"
+            );
+        }
+        let rewritten = [
+            (Standard, after, "x [a] [b] y\n\n[b]: /two\n\n[a]: /one\n"),
+            (Standard, "x [x] [a](/one) y\n", "x [x] [a] y\n\n[a]: /one\n"),
+            (MkDocs, "x [x]\n\n[a](/one) y\n", "x [x]\n\n[a] y\n\n[a]: /one\n"),
+            (
+                MkDocs,
+                "x [a](/one)\n\n[b] y\n\n[b]: /two\n",
+                "x [a]\n\n[b] y\n\n[b]: /two\n\n[a]: /one\n",
+            ),
+            (Kramdown, "x [x] ![a](/one) y\n", "x [x] ![a] y\n\n[a]: /one\n"),
+            // Ruby's `\s` does not match a non-breaking space.
+            (
+                Kramdown,
+                "x [a](/one)\u{a0}[b] y\n\n[b]: /two\n",
+                "x [a]\u{a0}[b] y\n\n[b]: /two\n\n[a]: /one\n",
+            ),
+            (
+                Kramdown,
+                "x [b]\u{a0}[a](/one) y\n\n[b]: /two\n",
+                "x [b]\u{a0}[a] y\n\n[b]: /two\n\n[a]: /one\n",
+            ),
+        ];
+        for (flavor, content, expected) in rewritten {
+            assert_eq!(
+                fix(flavor, &shortcut, true, content),
+                expected,
+                "{flavor:?}: {content:?}"
+            );
+        }
+        // A bracket that closed a full or collapsed reference takes no other label.
+        let full = [PreferredStyle::Full];
+        for (content, expected) in [
+            (
+                "[first][f][a](/one)\n\n[f]: /f\n",
+                "[first][f][a][a]\n\n[f]: /f\n\n[a]: /one\n",
+            ),
+            ("[f][][a](/one)\n\n[f]: /f\n", "[f][][a][a]\n\n[f]: /f\n\n[a]: /one\n"),
+            (
+                "![first][f][a](/one)\n\n[f]: /f\n",
+                "![first][f][a][a]\n\n[f]: /f\n\n[a]: /one\n",
+            ),
+        ] {
+            assert_eq!(fix(Standard, &full, true, content), expected, "{content:?}");
+        }
+        // One that closed a shortcut reference, or a label with no definition, does.
+        for content in ["[f][a](/one)\n\n[f]: /f\n", "[first][g][a](/one)\n"] {
+            assert_eq!(fix(Standard, &full, true, content), content, "{content:?}");
+        }
+        // kramdown keeps a definition in an HTML element raw, so `[first][f]` is
+        // text there and its `[f]` would take the next label.
+        let content = "[first][f][a](/one)\n\n<div>\n\n[f]: /f\n\n</div>\n";
+        assert_eq!(fix(Kramdown, &full, true, content), content);
+        // The bracket an autolink's reference form opens with joins too.
+        let rule = MD054LinkImageStyle::from_config_struct(md054_config::MD054Config {
+            autolink: false,
+            preferred_style: PreferredStyles::single(PreferredStyle::Full),
+            ..Default::default()
+        });
+        let content = "[x]<https://example.com>\n\n[https://example.com]: /other\n";
+        assert_eq!(rule.fix(&LintContext::new(content, Standard, None)).unwrap(), content);
+        // An inline link carries its own destination, whatever bracket precedes it.
+        let rule = MD054LinkImageStyle::from_config_struct(md054_config::MD054Config {
+            full: false,
+            preferred_style: PreferredStyles::single(PreferredStyle::Inline),
+            ..Default::default()
+        });
+        let content = "x [x][a][l] y\n\n[l]: /u\n";
+        assert_eq!(
+            rule.fix(&LintContext::new(content, Standard, None)).unwrap(),
+            "x [x][a](/u) y\n\n[l]: /u\n"
+        );
+    }
+
     // -------------------------------------------------------------------
     // Fix metadata is reachable through FixCoordinator
     // -------------------------------------------------------------------
