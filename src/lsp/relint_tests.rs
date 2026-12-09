@@ -42,7 +42,8 @@ impl LspTestClient {
     /// cannot pick up a config from the machine it runs on.
     fn start(config_path: &Path) -> Self {
         let config_path = config_path.to_string_lossy().into_owned();
-        let (service, socket) = LspService::new(move |client| RumdlLanguageServer::new(client, Some(&config_path)));
+        let (service, socket) =
+            crate::lsp::build_service(move |client| RumdlLanguageServer::new(client, Some(&config_path)));
         let server = service.inner().clone();
 
         let (client_end, server_end) = tokio::io::duplex(1024 * 1024);
@@ -129,7 +130,8 @@ impl LspTestClient {
         }
     }
 
-    async fn initialize(&self, root: &Path, capabilities: Value) {
+    /// Initialize the server for `root`, answering with its `InitializeResult`.
+    async fn initialize(&self, root: &Path, capabilities: Value) -> Value {
         let root_uri = Url::from_directory_path(root).unwrap();
         self.request(
             "initialize",
@@ -140,7 +142,7 @@ impl LspTestClient {
                 "workspaceFolders": [{"uri": root_uri, "name": "test"}],
             }),
         )
-        .await;
+        .await
     }
 
     async fn did_open(&self, path: &Path, text: &str) {
@@ -1411,6 +1413,109 @@ async fn test_an_ignore_rule_does_not_evict_a_document_the_editor_has_open() {
         vec!["a"],
         "an ignore rule must not take away a document the editor is showing"
     );
+}
+
+fn count_config_changed(messages: &[Value]) -> usize {
+    messages
+        .iter()
+        .filter(|m| m.get("method").and_then(Value::as_str) == Some("rumdl/configChanged"))
+        .inspect(|m| assert_eq!(m.get("params"), Some(&json!({})), "JSON-RPC params must be an object"))
+        .count()
+}
+
+/// A pull client that asks to be told when `rumdl/configInfo` may change.
+fn config_changed_capabilities() -> Value {
+    let mut capabilities = pull_capabilities();
+    capabilities["experimental"] = json!({"rumdl": {"configChanged": true}});
+    capabilities
+}
+
+/// An editor asks the running server where a document's configuration came
+/// from, through a request the server advertises; the answer is the config the
+/// server was started with.
+#[tokio::test]
+async fn test_config_info_is_advertised_and_answered() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = write_workspace(&temp, &[(".rumdl.toml", ""), ("t.md", WARNING_TEXT)]);
+    let config = root.join(".rumdl.toml");
+
+    let client = LspTestClient::start(&config);
+    let initialized = client.initialize(&root, pull_capabilities()).await;
+    assert_eq!(
+        initialized.pointer("/result/capabilities/experimental/rumdl"),
+        Some(&json!({"configInfo": true, "configChanged": true}))
+    );
+
+    let response = client
+        .request(
+            "rumdl/configInfo",
+            json!({"textDocument": {"uri": Url::from_file_path(root.join("t.md")).unwrap()}}),
+        )
+        .await;
+    assert_eq!(
+        response.get("result"),
+        Some(&json!({"kind": "explicit", "path": config.to_string_lossy()})),
+        "{response}"
+    );
+}
+
+/// A client that asked is told when a config file changes, so it can ask again.
+#[tokio::test]
+async fn test_client_that_asked_is_told_when_a_config_file_changes() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = write_workspace(&temp, &[(".rumdl.toml", ""), ("t.md", WARNING_TEXT)]);
+
+    let client = LspTestClient::start(&root.join(".rumdl.toml"));
+    client.initialize(&root, config_changed_capabilities()).await;
+    client.notify("initialized", json!({})).await;
+    client.wait_for_index_ready().await;
+    // Counted from here, so one sent at startup cannot stand in for the one
+    // the change must send.
+    let before = count_config_changed(&client.received.lock().await);
+
+    client
+        .notify(
+            "workspace/didChangeWatchedFiles",
+            json!({"changes": [{"uri": Url::from_file_path(root.join(".rumdl.toml")).unwrap(), "type": 2}]}),
+        )
+        .await;
+    client
+        .wait_for("rumdl/configChanged after the config file changed", |messages| {
+            (count_config_changed(messages) == before + 1).then_some(())
+        })
+        .await;
+}
+
+/// A client that did not ask is not sent a notification it may not know.
+/// The refresh that follows the same change shows the change was handled.
+#[tokio::test]
+async fn test_client_that_did_not_ask_is_not_told_when_a_config_file_changes() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = write_workspace(&temp, &[(".rumdl.toml", ""), ("t.md", WARNING_TEXT)]);
+    let t = root.join("t.md");
+
+    let client = LspTestClient::start(&root.join(".rumdl.toml"));
+    client.initialize(&root, pull_capabilities()).await;
+    client.notify("initialized", json!({})).await;
+    client.wait_for_index_ready().await;
+    client.did_open(&t, WARNING_TEXT).await;
+    client.wait_for_stored_text(WARNING_TEXT).await;
+    tokio::time::sleep(QUIET_WINDOW).await;
+    let before = refresh_count(&client).await;
+
+    client
+        .notify(
+            "workspace/didChangeWatchedFiles",
+            json!({"changes": [{"uri": Url::from_file_path(root.join(".rumdl.toml")).unwrap(), "type": 2}]}),
+        )
+        .await;
+    client
+        .wait_for("a refresh request after the config file changed", |messages| {
+            (count_refreshes(messages) > before).then_some(())
+        })
+        .await;
+    tokio::time::sleep(QUIET_WINDOW).await;
+    assert_eq!(count_config_changed(&client.received.lock().await), 0);
 }
 
 /// The watchers the server registered with the client.
