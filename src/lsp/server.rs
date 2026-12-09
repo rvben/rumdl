@@ -12,8 +12,11 @@ use tower_lsp::jsonrpc::Result as JsonRpcResult;
 use tower_lsp::lsp_types::*;
 use tower_lsp::{Client, LanguageServer};
 
-use crate::config::{Config, ConfigValidated, SourcedConfig, is_valid_rule_name};
+use crate::config::{
+    Config, ConfigValidated, MARKDOWNLINT_CONFIG_FILES, RUMDL_CONFIG_FILES, SourcedConfig, is_valid_rule_name,
+};
 use crate::discovery::{ExcludeMatchers, is_markdown_extension};
+use crate::lsp::config_info::{ConfigInfo, EXPERIMENTAL_KEY};
 use crate::lsp::index_worker::{IndexWorker, SharedIndexState};
 use crate::lsp::types::{IndexState, IndexUpdate, LspRuleSettings, RelintRequest, RumdlLspConfig};
 use crate::workspace_index::WorkspaceIndex;
@@ -87,6 +90,8 @@ pub(crate) struct ConfigCacheEntry {
     pub(crate) config_file: Option<PathBuf>,
     /// True if this entry came from the global/user fallback (no project config)
     pub(crate) from_global_fallback: bool,
+    /// Where `config` came from, answered by `rumdl/configInfo`.
+    pub(crate) info: ConfigInfo,
 }
 
 /// Shared per-file configuration resolution used by request handlers and the
@@ -100,8 +105,12 @@ pub(crate) struct ConfigResolver {
     pub(super) config: Arc<RwLock<RumdlLspConfig>>,
     pub(super) rumdl_config: Arc<RwLock<Config>>,
     pub(super) rumdl_sourced: Arc<RwLock<Option<Arc<SourcedConfig<ConfigValidated>>>>>,
+    pub(super) rumdl_config_info: Arc<RwLock<ConfigInfo>>,
     pub(super) workspace_roots: Arc<RwLock<Vec<PathBuf>>>,
     pub(super) config_cache: Arc<RwLock<HashMap<PathBuf, ConfigCacheEntry>>>,
+    /// Bumped by every invalidation of `config_cache`, so a resolve that
+    /// straddles one does not store what was invalidated.
+    pub(super) config_cache_epoch: Arc<std::sync::atomic::AtomicU64>,
     pub(super) cli_config_path: Option<String>,
     /// Whether the server was started with `rumdl server --no-config` (or
     /// `--isolated`): no config file applies, neither a discovered one nor a
@@ -130,6 +139,8 @@ pub struct RumdlLanguageServer {
     /// `rumdl_config` with provenance intact, kept only when it opts into
     /// `.editorconfig` reading; written wherever `rumdl_config` is.
     pub(crate) rumdl_sourced: Arc<RwLock<Option<Arc<SourcedConfig<ConfigValidated>>>>>,
+    /// Where `rumdl_config` came from; written wherever `rumdl_config` is.
+    pub(crate) rumdl_config_info: Arc<RwLock<ConfigInfo>>,
     /// Document store for open files and cached disk files
     pub(crate) documents: Arc<RwLock<HashMap<Url, DocumentEntry>>>,
     /// Maps a document's resolved URI to every open spelling that names it.
@@ -171,6 +182,13 @@ pub struct RumdlLanguageServer {
     /// When false, `textDocument/documentSymbol` must return the flat
     /// `SymbolInformation[]` form instead of a `DocumentSymbol` tree.
     pub(crate) client_supports_hierarchical_symbols: Arc<RwLock<bool>>,
+    /// Whether the client asked, under `experimental.rumdl.configChanged`, to
+    /// be told when `rumdl/configInfo` may answer differently. Unasked, the
+    /// notification is not sent: a client that does not know it may report it.
+    pub(crate) client_wants_config_changed: Arc<RwLock<bool>>,
+    /// Whether the client accepts a watcher relative to a base directory,
+    /// which can watch a file outside the workspace folders.
+    pub(crate) client_supports_relative_watch: Arc<RwLock<bool>>,
     /// Config path supplied via `rumdl server --config <path>`.
     ///
     /// Held in an immutable field (not in `self.config`) so that client-driven
@@ -194,9 +212,13 @@ pub(super) const WATCHED_CONFIG_GLOBS: &[&str] = &[
     "**/.rumdl.toml",
     "**/rumdl.toml",
     "**/pyproject.toml",
+    // Every markdownlint config name discovery reads. The YAML ones are
+    // covered by the YAML globs below as well.
+    "**/.markdownlint.jsonc",
     "**/.markdownlint.json",
-    "**/.markdownlint-cli2.yaml",
     "**/.markdownlint-cli2.jsonc",
+    "**/markdownlint.json",
+    "**/markdownlint.jsonc",
     "**/.editorconfig",
     // MkDocs/Zensical site configs decide the flavor of their pages.
     // Any YAML file can be one a `mkdocs.yml` inherits from; the
@@ -231,6 +253,7 @@ impl RumdlLanguageServer {
         let config = Arc::new(RwLock::new(initial_config));
         let rumdl_config = Arc::new(RwLock::new(Config::default()));
         let rumdl_sourced = Arc::new(RwLock::new(None));
+        let rumdl_config_info = Arc::new(RwLock::new(ConfigInfo::none()));
         let config_cache = Arc::new(RwLock::new(HashMap::new()));
         let documents = Arc::new(RwLock::new(HashMap::new()));
 
@@ -238,8 +261,10 @@ impl RumdlLanguageServer {
             config: config.clone(),
             rumdl_config: rumdl_config.clone(),
             rumdl_sourced: rumdl_sourced.clone(),
+            rumdl_config_info: rumdl_config_info.clone(),
             workspace_roots: workspace_roots.clone(),
             config_cache: config_cache.clone(),
+            config_cache_epoch: Arc::default(),
             cli_config_path: cli_config_path.clone(),
             no_config,
         };
@@ -253,6 +278,7 @@ impl RumdlLanguageServer {
             config,
             rumdl_config,
             rumdl_sourced,
+            rumdl_config_info,
             documents,
             document_aliases: Arc::new(RwLock::new(HashMap::new())),
             workspace_roots,
@@ -263,6 +289,8 @@ impl RumdlLanguageServer {
             update_tx: Some(update_tx),
             client_supports_pull_diagnostics: Arc::new(RwLock::new(false)),
             client_supports_hierarchical_symbols: Arc::new(RwLock::new(false)),
+            client_wants_config_changed: Arc::new(RwLock::new(false)),
+            client_supports_relative_watch: Arc::new(RwLock::new(false)),
             cli_config_path,
             reported_site_problems: Arc::default(),
         };
@@ -497,6 +525,25 @@ impl LanguageServer for RumdlLanguageServer {
             .unwrap_or(false);
         *self.client_supports_hierarchical_symbols.write().await = supports_hierarchical_symbols;
 
+        let wants_config_changed = params
+            .capabilities
+            .experimental
+            .as_ref()
+            .and_then(|experimental| experimental.get(EXPERIMENTAL_KEY))
+            .and_then(|rumdl| rumdl.get("configChanged"))
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        *self.client_wants_config_changed.write().await = wants_config_changed;
+
+        let supports_relative_watch = params
+            .capabilities
+            .workspace
+            .as_ref()
+            .and_then(|workspace| workspace.did_change_watched_files.as_ref())
+            .and_then(|watched| watched.relative_pattern_support)
+            .unwrap_or(false);
+        *self.client_supports_relative_watch.write().await = supports_relative_watch;
+
         // Extract and store workspace roots
         let mut roots = Vec::new();
         if let Some(workspace_folders) = params.workspace_folders {
@@ -595,6 +642,9 @@ impl LanguageServer for RumdlLanguageServer {
                     }),
                     file_operations: None,
                 }),
+                experimental: Some(serde_json::json!({
+                    EXPERIMENTAL_KEY: {"configInfo": true, "configChanged": true},
+                })),
                 ..Default::default()
             },
             server_info: Some(ServerInfo {
@@ -657,7 +707,7 @@ impl LanguageServer for RumdlLanguageServer {
             "**/*.qmd",
             "**/*.rmd",
         ];
-        let watchers: Vec<_> = markdown_patterns
+        let mut watchers: Vec<_> = markdown_patterns
             .iter()
             .chain(WATCHED_CONFIG_GLOBS.iter())
             .map(|pattern| FileSystemWatcher {
@@ -665,6 +715,28 @@ impl LanguageServer for RumdlLanguageServer {
                 kind: Some(WatchKind::all()),
             })
             .collect();
+        // An explicit config can have any name and live anywhere, so it is
+        // watched by its own path: relative to its directory where the client
+        // can do that, which also covers a file outside the workspace.
+        if let Some(explicit) = self.config_resolver.explicit_config_file().await {
+            let relative = explicit
+                .parent()
+                .zip(explicit.file_name().and_then(|name| name.to_str()))
+                .and_then(|(dir, name)| Url::from_directory_path(dir).ok().map(|base| (base, name)));
+            let glob_pattern = match relative {
+                Some((base, name)) if *self.client_supports_relative_watch.read().await => {
+                    GlobPattern::Relative(RelativePattern {
+                        base_uri: OneOf::Right(base),
+                        pattern: name.to_string(),
+                    })
+                }
+                _ => GlobPattern::String(explicit.to_string_lossy().into_owned()),
+            };
+            watchers.push(FileSystemWatcher {
+                glob_pattern,
+                kind: Some(WatchKind::all()),
+            });
+        }
 
         let registration = Registration {
             id: "markdown-watcher".to_string(),
@@ -780,10 +852,11 @@ impl LanguageServer for RumdlLanguageServer {
         drop(roots);
 
         // Clear config cache as workspace structure changed
-        self.config_cache.write().await.clear();
+        self.config_resolver.invalidate_cache().await;
 
         // Reload fallback configuration
         self.reload_configuration().await;
+        self.notify_config_changed().await;
 
         // Trigger full workspace rescan for cross-file index
         if !self.queue_index_update(IndexUpdate::FullRescan).await {
@@ -1016,7 +1089,7 @@ impl LanguageServer for RumdlLanguageServer {
         }
 
         // Clear config cache to pick up new settings
-        self.config_cache.write().await.clear();
+        self.config_resolver.invalidate_cache().await;
 
         // Reload the global rumdl config so a runtime change to `configPath`
         // (handled by the parser branches above) takes effect on the next
@@ -1027,6 +1100,7 @@ impl LanguageServer for RumdlLanguageServer {
         // misbehaving client isn't draining the LSP message channel.
         if config_applied {
             self.load_configuration(false).await;
+            self.notify_config_changed().await;
 
             // Rebuild the workspace index under the reloaded config: a new
             // configPath can change exclude patterns or respect_gitignore,
@@ -1238,22 +1312,19 @@ impl LanguageServer for RumdlLanguageServer {
     }
 
     async fn did_change_watched_files(&self, params: DidChangeWatchedFilesParams) {
-        // Check if any of the changed files are config files
-        const CONFIG_FILES: &[&str] = &[
-            ".rumdl.toml",
-            "rumdl.toml",
-            "pyproject.toml",
-            ".markdownlint.json",
-            ".markdownlint-cli2.jsonc",
-            ".markdownlint-cli2.yaml",
-            ".markdownlint-cli2.yml",
-        ];
+        // A config file is one discovery reads, by the same names. A rumdl
+        // config under `.config/` is named `rumdl.toml`, which is in the list.
+        let is_config_name =
+            |name: &str| RUMDL_CONFIG_FILES.contains(&name) || MARKDOWNLINT_CONFIG_FILES.contains(&name);
 
         let mut config_changed = false;
         // An `.editorconfig` supplies settings only while a config opts into
         // reading it, so it is a config file here only in a workspace that did.
         let reads_editorconfig = self.reads_editorconfig().await;
         let reads_no_config_file = self.config_resolver.reads_no_config_file().await;
+        // An explicit config replaces discovery, so the files discovery would
+        // read do not count then; the explicit one does, whatever its name.
+        let explicit_config = self.config_resolver.explicit_config_file().await;
 
         for change in &params.changes {
             // Resolved like every other path the server records, so a watch event
@@ -1270,7 +1341,9 @@ impl LanguageServer for RumdlLanguageServer {
                     && !config_changed
                     && match file_name {
                         Some(name) => {
-                            CONFIG_FILES.contains(&name)
+                            explicit_config
+                                .as_ref()
+                                .map_or_else(|| is_config_name(name), |explicit| *explicit == path)
                                 || crate::utils::docs_project::is_site_config_name(name)
                                 || (reads_editorconfig && name == ".editorconfig")
                                 || self.reads_site_config(&path).await
@@ -1283,11 +1356,9 @@ impl LanguageServer for RumdlLanguageServer {
                     // Clear the entire config cache when any config file changes.
                     // Fallback entries (no config_file) become stale when a new config file
                     // is created, and directory-scoped entries may resolve differently after edits.
-                    let mut cache = self.config_cache.write().await;
-                    cache.clear();
+                    self.config_resolver.invalidate_cache().await;
 
                     // Also reload the global fallback configuration
-                    drop(cache);
                     self.reload_configuration().await;
                     config_changed = true;
                 }
@@ -1332,6 +1403,8 @@ impl LanguageServer for RumdlLanguageServer {
 
         // Re-lint all open documents if config changed
         if config_changed {
+            self.notify_config_changed().await;
+
             // Rebuild the workspace index: discovery-relevant settings
             // (exclude patterns, respect_gitignore) may have changed, and the
             // scan reads them from the shared config.

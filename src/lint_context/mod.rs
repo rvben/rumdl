@@ -1421,6 +1421,11 @@ impl<'a> LintContext<'a> {
                 line.is_horizontal_rule = false;
             }
         }
+        // The MDX tree has no indented code, so a break it reads stands wherever
+        // the CommonMark reading above cleared it.
+        if let Some(mdx) = &mdx_context {
+            mdx.apply_thematic_breaks(content, &mut lines, &parser_code_blocks);
+        }
         for line in &mut lines {
             if line.is_horizontal_rule
                 && (line.in_code_block
