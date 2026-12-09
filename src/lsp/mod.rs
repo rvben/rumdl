@@ -7,6 +7,7 @@
 //! and can be started with `rumdl server`.
 
 mod completion;
+pub mod config_info;
 mod configuration;
 pub mod index_worker;
 mod linting;
@@ -22,7 +23,7 @@ pub use types::{RumdlLspConfig, warning_to_code_actions, warning_to_diagnostic};
 
 use std::path::{Path, PathBuf};
 use tokio::net::TcpListener;
-use tower_lsp::{LspService, Server};
+use tower_lsp::{ClientSocket, LspService, Server};
 
 /// What a fallible language-server operation returns.
 ///
@@ -135,6 +136,16 @@ fn new_server(client: tower_lsp::Client, config_path: Option<&str>, no_config: b
     }
 }
 
+/// The service for one connection, with rumdl's own requests registered
+/// beside the standard ones.
+pub(crate) fn build_service(
+    server: impl FnOnce(tower_lsp::Client) -> RumdlLanguageServer,
+) -> (LspService<RumdlLanguageServer>, ClientSocket) {
+    LspService::build(server)
+        .custom_method(config_info::CONFIG_INFO_REQUEST, RumdlLanguageServer::config_info)
+        .finish()
+}
+
 /// Start the Language Server Protocol server
 /// This is the main entry point for `rumdl server`. `no_config` is
 /// `rumdl server --no-config`: no config file is read, `config_path` included.
@@ -142,7 +153,7 @@ pub async fn start_server(config_path: Option<&str>, no_config: bool) -> Result<
     let stdin = tokio::io::stdin();
     let stdout = tokio::io::stdout();
 
-    let (service, socket) = LspService::new(|client| new_server(client, config_path, no_config));
+    let (service, socket) = build_service(|client| new_server(client, config_path, no_config));
 
     log::info!("Starting rumdl Language Server Protocol server");
 
@@ -163,7 +174,7 @@ pub async fn start_tcp_server(port: u16, config_path: Option<&str>, no_config: b
         let (stream, _) = listener.accept().await?;
         let config_path_clone = config_path_owned.clone();
         let (service, socket) =
-            LspService::new(move |client| new_server(client, config_path_clone.as_deref(), no_config));
+            build_service(move |client| new_server(client, config_path_clone.as_deref(), no_config));
 
         tokio::spawn(async move {
             let (read, write) = tokio::io::split(stream);

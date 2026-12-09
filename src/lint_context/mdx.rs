@@ -26,7 +26,9 @@ pub(super) struct MdxContext {
     pub comments: Vec<(usize, usize)>,
     text: Vec<(usize, usize)>,
     jsx: Vec<(usize, usize)>,
-    list_item_starts: Vec<usize>,
+    lists: Vec<(usize, usize)>,
+    list_items: Vec<(usize, usize)>,
+    thematic_break_starts: Vec<usize>,
     pub(super) esm: Vec<(usize, usize)>,
     /// Byte ranges of the tables markdown-rs reads, JSX-wrapped ones included
     pub(super) tables: Vec<(usize, usize)>,
@@ -272,6 +274,25 @@ impl MdxContext {
         Self::parse_with_definitions(content, body_start, markdown::DocumentLabels::default())
     }
 
+    /// Sort and merge ranges that overlap, so nested ranges collapse into the
+    /// outermost one. The input arrives in source order.
+    fn merge_ranges(ranges: impl Iterator<Item = (usize, usize)>) -> Vec<(usize, usize)> {
+        let mut merged: Vec<(usize, usize)> = Vec::new();
+        for (start, end) in ranges {
+            match merged.last_mut() {
+                Some(last) if start < last.1 => last.1 = last.1.max(end),
+                _ => merged.push((start, end)),
+            }
+        }
+        merged
+    }
+
+    /// The index of the disjoint, sorted range holding `pos`.
+    fn range_containing(ranges: &[(usize, usize)], pos: usize) -> Option<usize> {
+        let index = ranges.partition_point(|&(start, _)| start <= pos).checked_sub(1)?;
+        (pos < ranges[index].1).then_some(index)
+    }
+
     #[cfg(test)]
     pub(super) fn parse_for_test(content: &str, ctx: &super::LintContext<'_>) -> Option<Self> {
         let body_start = ctx
@@ -319,7 +340,9 @@ impl MdxContext {
             comments: Vec::new(),
             text: Vec::new(),
             jsx: Vec::new(),
-            list_item_starts: Vec::new(),
+            lists: Vec::new(),
+            list_items: Vec::new(),
+            thematic_break_starts: Vec::new(),
             esm: Vec::new(),
             tables: Vec::new(),
         };
@@ -357,7 +380,9 @@ impl MdxContext {
                         });
                     }
                 }
-                Node::ListItem(_) => ctx.list_item_starts.push(range.0),
+                Node::List(_) => ctx.lists.push(range),
+                Node::ListItem(_) => ctx.list_items.push(range),
+                Node::ThematicBreak(_) => ctx.thematic_break_starts.push(range.0),
                 Node::InlineCode(_) => ctx.code_spans.push(range),
                 Node::Emphasis(_) | Node::Strong(_) | Node::Delete(_) if has_multiple_spaces => {
                     let width = match node {
@@ -449,6 +474,85 @@ impl MdxContext {
             .collect()
     }
 
+    /// Whether a node starting here may change what the line-level scans read:
+    /// the start is in code the CommonMark parse reads past its end, or outside
+    /// every JSX element.
+    fn applies_at(&self, commonmark_code: &[(usize, usize)], start: usize) -> bool {
+        super::LintContext::binary_search_ranges(commonmark_code, start)
+            || !super::LintContext::binary_search_ranges(&self.jsx, start)
+    }
+
+    /// Flag the lines that hold nothing but a thematic break the MDX tree reads.
+    /// CommonMark takes a run indented four or more columns for text, which the
+    /// line text alone cannot tell apart. A break sharing its line with a
+    /// container marker (`- ***`, `[^a]: ***`) is not flagged, as the flag
+    /// stands for the whole line.
+    pub(super) fn apply_thematic_breaks(
+        &self,
+        content: &str,
+        lines: &mut [LineInfo],
+        commonmark_code: &[(usize, usize)],
+    ) {
+        let unplaced = Self::merge_ranges(self.list_items.iter().copied().filter(|&(item_start, _)| {
+            lines[lines.partition_point(|l| l.byte_offset <= item_start) - 1]
+                .list_item
+                .is_none()
+        }));
+        for &start in &self.thematic_break_starts {
+            if !self.applies_at(commonmark_code, start) {
+                continue;
+            }
+            let idx = lines.partition_point(|line| line.byte_offset <= start) - 1;
+            let line = &lines[idx];
+            let text = line.content(content);
+            let leading = text.len() - text.trim_start_matches([' ', '\t']).len();
+            // A break inside an item the item pass left unplaced belongs to
+            // that item, which the container checks cannot see.
+            let in_unplaced_item = Self::range_containing(&unplaced, start).is_some();
+            let line = &mut lines[idx];
+            if !in_unplaced_item
+                && start - line.byte_offset <= leading
+                && !line.in_math_block
+                && !line.in_mkdocstrings
+                && !line.in_html_comment
+                && !line.in_front_matter
+                && super::is_horizontal_rule_content(text.trim_matches([' ', '\t', '\r']))
+            {
+                line.is_horizontal_rule = true;
+            }
+        }
+    }
+
+    /// The outermost lists, merged, that hold an item a tab indents under a
+    /// paragraph. The MDX tree nests such an item where @mdx-js/mdx makes it a
+    /// sibling, so no item of that list, nested ones included, is placed from
+    /// the tree outside code.
+    fn tab_indented_lists(
+        &self,
+        content: &str,
+        lines: &[LineInfo],
+        commonmark_code: &[(usize, usize)],
+    ) -> Vec<(usize, usize)> {
+        let outermost = Self::merge_ranges(self.lists.iter().copied());
+        let mut tainted: Vec<usize> = Vec::new();
+        for &(start, _) in &self.list_items {
+            if super::LintContext::binary_search_ranges(commonmark_code, start) {
+                continue;
+            }
+            let line = &lines[lines.partition_point(|l| l.byte_offset <= start) - 1];
+            let marker = &line.content(content)[start - line.byte_offset..];
+            let indent = marker.len() - marker.trim_start_matches([' ', '\t']).len();
+            if marker[..indent].contains('\t')
+                && let Some(list) = Self::range_containing(&outermost, start)
+            {
+                tainted.push(list);
+            }
+        }
+        tainted.sort_unstable();
+        tainted.dedup();
+        tainted.into_iter().map(|list| outermost[list]).collect()
+    }
+
     pub(super) fn apply_lines(&self, content: &str, lines: &mut [LineInfo], commonmark_code: &[(usize, usize)]) {
         for line in lines.iter_mut() {
             // JSX is not literal HTML, including lowercase intrinsic elements.
@@ -459,10 +563,18 @@ impl MdxContext {
             line.in_mdx_comment = false;
             line.in_esm_block = false;
         }
-        // A JSX child fence can leave the CommonMark parser inside code past
-        // the closing tag. Recover the items the MDX tree actually opens.
-        for &start in &self.list_item_starts {
-            if !super::LintContext::binary_search_ranges(commonmark_code, start) {
+        // The MDX tree opens the items its reading of the text opens. CommonMark
+        // reads a line indented four or more columns under a paragraph as that
+        // paragraph's text, and after a JSX child fence it can stay inside code
+        // past the closing tag. The children of a JSX element keep the reading
+        // of the lines around them.
+        let tab_lists = self.tab_indented_lists(content, lines, commonmark_code);
+        for &(start, _) in &self.list_items {
+            if !self.applies_at(commonmark_code, start) {
+                continue;
+            }
+            let in_code = super::LintContext::binary_search_ranges(commonmark_code, start);
+            if !in_code && Self::range_containing(&tab_lists, start).is_some() {
                 continue;
             }
             let idx = lines.partition_point(|line| line.byte_offset <= start) - 1;
@@ -470,7 +582,22 @@ impl MdxContext {
             if line.list_item.is_none() && !line.in_math_block && !line.in_mkdocstrings && !line.in_html_comment {
                 let col = start - line.byte_offset;
                 let marker = &line.content(content)[col..];
-                let ordered = marker.as_bytes().first().is_some_and(u8::is_ascii_digit);
+                // The bundled tree reads a footnote definition's text as an item
+                // where @mdx-js/mdx reads plain text, so an item that follows
+                // anything but quote markers and indentation keeps the CommonMark
+                // reading.
+                if !in_code
+                    && !line.content(content)[..col]
+                        .chars()
+                        .all(|c| matches!(c, ' ' | '\t' | '>'))
+                {
+                    continue;
+                }
+                let ordered = marker
+                    .trim_start_matches([' ', '\t'])
+                    .as_bytes()
+                    .first()
+                    .is_some_and(u8::is_ascii_digit);
                 line.list_item = super::line_computation::list_item_info(marker, col, ordered).map(Box::new);
             }
         }

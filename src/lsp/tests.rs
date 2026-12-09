@@ -16213,10 +16213,10 @@ async fn an_unreadable_site_config_is_reported_once_per_configuration_load() {
 }
 
 /// The client only sends the events it was asked for, so the registered
-/// globs have to cover every site config name and the YAML files a
-/// `mkdocs.yml` can inherit from, at any depth.
+/// globs have to cover every config file discovery reads, every site config
+/// name and the YAML files a `mkdocs.yml` can inherit from, at any depth.
 #[test]
-fn the_watched_config_globs_cover_site_configs_and_inherited_yaml() {
+fn the_watched_config_globs_cover_config_files_site_configs_and_inherited_yaml() {
     let mut builder = globset::GlobSetBuilder::new();
     for glob in super::WATCHED_CONFIG_GLOBS {
         builder.add(globset::Glob::new(glob).unwrap());
@@ -16228,6 +16228,14 @@ fn the_watched_config_globs_cover_site_configs_and_inherited_yaml() {
     }
     for inherited in ["base.yml", "config/shared.yaml"] {
         assert!(globs.is_match(inherited), "{inherited}");
+    }
+    // And every config file discovery reads, so an edit to one is reported.
+    for name in crate::config::RUMDL_CONFIG_FILES
+        .iter()
+        .chain(crate::config::MARKDOWNLINT_CONFIG_FILES)
+    {
+        assert!(globs.is_match(name), "{name}");
+        assert!(globs.is_match(format!("sub/{name}")), "{name}");
     }
     assert!(!globs.is_match("notes.txt"), "the negative control must not match");
 }
@@ -16391,4 +16399,191 @@ async fn test_editor_only_keeps_a_given_config() {
             }
         }
     }
+}
+
+/// Editing any markdownlint config rumdl discovers applies without a restart:
+/// the change invalidates the configuration the server cached for it. Every
+/// name discovery reads is covered, so the list the watcher checks cannot fall
+/// behind the list discovery uses.
+#[tokio::test]
+async fn editing_any_discovered_markdownlint_config_applies_without_a_restart() {
+    use tower_lsp::LanguageServer;
+
+    for name in crate::config::MARKDOWNLINT_CONFIG_FILES {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().resolve_like_server();
+        let config_path = project.join(name);
+        let page = project.join("a.md");
+        std::fs::write(&page, "# A\n").unwrap();
+        let (json, yaml) = (
+            name.ends_with(".json") || name.ends_with(".jsonc"),
+            name.ends_with(".yml") || name.ends_with(".yaml"),
+        );
+        assert!(json || yaml, "{name}: neither JSON nor YAML");
+        let cli2 = name.starts_with(".markdownlint-cli2");
+        let contents = |disabled: bool| match (json, cli2) {
+            (true, false) => format!("{{\"MD013\": {}}}", !disabled),
+            (true, true) => format!("{{\"config\": {{\"MD013\": {}}}}}", !disabled),
+            (false, false) => format!("MD013: {}\n", !disabled),
+            (false, true) => format!("config:\n  MD013: {}\n", !disabled),
+        };
+        std::fs::write(&config_path, contents(false)).unwrap();
+
+        let (service, _socket) = LspService::new(|client| RumdlLanguageServer::new(client, None));
+        let server = service.inner().clone();
+        server.workspace_roots.write().await.push(project.clone());
+        server.load_configuration(false).await;
+        let disables_md013 = |config: &crate::config::Config| config.global.disable.iter().any(|rule| rule == "MD013");
+        assert!(
+            !disables_md013(&server.resolve_config_for_file(&page).await),
+            "{name}: control, MD013 starts enabled"
+        );
+
+        std::fs::write(&config_path, contents(true)).unwrap();
+        server
+            .did_change_watched_files(DidChangeWatchedFilesParams {
+                changes: vec![FileEvent {
+                    uri: Url::from_file_path(&config_path).unwrap(),
+                    typ: FileChangeType::CHANGED,
+                }],
+            })
+            .await;
+        assert!(
+            disables_md013(&server.resolve_config_for_file(&page).await),
+            "{name}: the edit applies"
+        );
+    }
+}
+
+/// Editing a config named with `--config` applies without a restart, whatever
+/// its name: the change invalidates the configuration the server cached.
+#[tokio::test]
+async fn editing_an_explicit_config_of_any_name_applies_without_a_restart() {
+    use tower_lsp::LanguageServer;
+
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path().resolve_like_server();
+    let config_path = project.join("lint-policy.toml");
+    let page = project.join("a.md");
+    std::fs::write(&page, "# A\n").unwrap();
+    std::fs::write(&config_path, "[global]\n").unwrap();
+
+    let explicit = config_path.to_string_lossy().into_owned();
+    let (service, _socket) = LspService::new(|client| RumdlLanguageServer::new(client, Some(&explicit)));
+    let server = service.inner().clone();
+    server.workspace_roots.write().await.push(project.clone());
+    server.load_configuration(false).await;
+    let disables_md013 = |config: &crate::config::Config| config.global.disable.iter().any(|rule| rule == "MD013");
+    assert!(
+        !disables_md013(&server.resolve_config_for_file(&page).await),
+        "control: MD013 starts enabled"
+    );
+
+    std::fs::write(&config_path, "[global]\ndisable = [\"MD013\"]\n").unwrap();
+    server
+        .did_change_watched_files(DidChangeWatchedFilesParams {
+            changes: vec![FileEvent {
+                uri: Url::from_file_path(&config_path).unwrap(),
+                typ: FileChangeType::CHANGED,
+            }],
+        })
+        .await;
+    assert!(
+        disables_md013(&server.resolve_config_for_file(&page).await),
+        "the edit applies"
+    );
+}
+
+/// A project beside an empty user-config directory and home, with a
+/// discovering server loaded for it, so the machine's own configs cannot answer.
+async fn isolated_discovering_server(
+    temp: &tempfile::TempDir,
+) -> (
+    RumdlLanguageServer,
+    std::path::PathBuf,
+    std::path::PathBuf,
+    std::path::PathBuf,
+) {
+    let base = temp.path().resolve_like_server();
+    let (project, user_config_dir, home) = (base.join("project"), base.join("userconfig"), base.join("home"));
+    for dir in [&project, &user_config_dir, &home] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let (service, _socket) = LspService::new(|client| RumdlLanguageServer::new(client, None));
+    let server = service.inner().clone();
+    *server.workspace_roots.write().await = vec![project.clone()];
+    server
+        .load_configuration_impl(false, Some(&user_config_dir), Some(&home))
+        .await;
+    (server, project, user_config_dir, home)
+}
+
+/// Entries resolved before a reload do not outlive it: a fallback entry
+/// copies the configuration the reload replaces.
+#[tokio::test]
+async fn a_reload_leaves_no_entry_resolved_before_it() {
+    let temp = tempfile::tempdir().unwrap();
+    let (server, project, ucd, home) = isolated_discovering_server(&temp).await;
+    let file = project.join("docs/a.md");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, "# A\n").unwrap();
+    let _ = server
+        .config_resolver
+        .resolve_config_for_file_impl(&file, Some(&ucd), Some(&home))
+        .await;
+    assert!(
+        !server.config_resolver.config_cache.read().await.is_empty(),
+        "control: the resolve cached an entry"
+    );
+
+    server.load_configuration_impl(false, Some(&ucd), Some(&home)).await;
+    assert!(server.config_resolver.config_cache.read().await.is_empty());
+}
+
+/// A resolve under way when the cache is invalidated does not store its
+/// answer afterwards: it may have read the configuration being replaced.
+#[tokio::test]
+async fn a_resolve_that_straddles_an_invalidation_caches_nothing() {
+    let temp = tempfile::tempdir().unwrap();
+    let (server, project, ucd, home) = isolated_discovering_server(&temp).await;
+    std::fs::write(project.join(".rumdl.toml"), "").unwrap();
+    let file = project.join("docs/a.md");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, "# A\n").unwrap();
+    let resolver = server.config_resolver.clone();
+
+    // Holding the cache stops the resolve at its first look at it, after it
+    // has started; on this single-threaded runtime it runs only when this
+    // task yields.
+    let mut cache = resolver.config_cache.write().await;
+    let resolving = tokio::spawn({
+        let resolver = resolver.clone();
+        let (file, ucd, home) = (file.clone(), ucd.clone(), home.clone());
+        async move {
+            resolver
+                .resolve_config_for_file_impl(&file, Some(&ucd), Some(&home))
+                .await
+        }
+    });
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    assert!(!resolving.is_finished(), "control: the resolve waits for the cache");
+    // What `invalidate_cache` does, with the lock this test already holds.
+    resolver
+        .config_cache_epoch
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    cache.clear();
+    drop(cache);
+
+    resolving.await.unwrap();
+    assert!(resolver.config_cache.read().await.is_empty());
+    let _ = resolver
+        .resolve_config_for_file_impl(&file, Some(&ucd), Some(&home))
+        .await;
+    assert_eq!(
+        resolver.config_cache.read().await.len(),
+        1,
+        "control: a later resolve caches"
+    );
 }
