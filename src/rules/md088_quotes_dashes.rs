@@ -1824,6 +1824,12 @@ This is a ‘quote in fenced code block’
         ] {
             assert_quotes_left_alone_with(content, MarkdownFlavor::MkDocs, HTML_NOTE);
         }
+        // Python-Markdown ends an element at an end tag with text after its name.
+        let content = "<div>\n<p>x</p>\n</div foo>\n\nIt\u{2019}s prose.\n";
+        let fixed = mkdocs
+            .fix(&LintContext::new(content, MarkdownFlavor::MkDocs, None))
+            .unwrap();
+        assert!(fixed.ends_with("It's prose.\n"), "{fixed:?}");
         // Python-Markdown reads a tag written as a link destination as the
         // destination, so no element opens there.
         for content in [

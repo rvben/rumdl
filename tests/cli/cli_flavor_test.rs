@@ -323,6 +323,28 @@ fn compact_admonition_spacing_respects_html_content_mode() {
 }
 
 #[test]
+fn admonition_after_an_end_tag_with_text_after_its_name_is_read() {
+    // Python-Markdown ends the element at each of these end tags, so the
+    // admonition after it holds a paragraph, not an indented code block.
+    let dir = tempdir().unwrap();
+    fs::write(
+        dir.path().join("cfg.toml"),
+        "[global]\nflavor = \"mkdocs\"\nenable = [\"MD046\"]\n[MD046]\nstyle = \"fenced\"\n",
+    )
+    .unwrap();
+    for end in ["</div>", "</div foo>", "</DIV/>"] {
+        let input = format!("# T\n\n<div>\nx\n{end}\n\n!!! note\n\n    Body text.\n");
+        fs::write(dir.path().join("doc.md"), &input).unwrap();
+        let (_, stdout, stderr) = run_rumdl(dir.path(), &["check", "--no-cache", "--config", "cfg.toml", "doc.md"]);
+        assert!(!stdout.contains("MD046"), "{end}: {stdout} {stderr}");
+    }
+    // A positive control: an indented block outside an admonition is reported.
+    fs::write(dir.path().join("doc.md"), "# T\n\nText.\n\n    code\n").unwrap();
+    let (_, stdout, stderr) = run_rumdl(dir.path(), &["check", "--no-cache", "--config", "cfg.toml", "doc.md"]);
+    assert!(stdout.contains("MD046"), "{stdout} {stderr}");
+}
+
+#[test]
 fn compact_admonition_headers_confirm_the_table_in_their_body() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("doc.md");

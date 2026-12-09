@@ -116,13 +116,21 @@ pub(crate) fn raw_block_lines(
     use pulldown_cmark::{Event, Parser, Tag};
     use std::sync::LazyLock;
 
-    static TAG: LazyLock<regex::Regex> = LazyLock::new(|| {
+    // kramdown ends an element only at a bare end tag. Python's HTMLParser reads
+    // any end tag whose name ends at a space, `/` or `>`, up to the next `>`.
+    fn tag_pattern(end: &str) -> regex::Regex {
         let open = format!(r"<({HTML_TAG_NAME_PATTERN}){HTML_TAG_ATTRIBUTES_PATTERN}\s*/?>");
         regex::Regex::new(&format!(
-            r"(?s:<!--.*?(?:-->|\z)|<!\[CDATA\[.*?\]\]>|<\?.*?\?>)|</({HTML_TAG_NAME_PATTERN})\s*>|{open}"
+            r"(?s:<!--.*?(?:-->|\z)|<!\[CDATA\[.*?\]\]>|<\?.*?\?>)|</({HTML_TAG_NAME_PATTERN}){end}|{open}"
         ))
         .unwrap()
-    });
+    }
+    static KRAMDOWN_TAG: LazyLock<regex::Regex> = LazyLock::new(|| tag_pattern(r"\s*>"));
+    static PYTHON_MARKDOWN_TAG: LazyLock<regex::Regex> = LazyLock::new(|| tag_pattern(r"(?:[\t\n\x0C\r /][^>]*)?>"));
+    let tag_regex: &regex::Regex = match reader {
+        HtmlBlockReader::PythonMarkdown => &PYTHON_MARKDOWN_TAG,
+        HtmlBlockReader::Kramdown => &KRAMDOWN_TAG,
+    };
 
     static SCRIPT_END: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)</script\s*>").unwrap());
     static STYLE_END: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)</style\s*>").unwrap());
@@ -163,7 +171,7 @@ pub(crate) fn raw_block_lines(
             cursor = cursor.max(range.start);
             range.end
         };
-        let Some(cap) = TAG.captures_at(&source[..limit], cursor) else {
+        let Some(cap) = tag_regex.captures_at(&source[..limit], cursor) else {
             cursor = limit;
             continue;
         };
@@ -1028,6 +1036,31 @@ mod tests {
             assert_eq!(raw(&["<div>", "x", "</div>"], reader), [true, true, true]);
             assert_eq!(raw(&["<span>", "x", "</span>"], reader), [false, false, false]);
         }
+        // Python's HTMLParser ends an element at an end tag with anything after its
+        // name; kramdown only at a bare one.
+        for end in ["</div foo>", "</DIV/>", "</div\t>"] {
+            let lines = ["<div>", "x", end, "", "y"];
+            assert_eq!(
+                raw(&lines, HtmlBlockReader::PythonMarkdown),
+                [true, true, true, false, false],
+                "{end:?}"
+            );
+            if end != "</div\t>" {
+                assert_eq!(raw(&lines, HtmlBlockReader::Kramdown), [true; 5], "{end:?}");
+            }
+        }
+        assert_eq!(
+            raw(&["<div>", "x", "</div", ">", "", "y"], HtmlBlockReader::PythonMarkdown),
+            [true, true, true, true, false, false]
+        );
+        // Python before 3.14 reads script source up to a bare end tag only.
+        assert_eq!(
+            raw(
+                &["<script>", "x", "</script =x>", "", "y"],
+                HtmlBlockReader::PythonMarkdown
+            ),
+            [true; 5]
+        );
         // A void element holds no content, so only its own lines are raw.
         for hr in ["<hr>", "<HR class=\"x\">"] {
             assert_eq!(raw(&[hr, "", "x"], HtmlBlockReader::Kramdown), [true, false, false]);
