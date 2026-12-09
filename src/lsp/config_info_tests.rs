@@ -38,8 +38,13 @@ impl Workspace {
         }
     }
 
+    /// Writes `relative` (`/`-separated) under the workspace root. The path is
+    /// joined one component at a time, as discovery builds the paths it
+    /// reports, so the two compare equal on Windows too.
     fn write(&self, relative: &str, content: &str) -> PathBuf {
-        let path = self.root.join(relative);
+        let path = relative
+            .split('/')
+            .fold(self.root.clone(), |path, part| path.join(part));
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(&path, content).unwrap();
         path
