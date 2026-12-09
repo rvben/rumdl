@@ -12,7 +12,7 @@
 //! lint differently under two flavors.
 
 use rumdl_lib::config::MarkdownFlavor;
-use rumdl_lib::rule::LintWarning;
+use rumdl_lib::rule::{CacheDependency, LintWarning};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -156,17 +156,6 @@ impl FormatStabilityEntry {
             version: VERSION.to_owned(),
         }
     }
-}
-
-/// Cross-file state available while validating a cache entry.
-#[derive(Debug, Clone, Copy)]
-pub enum DependencyFingerprint<'a> {
-    /// No active per-file rule depends on cross-file state.
-    NotRequired,
-    /// A dependency-aware rule is active but its content-matched index is absent.
-    Unavailable,
-    /// The fingerprint computed from the current filesystem state.
-    Current(&'a str),
 }
 
 /// The cache directory used when nothing configures one.
@@ -395,7 +384,7 @@ impl LintCache {
             MarkdownFlavor::Standard,
             config_hash,
             rules_hash,
-            DependencyFingerprint::NotRequired,
+            &CacheDependency::NotRequired,
         )
     }
 
@@ -406,9 +395,9 @@ impl LintCache {
         flavor: MarkdownFlavor,
         config_hash: &str,
         rules_hash: &str,
-        dependency_fingerprint: DependencyFingerprint<'_>,
+        dependency: &CacheDependency,
     ) -> Result<Vec<LintWarning>, CacheMissReason> {
-        self.get_entry_with_reason(file_hash, flavor, config_hash, rules_hash, dependency_fingerprint)
+        self.get_entry_with_reason(file_hash, flavor, config_hash, rules_hash, dependency)
             .map(|entry| entry.warnings)
     }
 
@@ -418,7 +407,7 @@ impl LintCache {
         flavor: MarkdownFlavor,
         config_hash: &str,
         rules_hash: &str,
-        dependency_fingerprint: DependencyFingerprint<'_>,
+        dependency: &CacheDependency,
     ) -> Result<CacheEntry, CacheMissReason> {
         if !self.enabled {
             return Err(CacheMissReason::Disabled);
@@ -488,17 +477,17 @@ impl LintCache {
                 current: VERSION,
             });
         }
-        match dependency_fingerprint {
-            DependencyFingerprint::NotRequired => {}
-            DependencyFingerprint::Unavailable => {
+        match dependency {
+            CacheDependency::NotRequired => {}
+            CacheDependency::Unavailable => {
                 self.record_miss();
                 return Err(CacheMissReason::CrossFileStateUnavailable);
             }
-            DependencyFingerprint::Current(current) if entry.dependency_fingerprint.as_deref() != Some(current) => {
+            CacheDependency::Fingerprint(current) if entry.dependency_fingerprint.as_ref() != Some(current) => {
                 self.record_miss();
                 return Err(CacheMissReason::CrossFileStateChanged);
             }
-            DependencyFingerprint::Current(_) => {}
+            CacheDependency::Fingerprint(_) => {}
         }
 
         // Cache hit!
@@ -527,7 +516,7 @@ impl LintCache {
             flavor,
             config_hash,
             rules_hash,
-            DependencyFingerprint::NotRequired,
+            &CacheDependency::NotRequired,
         )
         .is_ok_and(|entry| entry.warnings.is_empty() && accepts_source(entry.source_path.as_deref()))
     }
@@ -758,7 +747,7 @@ mod tests {
                 flavor,
                 "config",
                 &rules_hash,
-                super::DependencyFingerprint::NotRequired,
+                &super::CacheDependency::NotRequired,
             )
         };
         cache.set_report_for_path(

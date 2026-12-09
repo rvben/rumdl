@@ -890,7 +890,7 @@ impl Rule for MD051LinkFragments {
                 // by the source's own spelling of its directory holds it under
                 // that spelling instead, so a path written from the source is
                 // accepted when it is the same file.
-                LinkResolution::Target(target) => workspace_index.get_resolved_file(&target).or_else(|| {
+                LinkResolution::Target(target, _) => workspace_index.get_resolved_file(&target).or_else(|| {
                     let identity = target.canonicalize().ok()?;
                     crate::workspace_index::link_target_candidates(file_path, &cross_link.target_path)
                         .iter()
