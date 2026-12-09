@@ -7333,6 +7333,8 @@ mod container_definitions {
         for content in [
             "---\nsummary: |\n  - [a]: /u\n---\n\n[look](/u)\n",
             "---\nsummary: |\n    [a]: /u\n---\n",
+            "---\nnote: |\n  first\n\n  [a]: /u\n---\n\n[look](/u)\n",
+            "+++\nnote = \"\"\"\n[a]: /u\n\"\"\"\n+++\n",
         ] {
             assert_eq!(listed(content), vec![], "{content:?}");
         }

@@ -1785,7 +1785,8 @@ pub(super) fn parse_reference_defs(
     let mut flavor_definition_end: Option<usize> = None;
 
     for (line_idx, line_info) in lines.iter().enumerate() {
-        if line_info.in_code_block {
+        // Front matter is metadata, never read as Markdown.
+        if line_info.in_code_block || line_info.in_front_matter {
             continue;
         }
 
@@ -1806,8 +1807,6 @@ pub(super) fn parse_reference_defs(
         let plain = line.trim_start_matches(' ');
         let (line, base_offset, deep) = if plain.starts_with('[') && line.len() - plain.len() <= 3 {
             (line, base_offset, false)
-        } else if line_info.in_front_matter {
-            continue;
         } else if let Some(label) = container_label_offset(line) {
             (&line[label..], base_offset + label, true)
         } else {

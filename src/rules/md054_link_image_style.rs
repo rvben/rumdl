@@ -2995,6 +2995,34 @@ mod fix_tests {
     }
 
     #[test]
+    fn fix_never_reuses_a_definition_in_front_matter() {
+        let config = MD054Config {
+            inline: false,
+            preferred_style: PreferredStyles::single(PreferredStyle::Full),
+            ..Default::default()
+        };
+        let rule = MD054LinkImageStyle::from_config_struct(config);
+        for flavor in [MarkdownFlavor::Standard, MarkdownFlavor::MDX, MarkdownFlavor::MkDocs] {
+            let content = "---\nnote: |\n  first\n\n  [r]: /p&amp;q\n---\n\n[x](/p&q)\n";
+            assert_eq!(
+                rule.fix(&LintContext::new(content, flavor, None)).unwrap(),
+                "---\nnote: |\n  first\n\n  [r]: /p&amp;q\n---\n\n[x][x]\n\n[x]: /p&q\n",
+                "{flavor:?}"
+            );
+        }
+        // Control: the same definition in the body is reused.
+        assert_eq!(
+            rule.fix(&LintContext::new(
+                "[x](/p&q)\n\n[r]: /p&amp;q\n",
+                MarkdownFlavor::Standard,
+                None
+            ))
+            .unwrap(),
+            "[x][r]\n\n[r]: /p&amp;q\n"
+        );
+    }
+
+    #[test]
     fn fix_leaves_a_link_alone_whose_destination_the_flavor_reads_differently() {
         let fixed = |config: MD054Config, content: &str, flavor| {
             MD054LinkImageStyle::from_config_struct(config)
