@@ -1567,6 +1567,56 @@ mod fix_tests {
     }
 
     #[test]
+    fn fix_writes_autolinks_only_for_schemes_the_flavor_links() {
+        // Python-Markdown links http, https, ftp and ftps in `<...>` in any case,
+        // kramdown only their lowercase forms, and Pandoc its registered schemes
+        // in any case, ftps not among them, each with the text the inline link
+        // shows.
+        let config = md054_config::MD054Config {
+            url_inline: false,
+            preferred_style: PreferredStyles::from_iter([PreferredStyle::Autolink, PreferredStyle::Collapsed]),
+            ..Default::default()
+        };
+        let rule = MD054LinkImageStyle::from_config_struct(config);
+        let fix = |content: &str, flavor| rule.fix(&LintContext::new(content, flavor, None)).unwrap();
+        let (mkdocs, kramdown, pandoc, quarto) = (
+            MarkdownFlavor::MkDocs,
+            MarkdownFlavor::Kramdown,
+            MarkdownFlavor::Pandoc,
+            MarkdownFlavor::Quarto,
+        );
+        let all = [mkdocs, kramdown, pandoc, quarto];
+        let cases: &[(&str, &[MarkdownFlavor])] = &[
+            ("http://x.org", &all),
+            ("https://x.org/a?b", &all),
+            ("ftp://x.org", &all),
+            ("HTTP://x.org", &[mkdocs, pandoc, quarto]),
+            ("Https://x.org", &[mkdocs, pandoc, quarto]),
+            ("FTP://x.org", &[mkdocs, pandoc, quarto]),
+            ("ftps://x.org", &[mkdocs, kramdown]),
+            ("FTPS://x.org", &[mkdocs]),
+            ("tel:123", &[pandoc, quarto]),
+            ("mailto:me@example.com", &[pandoc, quarto]),
+            ("SSH://x.org", &[pandoc, quarto]),
+            ("urn:isbn:1", &[pandoc, quarto]),
+            ("a+b://x", &[]),
+            ("vscode://x", &[]),
+        ];
+        for &(url, linking) in cases {
+            let content = format!("[{url}]({url})\n");
+            for flavor in all {
+                let expected = if linking.contains(&flavor) {
+                    format!("<{url}>\n")
+                } else {
+                    format!("[{url}][]\n\n[{url}]: {url}\n")
+                };
+                assert_eq!(fix(&content, flavor), expected, "{url} {flavor:?}");
+            }
+            assert_eq!(fix(&content, MarkdownFlavor::Standard), format!("<{url}>\n"));
+        }
+    }
+
+    #[test]
     fn fix_withheld_definition_leaves_the_existing_one_reusable() {
         // In MkDocs a new definition whose title needs escapes is withheld, but
         // the existing definition for the same destination stays reusable.

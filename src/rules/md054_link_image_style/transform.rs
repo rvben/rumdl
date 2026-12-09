@@ -460,7 +460,7 @@ pub(super) fn plan(ctx: &LintContext, cfg: &MD054Config) -> FixPlan {
         };
         let facts = LinkFacts {
             text_eq_url: displays_url,
-            autolink_safe: is_autolink_safe(&link.url),
+            autolink_safe: is_autolink_safe(&link.url) && flavor_links_autolink(ctx.flavor, &link.url),
             is_image: false,
             has_title: link.title.is_some(),
         };
@@ -1440,6 +1440,31 @@ fn is_autolink_safe(url: &str) -> bool {
         return false;
     }
     is_uri_autolink(url)
+}
+
+/// Whether the flavor's reader links `<url>` and shows the same text the
+/// inline link `[url](url)` shows.
+///
+/// CommonMark links every scheme. Python-Markdown links http, https, ftp and
+/// ftps in any case, kramdown only their lowercase forms, and `mailto:`
+/// autolinks drop the scheme from the text in both. Pandoc links the schemes
+/// it knows, the registered ones, in any case; ftps is not one of them. The
+/// Pandoc list here is the common part of its list.
+fn flavor_links_autolink(flavor: crate::config::MarkdownFlavor, url: &str) -> bool {
+    use crate::config::MarkdownFlavor;
+    const PANDOC_SCHEMES: &[&str] = &[
+        "doi", "file", "ftp", "geo", "git", "gopher", "http", "https", "irc", "ircs", "ldap", "magnet", "mailto",
+        "news", "nntp", "sftp", "sms", "ssh", "svn", "tel", "telnet", "urn", "webcal", "ws", "wss", "xmpp",
+    ];
+    let scheme = url.split_once(':').map_or("", |(scheme, _)| scheme);
+    let web = url[scheme.len()..].starts_with("://")
+        && ["http", "https", "ftp", "ftps"].contains(&scheme.to_ascii_lowercase().as_str());
+    match flavor {
+        MarkdownFlavor::MkDocs => web,
+        MarkdownFlavor::Kramdown => web && scheme.bytes().all(|b| b.is_ascii_lowercase()),
+        _ if flavor.is_pandoc_compatible() => PANDOC_SCHEMES.contains(&scheme.to_ascii_lowercase().as_str()),
+        _ => true,
+    }
 }
 
 /// CommonMark §6.5 URI autolink scheme check: ASCII letter, then 1..=31 of
