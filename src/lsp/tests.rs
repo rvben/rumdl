@@ -16213,10 +16213,10 @@ async fn an_unreadable_site_config_is_reported_once_per_configuration_load() {
 }
 
 /// The client only sends the events it was asked for, so the registered
-/// globs have to cover every site config name and the YAML files a
-/// `mkdocs.yml` can inherit from, at any depth.
+/// globs have to cover every config file discovery reads, every site config
+/// name and the YAML files a `mkdocs.yml` can inherit from, at any depth.
 #[test]
-fn the_watched_config_globs_cover_site_configs_and_inherited_yaml() {
+fn the_watched_config_globs_cover_config_files_site_configs_and_inherited_yaml() {
     let mut builder = globset::GlobSetBuilder::new();
     for glob in super::WATCHED_CONFIG_GLOBS {
         builder.add(globset::Glob::new(glob).unwrap());
@@ -16228,6 +16228,14 @@ fn the_watched_config_globs_cover_site_configs_and_inherited_yaml() {
     }
     for inherited in ["base.yml", "config/shared.yaml"] {
         assert!(globs.is_match(inherited), "{inherited}");
+    }
+    // And every config file discovery reads, so an edit to one is reported.
+    for name in crate::config::RUMDL_CONFIG_FILES
+        .iter()
+        .chain(crate::config::MARKDOWNLINT_CONFIG_FILES)
+    {
+        assert!(globs.is_match(name), "{name}");
+        assert!(globs.is_match(format!("sub/{name}")), "{name}");
     }
     assert!(!globs.is_match("notes.txt"), "the negative control must not match");
 }
@@ -16390,5 +16398,59 @@ async fn test_editor_only_keeps_a_given_config() {
                 assert!(effective.global.disable.contains(&"MD041".to_string()), "{case}");
             }
         }
+    }
+}
+
+/// Editing any markdownlint config rumdl discovers applies without a restart:
+/// the change invalidates the configuration the server cached for it. Every
+/// name discovery reads is covered, so the list the watcher checks cannot fall
+/// behind the list discovery uses.
+#[tokio::test]
+async fn editing_any_discovered_markdownlint_config_applies_without_a_restart() {
+    use tower_lsp::LanguageServer;
+
+    for name in crate::config::MARKDOWNLINT_CONFIG_FILES {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().resolve_like_server();
+        let config_path = project.join(name);
+        let page = project.join("a.md");
+        std::fs::write(&page, "# A\n").unwrap();
+        let (json, yaml) = (
+            name.ends_with(".json") || name.ends_with(".jsonc"),
+            name.ends_with(".yml") || name.ends_with(".yaml"),
+        );
+        assert!(json || yaml, "{name}: neither JSON nor YAML");
+        let cli2 = name.starts_with(".markdownlint-cli2");
+        let contents = |disabled: bool| match (json, cli2) {
+            (true, false) => format!("{{\"MD013\": {}}}", !disabled),
+            (true, true) => format!("{{\"config\": {{\"MD013\": {}}}}}", !disabled),
+            (false, false) => format!("MD013: {}\n", !disabled),
+            (false, true) => format!("config:\n  MD013: {}\n", !disabled),
+        };
+        std::fs::write(&config_path, contents(false)).unwrap();
+
+        let (service, _socket) = LspService::new(|client| RumdlLanguageServer::new(client, None));
+        let server = service.inner().clone();
+        server.workspace_roots.write().await.push(project.clone());
+        server.load_configuration(false).await;
+        let disables_md013 = |config: &crate::config::Config| config.global.disable.iter().any(|rule| rule == "MD013");
+        assert!(
+            !disables_md013(&server.resolve_config_for_file(&page).await),
+            "{name}: control, MD013 starts enabled"
+        );
+
+        std::fs::write(&config_path, contents(true)).unwrap();
+        server
+            .did_change_watched_files(DidChangeWatchedFilesParams {
+                changes: vec![FileEvent {
+                    uri: Url::from_file_path(&config_path).unwrap(),
+                    typ: FileChangeType::CHANGED,
+                }],
+            })
+            .await;
+        assert!(
+            disables_md013(&server.resolve_config_for_file(&page).await),
+            "{name}: the edit applies"
+        );
     }
 }

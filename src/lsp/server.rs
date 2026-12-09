@@ -12,7 +12,9 @@ use tower_lsp::jsonrpc::Result as JsonRpcResult;
 use tower_lsp::lsp_types::*;
 use tower_lsp::{Client, LanguageServer};
 
-use crate::config::{Config, ConfigValidated, SourcedConfig, is_valid_rule_name};
+use crate::config::{
+    Config, ConfigValidated, MARKDOWNLINT_CONFIG_FILES, RUMDL_CONFIG_FILES, SourcedConfig, is_valid_rule_name,
+};
 use crate::discovery::{ExcludeMatchers, is_markdown_extension};
 use crate::lsp::index_worker::{IndexWorker, SharedIndexState};
 use crate::lsp::types::{IndexState, IndexUpdate, LspRuleSettings, RelintRequest, RumdlLspConfig};
@@ -194,9 +196,13 @@ pub(super) const WATCHED_CONFIG_GLOBS: &[&str] = &[
     "**/.rumdl.toml",
     "**/rumdl.toml",
     "**/pyproject.toml",
+    // Every markdownlint config name discovery reads. The YAML ones are
+    // covered by the YAML globs below as well.
+    "**/.markdownlint.jsonc",
     "**/.markdownlint.json",
-    "**/.markdownlint-cli2.yaml",
     "**/.markdownlint-cli2.jsonc",
+    "**/markdownlint.json",
+    "**/markdownlint.jsonc",
     "**/.editorconfig",
     // MkDocs/Zensical site configs decide the flavor of their pages.
     // Any YAML file can be one a `mkdocs.yml` inherits from; the
@@ -1238,16 +1244,10 @@ impl LanguageServer for RumdlLanguageServer {
     }
 
     async fn did_change_watched_files(&self, params: DidChangeWatchedFilesParams) {
-        // Check if any of the changed files are config files
-        const CONFIG_FILES: &[&str] = &[
-            ".rumdl.toml",
-            "rumdl.toml",
-            "pyproject.toml",
-            ".markdownlint.json",
-            ".markdownlint-cli2.jsonc",
-            ".markdownlint-cli2.yaml",
-            ".markdownlint-cli2.yml",
-        ];
+        // A config file is one discovery reads, by the same names. A rumdl
+        // config under `.config/` is named `rumdl.toml`, which is in the list.
+        let is_config_name =
+            |name: &str| RUMDL_CONFIG_FILES.contains(&name) || MARKDOWNLINT_CONFIG_FILES.contains(&name);
 
         let mut config_changed = false;
         // An `.editorconfig` supplies settings only while a config opts into
@@ -1270,7 +1270,7 @@ impl LanguageServer for RumdlLanguageServer {
                     && !config_changed
                     && match file_name {
                         Some(name) => {
-                            CONFIG_FILES.contains(&name)
+                            is_config_name(name)
                                 || crate::utils::docs_project::is_site_config_name(name)
                                 || (reads_editorconfig && name == ".editorconfig")
                                 || self.reads_site_config(&path).await
