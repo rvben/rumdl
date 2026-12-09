@@ -294,6 +294,7 @@ impl RumdlLanguageServer {
             log::info!("Using the built-in defaults (--no-config or editorOnly): no config file is read");
             *self.rumdl_sourced.write().await = None;
             *self.rumdl_config.write().await = crate::config::Config::default();
+            self.config_resolver.invalidate_cache().await;
             return;
         }
         let explicit_config_path = match self.cli_config_path.as_deref() {
@@ -360,6 +361,9 @@ impl RumdlLanguageServer {
                 *self.rumdl_config.write().await = crate::config::Config::default();
             }
         }
+        // Entries resolved while the old configuration was in place can hold
+        // it (a fallback copies it), so none of them may outlive the reload.
+        self.config_resolver.invalidate_cache().await;
     }
 
     /// Reload rumdl configuration from files (with client notification)
@@ -465,6 +469,15 @@ impl RumdlLanguageServer {
 }
 
 impl ConfigResolver {
+    /// Drop every cached per-file configuration. A resolve that began before
+    /// this does not store its answer afterwards: it may hold what was cleared.
+    pub(crate) async fn invalidate_cache(&self) {
+        let mut cache = self.config_cache.write().await;
+        self.config_cache_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        cache.clear();
+    }
+
     /// The config file named with `--config` or the client's `configPath`, as
     /// the server identifies paths (see [`super::resolve_document_path`]), when
     /// one applies. A relative path is read from the server's working
@@ -541,6 +554,7 @@ impl ConfigResolver {
         user_config_dir: Option<&std::path::Path>,
         home_dir_override: Option<&std::path::Path>,
     ) -> Config {
+        let epoch = self.config_cache_epoch.load(std::sync::atomic::Ordering::SeqCst);
         if self.reads_no_config_file().await {
             return Config::default();
         }
@@ -719,7 +733,11 @@ impl ConfigResolver {
             from_global_fallback: from_global,
         };
 
-        self.config_cache.write().await.insert(search_dir, entry);
+        let mut cache = self.config_cache.write().await;
+        if self.config_cache_epoch.load(std::sync::atomic::Ordering::SeqCst) == epoch {
+            cache.insert(search_dir, entry);
+        }
+        drop(cache);
 
         with_editorconfig(config, sourced.as_deref(), file_path)
     }

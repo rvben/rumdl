@@ -16493,3 +16493,97 @@ async fn editing_an_explicit_config_of_any_name_applies_without_a_restart() {
         "the edit applies"
     );
 }
+
+/// A project beside an empty user-config directory and home, with a
+/// discovering server loaded for it, so the machine's own configs cannot answer.
+async fn isolated_discovering_server(
+    temp: &tempfile::TempDir,
+) -> (
+    RumdlLanguageServer,
+    std::path::PathBuf,
+    std::path::PathBuf,
+    std::path::PathBuf,
+) {
+    let base = temp.path().resolve_like_server();
+    let (project, user_config_dir, home) = (base.join("project"), base.join("userconfig"), base.join("home"));
+    for dir in [&project, &user_config_dir, &home] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let (service, _socket) = LspService::new(|client| RumdlLanguageServer::new(client, None));
+    let server = service.inner().clone();
+    *server.workspace_roots.write().await = vec![project.clone()];
+    server
+        .load_configuration_impl(false, Some(&user_config_dir), Some(&home))
+        .await;
+    (server, project, user_config_dir, home)
+}
+
+/// Entries resolved before a reload do not outlive it: a fallback entry
+/// copies the configuration the reload replaces.
+#[tokio::test]
+async fn a_reload_leaves_no_entry_resolved_before_it() {
+    let temp = tempfile::tempdir().unwrap();
+    let (server, project, ucd, home) = isolated_discovering_server(&temp).await;
+    let file = project.join("docs/a.md");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, "# A\n").unwrap();
+    let _ = server
+        .config_resolver
+        .resolve_config_for_file_impl(&file, Some(&ucd), Some(&home))
+        .await;
+    assert!(
+        !server.config_resolver.config_cache.read().await.is_empty(),
+        "control: the resolve cached an entry"
+    );
+
+    server.load_configuration_impl(false, Some(&ucd), Some(&home)).await;
+    assert!(server.config_resolver.config_cache.read().await.is_empty());
+}
+
+/// A resolve under way when the cache is invalidated does not store its
+/// answer afterwards: it may have read the configuration being replaced.
+#[tokio::test]
+async fn a_resolve_that_straddles_an_invalidation_caches_nothing() {
+    let temp = tempfile::tempdir().unwrap();
+    let (server, project, ucd, home) = isolated_discovering_server(&temp).await;
+    std::fs::write(project.join(".rumdl.toml"), "").unwrap();
+    let file = project.join("docs/a.md");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, "# A\n").unwrap();
+    let resolver = server.config_resolver.clone();
+
+    // Holding the cache stops the resolve at its first look at it, after it
+    // has started; on this single-threaded runtime it runs only when this
+    // task yields.
+    let mut cache = resolver.config_cache.write().await;
+    let resolving = tokio::spawn({
+        let resolver = resolver.clone();
+        let (file, ucd, home) = (file.clone(), ucd.clone(), home.clone());
+        async move {
+            resolver
+                .resolve_config_for_file_impl(&file, Some(&ucd), Some(&home))
+                .await
+        }
+    });
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    assert!(!resolving.is_finished(), "control: the resolve waits for the cache");
+    // What `invalidate_cache` does, with the lock this test already holds.
+    resolver
+        .config_cache_epoch
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    cache.clear();
+    drop(cache);
+
+    resolving.await.unwrap();
+    assert!(resolver.config_cache.read().await.is_empty());
+    let _ = resolver
+        .resolve_config_for_file_impl(&file, Some(&ucd), Some(&home))
+        .await;
+    assert_eq!(
+        resolver.config_cache.read().await.len(),
+        1,
+        "control: a later resolve caches"
+    );
+}

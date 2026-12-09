@@ -104,6 +104,9 @@ pub(crate) struct ConfigResolver {
     pub(super) rumdl_sourced: Arc<RwLock<Option<Arc<SourcedConfig<ConfigValidated>>>>>,
     pub(super) workspace_roots: Arc<RwLock<Vec<PathBuf>>>,
     pub(super) config_cache: Arc<RwLock<HashMap<PathBuf, ConfigCacheEntry>>>,
+    /// Bumped by every invalidation of `config_cache`, so a resolve that
+    /// straddles one does not store what was invalidated.
+    pub(super) config_cache_epoch: Arc<std::sync::atomic::AtomicU64>,
     pub(super) cli_config_path: Option<String>,
     /// Whether the server was started with `rumdl server --no-config` (or
     /// `--isolated`): no config file applies, neither a discovered one nor a
@@ -249,6 +252,7 @@ impl RumdlLanguageServer {
             rumdl_sourced: rumdl_sourced.clone(),
             workspace_roots: workspace_roots.clone(),
             config_cache: config_cache.clone(),
+            config_cache_epoch: Arc::default(),
             cli_config_path: cli_config_path.clone(),
             no_config,
         };
@@ -822,7 +826,7 @@ impl LanguageServer for RumdlLanguageServer {
         drop(roots);
 
         // Clear config cache as workspace structure changed
-        self.config_cache.write().await.clear();
+        self.config_resolver.invalidate_cache().await;
 
         // Reload fallback configuration
         self.reload_configuration().await;
@@ -1058,7 +1062,7 @@ impl LanguageServer for RumdlLanguageServer {
         }
 
         // Clear config cache to pick up new settings
-        self.config_cache.write().await.clear();
+        self.config_resolver.invalidate_cache().await;
 
         // Reload the global rumdl config so a runtime change to `configPath`
         // (handled by the parser branches above) takes effect on the next
@@ -1324,11 +1328,9 @@ impl LanguageServer for RumdlLanguageServer {
                     // Clear the entire config cache when any config file changes.
                     // Fallback entries (no config_file) become stale when a new config file
                     // is created, and directory-scoped entries may resolve differently after edits.
-                    let mut cache = self.config_cache.write().await;
-                    cache.clear();
+                    self.config_resolver.invalidate_cache().await;
 
                     // Also reload the global fallback configuration
-                    drop(cache);
                     self.reload_configuration().await;
                     config_changed = true;
                 }
