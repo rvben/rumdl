@@ -297,7 +297,9 @@ pub(super) fn plan(ctx: &LintContext, cfg: &MD054Config) -> FixPlan {
     // parentheses, which kramdown reads as part of the destination, or one of
     // several for a label, where kramdown resolves to the last, also when
     // CommonMark reads only one of them, or one with an attribute list on the
-    // next line, which kramdown adds to the link, or a MkDocs one written with
+    // next line, which kramdown adds to the link, or a kramdown one after a list
+    // or quote marker, which may not open a list or quote there, or in an element
+    // kramdown keeps raw across blank lines, or a MkDocs one written with
     // a backslash, which Python-Markdown keeps in the destination where an inline
     // link drops it, or one of several for a
     // label, where Python-Markdown resolves to the last,
@@ -311,6 +313,12 @@ pub(super) fn plan(ctx: &LintContext, cfg: &MD054Config) -> FixPlan {
     // kramdown leave the reference for the browser to remap, to `€` for that one.
     let line_labels = definition_line_labels(ctx);
     let python_markdown_raw = std::cell::LazyCell::new(|| ctx.python_markdown_raw_html_lines());
+    let kramdown_raw = std::cell::LazyCell::new(|| ctx.kramdown_raw_html_lines());
+    let on_raw_line = |raw: &[bool], d: &crate::lint_context::types::ReferenceDef| {
+        raw.get(ctx.line_number_at_offset(d.byte_offset) - 1)
+            .copied()
+            .unwrap_or(false)
+    };
     let reads_differently = |d: &crate::lint_context::types::ReferenceDef| {
         let written = &ctx.content[d.byte_offset..d.byte_end];
         let c1 = |text: &str| text.chars().any(|c| ('\u{80}'..='\u{9F}').contains(&c));
@@ -320,6 +328,8 @@ pub(super) fn plan(ctx: &LintContext, cfg: &MD054Config) -> FixPlan {
         match ctx.flavor {
             crate::config::MarkdownFlavor::Kramdown => {
                 written.contains('\\')
+                    || on_raw_line(&kramdown_raw, d)
+                    || !opens_its_line(ctx.content, d.byte_offset)
                     || line_labels
                         .get(&label_collision_key(&d.id))
                         .is_none_or(|offsets| offsets.len() > 1)
@@ -328,10 +338,7 @@ pub(super) fn plan(ctx: &LintContext, cfg: &MD054Config) -> FixPlan {
             }
             crate::config::MarkdownFlavor::MkDocs => {
                 written.contains('\\')
-                    || python_markdown_raw
-                        .get(ctx.line_number_at_offset(d.byte_offset) - 1)
-                        .copied()
-                        .unwrap_or(false)
+                    || on_raw_line(&python_markdown_raw, d)
                     || !label_written_plainly(written)
                     || !opens_its_line(ctx.content, d.byte_offset)
                     || line_labels.get(&label_collision_key(&d.id)).is_none_or(|offsets| {

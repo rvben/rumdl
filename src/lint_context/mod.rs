@@ -2175,6 +2175,17 @@ impl<'a> LintContext<'a> {
     /// line as raw HTML. This differs from CommonMark's HTML blocks: an element
     /// stays raw across blank lines until its closing tag.
     pub(crate) fn python_markdown_raw_html_lines(&self) -> Vec<bool> {
+        self.raw_html_lines(crate::utils::mkdocs_html_markdown::HtmlBlockReader::PythonMarkdown)
+    }
+
+    /// Per zero-indexed line, whether kramdown's block HTML parser keeps the line
+    /// raw: any element but a span-level one stays raw across blank lines until
+    /// its closing tag.
+    pub(crate) fn kramdown_raw_html_lines(&self) -> Vec<bool> {
+        self.raw_html_lines(crate::utils::mkdocs_html_markdown::HtmlBlockReader::Kramdown)
+    }
+
+    fn raw_html_lines(&self, reader: crate::utils::mkdocs_html_markdown::HtmlBlockReader) -> Vec<bool> {
         if !self.content_lines.iter().any(|line| line.trim_start().starts_with('<')) {
             return vec![false; self.content_lines.len()];
         }
@@ -2187,7 +2198,7 @@ impl<'a> LintContext<'a> {
                 self.line_number_at_offset(block.start)..self.line_number_at_offset(block.end.saturating_sub(1))
             })
             .collect();
-        crate::utils::mkdocs_html_markdown::raw_block_lines(&self.content_lines, &fenced)
+        crate::utils::mkdocs_html_markdown::raw_block_lines(&self.content_lines, &fenced, reader)
     }
 
     /// Zero-indexed source lines that can contain the requested syntax. The

@@ -1030,6 +1030,7 @@ impl Rule for MD088QuotesDashes {
         let mut jsx_tags: Option<Option<Range<usize>>> = None;
         let mut container_html: Option<Vec<Range<usize>>> = None;
         let mut python_markdown_raw: Option<Vec<bool>> = None;
+        let mut kramdown_raw: Option<Vec<bool>> = None;
         let mut python_markdown_tags: Option<Vec<Range<usize>>> = None;
         let mut attribute_lists: Option<Vec<Range<usize>>> = None;
 
@@ -1181,6 +1182,13 @@ impl Rule for MD088QuotesDashes {
                                         .get_or_insert_with(|| python_markdown_tag_ranges(ctx, body_start)),
                                     absolute_byte,
                                 )))
+                        // So does kramdown.
+                        || (ctx.flavor == crate::config::MarkdownFlavor::Kramdown
+                            && kramdown_raw
+                                .get_or_insert_with(|| ctx.kramdown_raw_html_lines())
+                                .get(line.line_num - 1)
+                                .copied()
+                                .unwrap_or(false))
                     }
                 };
                 // So is a value in an attribute list, in the flavors that read one.
@@ -1618,6 +1626,16 @@ This is a ‘quote in fenced code block’
         assert_quotes_left_alone(
             "<div>\n<p title=\"a\n\nb \u{2036} c\">x</p>\n</div>\n",
             MarkdownFlavor::MkDocs,
+        );
+        // So does kramdown, and the prose after the element is still fixed.
+        let ctx = LintContext::new(
+            "<div>\n<span title=\"foo\n\n8\u{2036} wide\">z</span>\n</div>\n\nSay \u{201C}q\u{201D}\n",
+            MarkdownFlavor::Kramdown,
+            None,
+        );
+        assert_eq!(
+            quotes_and_dashes_rule().fix(&ctx).unwrap(),
+            "<div>\n<span title=\"foo\n\n8\u{2036} wide\">z</span>\n</div>\n\nSay \"q\"\n"
         );
         // Python-Markdown reads a tag with an attribute name CommonMark does not
         // take, such as `@click`, as HTML; the text after it is prose.

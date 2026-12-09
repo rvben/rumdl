@@ -2157,6 +2157,44 @@ mod fix_tests {
     }
 
     #[test]
+    fn fix_does_not_reuse_a_definition_kramdown_reads_as_html_or_text() {
+        let rule = rule_inline_disallowed();
+        let fixed = |content: &str| {
+            rule.fix(&LintContext::new(content, MarkdownFlavor::Kramdown, None))
+                .unwrap()
+        };
+        for content in [
+            // kramdown keeps every element but a span element raw at a line
+            // start, across blank lines too.
+            "[text](/p&q)\n\n<div>\n[u]: /p&amp;q\n</div>\n",
+            "[text](/p&q)\n\n<div>\n\n[u]: /p&amp;q\n\n</div>\n",
+            "[text](/p&q)\n\n<foo>\n\n[u]: /p&amp;q\n\n</foo>\n",
+            // A marker right after paragraph text opens no list or quote.
+            "[text](/p&q)\n\nText\n- [u]: /p&amp;q\n",
+            "[text](/p&q)\n\nText\n> [u]: /p&amp;q\n",
+        ] {
+            let rest = &content["[text](/p&q)".len()..];
+            assert_eq!(
+                fixed(content),
+                format!("[text][text]{rest}\n[text]: /p&q\n"),
+                "{content:?}"
+            );
+        }
+        // Controls: kramdown reads a definition in a span element's own block,
+        // in an element marked `markdown="1"`, after a void element, and at the
+        // top level.
+        for content in [
+            "[text](/p&q)\n\n<hr>\n\n[u]: /p&amp;q\n",
+            "[text](/p&q)\n\n<span>\n\n[u]: /p&amp;q\n\n</span>\n",
+            "[text](/p&q)\n\n<div markdown=\"1\">\n\n[u]: /p&amp;q\n\n</div>\n",
+            "[text](/p&q)\n\n[u]: /p&amp;q\n",
+        ] {
+            let rest = &content["[text](/p&q)".len()..];
+            assert_eq!(fixed(content), format!("[text][u]{rest}"), "{content:?}");
+        }
+    }
+
+    #[test]
     fn fix_reuses_a_definition_whose_decoded_destination_matches() {
         // Control: `/one&amp;two` and `/one&two` both read as `/one&two`.
         let rule = rule_inline_disallowed();
