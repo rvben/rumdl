@@ -475,7 +475,7 @@ pub fn process_stdin_batch(ctx: &CheckRunContext<'_>, output_format: OutputForma
                 continue;
             }
             match document_links.resolve(&link.target_path, Some(&link_target_policy)) {
-                LinkResolution::Target(target) => {
+                LinkResolution::Target(target, _) => {
                     let key = workspace_key(&target);
                     if supplied_paths.contains(&key) || is_declared_only(&target) || !attempted.insert(target.clone()) {
                         continue;

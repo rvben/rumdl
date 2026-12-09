@@ -75,11 +75,21 @@ pub(crate) fn is_non_file_destination(url: &str, flavor: crate::config::Markdown
         || (flavor == crate::config::MarkdownFlavor::GhAw && crate::utils::gh_aw::is_output_placeholder(url))
 }
 
+/// Where the resolver found a link target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TargetOrigin {
+    /// On disk.
+    Disk,
+    /// In the supplied document set of a stdin batch.
+    Supplied,
+}
+
 /// What a link destination resolves to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LinkResolution {
-    /// The file or directory the destination lands on.
-    Target(PathBuf),
+    /// The file or directory the destination lands on, and where the resolver
+    /// found it.
+    Target(PathBuf, TargetOrigin),
     /// The destination was resolved and names nothing.
     Missing,
     /// The configured handling does not resolve this destination: an absolute
@@ -177,7 +187,7 @@ impl DocumentLinks<'_> {
                 .resolve_absolute(url, &self.base_path, self.project_root, policy);
         }
         match MD057ExistingRelativeLinks::resolve_relative(url, &self.base_path, &self.search_paths, policy) {
-            Some(target) => LinkResolution::Target(target),
+            Some((target, origin)) => LinkResolution::Target(target, origin),
             None => LinkResolution::Missing,
         }
     }
@@ -196,7 +206,7 @@ impl LinkResolver {
             AbsoluteLinksOption::RelativeToDocs => {
                 match MD057ExistingRelativeLinks::resolve_absolute_via_docs_dir(url, base_path, policy) {
                     None => LinkResolution::Unchecked,
-                    Some(super::Resolution::Found(target)) => LinkResolution::Target(target),
+                    Some(super::Resolution::Found(target, origin)) => LinkResolution::Target(target, origin),
                     Some(_) => LinkResolution::Missing,
                 }
             }
@@ -207,10 +217,83 @@ impl LinkResolver {
                     project_root,
                     policy,
                 ) {
-                    Some(target) => LinkResolution::Target(target),
+                    Some((target, origin)) => LinkResolution::Target(target, origin),
                     None => LinkResolution::Missing,
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    /// A workspace with the source document `docs/a.md`, and its canonical root.
+    fn workspace() -> (tempfile::TempDir, PathBuf) {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        fs::create_dir_all(root.join("docs")).unwrap();
+        fs::write(root.join("docs/a.md"), "# A\n").unwrap();
+        (temp, root)
+    }
+
+    fn relative_to_roots(root: &Path) -> LinkResolver {
+        let config = MD057Config {
+            absolute_links: AbsoluteLinksOption::RelativeToRoots,
+            roots: vec![root.to_string_lossy().into_owned()],
+            ..Default::default()
+        };
+        LinkResolver::new(config, None)
+    }
+
+    #[test]
+    fn a_relative_target_on_disk_is_found_on_disk() {
+        let (_temp, root) = workspace();
+        fs::write(root.join("docs/b.md"), "# B\n").unwrap();
+
+        assert_eq!(
+            LinkResolver::default().resolve(&root.join("docs/a.md"), "b.md", None),
+            LinkResolution::Target(root.join("docs/b.md"), TargetOrigin::Disk)
+        );
+    }
+
+    #[test]
+    fn a_relative_target_only_in_the_supplied_batch_is_found_in_the_batch() {
+        let (_temp, root) = workspace();
+        let source = root.join("docs/a.md");
+        let batch_only = root.join("docs/batchonly.md");
+        let policy = LinkTargetPolicy::closed_world([&source, &batch_only]);
+
+        assert_eq!(
+            LinkResolver::default().resolve(&source, "batchonly.md", Some(&policy)),
+            LinkResolution::Target(batch_only, TargetOrigin::Supplied)
+        );
+    }
+
+    #[test]
+    fn a_root_relative_target_on_disk_is_found_on_disk() {
+        let (_temp, root) = workspace();
+        fs::create_dir_all(root.join("specs")).unwrap();
+        fs::write(root.join("specs/s.md"), "# S\n").unwrap();
+
+        assert_eq!(
+            relative_to_roots(&root).resolve(&root.join("docs/a.md"), "/specs/s.md", None),
+            LinkResolution::Target(root.join("specs/s.md"), TargetOrigin::Disk)
+        );
+    }
+
+    #[test]
+    fn a_root_relative_target_only_in_the_supplied_batch_is_found_in_the_batch() {
+        let (_temp, root) = workspace();
+        let source = root.join("docs/a.md");
+        let batch_only = root.join("specs/batchonly.md");
+        let policy = LinkTargetPolicy::closed_world([&source, &batch_only]);
+
+        assert_eq!(
+            relative_to_roots(&root).resolve(&source, "/specs/batchonly.md", Some(&policy)),
+            LinkResolution::Target(batch_only, TargetOrigin::Supplied)
+        );
     }
 }
