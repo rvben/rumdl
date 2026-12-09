@@ -3084,6 +3084,50 @@ mod fix_tests {
     }
 
     #[test]
+    fn fix_never_reuses_a_definition_pandoc_gives_attributes() {
+        let fixed = |config: MD054Config, content: &str, flavor| {
+            MD054LinkImageStyle::from_config_struct(config)
+                .fix(&LintContext::new(content, flavor, None))
+                .unwrap()
+        };
+        let to_full = || MD054Config {
+            inline: false,
+            preferred_style: PreferredStyles::single(PreferredStyle::Full),
+            ..Default::default()
+        };
+        let to_inline = || MD054Config {
+            full: false,
+            preferred_style: PreferredStyles::single(PreferredStyle::Inline),
+            ..Default::default()
+        };
+        for flavor in [MarkdownFlavor::Pandoc, MarkdownFlavor::Quarto] {
+            for definition in ["[id]: /p&amp;q\n{.red}\n", "[id]: /p&amp;q \"T\"\n  {#a}\n"] {
+                // The link takes a definition of its own.
+                let to_full_fixed = fixed(to_full(), &format!("[x](/p&q)\n\n{definition}"), flavor);
+                assert!(!to_full_fixed.contains("[x][id]"), "{flavor:?} {to_full_fixed:?}");
+                // A reference keeps its attributes.
+                let content = format!("[x][id]\n\n{definition}");
+                assert_eq!(fixed(to_inline(), &content, flavor), content, "{flavor:?}");
+            }
+            // Controls: a blank line between them.
+            assert_eq!(
+                fixed(to_full(), "[x](/p&q)\n\n[id]: /p&amp;q\n\n{.red}\n", flavor),
+                "[x][id]\n\n[id]: /p&amp;q\n\n{.red}\n",
+                "{flavor:?}"
+            );
+            assert_eq!(
+                fixed(to_inline(), "[x][id]\n\n[id]: /p\n\n{.red}\n", flavor),
+                "[x](/p)\n\n[id]: /p\n\n{.red}\n",
+                "{flavor:?}"
+            );
+        }
+        assert_eq!(
+            fixed(to_inline(), "[x][id]\n\n[id]: /p\n{.red}\n", MarkdownFlavor::Standard),
+            "[x](/p)\n\n[id]: /p\n{.red}\n"
+        );
+    }
+
+    #[test]
     fn fix_leaves_a_link_alone_whose_destination_the_flavor_reads_differently() {
         let fixed = |config: MD054Config, content: &str, flavor| {
             MD054LinkImageStyle::from_config_struct(config)

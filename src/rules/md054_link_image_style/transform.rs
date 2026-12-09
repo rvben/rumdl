@@ -336,7 +336,8 @@ pub(super) fn plan(ctx: &LintContext, cfg: &MD054Config) -> FixPlan {
     // Nor can a definition right above a setext underline, which Python-Markdown,
     // kramdown and Pandoc read as a heading where CommonMark reads the definition,
     // or one without a title above a line written like one, which they may read
-    // as its title where CommonMark reads paragraph text.
+    // as its title where CommonMark reads paragraph text. Nor can a Pandoc one
+    // with attributes on the next line, which Pandoc adds to the link.
     let line_labels = definition_line_labels(ctx);
     let python_markdown_raw = std::cell::LazyCell::new(|| ctx.python_markdown_raw_html_lines());
     let kramdown_raw = std::cell::LazyCell::new(|| ctx.kramdown_raw_html_lines());
@@ -362,6 +363,9 @@ pub(super) fn plan(ctx: &LintContext, cfg: &MD054Config) -> FixPlan {
         if setext_reader && d.title.is_none() && title_line_follows(ctx, d.byte_end) {
             return true;
         }
+        if ctx.flavor.is_pandoc_compatible() && attribute_list_follows(ctx, d.byte_end, "{") {
+            return true;
+        }
         match ctx.flavor {
             crate::config::MarkdownFlavor::Kramdown => {
                 written.contains('\\')
@@ -371,7 +375,7 @@ pub(super) fn plan(ctx: &LintContext, cfg: &MD054Config) -> FixPlan {
                         .get(&label_collision_key(&d.id))
                         .is_none_or(|offsets| offsets.len() > 1)
                     || (d.title.is_some() && written.trim_end().ends_with(')'))
-                    || attribute_list_follows(ctx, d.byte_end)
+                    || attribute_list_follows(ctx, d.byte_end, "{:")
             }
             crate::config::MarkdownFlavor::MkDocs => {
                 written.contains('\\')
@@ -824,14 +828,14 @@ fn title_line_follows(ctx: &LintContext, end: usize) -> bool {
     })
 }
 
-/// Whether the line after the definition ending at `end` opens a kramdown
-/// attribute list, `{: ...}`, after any quote markers.
-fn attribute_list_follows(ctx: &LintContext, end: usize) -> bool {
+/// Whether the line after the definition ending at `end` opens an attribute list
+/// with `opener` after any quote markers: `{:` in kramdown, `{` in Pandoc.
+fn attribute_list_follows(ctx: &LintContext, end: usize, opener: &str) -> bool {
     let line = ctx.line_number_at_offset(end.saturating_sub(1));
     ctx.lines.get(line).is_some_and(|next| {
         next.content(ctx.content)
             .trim_start_matches(['>', ' ', '\t'])
-            .starts_with("{:")
+            .starts_with(opener)
     })
 }
 
