@@ -21,6 +21,7 @@ mod line_facts;
 pub(crate) use line_facts::LineContextMask;
 mod comment_links;
 mod link_destinations;
+pub(crate) use link_destinations::character_reference;
 mod link_parser;
 pub(crate) use link_parser::fold_label as fold_reference_label;
 mod list_blocks;
