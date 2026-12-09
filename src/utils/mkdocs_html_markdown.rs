@@ -156,7 +156,13 @@ pub(crate) fn raw_block_lines(lines: &[&str], fenced: &std::collections::BTreeSe
         let prefix = &source[starts[first]..start];
         let at_margin = tail_line == Some(first) || (prefix.len() <= 3 && prefix.bytes().all(|b| b == b' '));
         if tag.as_str().starts_with("<!--") || tag.as_str().starts_with("<![CDATA[") || tag.as_str().starts_with("<?") {
-            raw[first..=last].fill(true);
+            // Comments, CDATA and processing instructions are stashed only
+            // where a block could start; elsewhere they stay in the text and do
+            // not end the list item that holds them. Inside a raw element the
+            // element's own range already covers them.
+            if at_margin {
+                raw[first..=last].fill(true);
+            }
             continue;
         }
         if let Some(name) = cap.get(1) {
@@ -867,5 +873,89 @@ mod tests {
         // Should work fresh after reset
         tracker.process_line("<section markdown>");
         assert!(tracker.is_inside());
+    }
+
+    fn raw_lines_of(doc: &str) -> Vec<bool> {
+        let lines: Vec<&str> = doc.lines().collect();
+        raw_block_lines(&lines, &std::collections::BTreeSet::new())
+    }
+
+    const STANDALONE: [&str; 3] = ["<!-- c -->", "<![CDATA[ x ]]>", "<?php x ?>"];
+
+    #[test]
+    fn comment_cdata_and_pi_indented_four_spaces_in_a_list_item_are_not_raw() {
+        // Python-Markdown stashes them only within three spaces of the margin;
+        // further in they stay text of the list item.
+        for construct in STANDALONE {
+            let doc = format!("- foo\n\n    {construct}\n    !!! foo\n");
+            assert_eq!(
+                raw_lines_of(&doc),
+                vec![false; 4],
+                "{construct} indented four spaces stays in the item"
+            );
+        }
+        assert_eq!(
+            raw_lines_of("- foo\n\n    <!--\n    c\n    -->\n    !!! foo\n"),
+            vec![false; 6],
+            "a multi-line comment indented four spaces stays in the item"
+        );
+    }
+
+    #[test]
+    fn comment_cdata_and_pi_within_three_spaces_are_raw() {
+        for construct in STANDALONE {
+            for indent in ["", " ", "   "] {
+                let doc = format!("- foo\n\n{indent}{construct}\n");
+                assert_eq!(
+                    raw_lines_of(&doc),
+                    vec![false, false, true],
+                    "{construct} indented {} spaces is stashed",
+                    indent.len()
+                );
+            }
+        }
+        assert_eq!(
+            raw_lines_of("para\n\n<!--\n    c\n-->\ntext\n"),
+            vec![false, false, true, true, true, false],
+            "every line of a multi-line comment at the margin is raw"
+        );
+    }
+
+    #[test]
+    fn element_after_a_comment_on_its_line_is_not_read_as_a_raw_block() {
+        // Python-Markdown keeps a comment inside an unclosed inline element as
+        // text, so the `<div>` after it does not start a raw block and the
+        // admonition below stays visible. Only the comment line is raw.
+        assert_eq!(
+            raw_lines_of("<span>\n<!-- c --></span><div>\n!!! note\n\n    body\n</div>\n"),
+            vec![false, true, false, false, false, false]
+        );
+    }
+
+    #[test]
+    fn comment_inside_a_raw_element_is_raw_at_any_indent() {
+        assert_eq!(
+            raw_lines_of("para\n\n<div>\n    <!-- c -->\n    !!! foo\n</div>\n"),
+            vec![false, false, true, true, true, true]
+        );
+    }
+
+    #[test]
+    fn comment_after_text_on_its_line_is_not_raw() {
+        assert_eq!(raw_lines_of("- foo\n\n  text <!-- c -->\n  !!! foo\n"), vec![false; 4]);
+    }
+
+    #[test]
+    fn tags_after_an_unstashed_pi_or_cdata_are_still_read() {
+        // The parser reads only `<?` or `<![` of an unstashed construct as
+        // text, so the `<div>` that follows still opens a raw block.
+        for (open, close) in [("<?pi", "?>"), ("<![CDATA[", "]]>")] {
+            let doc = format!("- a\n\n    {open}\n<div>\n{close}\n!!! note\n</div>\n");
+            assert_eq!(
+                raw_lines_of(&doc),
+                vec![false, false, false, true, true, true, true],
+                "{open} indented four spaces"
+            );
+        }
     }
 }
