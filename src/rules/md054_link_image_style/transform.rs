@@ -455,6 +455,10 @@ pub(super) fn plan(ctx: &LintContext, cfg: &MD054Config) -> FixPlan {
                                 .any(|offset| (d.byte_offset..d.byte_end).contains(offset))
                     })
             }
+            // Pandoc resolves a label to its last definition.
+            _ if ctx.flavor.is_pandoc_compatible() => line_labels
+                .get(&label_collision_key(&d.id))
+                .is_none_or(|offsets| offsets.len() > 1),
             _ => false,
         }
     };
@@ -1005,23 +1009,24 @@ fn python_markdown_fences(ctx: &LintContext) -> Vec<std::ops::Range<usize>> {
     fences
 }
 
-/// Labels of the lines a MkDocs or kramdown document may define a reference on,
-/// after any quote markers and the list markers Python-Markdown knows, keyed by
-/// `label_collision_key`, with the byte offset of each label. Both also read a
-/// definition CommonMark does not: Python-Markdown directly after a paragraph
-/// line, where CommonMark sees paragraph text, and inside HTML or a fence that
-/// CommonMark keeps raw but Python-Markdown does not (`<span>` on its own line,
-/// an indented `~~~`), and kramdown one whose destination holds spaces, so every
-/// line outside front matter counts, except in MkDocs the inside of a fence
-/// `fenced_code` reads. A MkDocs label may close on a later line of its block,
-/// read past the quote markers of that line; a kramdown label ends on its line.
+/// Labels of the lines a MkDocs, kramdown or Pandoc document may define a
+/// reference on, after any quote markers and the list markers Python-Markdown
+/// knows, keyed by `label_collision_key`, with the byte offset of each label.
+/// Each also reads a definition CommonMark does not: Python-Markdown directly
+/// after a paragraph line, where CommonMark sees paragraph text, and inside HTML
+/// or a fence that CommonMark keeps raw but Python-Markdown does not (`<span>` on
+/// its own line, an indented `~~~`), kramdown one whose destination holds spaces,
+/// and Pandoc one inside an HTML element, so every line outside front matter
+/// counts, except in MkDocs the inside of a fence `fenced_code` reads. A MkDocs
+/// label may close on a later line of its block, read past the quote markers of
+/// that line; a kramdown or Pandoc label ends on its line.
 fn definition_line_labels(ctx: &LintContext) -> HashMap<String, Vec<usize>> {
     static DEFINITION_LINE: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"^(?:[ \t]*(?:>|(?:[-*+]|\d+\.)[ \t]))*[ \t]*\[([^\[\]]*)(\][ \t]*:)?").unwrap());
     static LABEL_END: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^([^\[\]]*)\][ \t]*:").unwrap());
     let mut labels: HashMap<String, Vec<usize>> = HashMap::new();
     let mkdocs = ctx.flavor == crate::config::MarkdownFlavor::MkDocs;
-    if !mkdocs && ctx.flavor != crate::config::MarkdownFlavor::Kramdown {
+    if !mkdocs && ctx.flavor != crate::config::MarkdownFlavor::Kramdown && !ctx.flavor.is_pandoc_compatible() {
         return labels;
     }
     let fences = if mkdocs {

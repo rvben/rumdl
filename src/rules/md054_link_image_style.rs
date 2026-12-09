@@ -2693,6 +2693,43 @@ mod fix_tests {
     }
 
     #[test]
+    fn fix_reuses_a_pandoc_definition_only_when_pandoc_reads_it_alone() {
+        // Pandoc resolves a label to its last definition, one inside an HTML
+        // element included.
+        let inline_off = rule_inline_disallowed();
+        let full_off = MD054LinkImageStyle::from_config_struct(md054_config::MD054Config {
+            full: false,
+            preferred_style: PreferredStyles::single(PreferredStyle::Inline),
+            ..Default::default()
+        });
+        for flavor in [MarkdownFlavor::Pandoc, MarkdownFlavor::Quarto] {
+            for (content, expected) in [
+                (
+                    "[x](/one)\n\n[a]: /one\n[a]: /other\n",
+                    "[x][x]\n\n[a]: /one\n[a]: /other\n\n[x]: /one\n",
+                ),
+                (
+                    "[x](/foo&amp;bar)\n\n[a]: /foo&amp;bar\n[a]: /other\n",
+                    "[x][x]\n\n[a]: /foo&amp;bar\n[a]: /other\n\n[x]: /foo&bar\n",
+                ),
+                (
+                    "[x](/one)\n\n[a]: /one\n\n<div>\n[a]: /other\n</div>\n",
+                    "[x][x]\n\n[a]: /one\n\n<div>\n[a]: /other\n</div>\n\n[x]: /one\n",
+                ),
+                // A label defined once is reused.
+                ("[x](/one)\n\n[a]: /one\n", "[x][a]\n\n[a]: /one\n"),
+            ] {
+                let ctx = LintContext::new(content, flavor, None);
+                assert_eq!(inline_off.fix(&ctx).unwrap(), expected, "{flavor:?}: {content:?}");
+            }
+            // Nor is the first destination written into an inline link.
+            let content = "[x][a]\n\n[a]: /one\n[a]: /other\n";
+            let ctx = LintContext::new(content, flavor, None);
+            assert_eq!(full_off.fix(&ctx).unwrap(), content, "{flavor:?}");
+        }
+    }
+
+    #[test]
     fn fix_reuses_a_definition_only_under_a_label_every_reader_matches() {
         // Python-Markdown lowercases a whole label, so `ΟΣ` ends in a final sigma
         // and matches `ος`; kramdown lowercases each character, so `ΟΣ` matches `οσ`.
