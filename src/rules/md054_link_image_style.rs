@@ -2157,6 +2157,39 @@ mod fix_tests {
     }
 
     #[test]
+    fn fix_does_not_reuse_a_definition_a_setext_underline_takes() {
+        // Python-Markdown, kramdown and Pandoc read a definition line followed by
+        // an underline as a heading; CommonMark reads the definition.
+        let rule = rule_inline_disallowed();
+        for underline in ["===", "---", "=", "===  "] {
+            let content = format!("[text](/a/b)\n\n[u]: /a/b\n{underline}\n");
+            for flavor in [
+                MarkdownFlavor::MkDocs,
+                MarkdownFlavor::Kramdown,
+                MarkdownFlavor::Pandoc,
+                MarkdownFlavor::Quarto,
+            ] {
+                let got = rule.fix(&LintContext::new(&content, flavor, None)).unwrap();
+                assert_eq!(
+                    got,
+                    format!("[text][text]\n\n[u]: /a/b\n{underline}\n\n[text]: /a/b\n"),
+                    "{flavor:?} {content:?}"
+                );
+            }
+            let got = rule
+                .fix(&LintContext::new(&content, MarkdownFlavor::Standard, None))
+                .unwrap();
+            assert_eq!(got, format!("[text][u]\n\n[u]: /a/b\n{underline}\n"), "{content:?}");
+        }
+        // Control: an underline after a blank line takes no definition.
+        for flavor in [MarkdownFlavor::MkDocs, MarkdownFlavor::Kramdown, MarkdownFlavor::Pandoc] {
+            let content = "[text](/a/b)\n\n[u]: /a/b\n\n===\n";
+            let got = rule.fix(&LintContext::new(content, flavor, None)).unwrap();
+            assert_eq!(got, "[text][u]\n\n[u]: /a/b\n\n===\n", "{flavor:?}");
+        }
+    }
+
+    #[test]
     fn fix_does_not_reuse_a_definition_kramdown_reads_as_html_or_text() {
         let rule = rule_inline_disallowed();
         let fixed = |content: &str| {

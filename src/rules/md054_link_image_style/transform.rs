@@ -311,6 +311,8 @@ pub(super) fn plan(ctx: &LintContext, cfg: &MD054Config) -> FixPlan {
     // destination or title holding a C1 control character, which CommonMark
     // decodes from a numeric reference such as `&#128;` where Python-Markdown and
     // kramdown leave the reference for the browser to remap, to `€` for that one.
+    // Nor can a definition right above a setext underline, which Python-Markdown,
+    // kramdown and Pandoc read as a heading where CommonMark reads the definition.
     let line_labels = definition_line_labels(ctx);
     let python_markdown_raw = std::cell::LazyCell::new(|| ctx.python_markdown_raw_html_lines());
     let kramdown_raw = std::cell::LazyCell::new(|| ctx.kramdown_raw_html_lines());
@@ -323,6 +325,14 @@ pub(super) fn plan(ctx: &LintContext, cfg: &MD054Config) -> FixPlan {
         let written = &ctx.content[d.byte_offset..d.byte_end];
         let c1 = |text: &str| text.chars().any(|c| ('\u{80}'..='\u{9F}').contains(&c));
         if c1(&d.destination) || d.title.as_deref().is_some_and(c1) {
+            return true;
+        }
+        let setext_reader = ctx.flavor.is_pandoc_compatible()
+            || matches!(
+                ctx.flavor,
+                crate::config::MarkdownFlavor::MkDocs | crate::config::MarkdownFlavor::Kramdown
+            );
+        if setext_reader && setext_underline_follows(ctx, d.byte_end) {
             return true;
         }
         match ctx.flavor {
@@ -681,6 +691,20 @@ fn opens_its_line(content: &str, offset: usize) -> bool {
     let label = content[offset..].find('[').map_or(offset, |bracket| offset + bracket);
     let indent = &content[line_start..label];
     indent.len() <= 3 && indent.bytes().all(|b| b == b' ')
+}
+
+/// Whether the line after the one ending at byte `end` is a setext underline, a
+/// run of `=` or `-` with nothing but trailing blanks after it, read past any
+/// quote markers and indentation.
+fn setext_underline_follows(ctx: &LintContext, end: usize) -> bool {
+    let line = ctx.line_number_at_offset(end.saturating_sub(1));
+    ctx.lines.get(line).is_some_and(|next| {
+        let text = next
+            .content(ctx.content)
+            .trim_start_matches(['>', ' ', '\t'])
+            .trim_end();
+        !text.is_empty() && (text.bytes().all(|b| b == b'=') || text.bytes().all(|b| b == b'-'))
+    })
 }
 
 /// Whether the line after the definition ending at `end` opens a kramdown
