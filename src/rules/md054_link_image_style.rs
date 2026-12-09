@@ -2995,6 +2995,110 @@ mod fix_tests {
     }
 
     #[test]
+    fn fix_leaves_a_link_alone_whose_destination_the_flavor_reads_differently() {
+        let fixed = |config: MD054Config, content: &str, flavor| {
+            MD054LinkImageStyle::from_config_struct(config)
+                .fix(&LintContext::new(content, flavor, None))
+                .unwrap()
+        };
+        let to_full = || MD054Config {
+            inline: false,
+            preferred_style: PreferredStyles::single(PreferredStyle::Full),
+            ..Default::default()
+        };
+        let to_inline = || MD054Config {
+            full: false,
+            preferred_style: PreferredStyles::single(PreferredStyle::Inline),
+            ..Default::default()
+        };
+        // Python-Markdown, kramdown and Pandoc read an inline title in
+        // parentheses as part of the destination.
+        for flavor in [
+            MarkdownFlavor::MkDocs,
+            MarkdownFlavor::Kramdown,
+            MarkdownFlavor::Pandoc,
+            MarkdownFlavor::Quarto,
+        ] {
+            for content in [
+                "[x](url (title))\n\n[x]: /other\n",
+                "![x](url (title))\n",
+                // A bracket in a code span does not nest.
+                "[`a[b`](url (title))\n",
+            ] {
+                assert_eq!(fixed(to_full(), content, flavor), content, "{flavor:?}");
+            }
+            // Control: a quoted title.
+            assert_eq!(
+                fixed(to_full(), "[x](url \"title\")\n", flavor),
+                "[x][x]\n\n[x]: url \"title\"\n",
+                "{flavor:?}"
+            );
+        }
+        assert_eq!(
+            fixed(to_full(), "[x](url (title))\n", MarkdownFlavor::Standard),
+            "[x][x]\n\n[x]: url \"title\"\n"
+        );
+        // A reference resolves to its definition as the flavor reads it, which an
+        // inline link written from CommonMark's reading would not repeat.
+        for flavor in [MarkdownFlavor::MkDocs, MarkdownFlavor::Kramdown] {
+            let content = "[x][u]\n\n[u]: /a\\*b\n";
+            assert_eq!(fixed(to_inline(), content, flavor), content, "{flavor:?}");
+        }
+        let content = "[x][u]\n\n[u]: /url (title)\n";
+        assert_eq!(fixed(to_inline(), content, MarkdownFlavor::Kramdown), content);
+        // Controls: Python-Markdown reads a definition's title in parentheses,
+        // and CommonMark drops the backslash.
+        assert_eq!(
+            fixed(to_inline(), content, MarkdownFlavor::MkDocs),
+            "[x](/url \"title\")\n\n[u]: /url (title)\n"
+        );
+        assert_eq!(
+            fixed(to_inline(), "[x][u]\n\n[u]: /a\\*b\n", MarkdownFlavor::Standard),
+            "[x](/a*b)\n\n[u]: /a\\*b\n"
+        );
+        // Python-Markdown, kramdown and Pandoc read a title on the next line that
+        // CommonMark leaves as paragraph text, so neither form reuses the
+        // definition: a written-out link would drop the title, and a link that
+        // has none would gain it.
+        for title in ["\"A \"quoted\" title\"", "'it's'", "(a (b) c)"] {
+            for flavor in [
+                MarkdownFlavor::MkDocs,
+                MarkdownFlavor::Kramdown,
+                MarkdownFlavor::Pandoc,
+                MarkdownFlavor::Quarto,
+            ] {
+                let content = format!("[x][u]\n\n[u]: /url\n{title}\n");
+                assert_eq!(fixed(to_inline(), &content, flavor), content, "{flavor:?} {title}");
+                let content = format!("[x](/url)\n\n[u]: /url\n{title}\n");
+                assert!(
+                    !fixed(to_full(), &content, flavor).starts_with("[x][u]"),
+                    "{flavor:?} {title}"
+                );
+                // Control: a blank line ends the definition before the title.
+                assert_eq!(
+                    fixed(to_inline(), &format!("[x][u]\n\n[u]: /url\n\n{title}\n"), flavor),
+                    format!("[x](/url)\n\n[u]: /url\n\n{title}\n"),
+                    "{flavor:?} {title}"
+                );
+            }
+            for flavor in [MarkdownFlavor::Pandoc, MarkdownFlavor::Quarto] {
+                let content = format!("> [x][u]\n>\n> [u]: /url\n> {title}\n");
+                assert_eq!(fixed(to_inline(), &content, flavor), content, "{flavor:?} {title}");
+            }
+            // Control: CommonMark reads no title there.
+            assert_eq!(
+                fixed(
+                    to_inline(),
+                    &format!("[x][u]\n\n[u]: /url\n{title}\n"),
+                    MarkdownFlavor::Standard
+                ),
+                format!("[x](/url)\n\n[u]: /url\n{title}\n"),
+                "{title}"
+            );
+        }
+    }
+
+    #[test]
     fn fix_keeps_the_definition_of_a_mkdocs_reference_it_restyles() {
         let fixed = |config: MD054Config, content: &str| {
             MD054LinkImageStyle::from_config_struct(config)

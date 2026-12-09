@@ -172,6 +172,11 @@ struct LinkFacts {
     /// so any conversion to `Autolink` would silently drop user-authored
     /// title text — disallowed.
     has_title: bool,
+    /// Whether the flavor reads the definition a reference resolves to as
+    /// CommonMark does, so that a form written from CommonMark's reading of it
+    /// keeps the destination and title. Always true for a form that writes its
+    /// own destination.
+    definition_reads_alike: bool,
 }
 
 /// The target styles for a given source, in order of preference.
@@ -255,6 +260,13 @@ fn reachable(source: Style, target: Style, facts: LinkFacts) -> bool {
     if !target_ok {
         return false;
     }
+    // A reference keeps its definition only while it stays a reference.
+    if matches!(source, Full | Collapsed | Shortcut)
+        && !matches!(target, Full | Collapsed | Shortcut)
+        && !facts.definition_reads_alike
+    {
+        return false;
+    }
 
     matches!(
         (source, target),
@@ -316,7 +328,9 @@ pub(super) fn plan(ctx: &LintContext, cfg: &MD054Config) -> FixPlan {
     // decodes from a numeric reference such as `&#128;` where Python-Markdown and
     // kramdown leave the reference for the browser to remap, to `€` for that one.
     // Nor can a definition right above a setext underline, which Python-Markdown,
-    // kramdown and Pandoc read as a heading where CommonMark reads the definition.
+    // kramdown and Pandoc read as a heading where CommonMark reads the definition,
+    // or one without a title above a line written like one, which they may read
+    // as its title where CommonMark reads paragraph text.
     let line_labels = definition_line_labels(ctx);
     let python_markdown_raw = std::cell::LazyCell::new(|| ctx.python_markdown_raw_html_lines());
     let kramdown_raw = std::cell::LazyCell::new(|| ctx.kramdown_raw_html_lines());
@@ -337,6 +351,9 @@ pub(super) fn plan(ctx: &LintContext, cfg: &MD054Config) -> FixPlan {
                 crate::config::MarkdownFlavor::MkDocs | crate::config::MarkdownFlavor::Kramdown
             );
         if setext_reader && setext_underline_follows(ctx, d.byte_end) {
+            return true;
+        }
+        if setext_reader && d.title.is_none() && title_line_follows(ctx, d.byte_end) {
             return true;
         }
         match ctx.flavor {
@@ -364,6 +381,21 @@ pub(super) fn plan(ctx: &LintContext, cfg: &MD054Config) -> FixPlan {
             }
             _ => false,
         }
+    };
+    // Whether a form that writes its own destination would repeat, as `url` and
+    // `title`, the definition a reference resolves to as the flavor reads it.
+    // CommonMark reads its own definitions alike, and a definition the lookup
+    // misses counts as one read differently.
+    let resolves_alike = |reference_id: Option<&str>, text: &str, url: &str, title: Option<&str>| {
+        let reader = ctx.flavor.is_pandoc_compatible()
+            || matches!(
+                ctx.flavor,
+                crate::config::MarkdownFlavor::MkDocs | crate::config::MarkdownFlavor::Kramdown
+            );
+        !reader
+            || ctx
+                .reference_definition(reference_id.filter(|id| !id.is_empty()).unwrap_or(text))
+                .is_some_and(|d| d.destination == url && d.title.as_deref() == title && !reads_differently(d))
     };
     // CommonMark and MDX fold the case of a label fully, so the lowercased label
     // written into a reference matches its definition; another reader may
@@ -440,6 +472,7 @@ pub(super) fn plan(ctx: &LintContext, cfg: &MD054Config) -> FixPlan {
         if skip_link(ctx, link.line, link.byte_offset, link.byte_end)
             || unreadable_fallback_link(ctx, link.line, &link.url, link.title.as_deref())
             || keeps_backslash(ctx, &content[link.byte_offset..link.byte_end])
+            || reads_paren_title_as_destination(ctx, &content[link.byte_offset..link.byte_end], link.title.is_some())
         {
             continue;
         }
@@ -467,6 +500,13 @@ pub(super) fn plan(ctx: &LintContext, cfg: &MD054Config) -> FixPlan {
             autolink_safe: is_autolink_safe(&link.url) && flavor_links_autolink(ctx.flavor, &link.url),
             is_image: false,
             has_title: link.title.is_some(),
+            definition_reads_alike: !link.is_reference
+                || resolves_alike(
+                    link.reference_id.as_deref(),
+                    &link.text,
+                    &link.url,
+                    link.title.as_deref(),
+                ),
         };
         pending.extend(convert_to_first_readable(
             ctx,
@@ -483,6 +523,7 @@ pub(super) fn plan(ctx: &LintContext, cfg: &MD054Config) -> FixPlan {
         if skip_link(ctx, image.line, image.byte_offset, image.byte_end)
             || unreadable_fallback_link(ctx, image.line, &image.url, image.title.as_deref())
             || keeps_backslash(ctx, &content[image.byte_offset..image.byte_end])
+            || reads_paren_title_as_destination(ctx, &content[image.byte_offset..image.byte_end], image.title.is_some())
         {
             continue;
         }
@@ -504,6 +545,13 @@ pub(super) fn plan(ctx: &LintContext, cfg: &MD054Config) -> FixPlan {
             autolink_safe: is_autolink_safe(&image.url),
             is_image: true,
             has_title: image.title.is_some(),
+            definition_reads_alike: !image.is_reference
+                || resolves_alike(
+                    image.reference_id.as_deref(),
+                    &image.alt_text,
+                    &image.url,
+                    image.title.as_deref(),
+                ),
         };
         pending.extend(convert_to_first_readable(
             ctx,
@@ -609,9 +657,27 @@ fn keeps_backslash(ctx: &LintContext, source: &str) -> bool {
     false
 }
 
+/// Whether an inline link or image written as `source` has a title in parentheses,
+/// which Python-Markdown, kramdown and Pandoc read as part of the destination.
+fn reads_paren_title_as_destination(ctx: &LintContext, source: &str, has_title: bool) -> bool {
+    let reader = ctx.flavor.is_pandoc_compatible()
+        || matches!(
+            ctx.flavor,
+            crate::config::MarkdownFlavor::MkDocs | crate::config::MarkdownFlavor::Kramdown
+        );
+    let destination_and_title = after_link_text(source);
+    reader
+        && has_title
+        && destination_and_title.starts_with('(')
+        && destination_and_title
+            .strip_suffix(')')
+            .is_some_and(|inside| inside.trim_end().ends_with(')'))
+}
+
 /// The part of an inline link or image written as `source` that follows its text:
-/// the destination and title. Brackets nest, and a backslash escapes the byte after
-/// it, so the part returned holds at least the destination and title.
+/// the destination and title. Brackets nest, a backslash escapes the byte after it,
+/// and a bracket inside a code span is code, so the part returned holds at least
+/// the destination and title.
 fn after_link_text(source: &str) -> &str {
     let bytes = source.as_bytes();
     let mut depth = 0usize;
@@ -619,6 +685,21 @@ fn after_link_text(source: &str) -> &str {
     while i < bytes.len() {
         match bytes[i] {
             b'\\' => i += 1,
+            b'`' => {
+                let run = bytes[i..].iter().take_while(|&&b| b == b'`').count();
+                i += run;
+                // A code span ends at the next run of as many backticks.
+                let mut j = i;
+                while j < bytes.len() {
+                    let close = bytes[j..].iter().take_while(|&&b| b == b'`').count();
+                    if close == run {
+                        i = j + close;
+                        break;
+                    }
+                    j += close.max(1);
+                }
+                continue;
+            }
             b'[' => depth += 1,
             b']' => {
                 depth = depth.saturating_sub(1);
@@ -711,6 +792,29 @@ fn setext_underline_follows(ctx: &LintContext, end: usize) -> bool {
             .trim_start_matches(['>', ' ', '\t'])
             .trim_end();
         !text.is_empty() && (text.bytes().all(|b| b == b'=') || text.bytes().all(|b| b == b'-'))
+    })
+}
+
+/// Whether the line after the one ending at byte `end` is written like a link
+/// title, opening with `"`, `'` or `(` and ending with the matching close, read
+/// past its indentation, and past its quote markers when the definition is quoted.
+fn title_line_follows(ctx: &LintContext, end: usize) -> bool {
+    let line = ctx.line_number_at_offset(end.saturating_sub(1));
+    let quoted = ctx.lines[line - 1].blockquote.is_some();
+    ctx.lines.get(line).is_some_and(|next| {
+        let text = next.content(ctx.content);
+        let text = if quoted {
+            text.trim_start_matches(['>', ' ', '\t'])
+        } else {
+            text.trim_start_matches([' ', '\t'])
+        }
+        .trim_end();
+        let close = match text.chars().next() {
+            Some('(') => ')',
+            Some(quote @ ('"' | '\'')) => quote,
+            _ => return false,
+        };
+        text.len() > 1 && text.ends_with(close)
     })
 }
 
