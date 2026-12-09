@@ -1351,6 +1351,45 @@ fn definition_destination(text: &str) -> Option<String> {
         .map(|(_, definition)| definition.dest.to_string())
 }
 
+/// Byte offset of the label of a definition written inside a container: past
+/// spaces, tabs and any run of list and quote markers. `None` when the text
+/// after them does not open with `[`.
+fn container_label_offset(line: &str) -> Option<usize> {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    loop {
+        while matches!(bytes.get(i), Some(b' ' | b'\t')) {
+            i += 1;
+        }
+        match bytes.get(i)? {
+            b'[' => return Some(i),
+            b'>' => i += 1,
+            b'-' | b'+' | b'*' => {
+                if !matches!(bytes.get(i + 1), None | Some(b' ' | b'\t')) {
+                    return None;
+                }
+                i += 1;
+            }
+            b'0'..=b'9' => {
+                let digits = bytes[i..].iter().take_while(|b| b.is_ascii_digit()).count();
+                if digits > 9 || !matches!(bytes.get(i + digits), Some(b'.' | b')')) {
+                    return None;
+                }
+                if !matches!(bytes.get(i + digits + 1), None | Some(b' ' | b'\t')) {
+                    return None;
+                }
+                i += digits + 1;
+            }
+            _ => return None,
+        }
+    }
+}
+
+/// Whether a label is blank, which the parser never reads as a definition.
+fn is_blank_label(label: &str) -> bool {
+    label.bytes().all(|b| b == b' ' || (0x09..=0x0d).contains(&b))
+}
+
 /// Read a wrapped definition using the same grammar as a single-line one.
 /// Strip blockquote prefixes from continuation lines while retaining a map
 /// to source offsets for title edits. The parser supplies the full extent,
@@ -1371,6 +1410,10 @@ fn wrapped_reference_definition(
             Some(bq) => (bq.content.as_str(), line_info.byte_offset + bq.prefix.len()),
             None => (line_info.content(content), line_info.byte_offset),
         };
+        // The first line's text starts at the label, so list markers and
+        // indentation in front of it are not part of the definition.
+        let skip = definition.span.start.saturating_sub(base).min(line.len());
+        let (line, base) = (&line[skip..], base + skip);
         let len = definition.span.end.saturating_sub(base).min(line.len());
         offsets.push((text.len(), base, len));
         text.push_str(&line[..len]);
@@ -1528,8 +1571,9 @@ pub(super) fn parse_reference_defs(
     let mut refs = Vec::with_capacity(lines.len() / 20);
     // Definitions the parser does not list, with their label offsets, to be
     // checked against the parser once every line is read.
-    // Each entry is (reference index, label offset, whether it is wrapped).
-    let mut unlisted: Vec<(usize, usize, bool)> = Vec::new();
+    // Each entry is (reference index, label offset, whether it is wrapped,
+    // whether it sits deeper than a definition may be written outside a container).
+    let mut unlisted: Vec<(usize, usize, bool, bool)> = Vec::new();
     // The last line of the latest definition the flavor alone reads.
     let mut flavor_definition_end: Option<usize> = None;
 
@@ -1548,15 +1592,30 @@ pub(super) fn parse_reference_defs(
             None => (line_info.content(content), line_info.byte_offset),
         };
 
-        if !line.trim_start_matches(' ').starts_with('[') {
+        // A definition is written 0-3 spaces in. Deeper, or after list or quote
+        // markers on the same line, it can still be one inside a container; the
+        // text from the label on is then read like any other line, and the
+        // parser has to confirm it.
+        let plain = line.trim_start_matches(' ');
+        let (line, base_offset, deep) = if plain.starts_with('[') && line.len() - plain.len() <= 3 {
+            (line, base_offset, false)
+        } else if line_info.in_front_matter {
             continue;
-        }
+        } else if let Some(label) = container_label_offset(line) {
+            (&line[label..], base_offset + label, true)
+        } else {
+            continue;
+        };
 
         if let Some(cap) = REF_DEF_PATTERN.captures(line) {
             let id_raw = cap.get(1).unwrap().as_str();
 
             // Skip footnote definitions
             if id_raw.starts_with('^') {
+                continue;
+            }
+
+            if is_blank_label(id_raw) {
                 continue;
             }
 
@@ -1634,9 +1693,10 @@ pub(super) fn parse_reference_defs(
                                     || previous.in_kramdown_extension_block
                                     || (flavor.is_pandoc_compatible() && previous.is_div_marker)
                             });
-                        let read_by_flavor = line_info.in_mkdocs_container()
-                            || after_flavor_marker
-                            || flavor_definition_end.is_some_and(|end| end + 1 == line_idx);
+                        let read_by_flavor = !deep
+                            && (line_info.in_mkdocs_container()
+                                || after_flavor_marker
+                                || flavor_definition_end.is_some_and(|end| end + 1 == line_idx));
                         if read_by_flavor {
                             let last_line = lines[line_idx..]
                                 .iter()
@@ -1649,7 +1709,7 @@ pub(super) fn parse_reference_defs(
                             definition_destination(&content[label_start..first_line_end]).unwrap_or_else(|| url.clone())
                         } else {
                             // Set once the parser has been asked about every such line.
-                            unlisted.push((refs.len(), label_start, false));
+                            unlisted.push((refs.len(), label_start, false, deep));
                             String::new()
                         }
                     }
@@ -1668,6 +1728,7 @@ pub(super) fn parse_reference_defs(
             });
         } else if let Some(cap) = REF_DEF_LABEL_ONLY.captures(line)
             && !cap[1].starts_with('^')
+            && !is_blank_label(&cap[1])
         {
             // CommonMark §4.7: the destination (and title) may sit on the lines
             // after the label (`[id]:\n  https://…`), as Prettier and markdownlint
@@ -1685,7 +1746,7 @@ pub(super) fn parse_reference_defs(
                 Err(_) => {
                     // Repeated labels are consumed but not listed by the
                     // parser. Validate them in the same batch as inline ones.
-                    unlisted.push((refs.len(), label_start, true));
+                    unlisted.push((refs.len(), label_start, true, deep));
                     refs.push(ReferenceDef {
                         line: line_num,
                         id: cap[1].to_lowercase(),
@@ -1703,25 +1764,30 @@ pub(super) fn parse_reference_defs(
     }
 
     if !unlisted.is_empty() {
-        let starts: Vec<usize> = unlisted.iter().map(|&(_, start, _)| start).collect();
+        let starts: Vec<usize> = unlisted.iter().map(|&(_, start, _, _)| start).collect();
         let mut definitions = parser_definitions_at(content, &starts);
-        if definitions.iter().any(Option::is_none)
+        // Only a line outside a container is read once Jinja control lines are
+        // masked: the parser has to read a deeper one as it is written.
+        if unlisted
+            .iter()
+            .zip(&definitions)
+            .any(|(&(_, _, _, deep), def)| def.is_none() && !deep)
             && let Some(masked) = mask_jinja_control_lines(content, lines)
         {
-            let missing: Vec<_> = starts
+            let missing: Vec<_> = unlisted
                 .iter()
                 .zip(&definitions)
-                .filter_map(|(&start, def)| def.is_none().then_some(start))
+                .filter_map(|(&(_, start, _, deep), def)| (def.is_none() && !deep).then_some(start))
                 .collect();
             let mut recovered = parser_definitions_at(&masked, &missing).into_iter();
-            for definition in &mut definitions {
-                if definition.is_none() {
+            for (&(_, _, _, deep), definition) in unlisted.iter().zip(&mut definitions) {
+                if definition.is_none() && !deep {
                     *definition = recovered.next().flatten();
                 }
             }
         }
         let mut read = vec![true; refs.len()];
-        for (&(index, _, wrapped), definition) in unlisted.iter().zip(definitions) {
+        for (&(index, _, wrapped, _), definition) in unlisted.iter().zip(definitions) {
             match definition {
                 Some(definition) if wrapped => {
                     if let Some(reference) =
