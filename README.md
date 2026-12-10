@@ -51,6 +51,9 @@ rumdl check --fix .
 rumdl init
 ```
 
+To wrap long paragraphs at word boundaries, run `rumdl fmt --config 'MD013.reflow=true' .`.
+The default width is 80 characters. See [MD013](https://rumdl.dev/md013/) to enable wrapping in your project configuration.
+
 Already use markdownlint? Keep the existing configuration for the first run.
 rumdl discovers common markdownlint and markdownlint-cli2 configuration files
 automatically, so you can compare results before changing your workflow.

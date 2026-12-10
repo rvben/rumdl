@@ -580,6 +580,10 @@ impl MD013LineLength {
 }
 
 impl Rule for MD013LineLength {
+    fn fix_capability(&self) -> crate::rule::FixCapability {
+        crate::rule::FixCapability::ConditionallyFixable
+    }
+
     fn native_format_policy(&self) -> Option<crate::format_proof::NativeFormatPolicy> {
         (!self.config.reflow).then_some(crate::format_proof::NativeFormatPolicy::for_rule::<Self>(13))
     }
