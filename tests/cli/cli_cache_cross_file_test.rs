@@ -160,6 +160,31 @@ fn cache_hit_does_not_require_workspace_data_when_md057_is_disabled() {
 }
 
 #[test]
+fn cache_hit_does_not_require_workspace_data_when_per_file_ignores_remove_md057() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+
+    fs::write(dir.join(".rumdl.toml"), "[per-file-ignores]\n\"a.md\" = [\"MD057\"]\n").unwrap();
+    fs::write(dir.join("a.md"), "# Source\n\n[link](b.md)\n").unwrap();
+    fs::write(dir.join("b.md"), "# Target\n").unwrap();
+
+    let (first_success, first) = run_with_status(dir, &["check", "a.md", "b.md", "--enable", "MD057"]);
+    assert!(first_success, "first run must populate both caches:\n{first}");
+    delete_workspace_index(dir);
+
+    let (second_success, second) = run_with_status(dir, &["check", "a.md", "--enable", "MD057", "--verbose"]);
+    assert!(second_success, "second run must remain clean:\n{second}");
+    assert!(
+        second.contains("Cache hit for"),
+        "a file that per-file-ignores remove MD057 from must hit:\n{second}"
+    );
+    assert!(
+        !second.contains("cross-file dependency state is unavailable"),
+        "got:\n{second}"
+    );
+}
+
+#[test]
 fn md057_cache_misses_when_target_changes_from_file_to_directory() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();

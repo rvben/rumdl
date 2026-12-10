@@ -20,7 +20,9 @@ mod line_computation;
 mod line_facts;
 pub(crate) use line_facts::LineContextMask;
 mod comment_links;
+pub(crate) use comment_links::CommentLinkDestination;
 mod link_destinations;
+pub(crate) use link_destinations::{BodyDefinition, BodyLinkDestination, character_reference};
 mod link_parser;
 pub(crate) use link_parser::fold_label as fold_reference_label;
 mod list_blocks;
@@ -1419,6 +1421,11 @@ impl<'a> LintContext<'a> {
             for line in &mut lines[spanned] {
                 line.is_horizontal_rule = false;
             }
+        }
+        // The MDX tree has no indented code, so a break it reads stands wherever
+        // the CommonMark reading above cleared it.
+        if let Some(mdx) = &mdx_context {
+            mdx.apply_thematic_breaks(content, &mut lines, &parser_code_blocks);
         }
         for line in &mut lines {
             if line.is_horizontal_rule

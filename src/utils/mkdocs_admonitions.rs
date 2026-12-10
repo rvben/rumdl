@@ -398,4 +398,34 @@ Outside."#;
         assert!(is_within_admonition(content, second_pos));
         assert!(!is_within_admonition(content, outside_pos));
     }
+
+    fn openers_of(doc: &str) -> Vec<bool> {
+        let lines: Vec<&str> = doc.lines().collect();
+        opener_lines(&lines, &vec![false; lines.len()])
+    }
+
+    #[test]
+    fn indented_comment_above_an_opener_in_a_list_item_keeps_the_item() {
+        // Python-Markdown leaves a comment indented four spaces inside the list
+        // item, so the admonition below it is still the item's.
+        for marker in ["!!!", "???", "???+"] {
+            for construct in ["<!-- c -->", "<![CDATA[ x ]]>", "<?php x ?>"] {
+                for between in ["", "\n"] {
+                    let doc = format!("- foo\n\n    {construct}\n{between}    {marker} foo\n\n        body\n");
+                    let openers = openers_of(&doc);
+                    let line = doc.lines().position(|line| line.contains(marker)).unwrap();
+                    assert!(openers[line], "{marker} after {construct}:\n{doc}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn stashed_comment_still_ends_the_list_item() {
+        // Control: a comment at the margin is stashed as a column-0 block, so an
+        // admonition indented under it has no list item to belong to.
+        assert!(!openers_of("- foo\n\n<!-- c -->\n    !!! foo\n\n        body\n")[3]);
+        // Control: the same item without a comment owns the admonition.
+        assert!(openers_of("- foo\n\n    !!! foo\n\n        body\n")[2]);
+    }
 }
