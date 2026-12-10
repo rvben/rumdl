@@ -120,6 +120,21 @@ impl MD004UnorderedListStyle {
     }
 }
 
+/// The fix that rewrites the marker at `offset` to `target`, or `None` when
+/// the rewritten line would be a thematic break.
+///
+/// A line such as `* - -` is a list item holding nested empty items. With its
+/// first marker rewritten it reads `- - -`, which CommonMark parses as a
+/// thematic break, so the list would be replaced by a rule.
+fn marker_fix(ctx: &LintContext, offset: usize, target: char) -> Option<Fix> {
+    let rest = &ctx.content[offset + 1..];
+    let rest = &rest[..rest.find(['\n', '\r']).unwrap_or(rest.len())];
+    let becomes_thematic_break = matches!(target, '-' | '*')
+        && rest.chars().all(|c| c == target || c == ' ' || c == '\t')
+        && rest.chars().filter(|&c| c == target).count() >= 2;
+    (!becomes_thematic_break).then(|| Fix::new(offset..offset + 1, target.to_string()))
+}
+
 impl Rule for MD004UnorderedListStyle {
     fn native_format_policy(&self) -> Option<crate::format_proof::NativeFormatPolicy> {
         (self.config == Default::default()).then_some(crate::format_proof::NativeFormatPolicy::for_rule::<Self>(4))
@@ -194,7 +209,7 @@ impl Rule for MD004UnorderedListStyle {
                                 message: format!("List marker '{marker}' does not match expected style '{target}'"),
                                 severity: Severity::Warning,
                                 rule_name: Some(self.name().to_string()),
-                                fix: Some(Fix::new(offset..offset + 1, target.to_string())),
+                                fix: marker_fix(ctx, offset, target),
                             });
                         }
                     }
@@ -224,7 +239,7 @@ impl Rule for MD004UnorderedListStyle {
                                         ),
                                         severity: Severity::Warning,
                                         rule_name: Some(self.name().to_string()),
-                                        fix: Some(Fix::new(offset..offset + 1, expected_marker.to_string())),
+                                        fix: marker_fix(ctx, offset, expected_marker),
                                     });
                         }
                     }
@@ -252,7 +267,7 @@ impl Rule for MD004UnorderedListStyle {
                                 ),
                                 severity: Severity::Warning,
                                 rule_name: Some(self.name().to_string()),
-                                fix: Some(Fix::new(offset..offset + 1, target_marker.to_string())),
+                                fix: marker_fix(ctx, offset, target_marker),
                             });
                         }
                     }
