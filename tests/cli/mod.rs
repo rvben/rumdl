@@ -63,6 +63,7 @@ mod cli_md052_example_section_test;
 mod cli_md053_container_definitions_test;
 mod cli_md056_extra_cells_test;
 mod cli_md057_absolute_directory_links_issue_863_test;
+mod cli_md057_backtick_destinations_test;
 mod cli_md060_continuation_test;
 mod cli_md063_consistent_test;
 mod cli_md063_ignore_words_punctuation_test;
