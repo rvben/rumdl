@@ -3660,6 +3660,24 @@ fn test_attribute_anchor_inside_setext_heading_text_is_not_a_target() {
     assert_eq!(result[0].line, 5);
 }
 
+/// GitHub builds a heading's anchor from the rendered text, where a character
+/// reference stands for its character and a backslash escape for the literal
+/// punctuation after it, so the anchors spelled from the source are broken.
+#[test]
+fn test_github_anchor_reads_character_references_and_escapes() {
+    let content = "# Guide\n\n## Vec&lt;T&gt;\n\n## Tom &amp; Jerry\n\n## The \\_\\_init\\_\\_ method\n\n\
+        ## Box&#60;U&#x3E;\n\n## Tom &foo; Jerry\n\n\
+        [a](#vect) [b](#tom--jerry) [c](#the-__init__-method) [d](#boxu) [e](#tom-foo-jerry)\n\n\
+        [f](#veclttgt) [g](#tom-amp-jerry)\n";
+    let ctx = LintContext::new(content, rumdl_lib::config::MarkdownFlavor::Standard, None);
+    let rule = MD051LinkFragments::new();
+    let result = rule.check(&ctx).unwrap();
+    let messages: Vec<_> = result.iter().map(|w| w.message.as_str()).collect();
+    assert_eq!(messages.len(), 2, "{messages:?}");
+    assert!(messages[0].contains("'#veclttgt'"), "{messages:?}");
+    assert!(messages[1].contains("'#tom-amp-jerry'"), "{messages:?}");
+}
+
 // Percent-encoded fragments in same-document links. A browser tries the
 // fragment as written, then percent-decoded once, and the cross-file path
 // already does the same.

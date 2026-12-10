@@ -32,6 +32,7 @@ use unicode_normalization::UnicodeNormalization;
 use super::common::{
     DANGEROUS_UNICODE_PATTERN, MAX_INPUT_LENGTH, UnicodeLetterMode, ZERO_WIDTH_PATTERN, is_safe_unicode_letter,
 };
+use crate::lint_context::character_reference;
 
 // ReDoS-resistant patterns with atomic grouping and possessive quantifiers where possible
 // Limited repetition depth to prevent catastrophic backtracking
@@ -142,6 +143,13 @@ fn heading_to_fragment_internal(heading: &str) -> String {
     // Security Step 3: Filter dangerous Unicode characters
     let sanitized = sanitize_unicode(&normalized);
 
+    // Step 3b: GitHub slugs the rendered text, where a backslash escape stands for
+    // the punctuation after it and a character reference for its character. Each
+    // is held in a placeholder until the Markdown and HTML removal below is done,
+    // so an escaped `\_` is never read as emphasis and a decoded `&lt;b&gt;` never
+    // as a tag. Entity names are case-sensitive, so this runs before lowercasing.
+    let (sanitized, literals) = hold_escapes_and_references(sanitized);
+
     // Step 4: Convert to lowercase
     let mut text = sanitized.to_lowercase();
 
@@ -196,6 +204,11 @@ fn heading_to_fragment_internal(heading: &str) -> String {
     } else if text.contains('<') {
         // Strip HTML/JSX tags even when no markdown formatting is present
         text = HTML_TAG_PATTERN.replace_all(&text, "").to_string();
+    }
+
+    // Step 5c: Put the text of each held escape and reference back
+    if !literals.is_empty() {
+        text = restore_literals(&text, &literals);
     }
 
     // Step 6: Multi-character arrow patterns (order matters!)
@@ -328,6 +341,83 @@ fn sanitize_unicode(input: &str) -> String {
     }
 
     sanitized
+}
+
+/// Replace each backslash escape and character reference outside a code span
+/// with a `\x00<index>\x00` placeholder. Returns the text and, by index, the
+/// lowercased text each placeholder stands for. Neither is read inside a code
+/// span, so its content stays as written. The input has no NUL characters, as
+/// [`sanitize_unicode`] removes them.
+fn hold_escapes_and_references(text: String) -> (String, Vec<String>) {
+    if !text.contains(['\\', '&']) {
+        return (text, Vec::new());
+    }
+    let bytes = text.as_bytes();
+    let mut held = String::with_capacity(text.len());
+    let mut literals = Vec::new();
+    let mut mark = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        let literal = match bytes[i] {
+            b'\\' if bytes.get(i + 1).is_some_and(u8::is_ascii_punctuation) => {
+                Some((2, text[i + 1..i + 2].to_string()))
+            }
+            b'&' => character_reference(&text[i..]),
+            b'`' => {
+                i = code_span_end(bytes, i);
+                continue;
+            }
+            _ => None,
+        };
+        match literal {
+            Some((len, value)) => {
+                let index = literals.len();
+                held.push_str(&text[mark..i]);
+                held.push_str(&format!("\x00{index}\x00"));
+                literals.push(value.to_lowercase());
+                i += len;
+                mark = i;
+            }
+            None => i += 1,
+        }
+    }
+    held.push_str(&text[mark..]);
+    (held, literals)
+}
+
+/// The byte offset just past the code span whose opening backtick run starts at
+/// `start`, or just past that run when no run of the same length closes it.
+fn code_span_end(bytes: &[u8], start: usize) -> usize {
+    let run_length = |at: usize| bytes[at..].iter().take_while(|&&b| b == b'`').count();
+    let open = run_length(start);
+    let mut i = start + open;
+    while i < bytes.len() {
+        if bytes[i] == b'`' {
+            let close = run_length(i);
+            if close == open {
+                return i + close;
+            }
+            i += close;
+        } else {
+            i += 1;
+        }
+    }
+    start + open
+}
+
+/// Replace each placeholder from [`hold_escapes_and_references`] with the text
+/// it stands for. A placeholder is removed whole or kept whole by the Markdown
+/// and HTML removal, so the NUL characters still come in pairs.
+fn restore_literals(text: &str, literals: &[String]) -> String {
+    let mut restored = String::with_capacity(text.len());
+    for (n, part) in text.split('\x00').enumerate() {
+        if n % 2 == 0 {
+            restored.push_str(part);
+        } else if let Some(literal) = part.parse::<usize>().ok().and_then(|index| literals.get(index)) {
+            restored.push_str(literal);
+        }
+    }
+    restored
 }
 
 /// Check if character can be the base of a keycap sequence
@@ -520,6 +610,36 @@ mod tests {
 
         // Unclosed comments are left as literal text (GitHub treats them as text too)
         assert_eq!(heading_to_fragment("Unclosed <!-- comment"), "unclosed----comment");
+    }
+
+    #[test]
+    fn test_github_character_references_and_escapes() {
+        // GitHub slugs the rendered text: a character reference stands for its
+        // character and a backslash escape for the punctuation after it.
+        assert_eq!(heading_to_fragment("Vec&lt;T&gt;"), "vect");
+        assert_eq!(heading_to_fragment("Tom &amp; Jerry"), "tom--jerry");
+        assert_eq!(heading_to_fragment("Vec&#60;T&#x3E;"), "vect");
+        assert_eq!(heading_to_fragment("Caf&eacute; &#X41;"), "café-a");
+
+        // An escaped underscore is literal text, never emphasis
+        assert_eq!(
+            heading_to_fragment("The \\_\\_init\\_\\_ method"),
+            "the-__init__-method"
+        );
+        assert_eq!(heading_to_fragment("\\_private\\_"), "_private_");
+
+        // A decoded `<` opens no HTML tag, and an escaped bracket opens no link
+        assert_eq!(heading_to_fragment("Use &lt;div&gt; tags"), "use-div-tags");
+        assert_eq!(heading_to_fragment("\\[not a link\\](url)"), "not-a-linkurl");
+
+        // An unknown name is no reference and stays text
+        assert_eq!(heading_to_fragment("Tom &foo; Jerry"), "tom-foo-jerry");
+
+        // Decoding is a single pass: `&amp;lt;` is the text `&lt;`
+        assert_eq!(heading_to_fragment("A &amp;lt; B"), "a-lt-b");
+
+        // A code span keeps references and escapes as written
+        assert_eq!(heading_to_fragment("`&lt;` and `a\\_b`"), "lt-and-a_b");
     }
 
     #[test]
