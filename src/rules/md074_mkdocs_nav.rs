@@ -169,7 +169,7 @@ impl MD074MkDocsNav {
     /// Returns None if not found.
     /// Strip surrounding YAML quotes (single or double) from a value
     fn strip_yaml_quotes(s: &str) -> &str {
-        if (s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\'')) {
+        if s.len() >= 2 && ((s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\''))) {
             &s[1..s.len() - 1]
         } else {
             s
@@ -579,6 +579,21 @@ mod tests {
         let guard = TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         MD074MkDocsNav::clear_cache();
         guard
+    }
+
+    #[test]
+    fn test_strip_yaml_quotes_single_character() {
+        assert_eq!(MD074MkDocsNav::strip_yaml_quotes("\""), "\"");
+        assert_eq!(MD074MkDocsNav::strip_yaml_quotes("'"), "'");
+        assert_eq!(MD074MkDocsNav::strip_yaml_quotes("\"\""), "");
+        assert_eq!(MD074MkDocsNav::strip_yaml_quotes("''"), "");
+        assert_eq!(
+            MD074MkDocsNav::find_nav_line_in_yaml(
+                "site_name: \"\n  My Site\"\nnav:\n  - Home: missing.md\n",
+                "missing.md"
+            ),
+            Some(4)
+        );
     }
 
     #[test]
