@@ -762,6 +762,26 @@ fn a_heading_like_line_in_an_html_block_closed_on_its_first_line_is_html() {
     assert_eq!(rule.fix(&ctx).unwrap(), "<pre>a</pre>\n\n# Heading\n");
 }
 
+/// A Type-1 block whose end tag is on a later line ends there too, so a heading
+/// right under `</pre>` or `</script>` still needs a blank line above it.
+#[test]
+fn a_heading_under_a_multi_line_type_1_block_is_checked() {
+    let rule = MD022BlanksAroundHeadings::default();
+    for (content, fixed) in [
+        ("<pre>\na\n</pre>\n# Heading\n", "<pre>\na\n</pre>\n\n# Heading\n"),
+        (
+            "<script>\nlet a = 1;\n</script>\n## Heading\n",
+            "<script>\nlet a = 1;\n</script>\n\n## Heading\n",
+        ),
+    ] {
+        let ctx = LintContext::new(content, rumdl_lib::config::MarkdownFlavor::Standard, None);
+        let warnings = rule.check(&ctx).unwrap();
+        assert_eq!(warnings.len(), 1, "{content:?}: {warnings:?}");
+        assert_eq!(warnings[0].line, 4, "{content:?}");
+        assert_eq!(rule.fix(&ctx).unwrap(), fixed, "{content:?}");
+    }
+}
+
 #[test]
 fn test_md022_template_heading_literals_preserve_values() {
     let rule = MD022BlanksAroundHeadings::default();
