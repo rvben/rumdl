@@ -348,6 +348,30 @@ fn md013_reflow_aligns_a_task_item_whose_paragraph_holds_a_pipe_line() {
     assert_eq!(blocks(&fixed), blocks(source));
 }
 
+/// A tab after the marker puts the item's content at the next tab stop.
+/// Where no line of the item gives an indent to keep, sentence-per-line
+/// reflow writes at that column, so a paragraph after a block stays in the
+/// item.
+#[test]
+fn md013_sentence_reflow_indents_to_the_content_column_a_tab_reaches() {
+    let config = "[MD013]\nreflow = true\nreflow-mode = \"sentence-per-line\"\n";
+    let cases = [
+        (
+            "-\tFirst. Second.\n\n    # Head\n\n    NOTE: hi\n",
+            "-\tFirst.\n    Second.\n\n    # Head\n\n    NOTE: hi\n",
+        ),
+        (
+            "-\tFirst. Second.\n\n     ***\n\n    NOTE: hi\n",
+            "-\tFirst.\n    Second.\n\n     ***\n\n    NOTE: hi\n",
+        ),
+    ];
+    for (source, expected) in cases {
+        let fixed = fmt(config, "MD013", source);
+        assert_eq!(fixed, expected, "for {source:?}");
+        assert_eq!(blocks(&fixed), blocks(source), "structure changed for {source:?}");
+    }
+}
+
 /// MkDocs indents an item's continuation by four columns whatever the marker
 /// is. That is less than four past the item's content, so it stays.
 #[test]

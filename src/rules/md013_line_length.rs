@@ -3564,7 +3564,7 @@ impl MD013LineLength {
                                 }
                                 _ => None,
                             })
-                            .unwrap_or(min_continuation_indent)
+                            .unwrap_or(min_continuation_column)
                     }
                     _ => min_continuation_indent,
                 };
