@@ -45,6 +45,7 @@ mod cli_md013_break_words_test;
 mod cli_md013_footnote_fence_test;
 mod cli_md013_frontmatter_test;
 mod cli_md013_initial_context_test;
+mod cli_md013_list_thematic_break_test;
 mod cli_md013_parenthetical_reflow_test;
 mod cli_md013_terminal_link_punctuation_test;
 mod cli_md022_exact_spacing_test;

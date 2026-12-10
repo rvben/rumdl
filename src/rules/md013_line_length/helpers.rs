@@ -275,7 +275,7 @@ pub(crate) fn extract_list_marker_and_content(line: &str) -> (String, String) {
 /// enforced: up to 3 spaces of leading indentation are allowed; 4 or more
 /// spaces mark an indented code block.
 pub(crate) fn is_horizontal_rule(line: &str) -> bool {
-    crate::utils::thematic_break::is_thematic_break(line)
+    crate::lint_context::is_horizontal_rule_line(line)
 }
 
 /// True when the line at `line_num` (1-indexed) holds text of a setext heading.

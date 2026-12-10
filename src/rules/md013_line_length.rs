@@ -3248,7 +3248,35 @@ impl MD013LineLength {
                         // nothing else, which `is_list_item` does not. A line a code
                         // span runs on into continues the paragraph that span is in,
                         // whatever marker it starts with.
-                        let starts_item = !line_ends_in_code_span(ctx, i - 1)
+                        //
+                        // A thematic break of this item's own (`* * *` under its
+                        // text) opens with what looks like a bullet marker and is
+                        // not an item. It is one when it sits less than four
+                        // columns past the item's content.
+                        let marker_run = crate::lint_context::is_horizontal_rule_content(
+                            line_info.content(ctx.content).trim_matches([' ', '\t', '\r']),
+                        );
+                        // Python-Markdown ends the list at a break short of its
+                        // four-column continuation indent, and the lines after
+                        // it are no longer the item's.
+                        if marker_run
+                            && !line_info.in_html_block
+                            && ctx.flavor.requires_strict_list_indent()
+                            && indent < min_continuation_indent
+                        {
+                            break;
+                        }
+                        // Inside an HTML block the run is that block's text.
+                        let is_item_break = marker_run
+                            && !line_info.in_html_block
+                            && line_info.visual_indent.saturating_sub(item_content_col + tab_widening) < 4;
+                        // The item a marker line opens inside this one has a
+                        // content column of its own, and a break is measured from
+                        // the column of the item it is in. A marker run under such
+                        // a line is left as written with the item.
+                        leave_as_written |= marker_run && opens_nested_item;
+                        let starts_item = !is_item_break
+                            && !line_ends_in_code_span(ctx, i - 1)
                             && (is_list_item(trimmed) || line_info.list_item.is_some());
                         if starts_item && indent < marker_len {
                             // This is a sibling item at same or higher level - end parent item
@@ -3311,7 +3339,8 @@ impl MD013LineLength {
                             }
                             // A fence marker opens or closes a code block, a
                             // heading is a block of its own, its setext text lines
-                            // and underline included, and a line that is one whole
+                            // and underline included, a thematic break ends the
+                            // paragraph above it, and a line that is one whole
                             // `$$...$$` expression renders as a display block.
                             // Each keeps the line it was written on, so the
                             // code-block carrier re-emits it unchanged between the
@@ -3320,6 +3349,7 @@ impl MD013LineLength {
                             // block.
                             else if is_fence_marker(&content)
                                 || line_info.heading.is_some()
+                                || is_item_break
                                 || line_info.is_setext_heading_text
                                 || (is_setext_underline_content(&content) && ctx.lines[i - 1].is_setext_heading_text)
                                 || ((is_self_contained_display_math_line(&content)
