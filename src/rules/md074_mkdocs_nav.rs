@@ -318,7 +318,7 @@ impl MD074MkDocsNav {
                 }
             } else {
                 // Still track referenced files even if not validating
-                if file_path.ends_with('/') {
+                if file_path.ends_with('/') || docs_dir.join(&normalized_path).is_dir() {
                     referenced_files.insert(normalized_path.join("index.md"));
                 } else {
                     referenced_files.insert(normalized_path);
@@ -804,6 +804,36 @@ nav:
 
         assert_eq!(result.len(), 1, "Should warn about absolute path. Got: {result:?}");
         assert!(result[0].message.contains("Absolute path"));
+    }
+
+    #[test]
+    fn test_directory_nav_entry_tracks_index_with_not_found_ignored() {
+        let _guard = setup_test();
+        let temp_dir = tempdir().unwrap();
+        fs::write(
+            temp_dir.path().join("mkdocs.yml"),
+            "site_name: Test\nnav:\n  - API: api\n",
+        )
+        .unwrap();
+        let docs_dir = temp_dir.path().join("docs");
+        fs::create_dir_all(docs_dir.join("api")).unwrap();
+        fs::write(docs_dir.join("api/index.md"), "# API").unwrap();
+        let test_file = docs_dir.join("test.md");
+        fs::write(&test_file, "# Test").unwrap();
+
+        let config = MD074Config {
+            not_found: NavValidation::Ignore,
+            omitted_files: NavValidation::Warn,
+            absolute_links: NavValidation::Ignore,
+        };
+        let rule = MD074MkDocsNav::from_config_struct(config);
+        let ctx =
+            crate::lint_context::LintContext::new("# Test", crate::config::MarkdownFlavor::MkDocs, Some(test_file));
+        let result = rule.check(&ctx).unwrap();
+        assert!(
+            !result.iter().any(|w| w.message.contains("api/index.md")),
+            "api/index.md is served by the api directory nav entry: {result:?}"
+        );
     }
 
     #[test]
