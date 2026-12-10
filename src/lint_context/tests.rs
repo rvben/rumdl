@@ -3686,6 +3686,27 @@ fn test_html_block_closed_on_its_opening_line_runs_to_a_blank_line() {
 }
 
 #[test]
+fn test_html_block_pre_ends_at_the_line_holding_its_end_tag() {
+    // A Type-1 block also ends at its end tag when that is on a later line: the
+    // line under it is Markdown, not HTML text running on to a blank line.
+    let ctx = LintContext::new("<pre>\na\n</pre>\n# Heading\n", MarkdownFlavor::Standard, None);
+    assert!(
+        ctx.is_in_html_block(3),
+        "line 3 (`</pre>`) is the last line of the block"
+    );
+    assert!(!ctx.is_in_html_block(4), "line 4 is a heading below the block");
+
+    // A <pre> right under the end tag opens its own block, which runs past its
+    // blank line to its own end tag.
+    let content = "<pre>\na\n</pre>\n<pre>\nb\n\n[c][d]\n</pre>\n\nAfter\n";
+    let ctx = LintContext::new(content, MarkdownFlavor::Standard, None);
+    for line in 1..=8 {
+        assert!(ctx.is_in_html_block(line), "line {line} should be in an html block");
+    }
+    assert!(!ctx.is_in_html_block(10), "line 10 (`After`) is Markdown");
+}
+
+#[test]
 fn test_html_block_opened_by_a_closing_tag_runs_to_a_blank_line() {
     // A closing tag starts a block like an opening one, which ends at a blank line.
     let content = "Intro\n</div>\n# text\n\nAfter\n";
