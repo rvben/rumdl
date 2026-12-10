@@ -561,3 +561,104 @@ fn md060_padded_empty_cells_preserve_the_jsx_container() {
     assert_eq!(format("mdx", "MD060", &options, source), expected);
     assert_eq!(format("mdx", "MD060", &options, &expected), expected);
 }
+
+// Expected outputs follow @mdx-js/mdx, where a list or thematic break indented
+// four or more spaces under a paragraph line is a block, not paragraph text.
+#[test]
+fn mdx_md013_keeps_blocks_indented_under_a_paragraph() {
+    let options = [
+        "MD013.line-length = 0",
+        "MD013.reflow = true",
+        "MD013.reflow-mode = 'normalize'",
+    ];
+    for input in [
+        "Text:\n    - a\n    - b\n",
+        "Text:\n    - a\n    - b\n    - c\n",
+        "Text:\n    * a\n    * b\n",
+        "Text:\n    1. a\n    2. b\n",
+        "Text:\n        - a\n        - b\n",
+        "- Text:\n      - a\n      - b\n",
+        "Text:\n    ***\n",
+        "Text:\n    ***\nAfter\n",
+        "Text:\n    - a\n    ***\nAfter\n",
+        "Text:\n\n    ** *\nAfter\n",
+        "Text:\n   - a\n   - b\n",
+        "Text:\n\n    - a\n    - b\n",
+        "<div />\nText:\n    - a\n    - b\n",
+    ] {
+        let once = format("mdx", "MD013", &options, input);
+        assert_eq!(once, input, "{input:?}");
+        assert_eq!(format("mdx", "MD013", &options, &once), once, "idempotence {input:?}");
+    }
+    // `7.` cannot interrupt a paragraph, so it stays text and is joined.
+    assert_eq!(
+        format("mdx", "MD013", &options, "Text:\n    7. a\n    8. b\n"),
+        "Text: 7. a 8. b\n"
+    );
+    // Wrapped item text inside the block is still reflowed.
+    assert_eq!(
+        format("mdx", "MD013", &options, "Text:\n    - a\n      wrapped\n    - b\n"),
+        "Text:\n    - a wrapped\n    - b\n"
+    );
+    // Positive control: plain paragraph lines are joined.
+    assert_eq!(format("mdx", "MD013", &options, "Text\nwrapped\n"), "Text wrapped\n");
+}
+
+#[test]
+fn standard_md013_still_reads_indented_markers_as_paragraph_text() {
+    let options = [
+        "MD013.line-length = 0",
+        "MD013.reflow = true",
+        "MD013.reflow-mode = 'normalize'",
+    ];
+    assert_eq!(
+        format("md", "MD013", &options, "Text:\n    - a\n    - b\n"),
+        "Text:\n    - a - b\n"
+    );
+}
+
+#[test]
+fn mdx_md090_keeps_a_footnote_whose_body_is_a_break() {
+    let input = "See [^a].\n\n[^a]: ***\n\n# Next\n";
+    assert_eq!(format("mdx", "MD090", &[], input), input);
+}
+
+// MDX has no footnotes and no indented code, so an indented break after a
+// definition is a top-level break and MD090 removes it before the heading.
+#[test]
+fn mdx_md090_removes_an_indented_break_before_a_heading() {
+    assert_eq!(
+        format("mdx", "MD090", &[], "o\n\n        ***\n\n# Next\n"),
+        "o\n\n# Next\n"
+    );
+}
+
+#[test]
+fn mdx_fixes_leave_text_the_bundled_tree_reads_as_blocks() {
+    // @mdx-js/mdx has no footnotes: this line is paragraph text.
+    let input = "[^a]: *   foo\n";
+    assert_eq!(format("mdx", "MD004", &["MD004.style = 'dash'"], input), input);
+    assert_eq!(format("mdx", "MD004", &["MD004.style = 'dash'"], "* foo\n"), "- foo\n");
+    // The break belongs to the tab-indented item, so MD090 keeps it.
+    let input = "Text:\n\t- a\n\n      ***\n\n# Next\n";
+    assert_eq!(format("mdx", "MD090", &[], input), input);
+}
+
+#[test]
+fn mdx_md004_leaves_a_list_holding_a_tab_indented_item_whole() {
+    let options = ["MD004.style = 'dash'"];
+    // @mdx-js/mdx reads each of these as one list, so rewriting only the
+    // space-indented markers would split it in two.
+    for input in [
+        "Text:\n    * foo\n\t* b\n",
+        "Text:\n\t* b\n    * foo\n",
+        "Text:\n    * foo\n\t\t* b\n",
+    ] {
+        assert_eq!(format("mdx", "MD004", &options, input), input, "{input:?}");
+    }
+    // Control: the same list without a tab is rewritten.
+    assert_eq!(
+        format("mdx", "MD004", &options, "Text:\n    * foo\n    * b\n"),
+        "Text:\n    - foo\n    - b\n"
+    );
+}

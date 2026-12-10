@@ -155,6 +155,20 @@ impl<'de> serde::Deserialize<'de> for Severity {
     }
 }
 
+/// What the lint cache needs from a rule before it can use a cached result
+/// for a file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CacheDependency {
+    /// The result of the rule does not depend on other files.
+    NotRequired,
+    /// The result depends on other files, but the data to observe them is not
+    /// available. The cache cannot use a cached result.
+    Unavailable,
+    /// The observed state of the files that the result depends on. A cached
+    /// result is valid only while this value stays the same.
+    Fingerprint(String),
+}
+
 /// Type of rule for selective processing
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RuleCategory {
@@ -406,6 +420,21 @@ pub trait Rule: DynClone + Send + Sync {
         _workspace_index: &crate::workspace_index::WorkspaceIndex,
     ) -> LintResult {
         Ok(Vec::new()) // Default: no cross-file warnings
+    }
+
+    /// The state of other files that the result of this rule for
+    /// `source_file` depends on, for the lint cache.
+    ///
+    /// `file_index` is the workspace-index entry of the file when its content
+    /// hash matches the current content, else `None`. A rule that reads other
+    /// files returns `Unavailable` without that entry.
+    fn cache_dependency_fingerprint(
+        &self,
+        _source_file: &std::path::Path,
+        _flavor: crate::config::MarkdownFlavor,
+        _file_index: Option<&crate::workspace_index::FileIndex>,
+    ) -> CacheDependency {
+        CacheDependency::NotRequired
     }
 
     /// Whether this rule reports on the inline comments that suppressed warnings

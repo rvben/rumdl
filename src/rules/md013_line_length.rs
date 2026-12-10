@@ -658,13 +658,17 @@ impl Rule for MD013LineLength {
                 if let Some(reflow) = obj.get("reflow").and_then(serde_json::Value::as_bool) {
                     config.reflow = reflow;
                 }
-                if let Some(reflow_mode) = obj.get("reflow_mode").and_then(|v| v.as_str()) {
+                if let Some(reflow_mode) = obj
+                    .get("reflow_mode")
+                    .or_else(|| obj.get("reflow-mode"))
+                    .and_then(|v| v.as_str())
+                {
                     config.reflow_mode = match reflow_mode {
                         "default" => ReflowMode::Default,
                         "normalize" => ReflowMode::Normalize,
-                        "sentence-per-line" => ReflowMode::SentencePerLine,
+                        "sentence-per-line" | "sentence_per_line" => ReflowMode::SentencePerLine,
                         "sentence-pack" | "sentence_pack" => ReflowMode::SentencePack,
-                        "semantic-line-breaks" => ReflowMode::SemanticLineBreaks,
+                        "semantic-line-breaks" | "semantic_line_breaks" => ReflowMode::SemanticLineBreaks,
                         _ => ReflowMode::default(),
                     };
                 }
@@ -2237,6 +2241,8 @@ impl MD013LineLength {
                     || info.in_jsx_expression
                     || info.in_jsx_block
                     || info.in_mdx_comment
+                    // A break the context reads under four or more spaces of indent.
+                    || (info.is_horizontal_rule && !is_list_item(lines[i].trim()))
                     || info.in_mkdocstrings
                     || info.in_pymdown_block
                     || info.in_table_block
@@ -4688,6 +4694,9 @@ impl MD013LineLength {
                             let digits = next_trimmed.bytes().take_while(u8::is_ascii_digit).count();
                             digits == 0 || next_trimmed[..digits].trim_start_matches('0') == "1"
                         }))
+                    // The context knows a break the line text alone cannot show,
+                    // such as one MDX reads under four or more spaces of indent.
+                    || ctx.line_info(next_line_num).is_some_and(|info| info.is_horizontal_rule)
                     || is_horizontal_rule(next_line)
                     || (next_trimmed.starts_with('[') && next_line.contains("]:"))
                     || is_template_directive_only(next_line)

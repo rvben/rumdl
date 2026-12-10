@@ -14,6 +14,7 @@ use crate::config::{
 };
 use crate::rule::Rule;
 
+use super::config_info::{CONFIG_CHANGED_NOTIFICATION, ConfigInfo, ConfigInfoParams};
 use super::server::{ConfigCacheEntry, ConfigResolver, RumdlLanguageServer};
 use super::types::{ConfigurationPreference, LspRuleSettings, RumdlLspConfig};
 
@@ -294,6 +295,8 @@ impl RumdlLanguageServer {
             log::info!("Using the built-in defaults (--no-config or editorOnly): no config file is read");
             *self.rumdl_sourced.write().await = None;
             *self.rumdl_config.write().await = crate::config::Config::default();
+            *self.rumdl_config_info.write().await = ConfigInfo::none();
+            self.config_resolver.invalidate_cache().await;
             return;
         }
         let explicit_config_path = match self.cli_config_path.as_deref() {
@@ -314,6 +317,7 @@ impl RumdlLanguageServer {
             home_dir,
         ) {
             Ok(sourced_config) => {
+                let info = ConfigInfo::from_trace(&sourced_config.discovery_trace);
                 let loaded_files = sourced_config.loaded_files.clone();
                 let discovery_warnings = sourced_config.discovery_warnings.clone();
                 for warning in
@@ -329,6 +333,7 @@ impl RumdlLanguageServer {
                 let config: crate::config::Config = validated.clone().into();
                 *self.rumdl_sourced.write().await = sourced_for_editorconfig(&config, validated);
                 *self.rumdl_config.write().await = config;
+                *self.rumdl_config_info.write().await = info;
 
                 // Surface shadowed-config collisions (e.g. `rumdl.toml` ignored next to
                 // `.rumdl.toml`) so editor users learn which file is winning.
@@ -358,8 +363,12 @@ impl RumdlLanguageServer {
                 // Use default configuration
                 *self.rumdl_sourced.write().await = None;
                 *self.rumdl_config.write().await = crate::config::Config::default();
+                *self.rumdl_config_info.write().await = ConfigInfo::unknown();
             }
         }
+        // Entries resolved while the old configuration was in place can hold
+        // it (a fallback copies it), so none of them may outlive the reload.
+        self.config_resolver.invalidate_cache().await;
     }
 
     /// Reload rumdl configuration from files (with client notification)
@@ -462,9 +471,69 @@ impl RumdlLanguageServer {
         }
         (Some(path), config)
     }
+
+    /// Answer `rumdl/configInfo`: where the configuration the document is
+    /// linted under came from. A document that names no file is linted under
+    /// the server's own configuration, so that is the one described.
+    pub(crate) async fn config_info(&self, params: ConfigInfoParams) -> tower_lsp::jsonrpc::Result<ConfigInfo> {
+        Ok(match super::resolve_uri(&params.text_document.uri) {
+            Some(path) => self.config_resolver.resolve_config_info_for_file(&path).await,
+            None => self.rumdl_config_info.read().await.clone(),
+        })
+    }
+
+    /// Tell a client that asked for it that `rumdl/configInfo` may now answer
+    /// differently, after the configuration was reloaded or its cache cleared.
+    pub(super) async fn notify_config_changed(&self) {
+        if *self.client_wants_config_changed.read().await {
+            self.client
+                .send_notification::<ConfigChanged>(ConfigChangedParams {})
+                .await;
+        }
+    }
+}
+
+/// The `rumdl/configChanged` notification, which carries nothing: the client
+/// asks again for the documents it cares about.
+enum ConfigChanged {}
+
+/// Empty parameters, sent as `{}`: JSON-RPC allows only an object or an
+/// array, and tower-lsp always sends the parameters it is given.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ConfigChangedParams {}
+
+impl tower_lsp::lsp_types::notification::Notification for ConfigChanged {
+    type Params = ConfigChangedParams;
+    const METHOD: &'static str = CONFIG_CHANGED_NOTIFICATION;
 }
 
 impl ConfigResolver {
+    /// Drop every cached per-file configuration. A resolve that began before
+    /// this does not store its answer afterwards: it may hold what was cleared.
+    pub(crate) async fn invalidate_cache(&self) {
+        let mut cache = self.config_cache.write().await;
+        self.config_cache_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        cache.clear();
+    }
+
+    /// The config file named with `--config` or the client's `configPath`, as
+    /// the server identifies paths (see [`super::resolve_document_path`]), when
+    /// one applies. A relative path is read from the server's working
+    /// directory, so it is resolved against that.
+    pub(crate) async fn explicit_config_file(&self) -> Option<PathBuf> {
+        if self.no_config {
+            return None;
+        }
+        let path = match &self.cli_config_path {
+            Some(path) => path.clone(),
+            None => self.config.read().await.config_path.clone()?,
+        };
+        std::path::absolute(path)
+            .ok()
+            .map(|path| super::resolve_document_path(&path))
+    }
+
     /// Whether the server reads no config file: under `rumdl server
     /// --no-config`, and under the `editorOnly` preference unless the server was
     /// given a config (`--config` or the client's `configPath`), which
@@ -524,8 +593,28 @@ impl ConfigResolver {
         user_config_dir: Option<&std::path::Path>,
         home_dir_override: Option<&std::path::Path>,
     ) -> Config {
+        self.resolve_with_info_impl(file_path, user_config_dir, home_dir_override)
+            .await
+            .0
+    }
+
+    /// Where the configuration of `file_path` came from, resolved (and cached)
+    /// exactly as the configuration itself is.
+    pub(crate) async fn resolve_config_info_for_file(&self, file_path: &Path) -> ConfigInfo {
+        self.resolve_with_info_impl(file_path, None, None).await.1
+    }
+
+    /// [`Self::resolve_config_for_file_impl`] together with where the
+    /// configuration came from.
+    pub(crate) async fn resolve_with_info_impl(
+        &self,
+        file_path: &std::path::Path,
+        user_config_dir: Option<&std::path::Path>,
+        home_dir_override: Option<&std::path::Path>,
+    ) -> (Config, ConfigInfo) {
+        let epoch = self.config_cache_epoch.load(std::sync::atomic::Ordering::SeqCst);
         if self.reads_no_config_file().await {
-            return Config::default();
+            return (Config::default(), ConfigInfo::none());
         }
         if self.cli_config_path.is_some() || self.config.read().await.config_path.is_some() {
             log::debug!(
@@ -534,7 +623,8 @@ impl ConfigResolver {
             );
             let config = self.rumdl_config.read().await.clone();
             let sourced = self.rumdl_sourced.read().await.clone();
-            return with_editorconfig(config, sourced.as_deref(), file_path);
+            let info = self.rumdl_config_info.read().await.clone();
+            return (with_editorconfig(config, sourced.as_deref(), file_path), info);
         }
 
         // Get the directory to start searching from
@@ -563,7 +653,10 @@ impl ConfigResolver {
                             "Config cache hit for directory: {} (loaded from: global/user fallback)",
                             search_dir.display(),
                         );
-                        return with_editorconfig(entry.config.clone(), entry.sourced.as_deref(), file_path);
+                        return (
+                            with_editorconfig(entry.config.clone(), entry.sourced.as_deref(), file_path),
+                            entry.info.clone(),
+                        );
                     }
                 } else {
                     let source_owned: String;
@@ -578,7 +671,10 @@ impl ConfigResolver {
                         search_dir.display(),
                         source
                     );
-                    return with_editorconfig(entry.config.clone(), entry.sourced.as_deref(), file_path);
+                    return (
+                        with_editorconfig(entry.config.clone(), entry.sourced.as_deref(), file_path),
+                        entry.info.clone(),
+                    );
                 }
             }
         }
@@ -665,14 +761,15 @@ impl ConfigResolver {
         // changes when it is repaired. Answering with defaults and skipping the cache
         // keeps the file linting on the next resolution instead of for the session.
         if matches!(resolution, ResolvedProjectConfig::Unresolvable) {
-            return Config::default();
+            return (Config::default(), ConfigInfo::unknown());
         }
 
         // Use found config or fall back to global/user config loaded at initialization
-        let (config, sourced, config_file) = match resolution {
+        let (config, sourced, config_file, info) = match resolution {
             ResolvedProjectConfig::Loaded(loaded) => {
                 let LoadedProjectConfig { config, sourced, path } = *loaded;
-                (config, sourced, Some(path))
+                let info = ConfigInfo::discovered(&path);
+                (config, sourced, Some(path), info)
             }
             _ => {
                 let fallback = self
@@ -686,10 +783,10 @@ impl ConfigResolver {
                 // The config this root cannot resolve lies outside it, so nothing this
                 // server watches changes when it is repaired. Answering with defaults
                 // and skipping the cache keeps the file resolving on the next request.
-                let Some((fallback, sourced)) = fallback else {
-                    return Config::default();
+                let Some((fallback, sourced, info)) = fallback else {
+                    return (Config::default(), ConfigInfo::unknown());
                 };
-                (fallback, sourced, None)
+                (fallback, sourced, None, info)
             }
         };
 
@@ -700,11 +797,16 @@ impl ConfigResolver {
             sourced: sourced.clone(),
             config_file,
             from_global_fallback: from_global,
+            info: info.clone(),
         };
 
-        self.config_cache.write().await.insert(search_dir, entry);
+        let mut cache = self.config_cache.write().await;
+        if self.config_cache_epoch.load(std::sync::atomic::Ordering::SeqCst) == epoch {
+            cache.insert(search_dir, entry);
+        }
+        drop(cache);
 
-        with_editorconfig(config, sourced.as_deref(), file_path)
+        (with_editorconfig(config, sourced.as_deref(), file_path), info)
     }
 
     /// The configuration for a file whose own scope holds no config file.
@@ -727,7 +829,7 @@ impl ConfigResolver {
         in_primary_root: bool,
         user_config_dir: Option<&Path>,
         home_dir: Option<&Path>,
-    ) -> Option<(Config, Option<Arc<SourcedConfig<ConfigValidated>>>)> {
+    ) -> Option<(Config, Option<Arc<SourcedConfig<ConfigValidated>>>, ConfigInfo)> {
         if let Some(root) = workspace_root.filter(|_| !in_primary_root) {
             match crate::config::SourcedConfig::load_for_workspace(root, None, user_config_dir, home_dir) {
                 Ok(sourced) => {
@@ -738,10 +840,11 @@ impl ConfigResolver {
                     for warning in crate::config::validate_config_sourced(&sourced, crate::config::default_registry()) {
                         log::warn!("{}", warning.message);
                     }
+                    let info = ConfigInfo::from_trace(&sourced.discovery_trace);
                     let validated = sourced.into_validated_unchecked();
                     let config: Config = validated.clone().into();
                     let sourced = sourced_for_editorconfig(&config, validated);
-                    return Some((config, sourced));
+                    return Some((config, sourced, info));
                 }
                 Err(e) => {
                     log::warn!(
@@ -757,6 +860,7 @@ impl ConfigResolver {
         Some((
             self.rumdl_config.read().await.clone(),
             self.rumdl_sourced.read().await.clone(),
+            self.rumdl_config_info.read().await.clone(),
         ))
     }
 }
