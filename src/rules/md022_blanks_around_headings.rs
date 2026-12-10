@@ -519,6 +519,26 @@ struct ExcessBlanks {
     lines: Vec<usize>,
 }
 
+/// Whether the nearest non-transparent line before `i` is front matter,
+/// matching the exemption used by `check`.
+fn front_matter_ends_above(ctx: &crate::lint_context::LintContext, i: usize, quoted: bool, is_pandoc: bool) -> bool {
+    for j in (0..i).rev() {
+        let line_content = ctx.lines[j].content(ctx.content);
+        let trimmed = neighbour_text(ctx, j, quoted).trim();
+        if ctx.lines[j].is_blank
+            || is_blank_or_comment_only(line_content)
+            || ctx.lines[j].in_html_comment
+            || ctx.lines[j].in_mdx_comment
+            || is_block_attribute_line(trimmed, ctx.flavor)
+            || (is_pandoc && (pandoc::is_div_open(trimmed) || pandoc::is_div_close(trimmed)))
+        {
+            continue;
+        }
+        return ctx.lines[j].in_front_matter;
+    }
+    false
+}
+
 impl MD022BlanksAroundHeadings {
     /// Create a new instance of the rule with default values:
     /// lines_above = 1, lines_below = 1
@@ -844,6 +864,7 @@ impl MD022BlanksAroundHeadings {
                     || starts_item_under_bare_marker(ctx, i)
                     || opens_item_on_marker_line(ctx, i, heading)
                     || (quoted && i == 0)
+                    || front_matter_ends_above(ctx, i - attached, quoted, is_pandoc)
                 {
                     0
                 } else {
@@ -1296,6 +1317,21 @@ impl Rule for MD022BlanksAroundHeadings {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn fix_leaves_clean_frontmatter_heading_alone() {
+        let rule = MD022BlanksAroundHeadings::default();
+        let content = "---\ntitle: Test\n---\n# First heading";
+        let ctx = crate::lint_context::LintContext::new(content, crate::config::MarkdownFlavor::Standard, None);
+        assert!(
+            super::Rule::check(&rule, &ctx).unwrap().is_empty(),
+            "frontmatter is transparent"
+        );
+        assert_eq!(
+            super::Rule::fix(&rule, &ctx).unwrap(),
+            content,
+            "fix must not change a clean document"
+        );
+    }
     use super::*;
     use crate::lint_context::LintContext;
 
