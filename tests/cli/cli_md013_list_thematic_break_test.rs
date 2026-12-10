@@ -202,6 +202,199 @@ fn md013_reflow_still_joins_a_run_indented_too_far_to_be_a_break() {
     }
 }
 
+/// A task item's checkbox is text of its first paragraph. A paragraph that
+/// follows another block of the item is written at the item's content column:
+/// under the checkbox text it would be four columns in, an indented code block.
+#[test]
+fn md013_reflow_keeps_text_after_a_block_in_a_task_item_a_paragraph() {
+    let cases = [
+        (
+            "- [x] Text that is long enough to need wrapping here\n  * * *\n  tail\n",
+            "- [x] Text that is long enough to\n  need wrapping here\n  * * *\n  tail\n",
+        ),
+        (
+            "- [x] Text that is long enough to need wrapping here\n  # Head\n  tail\n",
+            "- [x] Text that is long enough to\n  need wrapping here\n  # Head\n  tail\n",
+        ),
+        (
+            "- [x] Text that is long enough to need wrapping here\n  ```\n  code\n  ```\n  tail\n",
+            "- [x] Text that is long enough to\n  need wrapping here\n  ```\n  code\n  ```\n  tail\n",
+        ),
+        (
+            "1. [x] Text that is long enough to need wrapping here\n   ***\n   tail\n",
+            "1. [x] Text that is long enough to\n   need wrapping here\n   ***\n   tail\n",
+        ),
+        // A semantic line after the break is such text as well.
+        (
+            "- [x] Text that is long enough to need wrapping here\n  * * *\n  NOTE: words here\n",
+            "- [x] Text that is long enough to\n  need wrapping here\n  * * *\n  NOTE: words here\n",
+        ),
+        // A wide marker keeps its spacing, which is where the item's blocks sit.
+        (
+            "-   [x] One two three four five six seven eight nine ten.\n    # Head\n    tail words go here and on and on\n",
+            "-   [x] One two three four five\n    six seven eight nine ten.\n    # Head\n    tail words go here and on\n    and on\n",
+        ),
+        (
+            "1.  [x] One two three four five six seven eight nine ten.\n    # Head\n    tail words go here and on and on\n",
+            "1.  [x] One two three four five\n    six seven eight nine ten.\n    # Head\n    tail words go here and on\n    and on\n",
+        ),
+        // With one paragraph only, its lines align under the checkbox text.
+        (
+            "- [x] Text that is long enough to need wrapping here\n  second line of it\n",
+            "- [x] Text that is long enough\n      to need wrapping here\n      second line of it\n",
+        ),
+    ];
+    for (source, expected) in cases {
+        let fixed = fmt(REFLOW, "MD013", source);
+        assert_eq!(fixed, expected, "for {source:?}");
+        assert_eq!(blocks(&fixed), blocks(source), "structure changed for {source:?}");
+    }
+}
+
+/// Sentence-per-line reflow keeps the indentation the source has, and takes
+/// the marker's width where no line gives one. That width is under the
+/// checkbox text, so the same rule applies there.
+#[test]
+fn md013_sentence_reflow_keeps_text_after_a_block_in_a_task_item_a_paragraph() {
+    let config = "[MD013]\nreflow = true\nreflow-mode = \"sentence-per-line\"\n";
+    let cases = [
+        (
+            "- [x] One. Two.\n  * * *\n  NOTE: words here\n",
+            "- [x] One.\n  Two.\n  * * *\n  NOTE: words here\n",
+        ),
+        (
+            "- [x] One. Two.\n  # Head\n  NOTE: words here\n",
+            "- [x] One.\n  Two.\n  # Head\n  NOTE: words here\n",
+        ),
+        (
+            "- [x] One. Two.\n  NOTE: words here\n",
+            "- [x] One.\n      Two.\n      NOTE: words here\n",
+        ),
+    ];
+    for (source, expected) in cases {
+        let fixed = fmt(config, "MD013", source);
+        assert_eq!(fixed, expected, "for {source:?}");
+        assert_eq!(blocks(&fixed), blocks(source), "structure changed for {source:?}");
+    }
+}
+
+/// A semantic line (`NOTE:`) keeps its own line and continues the paragraph
+/// it is written in. Nothing ends that paragraph, so the item is still one
+/// paragraph: aligned under the checkbox text, with the marker spacing MD030
+/// is configured for.
+#[test]
+fn md013_reflow_aligns_a_task_item_whose_paragraph_holds_a_semantic_line() {
+    let source = "- [x] Here are words enough to make this line wrap now.\n  NOTE: note\n  tail prose\n";
+    let cases = [
+        (
+            REFLOW.to_string(),
+            "- [x] Here are words enough to\n      make this line wrap now.\n      NOTE: note\n      tail prose\n",
+        ),
+        (
+            format!("{REFLOW}\n[MD030]\nul-multi = 3\n"),
+            "-   [x] Here are words enough\n        to make this line wrap\n        now.\n        NOTE: note\n        tail prose\n",
+        ),
+    ];
+    for (config, expected) in cases {
+        let fixed = fmt(&config, "MD013", source);
+        assert_eq!(fixed, expected, "for {config:?}");
+        assert_eq!(blocks(&fixed), blocks(source), "structure changed for {config:?}");
+    }
+}
+
+/// A task item's lines are collected up to the checkbox text, which is four
+/// columns past the content the item has for CommonMark. A line that deep
+/// with no paragraph open above it is code, or text only its indentation
+/// keeps from opening a block, so it stays where it is written.
+#[test]
+fn md013_reflow_keeps_a_deep_line_of_a_task_item_as_written() {
+    let cases = [
+        // Indented code after a heading.
+        (
+            "- [x] Text that is long enough to need wrapping here\n  # Head\n      tail that is long enough to need wrapping too\n",
+            "- [x] Text that is long enough\n      to need wrapping here\n  # Head\n      tail that is long enough to need wrapping too\n",
+        ),
+        // Literal stars, which would be a break four columns to the left.
+        (
+            "- [x] Text that is long enough to need wrapping here\n  # Head\n  | x |\n      ***\n",
+            "- [x] Text that is long enough to\n  need wrapping here\n  # Head\n  | x |\n      ***\n",
+        ),
+        // A pipe-bordered line no table holds leaves the paragraph open too.
+        (
+            "- [x] Intro text\n  | x |\n      prose after the pipe line that is long enough to wrap\n",
+            "- [x] Intro text\n  | x |\n      prose after the pipe\n      line that is long enough\n      to wrap\n",
+        ),
+        // Under an open paragraph the same depth is that paragraph's text.
+        (
+            "- [x] Text that is long enough to need wrapping here\n      NOTE: note\n      tail that is long enough to need wrapping too\n",
+            "- [x] Text that is long enough\n      to need wrapping here\n      NOTE: note\n      tail that is long enough\n      to need wrapping too\n",
+        ),
+    ];
+    for (source, expected) in cases {
+        let fixed = fmt(REFLOW, "MD013", source);
+        assert_eq!(fixed, expected, "for {source:?}");
+        assert_eq!(blocks(&fixed), blocks(source), "structure changed for {source:?}");
+    }
+}
+
+/// A pipe-bordered line with no delimiter row under it is paragraph text, so
+/// the item around it is still one paragraph and aligns under the checkbox.
+#[test]
+fn md013_reflow_aligns_a_task_item_whose_paragraph_holds_a_pipe_line() {
+    let source = "- [x] Text that is long enough to need wrapping here\n  | x |\n  tail\n";
+    let expected = "- [x] Text that is long enough\n      to need wrapping here\n  | x |\n      tail\n";
+    let fixed = fmt(REFLOW, "MD013", source);
+    assert_eq!(fixed, expected);
+    assert_eq!(blocks(&fixed), blocks(source));
+}
+
+/// MkDocs indents an item's continuation by four columns whatever the marker
+/// is. That is less than four past the item's content, so it stays.
+#[test]
+fn md013_reflow_keeps_the_mkdocs_indent_of_a_task_item_holding_a_block() {
+    let cases = [
+        (
+            "[global]\nflavor = \"mkdocs\"\n\n[MD013]\nreflow = true\nline-length = 30\n",
+            "- [x] One two three four five six seven eight nine ten.\n    # Head\n    tail words go here and on and on\n",
+            "- [x] One two three four five\n    six seven eight nine ten.\n    # Head\n    tail words go here and on\n    and on\n",
+        ),
+        (
+            "[global]\nflavor = \"mkdocs\"\n\n[MD013]\nreflow = true\nreflow-mode = \"sentence-per-line\"\n",
+            "- [x] One. Two.\n    # Head\n    NOTE: words here. More.\n",
+            "- [x] One.\n    Two.\n    # Head\n    NOTE: words here. More.\n",
+        ),
+    ];
+    for (config, source, expected) in cases {
+        let fixed = fmt(config, "MD013", source);
+        assert_eq!(fixed, expected, "for {source:?}");
+        assert_eq!(blocks(&fixed), blocks(source), "structure changed for {source:?}");
+    }
+}
+
+/// Narrowing the spacing of a task marker moves the item's content column
+/// left. A paragraph after the item that the narrower column would reach stays
+/// outside the list, so the marker keeps its spacing then.
+#[test]
+fn md013_reflow_keeps_a_paragraph_after_a_task_item_outside_the_list() {
+    let cases = [
+        (
+            "-   [x] Text that is long enough to need wrapping here\n\n  tail\n",
+            "-   [x] Text that is long enough\n    to need wrapping here\n\n  tail\n",
+        ),
+        // At the margin the paragraph is outside either way, and the marker
+        // takes its normal spacing.
+        (
+            "-   [x] Text that is long enough to need wrapping here\n\ntail\n",
+            "- [x] Text that is long enough\n      to need wrapping here\n\ntail\n",
+        ),
+    ];
+    for (source, expected) in cases {
+        let fixed = fmt(REFLOW, "MD013", source);
+        assert_eq!(fixed, expected, "for {source:?}");
+        assert_eq!(blocks(&fixed), blocks(source), "structure changed for {source:?}");
+    }
+}
+
 /// Python-Markdown ends a list at a break indented less than its four-column
 /// continuation indent, so the line after it is a paragraph of the document.
 /// Collected into the item it would be written at four columns, as code. A
