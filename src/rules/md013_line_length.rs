@@ -580,6 +580,10 @@ impl MD013LineLength {
 }
 
 impl Rule for MD013LineLength {
+    fn fix_capability(&self) -> crate::rule::FixCapability {
+        crate::rule::FixCapability::ConditionallyFixable
+    }
+
     fn native_format_policy(&self) -> Option<crate::format_proof::NativeFormatPolicy> {
         (!self.config.reflow).then_some(crate::format_proof::NativeFormatPolicy::for_rule::<Self>(13))
     }
@@ -658,13 +662,17 @@ impl Rule for MD013LineLength {
                 if let Some(reflow) = obj.get("reflow").and_then(serde_json::Value::as_bool) {
                     config.reflow = reflow;
                 }
-                if let Some(reflow_mode) = obj.get("reflow_mode").and_then(|v| v.as_str()) {
+                if let Some(reflow_mode) = obj
+                    .get("reflow_mode")
+                    .or_else(|| obj.get("reflow-mode"))
+                    .and_then(|v| v.as_str())
+                {
                     config.reflow_mode = match reflow_mode {
                         "default" => ReflowMode::Default,
                         "normalize" => ReflowMode::Normalize,
-                        "sentence-per-line" => ReflowMode::SentencePerLine,
+                        "sentence-per-line" | "sentence_per_line" => ReflowMode::SentencePerLine,
                         "sentence-pack" | "sentence_pack" => ReflowMode::SentencePack,
-                        "semantic-line-breaks" => ReflowMode::SemanticLineBreaks,
+                        "semantic-line-breaks" | "semantic_line_breaks" => ReflowMode::SemanticLineBreaks,
                         _ => ReflowMode::default(),
                     };
                 }
