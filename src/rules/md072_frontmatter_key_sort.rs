@@ -575,22 +575,12 @@ impl Rule for MD072FrontmatterKeySort {
     }
 
     fn fix(&self, ctx: &crate::lint_context::LintContext) -> Result<String, LintError> {
-        let content = ctx.content;
-
-        // Skip fix if rule is disabled via inline config at the frontmatter region (line 2)
-        if ctx.is_rule_disabled(self.name(), 2) {
-            return Ok(content.to_string());
-        }
-
-        let fm_type = FrontMatterUtils::detect_front_matter_type(content);
-
-        let fm_end = ctx.front_matter_end_line();
-        Ok(match fm_type {
-            FrontMatterType::Yaml => self.fix_yaml(content, fm_end),
-            FrontMatterType::Toml => self.fix_toml(content, fm_end),
-            FrontMatterType::Json => self.fix_json(content, fm_end),
-            _ => content.to_string(),
-        })
+        let warnings = crate::utils::fix_utils::filter_warnings_by_inline_config(
+            self.check(ctx)?,
+            ctx.inline_config(),
+            self.name(),
+        );
+        crate::utils::fix_utils::apply_warning_fixes(ctx.content, &warnings).map_err(LintError::FixFailed)
     }
 
     fn category(&self) -> RuleCategory {
@@ -802,6 +792,7 @@ impl MD072FrontmatterKeySort {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::MarkdownFlavor;
     use crate::lint_context::LintContext;
 
     /// Create an enabled rule for testing (alphabetical sort)
@@ -2559,6 +2550,20 @@ mod tests {
         assert_eq!(result[0].column, 1);
         assert_eq!(result[0].end_line, 3, "span must reach the closing fence line");
         assert_eq!(result[0].end_column, 4);
+    }
+
+    #[test]
+    fn test_fix_honors_disable_line_on_other_frontmatter_line() {
+        let rule = create_enabled_rule();
+        let content = "---\nb: 1 <!-- rumdl-disable-line MD072 -->\na: 2\n---\n\n# H\n";
+        let ctx = LintContext::new(content, MarkdownFlavor::Standard, None);
+        let warnings = rule.check(&ctx).unwrap();
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0].line, 3);
+        assert_eq!(
+            rule.fix(&ctx).unwrap(),
+            crate::utils::fix_utils::apply_warning_fixes(content, &warnings).unwrap()
+        );
     }
 
     #[test]
