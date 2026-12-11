@@ -39,6 +39,21 @@ pub(crate) struct LinkCandidate<'c> {
 }
 
 impl LinkCandidate<'_> {
+    /// The byte offset in the document where a report on this candidate
+    /// points: the destination, or the start of an image.
+    pub(crate) fn offset(&self, ctx: &LintContext<'_>) -> usize {
+        match &self.kind {
+            CandidateKind::Body(destination) => destination.url_range.start,
+            CandidateKind::Image(image) => image.byte_offset,
+            CandidateKind::Reference(definition) => definition
+                .destination
+                .as_ref()
+                .map_or(definition.start, |range| range.start),
+            CandidateKind::HtmlComment(link) => link.destination.url_range.start,
+            CandidateKind::FrontMatter(link) => ctx.line_start_byte(link.line).unwrap_or(0) + link.range.start,
+        }
+    }
+
     /// The origin that the workspace index records for this candidate.
     pub(crate) fn origin(&self) -> LinkOrigin {
         match &self.kind {

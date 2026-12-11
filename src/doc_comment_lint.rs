@@ -341,7 +341,10 @@ pub fn extract_doc_comment_blocks(content: &str) -> Vec<DocCommentBlock> {
 /// - MD051: Rustdoc anchors like `#method.bar` and `#structfield.name` aren't document headings.
 /// - MD052: Intra-doc links like `[crate::io]` are rustdoc syntax, not markdown reference links.
 /// - MD054: Shortcut reference style `[crate::module]` is the canonical intra-doc link syntax.
-pub const SKIPPED_RULES: &[&str] = &["MD025", "MD033", "MD040", "MD041", "MD047", "MD051", "MD052", "MD054"];
+/// - MD101: A doc block has no file path to match the link boundaries against.
+pub const SKIPPED_RULES: &[&str] = &[
+    "MD025", "MD033", "MD040", "MD041", "MD047", "MD051", "MD052", "MD054", "MD101",
+];
 
 /// Whether a path names a file rumdl reads through its Rust doc comments.
 ///

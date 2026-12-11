@@ -556,6 +556,34 @@ fn withhold_unquotable_text(fragment: &mut SourcedConfigFragment, display_path: 
         rule.withheld_keys = rule.values.keys().cloned().collect();
     }
 
+    // A rule does not know some keys in a table of an array option, such as
+    // `reasn` in a `[[MD101.boundaries]]` table. Such a key is text out of this
+    // file too. As in `withhold_unknown_options`, the key goes and one entry
+    // keeps the validator's warning.
+    let registry = super::registry::default_registry();
+    for (rule_name, rule) in &mut fragment.rules {
+        let mut removed = false;
+        for (key, value) in &mut rule.values {
+            let (Some(valid_keys), toml::Value::Array(tables)) =
+                (registry.table_array_keys_for(rule_name, key), &mut value.value)
+            else {
+                continue;
+            };
+            for table in tables.iter_mut().filter_map(toml::Value::as_table_mut) {
+                let before = table.len();
+                table.retain(|table_key, _| valid_keys.contains(table_key));
+                removed |= table.len() != before;
+            }
+        }
+        if removed {
+            fragment.unknown_keys.push((
+                format!("[{rule_name}]"),
+                WITHHELD.to_string(),
+                Some(display_path.to_string()),
+            ));
+        }
+    }
+
     // `[code-block-tools]` names tools and languages that only the registry can
     // resolve, which it does long after this. The whole section merges as one value,
     // so marking the value is enough for the mark to travel with it.

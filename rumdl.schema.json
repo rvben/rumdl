@@ -519,6 +519,9 @@
     "MD100": {
       "$ref": "#/$defs/MD100"
     },
+    "MD101": {
+      "$ref": "#/$defs/MD101"
+    },
     "blank-line-after-frontmatter": {
       "$ref": "#/$defs/MD071"
     },
@@ -611,6 +614,9 @@
     },
     "invisible-characters": {
       "$ref": "#/$defs/MD084"
+    },
+    "link-boundaries": {
+      "$ref": "#/$defs/MD101"
     },
     "link-confusables": {
       "$ref": "#/$defs/MD095"
@@ -1099,6 +1105,9 @@
         "MD100": {
           "$ref": "#/$defs/MD100"
         },
+        "MD101": {
+          "$ref": "#/$defs/MD101"
+        },
         "blank-line-after-frontmatter": {
           "$ref": "#/$defs/MD071"
         },
@@ -1194,6 +1203,9 @@
         },
         "line-length": {
           "$ref": "#/$defs/MD013"
+        },
+        "link-boundaries": {
+          "$ref": "#/$defs/MD101"
         },
         "link-confusables": {
           "$ref": "#/$defs/MD095"
@@ -5084,6 +5096,53 @@
       "description": "Avoid likely unnecessary punctuation escapes in prose",
       "type": "object",
       "properties": {
+        "severity": {
+          "$ref": "#/$defs/Severity"
+        },
+        "enabled": {
+          "type": "boolean",
+          "description": "Enables or disables this rule."
+        }
+      }
+    },
+    "MD101": {
+      "description": "Links should not cross a configured boundary",
+      "type": "object",
+      "properties": {
+        "boundaries": {
+          "description": "The boundaries. A link gets one warning, from the first boundary in\nthis order that it crosses.",
+          "type": "array",
+          "items": {
+            "description": "One boundary: the files in `source` must not link to the targets in `deny`.",
+            "type": "object",
+            "properties": {
+              "source": {
+                "description": "Globs for the files whose links the boundary checks, relative to the\nproject root. The same dialect as `per-file-flavor`.",
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "default": []
+              },
+              "deny": {
+                "description": "Globs for the link targets that the source files must not link to,\nrelative to the project root. A link to a directory matches the\ndirectory and the files below it.",
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "default": []
+              },
+              "reason": {
+                "description": "Why the boundary exists. The warning shows it.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            }
+          },
+          "default": []
+        },
         "severity": {
           "$ref": "#/$defs/Severity"
         },

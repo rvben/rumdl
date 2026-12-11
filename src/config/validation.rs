@@ -370,6 +370,7 @@ fn validate_config_sourced_impl(
                             });
                         }
                     }
+                    warnings.extend(unknown_table_array_keys(rule, key, rule_cfg, registry));
                 }
             }
         }
@@ -453,6 +454,44 @@ fn validate_config_sourced_impl(
         }
     }
     warnings
+}
+
+/// One warning for each unknown key in a table of the array option `key`, for
+/// example `reasn` in a `[[MD101.boundaries]]` table. The message names the
+/// key as `boundaries.reasn`.
+///
+/// The parser already removed such a key from a file reached through
+/// `extends`, and recorded its warning. The key is text out of that file.
+fn unknown_table_array_keys(
+    rule: &str,
+    key: &str,
+    rule_cfg: &SourcedRuleConfig,
+    registry: &RuleRegistry,
+) -> Vec<ConfigValidationWarning> {
+    let (Some(valid_keys), toml::Value::Array(tables)) =
+        (registry.table_array_keys_for(rule, key), &rule_cfg.values[key].value)
+    else {
+        return Vec::new();
+    };
+    let valid_keys_vec: Vec<String> = valid_keys.iter().cloned().collect();
+    tables
+        .iter()
+        .filter_map(toml::Value::as_table)
+        .flat_map(|table| table.keys())
+        .filter(|table_key| !valid_keys.contains(*table_key))
+        .map(|table_key| {
+            let message = if let Some(suggestion) = suggest_similar_key(table_key, &valid_keys_vec) {
+                format!("Unknown option for rule {rule}: {key}.{table_key} (did you mean: {suggestion}?)")
+            } else {
+                format!("Unknown option for rule {rule}: {key}.{table_key}")
+            };
+            ConfigValidationWarning {
+                message,
+                rule: Some(rule.to_string()),
+                key: Some(format!("{key}.{table_key}")),
+            }
+        })
+        .collect()
 }
 
 /// Convert a file path to a display-friendly relative path.

@@ -191,6 +191,24 @@ impl RuleRegistry {
         filter_type_check_sentinels(schema.get(canonical)?)
     }
 
+    /// The keys that one table in the array option `key` of `rule` accepts.
+    ///
+    /// They come from the JSON Schema of the rule config, so only rules whose
+    /// config struct derives `schemars::JsonSchema` give them. Returns `None`
+    /// when the option is not an array of tables.
+    pub fn table_array_keys_for(&self, rule: &str, key: &str) -> Option<std::collections::BTreeSet<String>> {
+        let canonical = self.canonical_config_key(rule, key)?;
+        let properties = self
+            .rule_json_schemas
+            .get(rule)?
+            .get("properties")?
+            .get(canonical)?
+            .get("items")?
+            .get("properties")?
+            .as_object()?;
+        Some(properties.keys().cloned().collect())
+    }
+
     /// Resolve any rule name (canonical or alias) to its canonical form
     /// Returns None if the rule name is not recognized
     ///
@@ -347,6 +365,7 @@ pub static RULE_ALIAS_MAP: StaticMap = StaticMap::new(&[
     ("INVALID-ENCODING", "MD094"),
     ("INVISIBLE-CHARACTERS", "MD084"),
     ("LINE-LENGTH", "MD013"),
+    ("LINK-BOUNDARIES", "MD101"),
     ("LINK-CONFUSABLES", "MD095"),
     ("LINK-DESTINATION-WHITESPACE", "MD062"),
     ("LINK-FRAGMENTS", "MD051"),
@@ -451,6 +470,7 @@ pub static RULE_ALIAS_MAP: StaticMap = StaticMap::new(&[
     ("MD098", "MD098"),
     ("MD099", "MD099"),
     ("MD100", "MD100"),
+    ("MD101", "MD101"),
     ("MERGE-CONFLICT", "MD092"),
     ("MISSING-CHUNK-LABELS", "MD078"),
     ("MKDOCS-NAV", "MD074"),

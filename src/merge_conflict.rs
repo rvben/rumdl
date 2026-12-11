@@ -123,7 +123,7 @@ impl Rule for MD092MergeConflict {
 /// Configuration alone decides whether the rule runs, so this is the entry point
 /// for callers with no rule list of their own, and for callers whose list is a
 /// role-scoped subset rather than an invocation's selection (the LSP indexes
-/// with MD051 and MD057 alone).
+/// with its cross-file rules alone).
 pub fn detect_configured(
     content: &str,
     config: &crate::config::Config,

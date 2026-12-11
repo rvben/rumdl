@@ -140,6 +140,7 @@ Some rules conflict with rustdoc conventions and never run on doc comments:
 | [MD051](md051.md) | Anchors such as `#method.bar` and `#structfield.name` are rustdoc targets, not headings     |
 | [MD052](md052.md) | Intra-doc links such as `[crate::io]` are resolved by rustdoc, not by reference definitions |
 | [MD054](md054.md) | The shortcut form `[crate::module]` is the canonical intra-doc link syntax                  |
+| [MD101](md101.md) | A doc block has no file path to match the link boundaries against                           |
 
 To turn off other rules for Rust files only, use
 [`per-file-ignores`](global-settings.md#per-file-ignores):

@@ -8,7 +8,7 @@ description: "Every lint rule rumdl implements, grouped by headings, lists, whit
 
 ## Introduction
 
-rumdl implements <!-- RULE_COUNT -->94<!-- /RULE_COUNT --> rules for checking Markdown files. This document provides a comprehensive reference of all available rules, organized by category.
+rumdl implements <!-- RULE_COUNT -->95<!-- /RULE_COUNT --> rules for checking Markdown files. This document provides a comprehensive reference of all available rules, organized by category.
 Each rule has a brief description and a link to its detailed documentation.
 
 For information on global configuration settings (file selection, rule enablement, etc.), see the [Global Settings Reference](global-settings.md).
@@ -60,6 +60,7 @@ The following rules are **disabled by default** because they enforce opinionated
 | [MD098](md098.md) | Blanket disable               | Some projects deliberately allow blanket disable comments                 |
 | [MD099](md099.md) | Literal Unicode               | Projects may prefer explicit character references                         |
 | [MD100](md100.md) | Unnecessary escape            | Projects may intentionally retain escapes                                 |
+| [MD101](md101.md) | Link boundaries               | Does nothing until the project configures its boundaries                  |
 
 ### Enabling Opt-in Rules
 
@@ -278,6 +279,7 @@ Severity affects:
 | [MD059](md059.md) | Link text              | Link text should be descriptive                       |
 | [MD062](md062.md) | Link destination space | No whitespace in link destinations                    |
 | [MD095](md095.md) | Link confusables       | Confusable non-ASCII characters in link destinations  |
+| [MD101](md101.md) | Link boundaries        | Links should not cross a configured boundary          |
 
 ## Table Rules
 

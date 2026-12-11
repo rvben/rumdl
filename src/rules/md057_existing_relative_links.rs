@@ -29,8 +29,8 @@ mod md057_config;
 use crate::utils::mkdocs_config::resolve_docs_dir;
 use crate::utils::obsidian_config::resolve_attachment_folder;
 use crate::utils::project_root::project_root;
-pub(crate) use link_candidates::contribute_link_targets;
-use link_candidates::{CandidateKind, link_candidates};
+use link_candidates::CandidateKind;
+pub(crate) use link_candidates::{contribute_link_targets, link_candidates};
 #[cfg(test)]
 use link_resolver::is_external_url;
 pub use link_resolver::{DocumentLinks, LinkResolution, LinkResolver, TargetOrigin};
@@ -83,6 +83,17 @@ static DIRECTORY_LISTING_CACHE: LazyLock<DirectoryListingCache> =
 /// lookup rather than a read of the whole directory per file checked.
 fn reset_file_existence_cache() {
     FILE_EXISTENCE_CACHE.with_borrow_mut(HashMap::clear);
+}
+
+/// Starts a fresh view of the filesystem for the next link resolutions on this
+/// thread. Then they do not read what an earlier document learned. The view
+/// lasts until the returned guard is dropped.
+///
+/// MD057 `check` calls it, and so must any other rule that resolves the links
+/// of a document.
+pub(crate) fn begin_resolution_scope() -> impl Drop {
+    reset_file_existence_cache();
+    DirectoryCheck::begin()
 }
 
 /// The entry names of one directory, in the spelling the filesystem stores,
@@ -1723,9 +1734,7 @@ impl Rule for MD057ExistingRelativeLinks {
             return Ok(Vec::new());
         }
 
-        // Reset the filesystem caches for a fresh run
-        reset_file_existence_cache();
-        let _directory_check = DirectoryCheck::begin();
+        let _resolution_scope = begin_resolution_scope();
 
         let mut warnings = Vec::new();
 

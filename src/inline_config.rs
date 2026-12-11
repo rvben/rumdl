@@ -27,7 +27,7 @@ use crate::config::MarkdownFlavor;
 use crate::markdownlint_config::markdownlint_to_rumdl_rule_key;
 use crate::utils::code_block_utils::CodeBlockUtils;
 use serde_json::Value as JsonValue;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// Normalize a rule name to its canonical form (e.g., "line-length" -> "MD013").
 /// If the rule name is not recognized, returns it uppercase (for forward compatibility).
@@ -1612,19 +1612,44 @@ fn collect_inline_config_warnings(
                     let canonical = normalize_rule_name(rule_name);
                     // Do not initialize the schema registry for enable/disable
                     // comments or boolean configure-file entries.
-                    if let Some(valid_keys) = crate::config::default_registry().config_keys_for(&canonical) {
-                        let valid_keys_vec: Vec<String> = valid_keys.iter().cloned().collect();
-                        for key in options.keys().filter(|key| !valid_keys.contains(*key)) {
+                    let registry = crate::config::default_registry();
+                    if let Some(valid_keys) = registry.config_keys_for(&canonical) {
+                        // `shown` is how the message names the key, `key` is
+                        // the key as written in its table.
+                        let mut unknown = |shown: String, key: &str, valid_keys: &BTreeSet<String>| {
+                            let valid_keys_vec: Vec<String> = valid_keys.iter().cloned().collect();
+                            let suggestion = suggest_similar_key(key, &valid_keys_vec);
                             warnings.push((
                                 InlineConfigWarning {
                                     line_number,
                                     rule_name: canonical.clone(),
                                     comment_type: "configure-file".to_string(),
-                                    suggestion: suggest_similar_key(key, &valid_keys_vec),
-                                    problem: InlineConfigProblem::UnknownOption { key: key.clone() },
+                                    suggestion,
+                                    problem: InlineConfigProblem::UnknownOption { key: shown },
                                 },
                                 offset,
                             ));
+                        };
+                        for (key, value) in options {
+                            if !valid_keys.contains(key) {
+                                unknown(key.clone(), key, &valid_keys);
+                                continue;
+                            }
+                            // A key in a table of an array option, such as
+                            // `reasn` in an MD101 boundary.
+                            let (Some(table_keys), Some(tables)) =
+                                (registry.table_array_keys_for(&canonical, key), value.as_array())
+                            else {
+                                continue;
+                            };
+                            for table_key in tables
+                                .iter()
+                                .filter_map(serde_json::Value::as_object)
+                                .flat_map(serde_json::Map::keys)
+                                .filter(|table_key| !table_keys.contains(*table_key))
+                            {
+                                unknown(format!("{key}.{table_key}"), table_key, &table_keys);
+                            }
                         }
                     }
                 }
@@ -2793,6 +2818,19 @@ This is a test line."#;
             warnings[0].format_message().contains("Unknown option for rule MD013"),
             "message was: {}",
             warnings[0].format_message()
+        );
+    }
+
+    #[test]
+    fn test_unknown_key_in_a_table_array_in_configure_file_warns() {
+        let content = r#"<!-- rumdl-configure-file {"MD101": {"boundaries": [{"source": ["a/**"], "deny": ["b/**"], "reasn": "x"}]}} -->"#;
+
+        let warnings = validate_inline_config_rules(content, MarkdownFlavor::Standard);
+
+        assert_eq!(warnings.len(), 1, "expected one option warning: {warnings:?}");
+        assert_eq!(
+            warnings[0].format_message(),
+            "Unknown option for rule MD101: boundaries.reasn (did you mean: reason?)"
         );
     }
 
