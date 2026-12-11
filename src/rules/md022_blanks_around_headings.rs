@@ -519,24 +519,47 @@ struct ExcessBlanks {
     lines: Vec<usize>,
 }
 
-/// Whether the nearest non-transparent line before `i` is front matter,
-/// matching the exemption used by `check`.
-fn front_matter_ends_above(ctx: &crate::lint_context::LintContext, i: usize, quoted: bool, is_pandoc: bool) -> bool {
-    for j in (0..i).rev() {
-        let line_content = ctx.lines[j].content(ctx.content);
+/// What lies between a heading's anchor line and the content above it.
+struct AboveScan {
+    /// Blank and comment-only lines between the anchor and the content above.
+    blank_lines: usize,
+    /// The content above is front matter, which exempts the heading from
+    /// needing blank lines above.
+    follows_front_matter: bool,
+}
+
+/// Scans upward from `anchor`, counting blank lines and passing over lines that
+/// are transparent for blank line counting (comment interiors, kramdown IAL,
+/// Pandoc div markers), until it reaches content.
+///
+/// Only the `in_front_matter` flag marks front matter: a standalone `---` is a
+/// thematic break and does not exempt the heading below it.
+fn scan_above(ctx: &crate::lint_context::LintContext, anchor: usize, quoted: bool, is_pandoc: bool) -> AboveScan {
+    let mut blank_lines = 0;
+    for j in (0..anchor).rev() {
+        let line = &ctx.lines[j];
         let trimmed = neighbour_text(ctx, j, quoted).trim();
-        if ctx.lines[j].is_blank
-            || is_blank_or_comment_only(line_content)
-            || ctx.lines[j].in_html_comment
-            || ctx.lines[j].in_mdx_comment
+        if line.is_blank || is_blank_or_comment_only(line.content(ctx.content)) {
+            // A line contributing nothing but comments separates the blocks
+            // around it the way an empty one does (#866)
+            blank_lines += 1;
+        } else if line.in_html_comment
+            || line.in_mdx_comment
             || is_block_attribute_line(trimmed, ctx.flavor)
             || (is_pandoc && (pandoc::is_div_open(trimmed) || pandoc::is_div_close(trimmed)))
         {
             continue;
+        } else {
+            return AboveScan {
+                blank_lines,
+                follows_front_matter: line.in_front_matter,
+            };
         }
-        return ctx.lines[j].in_front_matter;
     }
-    false
+    AboveScan {
+        blank_lines,
+        follows_front_matter: false,
+    }
 }
 
 impl MD022BlanksAroundHeadings {
@@ -864,7 +887,7 @@ impl MD022BlanksAroundHeadings {
                     || starts_item_under_bare_marker(ctx, i)
                     || opens_item_on_marker_line(ctx, i, heading)
                     || (quoted && i == 0)
-                    || front_matter_ends_above(ctx, i - attached, quoted, is_pandoc)
+                    || scan_above(ctx, i - attached, quoted, is_pandoc).follows_front_matter
                 {
                     0
                 } else {
@@ -1028,37 +1051,12 @@ impl Rule for MD022BlanksAroundHeadings {
             // Target lines directly above belong to the heading; blanks are counted above them.
             let anchor = first_idx - attached_target_run(ctx, first_idx, quoted, heading);
             if should_check_above && anchor > 0 {
-                let mut blank_lines_above = 0;
-                let mut hit_frontmatter_end = false;
-                for j in (0..anchor).rev() {
-                    let line_content = ctx.lines[j].content(ctx.content);
-                    let trimmed = neighbour_text(ctx, j, quoted).trim();
-                    if ctx.lines[j].is_blank || is_blank_or_comment_only(line_content) {
-                        // A line contributing nothing but comments separates the blocks
-                        // around it the way an empty one does (#866)
-                        blank_lines_above += 1;
-                    } else if ctx.lines[j].in_html_comment || ctx.lines[j].in_mdx_comment {
-                        // Skip the interior of a multi-line comment - transparent for blank line counting
-                        continue;
-                    } else if is_block_attribute_line(trimmed, ctx.flavor) {
-                        // Skip kramdown IAL - they are attached to headings and transparent for blank line counting
-                        continue;
-                    } else if is_pandoc && (pandoc::is_div_open(trimmed) || pandoc::is_div_close(trimmed)) {
-                        // Skip Pandoc/Quarto div markers — transparent for blank line counting
-                        continue;
-                    } else if ctx.lines[j].in_front_matter {
-                        // Skip frontmatter - first heading after frontmatter doesn't need blank line above
-                        // Note: We only check in_front_matter flag, NOT the string "---", because
-                        // a standalone "---" is a horizontal rule and should NOT exempt headings
-                        // from requiring blank lines above
-                        hit_frontmatter_end = true;
-                        break;
-                    } else {
-                        break;
-                    }
-                }
+                let AboveScan {
+                    blank_lines: blank_lines_above,
+                    follows_front_matter,
+                } = scan_above(ctx, anchor, quoted, is_pandoc);
                 let required = required_above_count.unwrap();
-                if !hit_frontmatter_end && blank_lines_above < required {
+                if !follows_front_matter && blank_lines_above < required {
                     let needed_blanks = required - blank_lines_above;
                     heading_violations.push(Violation {
                         heading_line: line_num,
@@ -1317,23 +1315,47 @@ impl Rule for MD022BlanksAroundHeadings {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use crate::lint_context::LintContext;
+
     #[test]
     fn fix_leaves_clean_frontmatter_heading_alone() {
         let rule = MD022BlanksAroundHeadings::default();
         let content = "---\ntitle: Test\n---\n# First heading";
-        let ctx = crate::lint_context::LintContext::new(content, crate::config::MarkdownFlavor::Standard, None);
-        assert!(
-            super::Rule::check(&rule, &ctx).unwrap().is_empty(),
-            "frontmatter is transparent"
-        );
+        let ctx = LintContext::new(content, crate::config::MarkdownFlavor::Standard, None);
+        assert!(rule.check(&ctx).unwrap().is_empty(), "front matter is transparent");
+        assert_eq!(rule.fix(&ctx).unwrap(), content, "fix must not change a clean document");
+    }
+
+    #[test]
+    fn fix_keeps_heading_after_front_matter_attached_while_fixing_another_heading() {
+        // The CLI only runs fix on a document with a violation, so the front-matter
+        // exemption must hold while another heading is being fixed.
+        let rule = MD022BlanksAroundHeadings::default();
+        let content = "---\ntitle: T\n---\n# H\n\ntext\n## Two\n\nmore\n";
+        let ctx = LintContext::new(content, crate::config::MarkdownFlavor::Standard, None);
+        let warnings = rule.check(&ctx).unwrap();
         assert_eq!(
-            super::Rule::fix(&rule, &ctx).unwrap(),
-            content,
-            "fix must not change a clean document"
+            warnings.len(),
+            1,
+            "only `## Two` lacks a blank line above: {warnings:?}"
+        );
+        assert_eq!(warnings[0].line, 7);
+        assert_eq!(
+            rule.fix(&ctx).unwrap(),
+            "---\ntitle: T\n---\n# H\n\ntext\n\n## Two\n\nmore\n"
         );
     }
-    use super::*;
-    use crate::lint_context::LintContext;
+
+    #[test]
+    fn fix_still_separates_heading_from_thematic_break_when_there_is_no_front_matter() {
+        // A `---` that is not front matter is a thematic break, which earns no exemption.
+        let rule = MD022BlanksAroundHeadings::default();
+        let content = "text\n\n---\n# H\n\nmore\n";
+        let ctx = LintContext::new(content, crate::config::MarkdownFlavor::Standard, None);
+        assert_eq!(rule.check(&ctx).unwrap().len(), 1);
+        assert_eq!(rule.fix(&ctx).unwrap(), "text\n\n---\n\n# H\n\nmore\n");
+    }
 
     fn nested_rule(lines_below: usize, mode: HeadingBlankMode) -> MD022BlanksAroundHeadings {
         MD022BlanksAroundHeadings::from_config_struct(MD022Config {
