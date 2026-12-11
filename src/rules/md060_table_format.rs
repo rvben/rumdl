@@ -1344,8 +1344,22 @@ impl Rule for MD060TableFormat {
         let rule_config = crate::rule_config_serde::load_rule_config::<MD060Config>(config);
         let md013_config = MD013Config::from_document_config(config);
 
-        // Check if MD013 is globally disabled
-        let md013_disabled = config.global.disable.iter().any(|r| r == "MD013");
+        // Under disable=all, explicitly enabled rules survive unless removed
+        // by extend-disable. Use the same filtering path for that case.
+        let md013_disabled = if super::contains_all_keyword(&config.global.disable) {
+            let md013 = <super::MD013LineLength as Rule>::from_config(config);
+            super::filter_rules(&[md013], &config.global).is_empty()
+        } else {
+            config
+                .global
+                .disable
+                .iter()
+                .chain(config.global.extend_disable.iter())
+                .any(|rule| {
+                    let name = crate::config::resolve_rule_name(rule.trim());
+                    name == "MD013" || name.eq_ignore_ascii_case("all")
+                })
+        };
 
         Box::new(Self::from_config_struct(rule_config, md013_config, md013_disabled))
     }
@@ -2085,6 +2099,81 @@ mod tests {
     }
 
     // === Issue #219: Unlimited table width tests ===
+
+    #[test]
+    fn test_md060_from_config_honors_all_disable_sources_for_md013() {
+        let content = "| Very Long Column Header A | Very Long Column Header B | Very Long Column Header C |\n|---|---|---|\n| data | data | data |";
+        let ctx = LintContext::new(content, crate::config::MarkdownFlavor::Standard, None);
+
+        for (list, name) in [
+            (&["md013"], "disable"),
+            (&["line-length"], "extend_disable"),
+            (&["all"], "extend_disable"),
+        ] {
+            let mut config = crate::config::Config::default();
+            let mut rule_config = crate::config::RuleConfig::default();
+            rule_config
+                .values
+                .insert("style".to_string(), toml::Value::String("aligned".to_string()));
+            config.rules.insert("MD060".to_string(), rule_config);
+            let mut md013_rule_config = crate::config::RuleConfig::default();
+            md013_rule_config
+                .values
+                .insert("line-length".to_string(), toml::Value::Integer(40));
+            md013_rule_config
+                .values
+                .insert("tables".to_string(), toml::Value::Boolean(true));
+            config.rules.insert("MD013".to_string(), md013_rule_config);
+            for entry in list {
+                if name == "disable" {
+                    config.global.disable.push(entry.to_string());
+                } else {
+                    config.global.extend_disable.push(entry.to_string());
+                }
+            }
+
+            let rule = <MD060TableFormat as crate::rule::Rule>::from_config(&config);
+            let warnings = rule.check(&ctx).unwrap();
+            assert!(
+                warnings.iter().all(|w| !w.message.contains("too wide")),
+                "{name}={list:?}: {warnings:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_md060_inherits_md013_when_enabled_after_disable_all() {
+        let content = "| Very Long Column Header A | Very Long Column Header B | Very Long Column Header C |\n|---|---|---|\n| data | data | data |";
+        let ctx = LintContext::new(content, crate::config::MarkdownFlavor::Standard, None);
+        let mut config = crate::config::Config::default();
+        config.global.disable = vec!["all".into()];
+        config.global.enable = vec!["MD013".into(), "MD060".into()];
+        let mut table = crate::config::RuleConfig::default();
+        table
+            .values
+            .insert("style".into(), toml::Value::String("aligned".into()));
+        config.rules.insert("MD060".into(), table);
+        let mut width = crate::config::RuleConfig::default();
+        width.values.insert("line-length".into(), toml::Value::Integer(40));
+        width.values.insert("tables".into(), toml::Value::Boolean(true));
+        config.rules.insert("MD013".into(), width);
+        for (enabled, extended_disabled, limited) in [
+            (vec!["MD013", "MD060"], vec![], true),
+            (vec!["all"], vec![], true),
+            (vec!["MD060"], vec![], false),
+            (vec!["MD013", "MD060"], vec!["line-length"], false),
+        ] {
+            config.global.enable = enabled.into_iter().map(str::to_owned).collect();
+            config.global.extend_disable = extended_disabled.into_iter().map(str::to_owned).collect();
+            let rule = <MD060TableFormat as crate::rule::Rule>::from_config(&config);
+            let warnings = rule.check(&ctx).unwrap();
+            assert_eq!(
+                warnings.iter().any(|w| w.message.contains("too wide")),
+                limited,
+                "{warnings:?}"
+            );
+        }
+    }
 
     #[test]
     fn test_md060_unlimited_when_md013_disabled() {

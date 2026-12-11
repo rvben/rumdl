@@ -580,6 +580,10 @@ impl MD013LineLength {
 }
 
 impl Rule for MD013LineLength {
+    fn fix_capability(&self) -> crate::rule::FixCapability {
+        crate::rule::FixCapability::ConditionallyFixable
+    }
+
     fn native_format_policy(&self) -> Option<crate::format_proof::NativeFormatPolicy> {
         (!self.config.reflow).then_some(crate::format_proof::NativeFormatPolicy::for_rule::<Self>(13))
     }
@@ -658,13 +662,17 @@ impl Rule for MD013LineLength {
                 if let Some(reflow) = obj.get("reflow").and_then(serde_json::Value::as_bool) {
                     config.reflow = reflow;
                 }
-                if let Some(reflow_mode) = obj.get("reflow_mode").and_then(|v| v.as_str()) {
+                if let Some(reflow_mode) = obj
+                    .get("reflow_mode")
+                    .or_else(|| obj.get("reflow-mode"))
+                    .and_then(|v| v.as_str())
+                {
                     config.reflow_mode = match reflow_mode {
                         "default" => ReflowMode::Default,
                         "normalize" => ReflowMode::Normalize,
-                        "sentence-per-line" => ReflowMode::SentencePerLine,
+                        "sentence-per-line" | "sentence_per_line" => ReflowMode::SentencePerLine,
                         "sentence-pack" | "sentence_pack" => ReflowMode::SentencePack,
-                        "semantic-line-breaks" => ReflowMode::SemanticLineBreaks,
+                        "semantic-line-breaks" | "semantic_line_breaks" => ReflowMode::SemanticLineBreaks,
                         _ => ReflowMode::default(),
                     };
                 }
@@ -3240,7 +3248,35 @@ impl MD013LineLength {
                         // nothing else, which `is_list_item` does not. A line a code
                         // span runs on into continues the paragraph that span is in,
                         // whatever marker it starts with.
-                        let starts_item = !line_ends_in_code_span(ctx, i - 1)
+                        //
+                        // A thematic break of this item's own (`* * *` under its
+                        // text) opens with what looks like a bullet marker and is
+                        // not an item. It is one when it sits less than four
+                        // columns past the item's content.
+                        let marker_run = crate::lint_context::is_horizontal_rule_content(
+                            line_info.content(ctx.content).trim_matches([' ', '\t', '\r']),
+                        );
+                        // Python-Markdown ends the list at a break short of its
+                        // four-column continuation indent, and the lines after
+                        // it are no longer the item's.
+                        if marker_run
+                            && !line_info.in_html_block
+                            && ctx.flavor.requires_strict_list_indent()
+                            && indent < min_continuation_indent
+                        {
+                            break;
+                        }
+                        // Inside an HTML block the run is that block's text.
+                        let is_item_break = marker_run
+                            && !line_info.in_html_block
+                            && line_info.visual_indent.saturating_sub(item_content_col + tab_widening) < 4;
+                        // The item a marker line opens inside this one has a
+                        // content column of its own, and a break is measured from
+                        // the column of the item it is in. A marker run under such
+                        // a line is left as written with the item.
+                        leave_as_written |= marker_run && opens_nested_item;
+                        let starts_item = !is_item_break
+                            && !line_ends_in_code_span(ctx, i - 1)
                             && (is_list_item(trimmed) || line_info.list_item.is_some());
                         if starts_item && indent < marker_len {
                             // This is a sibling item at same or higher level - end parent item
@@ -3266,7 +3302,25 @@ impl MD013LineLength {
                         // An indented code block cannot interrupt a paragraph, so
                         // a line under the item's prose continues that paragraph
                         // however deep it is indented.
-                        if indent <= min_continuation_indent + 3
+                        //
+                        // A task item's lines are measured from the checkbox
+                        // text, four or more columns past the content the item
+                        // has for CommonMark. A line that deep with no paragraph
+                        // open above it is code, or text only its indentation
+                        // keeps from opening a block, and stays as written.
+                        // A pipe-bordered line no table holds is paragraph text
+                        // as well. A marker run is kept even under such text: on
+                        // a line of its own it would be written back as a break.
+                        let paragraph_open = match list_item_lines.last() {
+                            Some(LineType::Content(..) | LineType::SemanticLine(..)) => true,
+                            Some(LineType::Table(..)) => !ctx.lines[i - 1].in_table_block,
+                            _ => false,
+                        };
+                        let kept_by_indent = marker_len > base_marker_len
+                            && !ctx.flavor.requires_strict_list_indent()
+                            && line_info.visual_indent >= content_continuation_column + 4
+                            && (marker_run || !paragraph_open);
+                        if (indent <= min_continuation_indent + 3 && !kept_by_indent)
                             || matches!(list_item_lines.last(), Some(LineType::Content(..)))
                         {
                             // Extract content (remove indentation and trailing whitespace)
@@ -3303,7 +3357,8 @@ impl MD013LineLength {
                             }
                             // A fence marker opens or closes a code block, a
                             // heading is a block of its own, its setext text lines
-                            // and underline included, and a line that is one whole
+                            // and underline included, a thematic break ends the
+                            // paragraph above it, and a line that is one whole
                             // `$$...$$` expression renders as a display block.
                             // Each keeps the line it was written on, so the
                             // code-block carrier re-emits it unchanged between the
@@ -3312,6 +3367,7 @@ impl MD013LineLength {
                             // block.
                             else if is_fence_marker(&content)
                                 || line_info.heading.is_some()
+                                || is_item_break
                                 || line_info.is_setext_heading_text
                                 || (is_setext_underline_content(&content) && ctx.lines[i - 1].is_setext_heading_text)
                                 || ((is_self_contained_display_math_line(&content)
@@ -3508,7 +3564,7 @@ impl MD013LineLength {
                                 }
                                 _ => None,
                             })
-                            .unwrap_or(min_continuation_indent)
+                            .unwrap_or(min_continuation_column)
                     }
                     _ => min_continuation_indent,
                 };
@@ -3699,6 +3755,17 @@ impl MD013LineLength {
                     .iter()
                     .find(|line| !line.is_blank)
                     .map(|line| line.visual_indent);
+                let text_follows_block_after_checkbox = marker_len > base_marker_len
+                    && blocks
+                        .iter()
+                        .skip_while(|block| {
+                            matches!(
+                                block,
+                                Block::Paragraph { .. } | Block::SemanticLine { .. } | Block::Table { .. }
+                            )
+                        })
+                        .skip(1)
+                        .any(|block| !matches!(block, Block::Code { .. }));
                 let respaced = if matches!(config.reflow_mode, ReflowMode::Default | ReflowMode::Normalize)
                     && !ctx.flavor.requires_strict_list_indent()
                     && rewrites_whole_item
@@ -3751,9 +3818,20 @@ impl MD013LineLength {
                     None
                 }
                 .filter(|(_, new_col, _)| {
+                    // The item's content starts at the checkbox, so that is
+                    // the column a line after the item is measured against.
+                    let new_content_col = new_col - (marker_len - base_marker_len);
                     tab_widening == 0
-                        && next_line_column.is_none_or(|column| !(*new_col..source_content_col).contains(&column))
-                });
+                        && next_line_column
+                            .is_none_or(|column| !(new_content_col..source_content_col).contains(&column))
+                })
+                // After a task checkbox the rewritten column is the one the
+                // checkbox text starts at, four or more past the item's
+                // content. Text that follows another block there would be an
+                // indented code block, so such an item keeps the column the
+                // parser gives it. A code-block carrier is written at its own
+                // indentation and is no such text.
+                .filter(|_| !text_follows_block_after_checkbox);
                 let (marker, indent_size, code_indent_shift) = respaced.unwrap_or_else(|| {
                     // The item is emitted exactly as written and the lines it owns
                     // never move. Re-emitting the normalized marker here would narrow
@@ -3770,6 +3848,14 @@ impl MD013LineLength {
                     };
                     (marker, indent_size, 0isize)
                 });
+                // The same holds for an indent taken from the marker's width
+                // where the source gives none to keep.
+                let indent_size =
+                    if text_follows_block_after_checkbox && indent_size >= item_content_col + tab_widening + 4 {
+                        item_content_col + tab_widening
+                    } else {
+                        indent_size
+                    };
                 let indent_size = match (config.reflow_mode, nested_paragraph) {
                     (ReflowMode::Default | ReflowMode::Normalize, Some((inner_marker_width, _))) => {
                         indent_size + inner_marker_width

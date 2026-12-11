@@ -595,6 +595,7 @@ pub fn perform_check_run(ctx: &CheckRunContext<'_>) -> CheckRunOutcome {
         &output_writer
     };
 
+    let mut reflow_hint = crate::file_processor::ReflowHint::for_run(args, quiet, &output_format);
     let start_time = Instant::now();
 
     // Enable parallel processing for both check and fix modes when there are multiple files
@@ -718,6 +719,7 @@ pub fn perform_check_run(ctx: &CheckRunContext<'_>) -> CheckRunOutcome {
                         preflight.as_ref(),
                         format_only,
                         args.check,
+                        reflow_hint.as_ref(),
                     );
                     (file_path.to_string(), result)
                 })
@@ -872,6 +874,7 @@ pub fn perform_check_run(ctx: &CheckRunContext<'_>) -> CheckRunOutcome {
                     preflight.as_ref(),
                     format_only,
                     args.check,
+                    reflow_hint.as_ref(),
                 );
 
                 if file_errored {
@@ -1160,6 +1163,7 @@ pub fn perform_check_run(ctx: &CheckRunContext<'_>) -> CheckRunOutcome {
             || tool_run_state.aborted()
             || (args.deny_config_warnings && (config_warning || external_config_warning))
         {
+            reflow_hint = None;
             files_fixed = 0;
             summary_issues_fixed = 0;
             restore_preflight_diagnostics(plan, 0, &mut batch_file_warnings, args, project_root);
@@ -1171,6 +1175,7 @@ pub fn perform_check_run(ctx: &CheckRunContext<'_>) -> CheckRunOutcome {
             match plan.apply() {
                 Ok(written) => files_fixed = written,
                 Err(failure) => {
+                    reflow_hint = None;
                     had_tool_error = true;
                     has_errors = true;
                     has_issues = true;
@@ -1225,6 +1230,10 @@ pub fn perform_check_run(ctx: &CheckRunContext<'_>) -> CheckRunOutcome {
                     .unwrap_or_else(|e| eprintln!("Error writing output: {e}"));
             }
         }
+    }
+
+    if let Some(hint) = reflow_hint {
+        hint.report(&output_writer);
     }
 
     let duration = start_time.elapsed();

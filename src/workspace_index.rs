@@ -407,6 +407,10 @@ const CACHE_MAGIC: &[u8; 4] = b"RWSI";
 /// encoding is positional, so an entry written with them would be decoded
 /// with every later field shifted.
 ///
+/// Version 20 stops recording destinations wrapped in backticks as MD057 link
+/// targets: an older entry holds ``[t](`m:Mod#fun/1`)`` as the path
+/// `` `m:Mod ``, which MD057 would still resolve against the filesystem.
+///
 /// Version 19 records the flavor each file was indexed as, so an entry built
 /// under one flavor is not reused for a file now linted under another.
 ///
@@ -415,7 +419,7 @@ const CACHE_MAGIC: &[u8; 4] = b"RWSI";
 /// has none of these links, so it would answer a run with `html-comments` on
 /// as if the document had no commented links.
 #[cfg(feature = "postcard")]
-const CACHE_FORMAT_VERSION: u32 = 19;
+const CACHE_FORMAT_VERSION: u32 = 20;
 
 /// Cache file name within the version directory
 #[cfg(feature = "postcard")]

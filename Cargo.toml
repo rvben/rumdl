@@ -1,6 +1,6 @@
 [package]
 name = "rumdl"
-version = "0.4.1"
+version = "0.4.2"
 edition = "2024"
 rust-version = "1.98.0"
 description = "A fast Markdown linter and formatter written in Rust"

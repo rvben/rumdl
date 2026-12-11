@@ -57,10 +57,30 @@ pub(super) fn names_file(url: &str, flavor: MarkdownFlavor) -> bool {
     !url.is_empty() && !url.starts_with('#') && !is_non_file_destination(url, flavor)
 }
 
-/// Whether a destination is a rustdoc intra-doc reference, such as
-/// ``[`Vec::push`]``. It names a Rust item, not a file.
-fn is_rustdoc_reference(url: &str) -> bool {
-    url.starts_with('`') && url.ends_with('`')
+/// Whether a destination is a documentation-tool reference wrapped in
+/// backticks, such as ExDoc's `` `m:Mod#fun/1` `` or a rustdoc intra-doc
+/// reference. It names an item the tool resolves, not a file.
+///
+/// `destination` is the whole decoded destination, fragment included: the
+/// fragment of ``[t](`m:Mod#fun/1`)`` is part of the reference, so a path read
+/// without its fragment would lack the closing backtick. A path wrapped in
+/// backticks followed by a fragment also qualifies. A destination that only
+/// contains a backtick is still a path.
+fn is_backtick_reference(destination: &str) -> bool {
+    fn wrapped(text: &str) -> bool {
+        text.strip_prefix('`')
+            .and_then(|inner| inner.strip_suffix('`'))
+            .is_some_and(|inner| !inner.contains('`'))
+    }
+    let path = destination.split_once('#').map_or(destination, |(path, _)| path);
+    wrapped(destination) || wrapped(path)
+}
+
+/// [`is_backtick_reference`] for an inline link, whose path and fragment the
+/// parser keeps apart. The whole destination is only assembled when the path
+/// opens with a backtick, the one case where it can qualify.
+fn is_backtick_link(destination: &BodyLinkDestination<'_>) -> bool {
+    destination.url.starts_with('`') && is_backtick_reference(&destination.full_url())
 }
 
 /// Every local link candidate of the document, in the order that MD057
@@ -71,8 +91,9 @@ fn is_rustdoc_reference(url: &str) -> bool {
 /// external destinations, and empty destinations from the body and from HTML
 /// comments. MD051 checks fragment-only destinations. Frontmatter values get
 /// no empty test, because [`frontmatter_values::link_destinations`] gives no
-/// empty value. The filter also removes rustdoc intra-doc references from body
-/// links and comment links, and these images: images in frontmatter or in a
+/// empty value. The filter also removes backtick-wrapped references (see
+/// [`is_backtick_reference`]) from body links, comment links, reference
+/// definitions and images, and these images: images in frontmatter or in a
 /// PyMdown block, wiki embeds (they name a vault entry, not a path relative to
 /// the document), and images in a template shortcode tag (the template
 /// resolves them).
@@ -82,7 +103,7 @@ pub(crate) fn link_candidates<'c>(ctx: &'c LintContext<'_>) -> Vec<LinkCandidate
 
     for destination in ctx.body_link_destinations() {
         let url = destination.url;
-        if is_rustdoc_reference(url) || !names_file(url, flavor) {
+        if is_backtick_link(&destination) || !names_file(url, flavor) {
             continue;
         }
         candidates.push(LinkCandidate {
@@ -101,7 +122,7 @@ pub(crate) fn link_candidates<'c>(ctx: &'c LintContext<'_>) -> Vec<LinkCandidate
             continue;
         }
         let url = image.url.as_ref();
-        if !names_file(url, flavor) {
+        if is_backtick_reference(url) || !names_file(url, flavor) {
             continue;
         }
         candidates.push(LinkCandidate {
@@ -112,7 +133,7 @@ pub(crate) fn link_candidates<'c>(ctx: &'c LintContext<'_>) -> Vec<LinkCandidate
 
     for definition in ctx.body_reference_definitions() {
         let url = definition.url;
-        if !names_file(url, flavor) {
+        if is_backtick_reference(url) || !names_file(url, flavor) {
             continue;
         }
         candidates.push(LinkCandidate {
@@ -123,7 +144,7 @@ pub(crate) fn link_candidates<'c>(ctx: &'c LintContext<'_>) -> Vec<LinkCandidate
 
     for link in ctx.html_comment_link_destinations() {
         let url = link.destination.url;
-        if is_rustdoc_reference(url) || !names_file(url, flavor) {
+        if is_backtick_link(&link.destination) || !names_file(url, flavor) {
             continue;
         }
         candidates.push(LinkCandidate {
@@ -183,5 +204,31 @@ impl MD057Config {
                     .iter()
                     .any(|ignored| ignored.to_lowercase() == field)
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_backtick_reference;
+
+    #[test]
+    fn wrapped_destinations_are_references() {
+        assert!(is_backtick_reference("`m:Mod`"));
+        assert!(is_backtick_reference("`m:Mod#fun/1-values`"));
+        assert!(is_backtick_reference("`Vec::push`"));
+        assert!(is_backtick_reference("`m:Mod`#fragment"));
+        assert!(is_backtick_reference("``"));
+    }
+
+    #[test]
+    fn destinations_that_only_contain_a_backtick_are_paths() {
+        assert!(!is_backtick_reference("`"));
+        assert!(!is_backtick_reference("`m:Mod"));
+        assert!(!is_backtick_reference("m:Mod`"));
+        assert!(!is_backtick_reference("`a`.md"));
+        assert!(!is_backtick_reference("docs/`a`"));
+        assert!(!is_backtick_reference("`a`b"));
+        assert!(!is_backtick_reference("guide.md#`frag`"));
+        assert!(!is_backtick_reference(""));
     }
 }

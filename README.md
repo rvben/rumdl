@@ -51,6 +51,9 @@ rumdl check --fix .
 rumdl init
 ```
 
+To wrap long paragraphs at word boundaries, run `rumdl fmt --config 'MD013.reflow=true' .`.
+The default width is 80 characters. See [MD013](https://rumdl.dev/md013/) to enable wrapping in your project configuration.
+
 Already use markdownlint? Keep the existing configuration for the first run.
 rumdl discovers common markdownlint and markdownlint-cli2 configuration files
 automatically, so you can compare results before changing your workflow.
@@ -228,7 +231,7 @@ mise ls-remote rumdl
 mise install rumdl
 
 # Use a specific version for the project
-mise use rumdl@0.4.1
+mise use rumdl@0.4.2
 ```
 
 ### Using Nix (macOS/Linux)
@@ -460,7 +463,7 @@ Add the following to your `.pre-commit-config.yaml`:
 ```yaml
 repos:
   - repo: https://github.com/rvben/rumdl-pre-commit
-    rev: v0.4.1
+    rev: v0.4.2
     hooks:
       - id: rumdl      # Lint only; add args [--fix] to auto-fix
       - id: rumdl-fmt  # Pure format, exits 0 on violations
@@ -476,7 +479,7 @@ This mirrors the `ruff` + `ruff-format` split: the linter hook reports by defaul
 ```yaml
 repos:
   - repo: https://github.com/rvben/rumdl-pre-commit
-    rev: v0.4.1
+    rev: v0.4.2
     hooks:
       - id: rumdl
         args: [--fix]  # Auto-fix violations in place
@@ -493,7 +496,7 @@ However, for pre-commit workflows where you want to include all files, even when
 ```yaml
 repos:
   - repo: https://github.com/rvben/rumdl-pre-commit
-    rev: v0.4.1
+    rev: v0.4.2
     hooks:
       - id: rumdl
         args: [--no-exclude]  # Disable all exclude patterns

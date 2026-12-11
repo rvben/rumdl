@@ -95,8 +95,8 @@
     "aliases": [],
     "summary": "Line length should not be excessive",
     "category": "whitespace",
-    "fix": "Fix is always available.",
-    "fix_availability": "Always",
+    "fix": "Automatic paragraph wrapping requires MD013.reflow = true.",
+    "fix_availability": "Sometimes",
     "url": "https://rumdl.dev/md013/"
   },
   {
