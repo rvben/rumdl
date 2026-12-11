@@ -973,6 +973,43 @@ fn test_extends_unknown_key_warning_does_not_disclose_expanded_path() {
     assert_reference_named_without_secret(warning, "$RUMDL_TEST_EXTENDS_WARN_DIR/base.rumdl.toml");
 }
 
+/// A key in a table of an array option is read out of the file the same way a
+/// key of the rule is.
+#[test]
+#[serial_test::serial]
+fn test_extends_unknown_key_in_a_table_array_withholds_the_key() {
+    let dir = tempdir().unwrap();
+    let secret_dir = dir.path().join(SECRET);
+    fs::create_dir(&secret_dir).unwrap();
+    let _guard = EnvVarGuard::set("RUMDL_TEST_EXTENDS_TABLE_DIR", &secret_dir);
+
+    let base = secret_dir.join("base.rumdl.toml");
+    fs::write(
+        &base,
+        "[[MD101.boundaries]]\nsource = [\"docs/**\"]\ndeny = [\"specs/**\"]\nprod-database-password = true\n",
+    )
+    .unwrap();
+
+    let child = dir.path().join("child.rumdl.toml");
+    fs::write(&child, "extends = '$RUMDL_TEST_EXTENDS_TABLE_DIR/base.rumdl.toml'\n").unwrap();
+
+    let messages = validation_warnings(&child);
+    let warning = messages
+        .iter()
+        .find(|m| m.contains("Unknown option for rule MD101"))
+        .unwrap_or_else(|| panic!("expected a warning for the unknown key, got: {messages:?}"));
+
+    assert!(
+        !warning.contains("prod-database-password"),
+        "the warning repeated a key read out of the extends target: {warning}"
+    );
+    assert!(
+        warning.contains("<withheld>"),
+        "the warning should say a key was withheld, got: {warning}"
+    );
+    assert_reference_named_without_secret(warning, "$RUMDL_TEST_EXTENDS_TABLE_DIR/base.rumdl.toml");
+}
+
 /// A section name is read out of the file the same way a key is.
 #[test]
 #[serial_test::serial]

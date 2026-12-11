@@ -368,6 +368,28 @@ fn reports_a_config_error_in_every_checked_file_and_applies_the_other_boundaries
 }
 
 #[test]
+fn an_unknown_key_in_a_boundary_gives_a_config_warning_and_the_boundary_applies() {
+    let config =
+        format!("{ENABLE}[[MD101.boundaries]]\nsource = [\"docs/**\"]\ndeny = [\"specs/**\"]\nreasn = \"typo\"\n");
+    let (_temp, ws) = workspace(
+        &config,
+        &[("specs/s.md", "# Spec\n"), ("docs/a.md", "# A\n\n[s](../specs/s.md)\n")],
+    );
+
+    let run = check(&ws, &["docs"]);
+
+    assert_eq!(
+        run.stderr,
+        "[config warning] Unknown option for rule MD101: boundaries.reasn (did you mean: reason?)\n"
+    );
+    assert_eq!(
+        run.md101(""),
+        ["docs/a.md:3:5: [MD101] Link to 'specs/s.md' crosses boundary 'specs/**'"]
+    );
+    assert_eq!(run.code, Some(1));
+}
+
+#[test]
 fn a_per_file_ignored_source_gives_no_warning() {
     let config = format!("{ENABLE}{BOUNDARY}\n[per-file-ignores]\n\"docs/user/ignored.md\" = [\"MD101\"]\n");
     let (_temp, ws) = workspace(
