@@ -519,6 +519,9 @@
     "MD100": {
       "$ref": "#/$defs/MD100"
     },
+    "MD101": {
+      "$ref": "#/$defs/MD101"
+    },
     "blank-line-after-frontmatter": {
       "$ref": "#/$defs/MD071"
     },
@@ -545,6 +548,9 @@
     },
     "cjk-spacing": {
       "$ref": "#/$defs/MD089"
+    },
+    "closing-fence-indent": {
+      "$ref": "#/$defs/MD101"
     },
     "code-block-style": {
       "$ref": "#/$defs/MD046"
@@ -1099,6 +1105,9 @@
         "MD100": {
           "$ref": "#/$defs/MD100"
         },
+        "MD101": {
+          "$ref": "#/$defs/MD101"
+        },
         "blank-line-after-frontmatter": {
           "$ref": "#/$defs/MD071"
         },
@@ -1125,6 +1134,9 @@
         },
         "cjk-spacing": {
           "$ref": "#/$defs/MD089"
+        },
+        "closing-fence-indent": {
+          "$ref": "#/$defs/MD101"
         },
         "code-block-style": {
           "$ref": "#/$defs/MD046"
@@ -5098,6 +5110,19 @@
     },
     "MD100": {
       "description": "Avoid likely unnecessary punctuation escapes in prose",
+      "type": "object",
+      "properties": {
+        "severity": {
+          "$ref": "#/$defs/Severity"
+        },
+        "enabled": {
+          "type": "boolean",
+          "description": "Enables or disables this rule."
+        }
+      }
+    },
+    "MD101": {
+      "description": "Closing code fence should be indented like its opening fence",
       "type": "object",
       "properties": {
         "severity": {

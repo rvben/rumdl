@@ -534,6 +534,18 @@ impl<'a> FormatProof<'a> {
                             {
                                 facts.reject(&[46]);
                             }
+                            // MD101 compares opener and closer indentation; a
+                            // container changes what the columns are relative to.
+                            let opener_indent = {
+                                let line = lines[line_at(range.start)].text(source);
+                                line.len() - line.trim_start_matches(' ').len()
+                            };
+                            if !list_stack.is_empty()
+                                || quote_depth > 0
+                                || closing.len() - closer.len() != opener_indent
+                            {
+                                facts.reject(&[101]);
+                            }
                             if run != 3 {
                                 facts.reject(&[70]);
                             }
@@ -707,7 +719,7 @@ impl<'a> FormatProof<'a> {
                     // HTML block; only inline HTML is covered in this version.
                     facts.reject(&[
                         1, 3, 4, 5, 7, 9, 11, 12, 18, 19, 20, 21, 22, 23, 25, 26, 27, 29, 30, 31, 32, 34, 35, 36, 38,
-                        39, 40, 42, 46, 48, 49, 50, 55, 56, 58, 62, 64, 65, 69, 70, 75, 76, 77,
+                        39, 40, 42, 46, 48, 49, 50, 55, 56, 58, 62, 64, 65, 69, 70, 75, 76, 77, 101,
                     ]);
                 }
                 Event::End(TagEnd::HtmlBlock) => {
@@ -1311,7 +1323,7 @@ mod tests {
         for rule in crate::rules::all_rules(&Config::default()) {
             if [
                 "MD011", "MD020", "MD021", "MD023", "MD039", "MD042", "MD047", "MD056", "MD062", "MD069", "MD070",
-                "MD075", "MD086",
+                "MD075", "MD086", "MD101",
             ]
             .contains(&rule.name())
             {
@@ -1507,6 +1519,28 @@ mod tests {
         ] {
             let facts = FormatProof::analyze(source, MarkdownFlavor::Standard);
             assert!(!NativeFormatPolicy::new(77).proven(&facts), "{source:?}");
+            assert_proofs(source);
+        }
+    }
+
+    #[test]
+    fn closing_fence_indent_is_proven_only_for_aligned_top_level_fences() {
+        for source in [
+            "```rust\ncode\n```\n",
+            "  ```\n  code\n  ```\n",
+            "text\n\n~~~\ncode\n~~~\n",
+        ] {
+            assert!(NativeFormatPolicy::new(101).proven(&FormatProof::analyze(source, MarkdownFlavor::Standard)));
+            assert_proofs(source);
+        }
+        for source in [
+            "```rust\ncode\n  ```\n",
+            "  ```\n  code\n```\n",
+            "- item\n\n  ```\n  code\n  ```\n",
+            "> ```\n> code\n> ```\n",
+            "- item\n\n  ```bash\n  run\n```\n\nafter\n",
+        ] {
+            assert!(!NativeFormatPolicy::new(101).proven(&FormatProof::analyze(source, MarkdownFlavor::Standard)));
             assert_proofs(source);
         }
     }

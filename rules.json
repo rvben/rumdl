@@ -947,5 +947,15 @@
     "fix": "Fix is not available.",
     "fix_availability": "None",
     "url": "https://rumdl.dev/md100/"
+  },
+  {
+    "code": "MD101",
+    "name": "closing-fence-indent",
+    "aliases": [],
+    "summary": "Closing code fence should be indented like its opening fence",
+    "category": "code-block",
+    "fix": "Fix is sometimes available.",
+    "fix_availability": "Sometimes",
+    "url": "https://rumdl.dev/md101/"
   }
 ]
