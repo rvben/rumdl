@@ -135,6 +135,28 @@ pub struct MD057Config {
     /// case-insensitively. A parent key excludes its whole subtree. Applies
     /// only when `check-frontmatter` is enabled.
     pub ignore_frontmatter_fields: Vec<String>,
+
+    /// Regular expressions for link destinations that are not validated.
+    ///
+    /// A destination matching any pattern is skipped: it is never reported as
+    /// missing, and `compact-paths` and `self-referential-links` do not read
+    /// it. Use it for destinations a site generator or extension resolves
+    /// itself, such as `$site:posts/index.html` or `$ref:second-post.md`.
+    ///
+    /// A pattern is matched anywhere in the destination (anchor it with `^`
+    /// and `$`), against the destination as written: after Markdown escapes
+    /// are resolved, but before percent-decoding, and with any `?query` and
+    /// `#fragment` still attached. It applies to inline links, images,
+    /// reference definitions, and to HTML-comment links and frontmatter
+    /// values when those are checked. A pattern that is not a valid regular
+    /// expression is reported and ignored, so it never hides a link.
+    ///
+    /// Example:
+    /// ```toml
+    /// [MD057]
+    /// ignore-patterns = ['^\$(site|ref):']
+    /// ```
+    pub ignore_patterns: Vec<String>,
 }
 
 impl RuleConfig for MD057Config {

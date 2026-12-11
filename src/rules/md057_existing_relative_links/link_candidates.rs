@@ -39,6 +39,18 @@ pub(crate) struct LinkCandidate<'c> {
 }
 
 impl LinkCandidate<'_> {
+    /// The whole destination as the parser read it: Markdown escapes resolved,
+    /// not percent-decoded, `?query` and `#fragment` attached.
+    pub(crate) fn destination(&self) -> std::borrow::Cow<'_, str> {
+        match &self.kind {
+            CandidateKind::Body(destination) => destination.full_url(),
+            CandidateKind::HtmlComment(link) => link.destination.full_url(),
+            CandidateKind::Image(_) | CandidateKind::Reference(_) | CandidateKind::FrontMatter(_) => {
+                std::borrow::Cow::Borrowed(self.url)
+            }
+        }
+    }
+
     /// The origin that the workspace index records for this candidate.
     pub(crate) fn origin(&self) -> LinkOrigin {
         match &self.kind {

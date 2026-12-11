@@ -3859,6 +3859,22 @@
           },
           "default": []
         },
+        "ignore-patterns": {
+          "description": "Regular expressions for link destinations that are not validated.\n\nA destination matching any pattern is skipped: it is never reported as\nmissing, and `compact-paths` and `self-referential-links` do not read\nit. Use it for destinations a site generator or extension resolves\nitself, such as `$site:posts/index.html` or `$ref:second-post.md`.\n\nA pattern is matched anywhere in the destination (anchor it with `^`\nand `$`), against the destination as written: after Markdown escapes\nare resolved, but before percent-decoding, and with any `?query` and\n`#fragment` still attached. It applies to inline links, images,\nreference definitions, and to HTML-comment links and frontmatter\nvalues when those are checked. A pattern that is not a valid regular\nexpression is reported and ignored, so it never hides a link.\n\nExample:\n```toml\n[MD057]\nignore-patterns = ['^\\$(site|ref):']\n```",
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        },
+        "ignore_patterns": {
+          "description": "Regular expressions for link destinations that are not validated.\n\nA destination matching any pattern is skipped: it is never reported as\nmissing, and `compact-paths` and `self-referential-links` do not read\nit. Use it for destinations a site generator or extension resolves\nitself, such as `$site:posts/index.html` or `$ref:second-post.md`.\n\nA pattern is matched anywhere in the destination (anchor it with `^`\nand `$`), against the destination as written: after Markdown escapes\nare resolved, but before percent-decoding, and with any `?query` and\n`#fragment` still attached. It applies to inline links, images,\nreference definitions, and to HTML-comment links and frontmatter\nvalues when those are checked. A pattern that is not a valid regular\nexpression is reported and ignored, so it never hides a link.\n\nExample:\n```toml\n[MD057]\nignore-patterns = ['^\\$(site|ref):']\n```",
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        },
         "roots": {
           "description": "Root directories used when `absolute-links = \"relative_to_roots\"`.\n\nAbsolute links are resolved against each configured root in order, then\nagainst the project root as an implicit fallback. The first root under\nwhich the target file exists passes the check. A warning is emitted only\nwhen no resolution finds the file.\n\nThe implicit project-root fallback supports both link styles in the same\nproject without extra configuration: `/foo.md` (relative to a configured\nroot) and `/content/en/foo.md` (literal path from the project root).\n\nPaths are resolved relative to the project root when not absolute.\nTrailing slashes are normalized automatically.\n\nWhen `roots` is empty, absolute links are validated against the project\nroot only — useful for single-root projects where every absolute link\nresolves directly from the project root.\n\nExample:\n```toml\n[MD057]\nabsolute-links = \"relative_to_roots\"\nroots = [\"content/en\", \"content/zh-cn\"]\n```",
           "type": "array",
