@@ -85,6 +85,17 @@ fn reset_file_existence_cache() {
     FILE_EXISTENCE_CACHE.with_borrow_mut(HashMap::clear);
 }
 
+/// Starts a fresh view of the filesystem for the next link resolutions on this
+/// thread. Then they do not read what an earlier document learned. The view
+/// lasts until the returned guard is dropped.
+///
+/// MD057 `check` calls it, and so must any other rule that resolves the links
+/// of a document.
+pub(crate) fn begin_resolution_scope() -> impl Drop {
+    reset_file_existence_cache();
+    DirectoryCheck::begin()
+}
+
 /// The entry names of one directory, in the spelling the filesystem stores,
 /// together with the moment they were read at.
 struct DirectoryListing {
@@ -1723,9 +1734,7 @@ impl Rule for MD057ExistingRelativeLinks {
             return Ok(Vec::new());
         }
 
-        // Reset the filesystem caches for a fresh run
-        reset_file_existence_cache();
-        let _directory_check = DirectoryCheck::begin();
+        let _resolution_scope = begin_resolution_scope();
 
         let mut warnings = Vec::new();
 
