@@ -210,6 +210,7 @@ pub fn process_file_with_formatter(
     write_plan: Option<&super::PreflightPlan>,
     format_only: bool,
     check_only: bool,
+    reflow_hint: Option<&super::ReflowHint>,
 ) -> FileProcessResult {
     let check_only = check_only
         && format_only
@@ -238,6 +239,7 @@ pub fn process_file_with_formatter(
             write_plan,
             format_only,
             check_only,
+            reflow_hint,
         )
     }));
     match outcome {
@@ -294,6 +296,7 @@ fn process_file_with_formatter_inner(
     write_plan: Option<&super::PreflightPlan>,
     format_only: bool,
     check_only: bool,
+    reflow_hint: Option<&super::ReflowHint>,
 ) -> FileProcessResult {
     let formatter = std::cell::LazyCell::new(|| output_format.create_formatter());
 
@@ -774,6 +777,17 @@ fn process_file_with_formatter_inner(
 
         let reconciliation = reconcile_fixed_warnings(&all_warnings, &remaining_warnings, &original_content, &content);
         let summary_issues_fixed = reconciliation.fixed_count();
+
+        if let Some(hint) = reflow_hint {
+            let path = Some(Path::new(file_path));
+            hint.observe(
+                &content,
+                &remaining_warnings,
+                &filtered_rule_sets.document,
+                config,
+                path,
+            );
+        }
 
         // Show fix results in streaming output
         if !silent {
@@ -2364,6 +2378,7 @@ mod format_check_probe_tests {
             None,
             true,
             check_only,
+            None,
         )
     }
 

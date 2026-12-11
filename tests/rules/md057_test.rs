@@ -4027,3 +4027,108 @@ mod wrapped_in_containers {
         }
     }
 }
+
+// =============================================================================
+// Documentation-tool destinations wrapped in backticks (ExDoc auto-links)
+// =============================================================================
+
+fn md057_messages(content: &str, html_comments: bool) -> Vec<String> {
+    let temp_dir = tempdir().unwrap();
+    let config = rumdl_lib::rules::MD057Config {
+        html_comments,
+        ..Default::default()
+    };
+    let rule = MD057ExistingRelativeLinks::from_config_struct(config).with_path(temp_dir.path());
+    let ctx = LintContext::new(content, rumdl_lib::config::MarkdownFlavor::Standard, None);
+    rule.check(&ctx)
+        .unwrap()
+        .into_iter()
+        .map(|w| format!("{}:{}", w.line, w.message))
+        .collect()
+}
+
+#[test]
+fn test_backtick_destination_with_fragment_is_not_a_file() {
+    let content = "# T\n\n[timeout values](`m:Enviable#fetch_env_as_timeout/1-timeout-values`)\n";
+    assert_eq!(md057_messages(content, false), Vec::<String>::new());
+}
+
+#[test]
+fn test_backtick_destination_reference_definition_is_not_a_file() {
+    let content = "# T\n\n[a][timeout] and [timeout] and [b][plain]\n\n\
+                   [timeout]: `m:Enviable#fetch_env_as_timeout/1-timeout-values`\n\
+                   [plain]: `m:Enviable`\n";
+    assert_eq!(md057_messages(content, false), Vec::<String>::new());
+}
+
+#[test]
+fn test_backtick_destination_angle_and_titled_forms() {
+    let content = "# T\n\n[a](<`m:Mod#frag`>)\n\n[b](`m:Mod#frag` \"title\")\n\n[c](<`m:Mod`> 'title')\n";
+    assert_eq!(md057_messages(content, false), Vec::<String>::new());
+}
+
+#[test]
+fn test_backtick_destination_image_with_fragment() {
+    let content = "# T\n\n![alt](`m:Mod#frag`)\n";
+    assert_eq!(md057_messages(content, false), Vec::<String>::new());
+}
+
+#[test]
+fn test_backtick_destination_in_html_comment_link() {
+    let content = "# T\n\n<!-- [a](`m:Mod#frag`) -->\n";
+    assert_eq!(md057_messages(content, true), Vec::<String>::new());
+}
+
+#[test]
+fn test_backtick_destination_in_containers() {
+    let content =
+        "# T\n\n- item [a](`m:Mod#frag`)\n  - nested [b][r]\n\n> quote [c](`m:Mod#frag`)\n\n[r]: `m:Mod#frag`\n";
+    assert_eq!(md057_messages(content, false), Vec::<String>::new());
+}
+
+#[test]
+fn test_backtick_wrapped_path_with_fragment_stays_skipped() {
+    let content = "# T\n\n[a](`m:Mod`#frag)\n";
+    assert_eq!(md057_messages(content, false), Vec::<String>::new());
+}
+
+#[test]
+fn test_destination_that_merely_contains_a_backtick_is_still_checked() {
+    let content = "# T\n\n\
+                   [a](`a`.md)\n\n\
+                   [b](docs/`a`)\n\n\
+                   [c](`a`b)\n\n\
+                   [d](`m:Mod)\n\n\
+                   [e](`)\n\n\
+                   [f][r]\n\n\
+                   [r]: `a`.md\n";
+    let messages = md057_messages(content, false);
+    let expected = [
+        "3:Relative link '`a`.md' does not exist",
+        "5:Relative link 'docs/`a`' does not exist",
+        "7:Relative link '`a`b' does not exist",
+        "9:Relative link '`m:Mod' does not exist",
+        "11:Relative link '`' does not exist",
+        "15:Relative link '`a`.md' does not exist",
+    ];
+    assert_eq!(messages, expected, "{messages:#?}");
+}
+
+#[test]
+fn test_missing_file_still_reported_beside_backtick_destinations() {
+    let content = "# T\n\n[a](`m:Mod#frag`)\n[b](missing.md)\n";
+    let messages = md057_messages(content, false);
+    assert_eq!(messages, ["4:Relative link 'missing.md' does not exist"]);
+}
+
+#[test]
+fn test_backtick_destination_is_not_recorded_as_a_link_target() {
+    use rumdl_lib::workspace_index::FileIndex;
+    let content = "# T\n\n[a](`m:Mod#frag`)\n\n[r]: `m:Mod#frag`\n\n![i](`m:Mod#frag`)\n\n[k](kept.md)\n";
+    let rule = MD057ExistingRelativeLinks::new();
+    let ctx = LintContext::new(content, rumdl_lib::config::MarkdownFlavor::Standard, None);
+    let mut index = FileIndex::new();
+    rule.contribute_to_index(&ctx, &mut index);
+    let targets: Vec<&str> = index.md057_link_targets.iter().map(|t| t.target.as_str()).collect();
+    assert_eq!(targets, ["kept.md"]);
+}

@@ -534,7 +534,7 @@ pub(crate) fn decode_destination(written: &str) -> Cow<'_, str> {
 /// decimal or six hexadecimal digits; zero, a surrogate or a value past
 /// U+10FFFF stands for U+FFFD. A named one is an HTML5 entity name. Both end
 /// with `;`.
-fn character_reference(source: &str) -> Option<(usize, String)> {
+pub(crate) fn character_reference(source: &str) -> Option<(usize, String)> {
     let bytes = source.as_bytes();
     if bytes.get(1) == Some(&b'#') {
         let hex = bytes.get(2).is_some_and(|&b| b | 0x20 == b'x');

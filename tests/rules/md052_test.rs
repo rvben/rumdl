@@ -910,3 +910,16 @@ fn test_shortcut_image_references_are_not_checked_by_default() {
     let ctx = LintContext::new("![alt][undef]", rumdl_lib::config::MarkdownFlavor::Standard, None);
     assert_eq!(rule.check(&ctx).unwrap().len(), 1);
 }
+
+/// A Type-1 HTML block ends at the line holding its end tag, so a `<pre>` right
+/// under another one's `</pre>` opens a block of its own. Its text is HTML up to
+/// its own end tag, blank lines included, and a reference below that is checked.
+#[test]
+fn test_references_in_a_pre_block_under_another_pre_block_are_not_checked() {
+    let rule = MD052ReferenceLinkImages::new();
+    let content = "<pre>\nmlr help\n</pre>\n<pre>\nUsage:\n\n  put '@sums[$a][$b]+=$x'\n</pre>\n[text][undef]\n";
+    let ctx = LintContext::new(content, rumdl_lib::config::MarkdownFlavor::Standard, None);
+    let result = rule.check(&ctx).unwrap();
+    let found: Vec<(usize, &str)> = result.iter().map(|w| (w.line, w.message.as_str())).collect();
+    assert_eq!(found, vec![(9, "Reference 'undef' not found")]);
+}

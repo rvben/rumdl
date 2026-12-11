@@ -3,6 +3,7 @@
 //!
 //! See [docs/md035.md](../../docs/md035.md) for full documentation, configuration, and examples.
 
+use crate::lint_context::HeadingStyle;
 use crate::utils::range_utils::calculate_line_range;
 
 use crate::rule::{Fix, LintError, LintResult, LintWarning, Rule, RuleCategory, Severity};
@@ -32,19 +33,17 @@ impl MD035HRStyle {
         crate::utils::thematic_break::is_thematic_break(line)
     }
 
-    /// Check if a line might be a Setext heading underline
-    fn is_potential_setext_heading(lines: &[&str], i: usize) -> bool {
-        if i == 0 {
-            return false; // First line can't be a Setext heading underline
-        }
-
-        let line = lines[i].trim();
-        let prev_line = lines[i - 1].trim();
-
-        let is_dash_line = !line.is_empty() && line.chars().all(|c| c == '-');
-        let is_equals_line = !line.is_empty() && line.chars().all(|c| c == '=');
-        let prev_line_has_content = !prev_line.is_empty() && !Self::is_horizontal_rule(prev_line);
-        (is_dash_line || is_equals_line) && prev_line_has_content
+    /// Whether line `index` is the underline of a setext heading. The parser records the
+    /// heading on the line right above its underline, so a dash line under an indented
+    /// code block, a fenced code block, an ATX heading or a list item (where it is a
+    /// thematic break) is not mistaken for one.
+    fn is_setext_underline(ctx: &crate::lint_context::LintContext, index: usize) -> bool {
+        index > 0
+            && ctx
+                .lines
+                .get(index - 1)
+                .and_then(|line| line.heading.as_deref())
+                .is_some_and(|heading| matches!(heading.style, HeadingStyle::Setext1 | HeadingStyle::Setext2))
     }
 
     /// Whether `replacement` is a setext underline when it follows a paragraph line: only
@@ -125,7 +124,7 @@ impl MD035HRStyle {
                 continue;
             }
 
-            if !Self::is_potential_setext_heading(lines, i) {
+            if !Self::is_setext_underline(ctx, i) {
                 let style = line.trim();
                 let counter = counts.entry(style).or_insert(0);
                 *counter += 1;
@@ -183,7 +182,7 @@ impl Rule for MD035HRStyle {
             }
 
             // Skip if this is a potential Setext heading underline
-            if Self::is_potential_setext_heading(lines, i) {
+            if Self::is_setext_underline(ctx, i) {
                 continue;
             }
 
@@ -300,22 +299,58 @@ mod tests {
     }
 
     #[test]
-    fn test_is_potential_setext_heading() {
-        let lines = vec!["Heading 1", "=========", "Content", "Heading 2", "---", "More content"];
+    fn test_is_setext_underline() {
+        let content = "Heading 1\n=========\nContent\n\nHeading 2\n---\n\nMore content\n\n---\n\n***\n---";
+        let ctx = LintContext::new(content, crate::config::MarkdownFlavor::Standard, None);
 
-        // Valid Setext headings
-        assert!(MD035HRStyle::is_potential_setext_heading(&lines, 1)); // ========= under "Heading 1"
-        assert!(MD035HRStyle::is_potential_setext_heading(&lines, 4)); // --- under "Heading 2"
+        // Underlines of setext headings
+        assert!(MD035HRStyle::is_setext_underline(&ctx, 1)); // ========= under "Heading 1"
+        assert!(MD035HRStyle::is_setext_underline(&ctx, 5)); // --- under "Heading 2"
 
-        // Not Setext headings
-        assert!(!MD035HRStyle::is_potential_setext_heading(&lines, 0)); // First line can't be underline
-        assert!(!MD035HRStyle::is_potential_setext_heading(&lines, 2)); // "Content" is not an underline
+        // Not setext underlines
+        assert!(!MD035HRStyle::is_setext_underline(&ctx, 0)); // First line can't be underline
+        assert!(!MD035HRStyle::is_setext_underline(&ctx, 2)); // "Content" is not an underline
+        assert!(!MD035HRStyle::is_setext_underline(&ctx, 9)); // Empty line above
+        assert!(!MD035HRStyle::is_setext_underline(&ctx, 12)); // HR above
+    }
 
-        let lines2 = vec!["", "---", "Content"];
-        assert!(!MD035HRStyle::is_potential_setext_heading(&lines2, 1)); // Empty line above
+    #[test]
+    fn test_dash_line_after_non_paragraph_is_a_break() {
+        // A dash line right under a line that is not paragraph text is a thematic break,
+        // not a setext underline, so its style is checked like any other break.
+        let rule = MD035HRStyle::new("***".to_string());
+        for content in [
+            "***\n\n    indented code\n---\n",
+            "***\n\n```\nfenced code\n```\n---\n",
+            "***\n\n# ATX heading\n---\n",
+            "***\n\n- list item\n---\n",
+            "***\n\n> quote\n---\n",
+        ] {
+            let ctx = LintContext::new(content, crate::config::MarkdownFlavor::Standard, None);
+            let result = rule.check(&ctx).unwrap();
+            let lines: Vec<usize> = result.iter().map(|w| w.line).collect();
+            assert_eq!(lines, vec![content.lines().count()], "content: {content:?}");
+        }
+    }
 
-        let lines3 = vec!["***", "---"];
-        assert!(!MD035HRStyle::is_potential_setext_heading(&lines3, 1)); // HR above
+    #[test]
+    fn test_dash_line_after_non_paragraph_counts_for_consistent_style() {
+        let rule = MD035HRStyle::new("consistent".to_string());
+        let content = "Text\n\n***\n\n    code\n---\n\n- item\n---\n";
+        let ctx = LintContext::new(content, crate::config::MarkdownFlavor::Standard, None);
+        let result = rule.check(&ctx).unwrap();
+        let lines: Vec<usize> = result.iter().map(|w| w.line).collect();
+        assert_eq!(lines, vec![3]);
+    }
+
+    #[test]
+    fn test_setext_underlines_in_containers_not_flagged() {
+        let rule = MD035HRStyle::new("***".to_string());
+        for content in ["- Heading\n  ---\n", "> Heading\n> ---\n", "Two line\nheading\n---\n"] {
+            let ctx = LintContext::new(content, crate::config::MarkdownFlavor::Standard, None);
+            let result = rule.check(&ctx).unwrap();
+            assert!(result.is_empty(), "content: {content:?}, warnings: {result:?}");
+        }
     }
 
     #[test]

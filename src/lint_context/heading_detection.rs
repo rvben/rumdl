@@ -1983,7 +1983,6 @@ pub(super) fn detect_html_blocks(content: &str, lines: &mut [LineInfo]) {
             |line: &LineInfo| line.visual_indent >= open_col && !line.content(content).trim().is_empty();
         let ends_block = |line: &LineInfo| !in_block_text(line) && line.is_blank;
         let mut j = i + 1;
-        let mut found_closing_tag = false;
         while j < lines.len() {
             if !allow_blank_lines && ends_block(&lines[j]) {
                 break;
@@ -1994,25 +1993,13 @@ pub(super) fn detect_html_blocks(content: &str, lines: &mut [LineInfo]) {
                 lines[j].is_blank = false;
             }
 
-            if lines[j].content(content).contains(&closing_tag) {
-                found_closing_tag = true;
-            }
-
-            if found_closing_tag {
-                j += 1;
-                while j < lines.len() {
-                    if ends_block(&lines[j]) {
-                        break;
-                    }
-                    lines[j].in_html_block = true;
-                    if in_block_text(&lines[j]) {
-                        lines[j].is_blank = false;
-                    }
-                    j += 1;
-                }
+            let ends_type_1_block = allow_blank_lines && lines[j].content(content).contains(&closing_tag);
+            j += 1;
+            // A Type-1 block ends with the line holding its end tag: the next line
+            // is Markdown again, or the start of another block.
+            if ends_type_1_block {
                 break;
             }
-            j += 1;
         }
 
         // Every line the scan consumed belongs to the block it opened, so none of
