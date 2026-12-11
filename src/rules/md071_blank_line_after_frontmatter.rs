@@ -69,47 +69,11 @@ impl Rule for MD071BlankLineAfterFrontmatter {
     }
 
     fn fix(&self, ctx: &crate::lint_context::LintContext) -> Result<String, LintError> {
-        let content = ctx.content;
         let warnings = self.check(ctx)?;
         let warnings =
             crate::utils::fix_utils::filter_warnings_by_inline_config(warnings, ctx.inline_config(), self.name());
-
-        if warnings.is_empty() {
-            return Ok(content.to_string());
-        }
-
-        let fm_end_line = ctx.front_matter_end_line();
-        if fm_end_line == 0 {
-            return Ok(content.to_string());
-        }
-
-        // Check if original content ended with newline
-        let had_trailing_newline = content.ends_with('\n');
-
-        let lines = ctx.raw_lines();
-        let mut result = Vec::new();
-
-        for (i, line) in lines.iter().enumerate() {
-            result.push((*line).to_string());
-
-            // Insert blank line after frontmatter closing delimiter (index fm_end_line - 1)
-            if i == fm_end_line - 1
-                && let Some(next_line) = lines.get(i + 1)
-                && !next_line.trim().is_empty()
-            {
-                result.push(String::new());
-            }
-        }
-
-        // `raw_lines` holds no entry after the final newline, so the file's own
-        // final newline is restored after the join, even when the last line is
-        // blank.
-        let mut fixed = result.join("\n");
-        if had_trailing_newline {
-            fixed.push('\n');
-        }
-
-        Ok(fixed)
+        crate::utils::fix_utils::apply_warning_fixes(ctx.content, &warnings)
+            .map_err(crate::rule::LintError::InvalidInput)
     }
 
     fn category(&self) -> RuleCategory {
@@ -514,5 +478,27 @@ mod tests {
         let ctx2 = LintContext::new(&fixed, crate::config::MarkdownFlavor::Standard, None);
         let warnings2 = rule.check(&ctx2).unwrap();
         assert!(warnings2.is_empty(), "MD071 should be satisfied after fix");
+    }
+
+    #[test]
+    fn test_fix_crlf_preserves_line_endings() {
+        let rule = MD071BlankLineAfterFrontmatter;
+        let content = "---\r\ntitle: Test\r\n---\r\n# Heading\r\n\r\nContent.\r\n";
+        let ctx = LintContext::new(content, crate::config::MarkdownFlavor::Standard, None);
+        let fixed = rule.fix(&ctx).unwrap();
+        assert_eq!(fixed, "---\r\ntitle: Test\r\n---\r\n\r\n# Heading\r\n\r\nContent.\r\n");
+    }
+
+    #[test]
+    fn test_fix_leaves_lf_lines_alone_in_mixed_line_endings() {
+        let rule = MD071BlankLineAfterFrontmatter;
+        let content = "---\ntitle: Test\n---\n# Heading\r\n\nContent.\n";
+        let ctx = LintContext::new(content, crate::config::MarkdownFlavor::Standard, None);
+        let fixed = rule.fix(&ctx).unwrap();
+        assert!(fixed.starts_with("---\ntitle: Test\n---\n\n"));
+        // The shared fix engine resolves mixed endings by majority, so LF
+        // lines are never rewritten to CRLF here.
+        assert!(!fixed.contains("\r\n"));
+        assert!(fixed.ends_with("Content.\n"));
     }
 }

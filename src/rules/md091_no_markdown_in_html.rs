@@ -56,6 +56,7 @@ use crate::lint_context::{LintContext, image_pattern, link_pattern};
 use crate::rule::{FixCapability, LintError, LintResult, LintWarning, Rule, RuleCategory, Severity};
 use crate::utils::html_block::TYPE_1_BLOCK_ELEMENTS;
 use crate::utils::range_utils::byte_to_char_count;
+use crate::utils::text_reflow::normalize_reference_label;
 use regex::Regex;
 use std::sync::LazyLock;
 
@@ -131,7 +132,12 @@ impl MD091NoMarkdownInHtml {
         } else {
             explicit.as_str()
         };
-        ctx.reference_definition(label).is_some()
+        // CommonMark collapses whitespace in labels; `reference_definition` only
+        // lowercases, so normalize both sides to match what the parser resolves.
+        let normalized = normalize_reference_label(label);
+        ctx.reference_definitions()
+            .iter()
+            .any(|def| normalize_reference_label(&def.id) == normalized)
     }
 
     /// Whether this line's content is raw text, updating the nesting depth of
@@ -451,5 +457,12 @@ mod tests {
     fn skips_documents_that_cannot_contain_a_finding() {
         let ctx = LintContext::new("# Just a heading\n", MarkdownFlavor::Standard, None);
         assert!(MD091NoMarkdownInHtml::new().should_skip(&ctx));
+    }
+
+    #[test]
+    fn reports_a_reference_link_whose_label_matches_after_whitespace_normalization() {
+        let warnings = check("<div>\n[text][my  label]\n</div>\n\n[my label]: https://example.com\n");
+        assert_eq!(warnings.len(), 1, "got: {warnings:?}");
+        assert_eq!((warnings[0].line, warnings[0].column), (2, 1));
     }
 }
