@@ -56,7 +56,6 @@ use crate::lint_context::{LintContext, image_pattern, link_pattern};
 use crate::rule::{FixCapability, LintError, LintResult, LintWarning, Rule, RuleCategory, Severity};
 use crate::utils::html_block::TYPE_1_BLOCK_ELEMENTS;
 use crate::utils::range_utils::byte_to_char_count;
-use crate::utils::text_reflow::normalize_reference_label;
 use regex::Regex;
 use std::sync::LazyLock;
 
@@ -132,12 +131,7 @@ impl MD091NoMarkdownInHtml {
         } else {
             explicit.as_str()
         };
-        // CommonMark collapses whitespace in labels; `reference_definition` only
-        // lowercases, so normalize both sides to match what the parser resolves.
-        let normalized = normalize_reference_label(label);
-        ctx.reference_definitions()
-            .iter()
-            .any(|def| normalize_reference_label(&def.id) == normalized)
+        ctx.reference_definition(label).is_some()
     }
 
     /// Whether this line's content is raw text, updating the nesting depth of
@@ -464,5 +458,17 @@ mod tests {
         let warnings = check("<div>\n[text][my  label]\n</div>\n\n[my label]: https://example.com\n");
         assert_eq!(warnings.len(), 1, "got: {warnings:?}");
         assert_eq!((warnings[0].line, warnings[0].column), (2, 1));
+    }
+
+    #[test]
+    fn reports_a_reference_link_whose_label_matches_after_unicode_case_folding() {
+        let warnings = check("<div>\n[text][STRASSE]\n</div>\n\n[straße]: https://example.com\n");
+        assert_eq!(warnings.len(), 1, "got: {warnings:?}");
+    }
+
+    #[test]
+    fn ignores_a_reference_link_whose_label_differs_beyond_normalization() {
+        let warnings = check("<div>\n[text][my label two]\n</div>\n\n[my label]: https://example.com\n");
+        assert!(warnings.is_empty(), "got: {warnings:?}");
     }
 }

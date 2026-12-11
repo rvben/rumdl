@@ -2838,21 +2838,22 @@ impl<'a> LintContext<'a> {
         ends[count - 1] != 0 && ends[count - 1] >= range.end
     }
 
-    /// Find a reference definition by its case-insensitive identifier.
+    /// Find a reference definition by its label, matched the way CommonMark
+    /// matches labels: case folded, with runs of whitespace collapsed.
     ///
     /// A link resolves to the first definition of its label in the document
     /// body; a later one defines nothing. Text shaped like a definition in
     /// front matter or another region outside the body never shadows a body
     /// definition, and is used only when the body defines no such label.
     pub fn reference_definition(&self, ref_id: &str) -> Option<&ReferenceDef> {
-        let normalized_id = ref_id.to_lowercase();
+        let normalized_id = crate::utils::text_reflow::normalize_reference_label(ref_id);
         self.reference_defs_map
             .get_or_init(|| {
                 let mut chosen: HashMap<String, (usize, bool)> = HashMap::with_capacity(self.reference_defs.len());
                 for (idx, def) in self.reference_defs.iter().enumerate() {
                     let in_body =
                         self.is_body_markdown(def.line, link_parser::definition_label_start(self.content, def));
-                    match chosen.entry(def.id.to_lowercase()) {
+                    match chosen.entry(crate::utils::text_reflow::normalize_reference_label(&def.id)) {
                         std::collections::hash_map::Entry::Vacant(entry) => {
                             entry.insert((idx, in_body));
                         }

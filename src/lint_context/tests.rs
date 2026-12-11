@@ -7593,3 +7593,16 @@ fn test_mdx_a_tab_in_one_item_keeps_the_commonmark_reading_of_the_whole_list() {
     let (items, _) = list_and_break_lines("Text:\n\t* b\n\nMore:\n\n    * x\n    * y\n", MarkdownFlavor::MDX);
     assert_eq!(items, vec![6, 7]);
 }
+
+#[test]
+fn reference_definition_matches_labels_the_way_commonmark_does() {
+    let content =
+        "[a][My\n   Label] [b][STRASSE]\n\n[my label]: ./one.md\n[straße]: ./two.md\n[my  label]: ./later.md\n";
+    let ctx = LintContext::new(content, crate::config::MarkdownFlavor::Standard, None);
+
+    assert_eq!(ctx.reference_definition("MY   label").unwrap().url, "./one.md");
+    assert_eq!(ctx.reference_definition("my\tlabel").unwrap().url, "./one.md");
+    assert_eq!(ctx.reference_definition("STRASSE").unwrap().url, "./two.md");
+    assert!(ctx.reference_definition("mylabel").is_none());
+    assert!(ctx.reference_definition("my label two").is_none());
+}
