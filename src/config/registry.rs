@@ -191,6 +191,24 @@ impl RuleRegistry {
         filter_type_check_sentinels(schema.get(canonical)?)
     }
 
+    /// The keys that one table in the array option `key` of `rule` accepts.
+    ///
+    /// They come from the JSON Schema of the rule config, so only rules whose
+    /// config struct derives `schemars::JsonSchema` give them. Returns `None`
+    /// when the option is not an array of tables.
+    pub fn table_array_keys_for(&self, rule: &str, key: &str) -> Option<std::collections::BTreeSet<String>> {
+        let canonical = self.canonical_config_key(rule, key)?;
+        let properties = self
+            .rule_json_schemas
+            .get(rule)?
+            .get("properties")?
+            .get(canonical)?
+            .get("items")?
+            .get("properties")?
+            .as_object()?;
+        Some(properties.keys().cloned().collect())
+    }
+
     /// Resolve any rule name (canonical or alias) to its canonical form
     /// Returns None if the rule name is not recognized
     ///
