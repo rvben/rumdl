@@ -12,6 +12,31 @@ fn bound_discovery(dir: &std::path::Path) {
 }
 
 #[test]
+fn cli_overrides_do_not_wipe_unset_config_values() {
+    let temp_dir = tempdir().unwrap();
+    let config_path = temp_dir.path().join(".rumdl.toml");
+    fs::write(
+        &config_path,
+        r#"
+[global]
+enable = ["MD001"]
+respect-gitignore = false
+exclude = ["vendor"]
+"#,
+    )
+    .unwrap();
+
+    let mut cli = SourcedGlobalConfig::default();
+    cli.disable = SourcedValue::new(vec!["MD013".to_string()], ConfigSource::Cli);
+    let sourced = SourcedConfig::load_with_discovery(Some(config_path.to_str().unwrap()), Some(&cli), true).unwrap();
+
+    assert_eq!(sourced.global.disable.value, vec!["MD013".to_string()]);
+    assert_eq!(sourced.global.enable.value, vec!["MD001".to_string()]);
+    assert_eq!(sourced.global.exclude.value, vec!["vendor".to_string()]);
+    assert!(!sourced.global.respect_gitignore.value);
+}
+
+#[test]
 fn test_flavor_loading() {
     let temp_dir = tempdir().unwrap();
     let config_path = temp_dir.path().join(".rumdl.toml");
