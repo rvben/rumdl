@@ -424,14 +424,16 @@ jobs:
           persist-credentials: false
 
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           # Keep in sync with rust-toolchain.toml and .mise.toml.
           toolchain: 1.100.0
           targets: wasm32-unknown-unknown
 
       - name: Install wasm-pack
-        uses: taiki-e/install-action@561ebbac15b9c4254e88f1bcea76451cd5045d74 # wasm-pack
+        uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
+        with:
+          tool: wasm-pack
 
       - name: Build WASM
         run: make build-wasm

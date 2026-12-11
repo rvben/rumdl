@@ -56,6 +56,24 @@ fn sentence_pack_inline_configuration() {
 }
 
 #[test]
+fn inline_reflow_mode_accepts_all_spellings() {
+    let rule = MD013LineLength::from_config_struct(MD013Config::default());
+    for key in ["reflow_mode", "reflow-mode"] {
+        for spelling in ["sentence-per-line", "sentence_per_line"] {
+            let input = format!(
+                "<!-- rumdl-configure-file {{\"MD013\": {{\"reflow\": true, \"{key}\": \"{spelling}\"}}}} -->\n\nFirst one. Second one.\n"
+            );
+            let ctx = LintContext::new(&input, MarkdownFlavor::Standard, None);
+            let warnings = rule.check(&ctx).unwrap();
+            assert!(
+                warnings.iter().any(|w| w.message.contains("one sentence per line")),
+                "{key}={spelling}: {warnings:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn test_code_spans_false_exempts_unbreakable_inline_code() {
     use crate::types::LineLength;
 
@@ -12193,8 +12211,10 @@ fn sentence_per_line_list_item_keeps_structure_on_the_marker_line() {
     // The prose after it is still reflowed on its own.
     for (input, expected) in [
         ("- # Heading\n  One. Two.\n", "- # Heading\n  One.\n  Two.\n"),
-        ("- ---\n  One. Two.\n", "- ---\n  One.\n  Two.\n"),
         ("- ***\n  One. Two.\n", "- ***\n  One.\n  Two.\n"),
+        // `- ---` is a thematic break, not an item holding one, so the text
+        // below it is a paragraph of the document and takes no item indent.
+        ("- ---\n  One. Two.\n", "- ---\nOne.\nTwo.\n"),
         ("- [ref]: /url\n  One. Two.\n", "- [ref]: /url\n  One.\n  Two.\n"),
         (
             "- - [ref]: /url\n    One. Two.\n",
