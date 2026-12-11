@@ -466,7 +466,7 @@ repos:
     rev: v0.4.2
     hooks:
       - id: rumdl      # Lint only; add args [--fix] to auto-fix
-      - id: rumdl-fmt  # Pure format, exits 0 on violations
+      - id: rumdl-fmt  # Applies fixes in place, exits 0 on violations
 ```
 
 Two hooks are available:
@@ -474,7 +474,11 @@ Two hooks are available:
 - **`rumdl`** - Lints files and exits 1 if violations are found; non-destructive by default (recommended as the primary hook)
 - **`rumdl-fmt`** - Formats files in place and exits 0 whether or not violations remain; relies on pre-commit's file-change detection
 
-This mirrors the `ruff` + `ruff-format` split: the linter hook reports by default and never rewrites your files unless you opt in. To auto-fix violations in place, add `args: [--fix]`:
+Both `rumdl fmt` and `rumdl check --fix` apply every enabled rule's fixes. Most only change whitespace or style, but some
+change how the document renders, for example by turning `#Title` into a heading or joining two adjacent lists. Review the
+diff, or disable the rules whose fixes you do not want.
+
+The hook split mirrors `ruff` + `ruff-format`: the linter hook reports by default and never rewrites your files unless you opt in. To auto-fix violations in place, add `args: [--fix]`:
 
 ```yaml
 repos:

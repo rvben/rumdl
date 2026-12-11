@@ -23,7 +23,7 @@ repos:
     rev: v0.4.2  # Use latest version
     hooks:
       - id: rumdl      # Lint only; add args [--fix] to auto-fix
-      - id: rumdl-fmt  # Pure format, exits 0 on violations
+      - id: rumdl-fmt  # Applies fixes in place, exits 0 on violations
 ```
 
 Then install the hooks:
@@ -53,6 +53,11 @@ To auto-fix violations in place, opt in with `args` (the same model as ruff's li
 
 Formats files in place and exits 0 whether or not violations remain. Relies on pre-commit's file-change detection to signal failures. Use alongside `rumdl` when
 you want to separate formatting from linting.
+
+It applies the same fixes as `rumdl check --fix`. Most only change whitespace or
+style, but some change how the document renders, for example by turning `#Title`
+into a heading or joining two adjacent lists. Review the diff, or disable the rules
+whose fixes you do not want.
 
 The one thing it does fail on is a run it could not complete: a file it could
 not read, or a [code-block tool](#code-block-tools) that could not run under a
