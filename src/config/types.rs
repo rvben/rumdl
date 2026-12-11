@@ -134,6 +134,12 @@ pub struct Config {
     #[serde(skip)]
     pub project_root: Option<std::path::PathBuf>,
 
+    /// The root of a discovered markdownlint config: the nearest `.git` above
+    /// the config file, else its directory. Discovery leaves `project_root`
+    /// unset for such a config (CLI2 semantics), and MD101 anchors its globs here.
+    #[serde(skip)]
+    pub markdownlint_root: Option<std::path::PathBuf>,
+
     #[serde(skip)]
     #[schemars(skip)]
     pub(super) per_file_ignores_cache: Arc<OnceLock<PerFileIgnoreCache>>,
@@ -198,6 +204,7 @@ impl PartialEq for Config {
             && self.code_block_tools == other.code_block_tools
             && self.rules == other.rules
             && self.project_root == other.project_root
+            && self.markdownlint_root == other.markdownlint_root
     }
 }
 

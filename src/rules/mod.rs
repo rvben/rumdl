@@ -89,6 +89,7 @@ mod md097_no_formatting_in_table_headers;
 mod md098_blanket_disable;
 mod md099_literal_unicode;
 mod md100_unnecessary_escape;
+mod md101_link_boundaries;
 mod prose_guard;
 
 pub use code_fence_utils::CodeFenceStyle;
@@ -178,6 +179,7 @@ pub use md097_no_formatting_in_table_headers::MD097NoFormattingInTableHeaders;
 pub use md098_blanket_disable::MD098BlanketDisable;
 pub use md099_literal_unicode::MD099LiteralUnicode;
 pub use md100_unnecessary_escape::MD100UnnecessaryEscape;
+pub use md101_link_boundaries::{BoundaryConfig, MD101Config, MD101LinkBoundaries};
 
 mod md012_no_multiple_blanks;
 pub use md012_no_multiple_blanks::MD012NoMultipleBlanks;
@@ -788,6 +790,12 @@ const RULES: &[RuleEntry] = &[
         name: "MD100",
         primary_alias: "unnecessary-escape",
         ctor: MD100UnnecessaryEscape::from_config,
+        opt_in: true,
+    },
+    RuleEntry {
+        name: "MD101",
+        primary_alias: "link-boundaries",
+        ctor: MD101LinkBoundaries::from_config,
         opt_in: true,
     },
 ];

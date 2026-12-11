@@ -475,6 +475,52 @@ async fn test_dependent_document_is_relinted_when_its_target_changes() {
     );
 }
 
+/// MD101 reads the link target from disk, so its warning goes stale when the
+/// target appears or disappears. The watched-file events for the target must
+/// re-lint the open document that links to it.
+#[tokio::test]
+async fn test_a_boundary_warning_follows_its_target_appearing_and_disappearing() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = crate::lsp::resolve_workspace_root(temp.path());
+    for dir in [".git", "docs", "specs"] {
+        std::fs::create_dir_all(root.join(dir)).unwrap();
+    }
+    let text = "# A\n\nSee [spec](../specs/s.md).\n";
+    std::fs::write(
+        root.join(".rumdl.toml"),
+        "[global]\nenable = [\"MD101\"]\n\n[[MD101.boundaries]]\nsource = [\"docs/**\"]\ndeny = [\"specs/**\"]\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("docs/a.md"), text).unwrap();
+    let (a, target) = (root.join("docs/a.md"), root.join("specs/s.md"));
+    let crossing = "Link to 'specs/s.md' crosses boundary 'specs/**'";
+    let watched = |kind: i32| json!({"changes": [{"uri": Url::from_file_path(&target).unwrap(), "type": kind}]});
+
+    let client = LspTestClient::start(&root.join(".rumdl.toml"));
+    client.initialize(&root, push_capabilities()).await;
+    client.notify("initialized", json!({})).await;
+    client.wait_for_index_ready().await;
+
+    client.did_open(&a, text).await;
+    let first = client.wait_for_publishes(&a, 1).await;
+    assert!(
+        !first[0].iter().any(|d| d.contains(crossing)),
+        "control: a missing target is skipped, got {first:?}"
+    );
+
+    std::fs::write(&target, "# Spec\n").unwrap();
+    client.notify("workspace/didChangeWatchedFiles", watched(1)).await;
+    let appeared = client.wait_for_diagnostic(&a, crossing).await;
+    assert_eq!(appeared, [crossing], "unexpected diagnostics: {appeared:?}");
+
+    let seen = client.wait_for_publishes(&a, 1).await.len();
+    std::fs::remove_file(&target).unwrap();
+    client.notify("workspace/didChangeWatchedFiles", watched(3)).await;
+    let after = client.wait_for_publishes(&a, seen + 1).await;
+    let latest = after.last().unwrap();
+    assert!(latest.is_empty(), "the warning must go with its target, got {latest:?}");
+}
+
 /// A document's own cross-file diagnostics are computed from the index entry it
 /// had before the keystroke, so typing a link produced an answer about the text
 /// as it was one edit ago. This is the most direct form of the reported

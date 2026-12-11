@@ -105,9 +105,11 @@ pub(crate) fn check_embedded_markdown_blocks_raw(
         // Do not drop rules disabled by the parent: their findings are what
         // gives the parent's directive credit. This block handles its own
         // directives and nested blocks before its findings are mapped outward.
+        // A block is not a document: MD041 and MD047 check the file, and MD101
+        // has no file path to match its boundaries against.
         let block_rules: Vec<Box<dyn Rule>> = rules
             .iter()
-            .filter(|rule| !matches!(rule.name(), "MD041" | "MD047"))
+            .filter(|rule| !matches!(rule.name(), "MD041" | "MD047" | "MD101"))
             .map(|rule| dyn_clone::clone_box(&**rule))
             .collect();
         let paths = crate::DocumentPaths {

@@ -1676,11 +1676,19 @@ pub fn process_file_with_index(
         (None, None) => (Cow::Owned(String::new()), Cow::Owned(String::new())),
     };
     let file_hash = LintCache::hash_content(content);
+    // The check runs a rule that an inline `rumdl-configure-file` comment
+    // rebuilds, so its cache dependency comes from the rebuilt rule too.
     let dependency_rules: Vec<&dyn Rule> = rule_sets
         .document
         .iter()
         .filter(|rule| !ignored_rules_for_file.contains(rule.name()))
-        .map(AsRef::as_ref)
+        .map(|rule| {
+            document_rules
+                .iter()
+                .find(|rebuilt| rebuilt.name() == rule.name())
+                .unwrap_or(rule)
+                .as_ref()
+        })
         .collect();
 
     // Try to get from cache first (lock briefly for cache read)

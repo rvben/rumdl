@@ -2,7 +2,7 @@
 //!
 //! Most diagnostics answer a question about the document alone, so the editor
 //! event that changes the text is also the event that recomputes them. The
-//! cross-file rules (MD051, MD057, MD062) answer against the workspace index
+//! cross-file rules (MD051, MD057, MD101) answer against the workspace index
 //! instead, and the index changes for reasons no editor event describes: another
 //! file's headings moved, a linked file was deleted, or the initial workspace
 //! scan finished after a document was already opened and linted without it.

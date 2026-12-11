@@ -59,14 +59,14 @@ rumdl offers **high markdownlint compatibility with intentional differences** wh
 - **Performance**: the [dated, published Rust Book benchmark](benchmarks.md)
   compares cold-start command latency with application caches disabled
 - **Rule Coverage**: All 53 markdownlint rules are implemented, with a small number of intentional behavioral differences documented below
-- **Unique Features**: <!-- RULE_COUNT_ADDITIONAL -->41<!-- /RULE_COUNT_ADDITIONAL --> additional rules (MD057, MD061-<!-- RULE_MAX -->MD100<!-- /RULE_MAX -->), built-in LSP server, VS Code extension, and built-in Markdown flavors
+- **Unique Features**: <!-- RULE_COUNT_ADDITIONAL -->42<!-- /RULE_COUNT_ADDITIONAL --> additional rules (MD057, MD061-<!-- RULE_MAX -->MD101<!-- /RULE_MAX -->), built-in LSP server, VS Code extension, and built-in Markdown flavors
 - **Configuration**: Automatic markdownlint config discovery and conversion
 
 ## Rule Coverage
 
 ### Implemented Rules
 
-rumdl implements **<!-- RULE_COUNT -->94<!-- /RULE_COUNT --> rules total**: all 53 markdownlint rules plus <!-- RULE_COUNT_ADDITIONAL -->41<!-- /RULE_COUNT_ADDITIONAL --> unique rules.
+rumdl implements **<!-- RULE_COUNT -->95<!-- /RULE_COUNT --> rules total**: all 53 markdownlint rules plus <!-- RULE_COUNT_ADDITIONAL -->42<!-- /RULE_COUNT_ADDITIONAL --> unique rules.
 
 **Markdownlint-compatible rules (53):** All markdownlint rule IDs are
 implemented with high compatibility. Intentional behavioral differences are
@@ -76,7 +76,7 @@ documented below. See the [Rules Reference](rules.md) for the complete list.
 
 ### Rules Unique to rumdl
 
-rumdl implements <!-- RULE_COUNT_ADDITIONAL -->41<!-- /RULE_COUNT_ADDITIONAL --> additional rules not found in markdownlint:
+rumdl implements <!-- RULE_COUNT_ADDITIONAL -->42<!-- /RULE_COUNT_ADDITIONAL --> additional rules not found in markdownlint:
 
 | Rule   | Name                           | Description                                                |
 | ------ | ------------------------------ | ---------------------------------------------------------- |
@@ -121,9 +121,10 @@ rumdl implements <!-- RULE_COUNT_ADDITIONAL -->41<!-- /RULE_COUNT_ADDITIONAL -->
 | MD098 | Blanket disable                | Requires explicit rule names in disable comments (opt-in)           |
 | MD099 | Literal Unicode | Prefers literal visible Unicode over character references (opt-in) |
 | MD100 | Unnecessary escape | Reports likely unnecessary punctuation escapes in prose (opt-in) |
+| MD101 | Link boundaries | Reports local links that cross a configured boundary (opt-in) |
 
 **Opt-in rules:** MD060, MD063, MD070, MD072, MD073, MD074, MD080, MD082,
-MD083, MD084, MD085, MD087, MD088, MD089, MD090, MD091, MD093, MD095, MD096, MD097, MD098, MD099, and MD100 are disabled by default. Enable them
+MD083, MD084, MD085, MD087, MD088, MD089, MD090, MD091, MD093, MD095, MD096, MD097, MD098, MD099, MD100, and MD101 are disabled by default. Enable them
 explicitly in your configuration.
 
 ## Intentional Design Differences
@@ -543,7 +544,7 @@ If you encounter other compatibility issues, please [file an issue](https://gith
 | Feature                  | markdownlint       | rumdl                       |
 | ------------------------ | ------------------ | --------------------------- |
 | **Core Functionality**   |                    |                             |
-| Rule count               | 53 implemented     | <!-- RULE_COUNT -->94<!-- /RULE_COUNT --> (53 compatible + <!-- RULE_COUNT_ADDITIONAL -->41<!-- /RULE_COUNT_ADDITIONAL --> new) |
+| Rule count               | 53 implemented     | <!-- RULE_COUNT -->95<!-- /RULE_COUNT --> (53 compatible + <!-- RULE_COUNT_ADDITIONAL -->42<!-- /RULE_COUNT_ADDITIONAL --> new) |
 | Auto-fix                 | ✅                 | ✅                          |
 | Configuration file       | ✅ JSON/YAML       | ✅ TOML/JSON/JSONC/YAML/cli2 |
 | Inline config            | ✅                 | ✅ (compatible)             |

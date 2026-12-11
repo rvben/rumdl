@@ -249,6 +249,7 @@ Current opt-in rules:
 | MD098 | Blanket disable              |
 | MD099 | Literal Unicode              |
 | MD100 | Unnecessary escape           |
+| MD101 | Link boundaries              |
 
 ```toml
 [global]

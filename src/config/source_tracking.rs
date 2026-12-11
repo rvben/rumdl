@@ -363,6 +363,10 @@ pub struct SourcedConfig<State = ConfigLoaded> {
     pub unknown_keys: Vec<(String, String, Option<String>)>,
     /// Project root directory (parent of config file), used for resolving relative paths
     pub project_root: Option<std::path::PathBuf>,
+    /// The root of a discovered markdownlint config: the nearest `.git` above
+    /// the config file, else its directory. Discovery leaves `project_root`
+    /// unset for such a config (CLI2 semantics), and MD101 anchors its globs here.
+    pub markdownlint_root: Option<std::path::PathBuf>,
     /// Warnings about where the configuration came from and what of it could
     /// not be used: a `rumdl.toml` shadowed by a sibling `.rumdl.toml`, a
     /// setting a file could not contribute (see
@@ -398,6 +402,7 @@ impl Default for SourcedConfig<ConfigLoaded> {
             loaded_files: Vec::new(),
             unknown_keys: Vec::new(),
             project_root: None,
+            markdownlint_root: None,
             discovery_warnings: Vec::new(),
             discovery_trace: super::discovery_trace::DiscoveryTrace::default(),
             validation_warnings: Vec::new(),

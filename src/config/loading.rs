@@ -596,6 +596,11 @@ fn load_discovered_markdownlint(
     let (ignores, option_files) = markdownlint_ignore_scopes(config_file, base_dir, home_boundary);
     sourced.merge(fragment);
     sourced.cli2_ignores = ignores;
+    sourced.markdownlint_root = std::path::absolute(config_file)
+        .ok()
+        .as_deref()
+        .and_then(Path::parent)
+        .map(SourcedConfig::find_project_root_from);
     for file in chain.into_iter().chain(option_files) {
         if !sourced.loaded_files.contains(&file) {
             sourced.loaded_files.push(file);
@@ -1714,6 +1719,7 @@ impl SourcedConfig<ConfigLoaded> {
             loaded_files: self.loaded_files,
             unknown_keys: self.unknown_keys,
             project_root: self.project_root,
+            markdownlint_root: self.markdownlint_root,
             discovery_warnings: self.discovery_warnings,
             discovery_trace: self.discovery_trace,
             validation_warnings: warnings,
@@ -1753,6 +1759,7 @@ impl SourcedConfig<ConfigLoaded> {
             loaded_files: self.loaded_files,
             unknown_keys: self.unknown_keys,
             project_root: self.project_root,
+            markdownlint_root: self.markdownlint_root,
             discovery_warnings: self.discovery_warnings,
             discovery_trace: self.discovery_trace,
             validation_warnings: Vec::new(),
@@ -1944,6 +1951,7 @@ impl From<SourcedConfig<ConfigValidated>> for Config {
             rules,
             withheld_rule_values,
             project_root: sourced.project_root,
+            markdownlint_root: sourced.markdownlint_root,
             per_file_ignores_cache: Arc::new(OnceLock::new()),
             per_file_flavor_cache: Arc::new(OnceLock::new()),
             docs_projects,

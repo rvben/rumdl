@@ -29,8 +29,8 @@ mod md057_config;
 use crate::utils::mkdocs_config::resolve_docs_dir;
 use crate::utils::obsidian_config::resolve_attachment_folder;
 use crate::utils::project_root::project_root;
-pub(crate) use link_candidates::contribute_link_targets;
-use link_candidates::{CandidateKind, link_candidates};
+use link_candidates::CandidateKind;
+pub(crate) use link_candidates::{contribute_link_targets, link_candidates};
 #[cfg(test)]
 use link_resolver::is_external_url;
 pub use link_resolver::{DocumentLinks, LinkResolution, LinkResolver, TargetOrigin};

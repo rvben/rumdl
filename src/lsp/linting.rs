@@ -756,3 +756,7 @@ fn inline_config_warnings(
     let warnings = crate::inline_config::validate_inline_configuration(text, flavor, active_rules, ignored_for_file);
     warnings.iter().map(|w| w.to_lint_warning(text)).collect()
 }
+
+#[cfg(test)]
+#[path = "link_boundaries_tests.rs"]
+mod link_boundaries_tests;
