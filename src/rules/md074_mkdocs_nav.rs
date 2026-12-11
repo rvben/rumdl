@@ -276,53 +276,37 @@ impl MD074MkDocsNav {
             if self.config.not_found == NavValidation::Warn {
                 let full_path = docs_dir.join(&normalized_path);
 
-                // Handle directory entries (e.g., "api/" -> "api/index.md")
-                let (actual_path, is_dir_entry) = if file_path.ends_with('/') || full_path.is_dir() {
-                    let index_path = normalized_path.join("index.md");
-                    (docs_dir.join(&index_path), true)
-                } else {
-                    (full_path, false)
-                };
+                // MkDocs resolves a nav entry to a file only; a directory entry (`api` or
+                // `api/`) is not found and does not reference the directory's index.md.
+                referenced_files.insert(normalized_path.clone());
 
-                // Track the actual file that would be served
-                if is_dir_entry {
-                    referenced_files.insert(normalized_path.join("index.md"));
-                } else {
-                    referenced_files.insert(normalized_path.clone());
-                }
-
-                if !actual_path.exists() {
-                    let display_path = if is_dir_entry {
-                        format!(
-                            "{} (resolves to {}/index.md)",
-                            file_path,
-                            file_path.trim_end_matches('/')
-                        )
-                    } else {
-                        file_path.clone()
-                    };
+                if !full_path.is_file() {
                     let yaml_line = Self::find_nav_line_in_yaml(yaml_content, file_path);
                     let line_info = yaml_line.map_or(String::new(), |l| format!(", line {l}"));
+                    let message = if full_path.is_dir() {
+                        let index_path = format!("{}/index.md", file_path.trim_end_matches('/'));
+                        format!(
+                            "Nav entry '{nav_location}' points to a directory, which MkDocs does not resolve: {file_path}; point it at a file such as {index_path} (in {mkdocs_file}{line_info})"
+                        )
+                    } else {
+                        format!(
+                            "Nav entry '{nav_location}' points to non-existent file: {file_path} (in {mkdocs_file}{line_info})"
+                        )
+                    };
                     warnings.push(LintWarning {
                         rule_name: Some(self.name().to_string()),
                         line: 1,
                         column: 1,
                         end_line: 1,
                         end_column: 1,
-                        message: format!(
-                            "Nav entry '{nav_location}' points to non-existent file: {display_path} (in {mkdocs_file}{line_info})"
-                        ),
+                        message,
                         severity: Severity::Warning,
                         fix: None,
                     });
                 }
             } else {
                 // Still track referenced files even if not validating
-                if file_path.ends_with('/') {
-                    referenced_files.insert(normalized_path.join("index.md"));
-                } else {
-                    referenced_files.insert(normalized_path);
-                }
+                referenced_files.insert(normalized_path);
             }
         }
 
@@ -1189,86 +1173,65 @@ nav:
         assert!(!MD074MkDocsNav::is_absolute_path("https://example.com"));
     }
 
-    #[test]
-    fn test_directory_nav_entries() {
-        let _guard = setup_test();
+    fn dir_nav_project(nav_entry: &str, with_index: bool) -> (tempfile::TempDir, PathBuf) {
         let temp_dir = tempdir().unwrap();
-
-        // Nav with directory entry (trailing slash)
-        let mkdocs_content = r#"
-site_name: Test
-docs_dir: docs
-nav:
-  - Home: index.md
-  - API: api/
-"#;
+        let mkdocs_content =
+            format!("site_name: Test\ndocs_dir: docs\nnav:\n  - Home: index.md\n  - API: {nav_entry}\n");
         fs::write(temp_dir.path().join("mkdocs.yml"), mkdocs_content).unwrap();
-
         let docs_dir = temp_dir.path().join("docs");
-        fs::create_dir_all(&docs_dir).unwrap();
+        fs::create_dir_all(docs_dir.join("api")).unwrap();
         fs::write(docs_dir.join("index.md"), "# Home").unwrap();
-
-        // Create api directory WITHOUT index.md
-        let api_dir = docs_dir.join("api");
-        fs::create_dir_all(&api_dir).unwrap();
-
+        if with_index {
+            fs::write(docs_dir.join("api").join("index.md"), "# API").unwrap();
+        }
         let test_file = docs_dir.join("index.md");
+        (temp_dir, test_file)
+    }
 
-        let rule = MD074MkDocsNav::new();
+    fn check_dir_nav(rule: &MD074MkDocsNav, test_file: PathBuf) -> Vec<crate::rule::LintWarning> {
         let ctx =
             crate::lint_context::LintContext::new("# Home", crate::config::MarkdownFlavor::MkDocs, Some(test_file));
-
-        let result = rule.check(&ctx).unwrap();
-
-        // Should warn that api/index.md doesn't exist
-        assert_eq!(
-            result.len(),
-            1,
-            "Should warn about missing api/index.md. Got: {result:?}"
-        );
-        assert!(result[0].message.contains("api/"), "Should mention api/ in warning");
-        assert!(
-            result[0].message.contains("index.md"),
-            "Should mention index.md in warning"
-        );
+        rule.check(&ctx).unwrap()
     }
 
     #[test]
-    fn test_directory_nav_entries_with_index() {
+    fn test_directory_nav_entry_is_not_found_even_with_index() {
         let _guard = setup_test();
-        let temp_dir = tempdir().unwrap();
+        for entry in ["api/", "api"] {
+            for with_index in [false, true] {
+                let (_tmp, test_file) = dir_nav_project(entry, with_index);
+                let result = check_dir_nav(&MD074MkDocsNav::new(), test_file);
+                assert_eq!(result.len(), 1, "entry {entry}, index {with_index}: {result:?}");
+                assert!(
+                    result[0].message.contains(&format!(
+                        "points to a directory, which MkDocs does not resolve: {entry}; point it at a file such as api/index.md (in"
+                    )),
+                    "{}",
+                    result[0].message
+                );
+            }
+        }
+    }
 
-        // Nav with directory entry (trailing slash)
-        let mkdocs_content = r#"
-site_name: Test
-docs_dir: docs
-nav:
-  - Home: index.md
-  - API: api/
-"#;
-        fs::write(temp_dir.path().join("mkdocs.yml"), mkdocs_content).unwrap();
-
-        let docs_dir = temp_dir.path().join("docs");
-        fs::create_dir_all(&docs_dir).unwrap();
-        fs::write(docs_dir.join("index.md"), "# Home").unwrap();
-
-        // Create api directory WITH index.md
-        let api_dir = docs_dir.join("api");
-        fs::create_dir_all(&api_dir).unwrap();
-        fs::write(api_dir.join("index.md"), "# API").unwrap();
-
-        let test_file = docs_dir.join("index.md");
-
-        let rule = MD074MkDocsNav::new();
-        let ctx =
-            crate::lint_context::LintContext::new("# Home", crate::config::MarkdownFlavor::MkDocs, Some(test_file));
-
-        let result = rule.check(&ctx).unwrap();
-
-        // Should not warn - api/index.md exists
-        assert!(
-            result.is_empty(),
-            "Should not warn when api/index.md exists. Got: {result:?}"
-        );
+    #[test]
+    fn test_directory_nav_entry_does_not_reference_index_for_omitted_files() {
+        let _guard = setup_test();
+        for entry in ["api/", "api"] {
+            for not_found in [NavValidation::Warn, NavValidation::Ignore] {
+                let (_tmp, test_file) = dir_nav_project(entry, true);
+                let rule = MD074MkDocsNav::from_config_struct(MD074Config {
+                    not_found,
+                    omitted_files: NavValidation::Warn,
+                    absolute_links: NavValidation::Ignore,
+                });
+                let result = check_dir_nav(&rule, test_file);
+                assert!(
+                    result
+                        .iter()
+                        .any(|w| w.message.contains("File not referenced in nav: api/index.md")),
+                    "entry {entry}, {not_found:?}: {result:?}"
+                );
+            }
+        }
     }
 }
