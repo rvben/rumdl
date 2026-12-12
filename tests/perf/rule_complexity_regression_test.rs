@@ -2049,6 +2049,20 @@ fn test_lint_context_construction_linear_complexity() {
 }
 
 #[test]
+fn test_mkdocs_container_code_spans_linear_complexity() {
+    // Both the primary parse and the dedented admonitions contribute spans.
+    let durations: Vec<_> = [512, 1024, 2048]
+        .into_iter()
+        .map(|count| {
+            let spans = "`a` `b` `c` `d` `e` `f` `g` `h`";
+            let content = format!("{spans}\n\n!!! note\n\n    {spans}\n\n").repeat(count);
+            measure_context_time_for_flavor(&content, MarkdownFlavor::MkDocs, 3)
+        })
+        .collect();
+    assert_linear_complexity("MkDocs container code spans", &durations, 3.0);
+}
+
+#[test]
 fn test_myst_html_blocks_linear_complexity() {
     // Both the number of HTML blocks and the lines outside them grow together.
     let durations: Vec<_> = [1024, 2048, 4096]
