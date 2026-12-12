@@ -68,6 +68,7 @@ mod cli_md057_ignore_patterns_test;
 mod cli_md060_continuation_test;
 mod cli_md063_consistent_test;
 mod cli_md063_ignore_words_punctuation_test;
+mod cli_md064_code_span_test;
 mod cli_md065_container_fix_test;
 mod cli_md065_quote_continuation_test;
 mod cli_md067_fix_test;
