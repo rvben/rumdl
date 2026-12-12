@@ -31,7 +31,7 @@ mod native_structure;
 pub(crate) use native_structure::{NativeListSource, NativePreparedStructure};
 mod scratch;
 mod source_positions;
-pub(crate) use mdx::structure_signature as mdx_structure_signature;
+pub(crate) use mdx::{image_label as image_label_from_suffix, structure_signature as mdx_structure_signature};
 pub(crate) use source_positions::SourcePositions;
 mod table_confirm;
 #[cfg(test)]

@@ -932,7 +932,7 @@ fn reference_type(kind: &ReferenceKind) -> LinkType {
 /// Image nodes store decoded alt text rather than children. Find the label
 /// from the resource/reference suffix so brackets inside JSX and code in the
 /// alt text cannot truncate a link-style fix.
-fn image_label(source: &str, kind: LinkType, has_title: bool) -> Option<&str> {
+pub(crate) fn image_label(source: &str, kind: LinkType, has_title: bool) -> Option<&str> {
     let bytes = source.as_bytes();
     let suffix = bytes.len().checked_sub(1)?;
     let label_end = match kind {
