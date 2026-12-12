@@ -46,8 +46,13 @@ pub fn format_junit_report(
     use std::collections::HashMap;
     use std::collections::HashSet;
 
-    let warnings_by_file: HashMap<&str, &[LintWarning]> =
-        all_warnings.iter().map(|(p, w)| (p.as_str(), w.as_slice())).collect();
+    let mut warnings_by_file: HashMap<&str, Vec<&LintWarning>> = HashMap::new();
+    for (path, warnings) in all_warnings {
+        warnings_by_file
+            .entry(path.as_str())
+            .or_default()
+            .extend(warnings.iter());
+    }
 
     // Report every checked file once, in order; defensively include any warning-
     // bearing file that is not in all_files so a warning is never dropped.
@@ -64,7 +69,7 @@ pub fn format_junit_report(
         }
     }
 
-    let warnings_for = |file: &str| -> &[LintWarning] { warnings_by_file.get(file).copied().unwrap_or(&[]) };
+    let warnings_for = |file: &str| -> &[&LintWarning] { warnings_by_file.get(file).map(Vec::as_slice).unwrap_or(&[]) };
 
     let total_tests = files.len();
     let files_with_issues = files.iter().filter(|f| !warnings_for(f).is_empty()).count();
@@ -366,5 +371,18 @@ mod tests {
         assert_eq!(lines[5], "    </testcase>");
         assert_eq!(lines[6], "  </testsuite>");
         assert_eq!(lines[7], "</testsuites>");
+    }
+
+    #[test]
+    fn test_format_batch_keeps_warnings_from_duplicate_paths() {
+        let all_files = vec!["dup.md".to_string()];
+        let all_warnings = vec![
+            ("dup.md".to_string(), vec![warning(1, 1, "MD001", "first")]),
+            ("dup.md".to_string(), vec![warning(2, 1, "MD013", "second")]),
+        ];
+
+        let output = format_junit_report(&all_warnings, &all_files, 0);
+
+        assert_eq!(count_failures(&output), 2);
     }
 }
