@@ -148,7 +148,11 @@ jobs:
   # pushes to main. Skipped on pull requests (`if` below) to limit Windows runner
   # minutes; on PRs it reports `skipped`, which the gate treats as a pass.
   test-windows:
-    name: Test (Windows)
+    name: Test (Windows, shard ${{ matrix.shard }})
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
     runs-on: windows-latest
     timeout-minutes: 90
     if: github.event_name != 'pull_request'
@@ -192,13 +196,15 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: ci-windows
+          # Both partitions build the same binaries. Only one should upload.
+          save-if: ${{ matrix.shard == 1 }}
 
       - name: Install make
         run: choco install make --no-progress -y
 
       - name: Run tests
-        # Use the no-fail-fast target so one canary run enumerates every
-        # Windows failure.
+        env:
+          CI_PARTITION: count:${{ matrix.shard }}/${{ strategy.job-total }}
         run: make test-ci-no-fail-fast
 
   code-block-tools:

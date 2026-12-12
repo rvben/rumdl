@@ -280,11 +280,11 @@ check-test-selection:
 test-doc:
 	cargo test --doc
 
-# Like test-ci but reports every failure instead of stopping at the first.
-# Used by the non-blocking Windows canary so one run enumerates all
-# platform-specific failures.
+# Windows partitions the same CI selection across runners. Without a
+# partition, run the full selection locally and report every failure.
+.PHONY: test-ci-no-fail-fast
 test-ci-no-fail-fast:
-	cargo nextest run --profile ci --no-fail-fast
+	cargo nextest run --profile ci --no-fail-fast $(if $(CI_PARTITION),--partition $(CI_PARTITION))
 
 test-performance:
 	@echo "Running performance tests (this may take a few minutes)..."
