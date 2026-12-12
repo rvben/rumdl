@@ -578,29 +578,16 @@ pub fn lint_and_index_with_paths(
     paths: DocumentPaths<'_>,
     config: Option<&crate::config::Config>,
 ) -> (LintResult, crate::workspace_index::FileIndex) {
-    let result = analyze_document(content, rules, verbose, flavor, paths, config, None);
-    (result.warnings, result.file_index)
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn analyze_document(
-    content: &str,
-    rules: &[Box<dyn Rule>],
-    verbose: bool,
-    flavor: crate::config::MarkdownFlavor,
-    paths: DocumentPaths<'_>,
-    config: Option<&crate::config::Config>,
-    prepare_fixes: Option<usize>,
-) -> document_run::DocumentFormatResult {
-    analyze_scanned_document(
+    let (result, _) = analyze_scanned_document(
         &crate::merge_conflict::ConflictScan::new(content),
         rules,
         verbose,
         flavor,
         paths,
         config,
-        prepare_fixes,
-    )
+        None,
+    );
+    (result.warnings, result.file_index)
 }
 
 pub(crate) fn analyze_scanned_document(
@@ -611,7 +598,10 @@ pub(crate) fn analyze_scanned_document(
     paths: DocumentPaths<'_>,
     config: Option<&crate::config::Config>,
     prepare_fixes: Option<usize>,
-) -> document_run::DocumentFormatResult {
+) -> (
+    document_run::DocumentFormatResult,
+    Option<crate::workspace_index::FileIndex>,
+) {
     use document_run::DocumentFormatResult;
     let content = scan.content();
     // Compute content hash for change detection
@@ -623,7 +613,10 @@ pub(crate) fn analyze_scanned_document(
         |config| scan.detect_for_rules(rules, config, paths.config_path),
     );
     if let Some(conflict) = conflict {
-        return DocumentFormatResult::without_fixes(Ok(vec![conflict]), file_index);
+        return (
+            DocumentFormatResult::without_fixes(Ok(vec![conflict]), file_index),
+            None,
+        );
     }
 
     // The supplied text keeps its mark; everything below reads the analysis text.
@@ -632,7 +625,7 @@ pub(crate) fn analyze_scanned_document(
 
     // Early return for empty content
     if content.is_empty() {
-        return DocumentFormatResult::without_fixes(Ok(Vec::new()), file_index);
+        return (DocumentFormatResult::without_fixes(Ok(Vec::new()), file_index), None);
     }
 
     // Parse LintContext once (includes inline config parsing)
@@ -660,6 +653,7 @@ pub(crate) fn analyze_scanned_document(
         Default::default(),
     );
     let mut remaining_warnings = None;
+    let mut fixed_index = None;
     let fixes = if warnings.as_ref().is_ok_and(|warnings| !warnings.is_empty())
         && paths.invalid_utf8.is_none()
         && let (Some(max_iterations), Some(config), Some(checks)) = (prepare_fixes, config, checked_rules)
@@ -668,20 +662,33 @@ pub(crate) fn analyze_scanned_document(
         let mut on_stable = |ctx: &crate::lint_context::LintContext<'_>,
                              checks: &mut fix_coordinator::RawRuleChecks| {
             if ctx.content != content {
+                // A newly exposed leading mark becomes a BOM on the next
+                // read. This context counted it as text, so the caller must
+                // analyze the rewritten document from its first byte.
+                if crate::utils::bom::has_bom(ctx.content) && !crate::utils::bom::has_bom(carrier) {
+                    return;
+                }
                 let index = crate::workspace_index::FileIndex::for_content(compute_content_hash(ctx.content), flavor);
-                remaining_warnings = Some(
-                    check_document_context(
-                        ctx,
-                        rules,
-                        false,
-                        paths,
-                        Some(config),
-                        index,
-                        false,
-                        std::mem::take(checks),
-                    )
-                    .0,
+                // A rewrite can expose a conflict marker at column one.
+                // A conflicted document exports no anchors or links.
+                if let Some(conflict) = crate::merge_conflict::detect_for_context(ctx, rules, config, paths.config_path)
+                {
+                    remaining_warnings = Some(Ok(vec![conflict]));
+                    fixed_index = Some(index);
+                    return;
+                }
+                let (warnings, index, _) = check_document_context(
+                    ctx,
+                    rules,
+                    false,
+                    paths,
+                    Some(config),
+                    index,
+                    false,
+                    std::mem::take(checks),
                 );
+                remaining_warnings = Some(warnings);
+                fixed_index = Some(index);
             }
         };
         let result = fix_coordinator::FixCoordinator::new().apply_fixes_with_analysis(
@@ -695,6 +702,9 @@ pub(crate) fn analyze_scanned_document(
         );
         if crate::utils::bom::has_bom(carrier) {
             fixed.insert(0, crate::utils::bom::BOM);
+            if let Some(index) = &mut fixed_index {
+                index.content_hash = compute_content_hash(&fixed);
+            }
         }
         Some(Ok((fixed, result)))
     } else {
@@ -710,12 +720,15 @@ pub(crate) fn analyze_scanned_document(
     if let Some(Ok(warnings)) = &mut remaining_warnings {
         crate::utils::bom::restore_fix_offsets(warnings, shift);
     }
-    DocumentFormatResult {
-        warnings,
-        file_index,
-        fixes,
-        remaining_warnings,
-    }
+    (
+        DocumentFormatResult {
+            warnings,
+            file_index,
+            fixes,
+            remaining_warnings,
+        },
+        fixed_index,
+    )
 }
 
 /// Report findings from the current source, consuming raw checks made by the

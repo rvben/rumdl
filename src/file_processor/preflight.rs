@@ -1,5 +1,6 @@
 //! Validate a complete formatting batch before applying its planned writes.
 
+use rumdl_lib::workspace_index::FileIndex;
 use std::collections::BTreeMap;
 use std::fs::{self, Permissions};
 use std::path::{Path, PathBuf};
@@ -11,6 +12,12 @@ struct Original {
     permissions: Permissions,
 }
 
+struct PlannedWrite {
+    bytes: Vec<u8>,
+    index: Option<FileIndex>,
+}
+
+#[derive(Debug)]
 pub struct PreflightFailure {
     pub path: PathBuf,
     pub message: String,
@@ -21,7 +28,7 @@ pub struct PreflightFailure {
 /// run while planning, never rerun to apply the plan.
 pub struct PreflightPlan {
     originals: BTreeMap<PathBuf, Original>,
-    writes: Mutex<BTreeMap<PathBuf, Vec<u8>>>,
+    writes: Mutex<BTreeMap<PathBuf, PlannedWrite>>,
     diagnostics: Mutex<BTreeMap<PathBuf, Vec<rumdl_lib::rule::LintWarning>>>,
 }
 
@@ -89,8 +96,27 @@ impl PreflightPlan {
             .collect()
     }
 
-    pub fn stage(&self, path: &Path, content: Vec<u8>) {
-        self.writes.lock().unwrap().insert(path.to_path_buf(), content);
+    pub fn stage(&self, path: &Path, bytes: Vec<u8>, index: Option<FileIndex>) {
+        self.writes
+            .lock()
+            .unwrap()
+            .insert(path.to_path_buf(), PlannedWrite { bytes, index });
+    }
+
+    /// Apply follows BTreeMap order and stops at the first failed write.
+    /// Replace the committed prefix only, including any hits that were
+    /// absent from the workers' updates because they reused cached indices.
+    pub fn publish_indices(&self, written: usize, updates: &mut Vec<(PathBuf, FileIndex)>) {
+        let committed: BTreeMap<_, _> = self
+            .writes
+            .lock()
+            .unwrap()
+            .iter_mut()
+            .take(written)
+            .filter_map(|(path, write)| Some((path.clone(), write.index.take()?)))
+            .collect();
+        updates.retain(|(path, _)| !committed.contains_key(path));
+        updates.extend(committed);
     }
 
     fn validate(&self, path: &Path, writing: bool) -> Result<(), String> {
@@ -132,13 +158,13 @@ impl PreflightPlan {
                 })?;
         }
         let mut written = 0;
-        for (path, content) in writes.iter() {
+        for (path, write) in writes.iter() {
             // Protect an input edited after the batch validation too. As with
             // any read followed by an atomic replacement, a race remains
             // between this check and the rename.
             self.validate(path, true)
                 .and_then(|()| {
-                    rumdl_lib::utils::atomic_write::write_atomically(path, content).map_err(|e| e.to_string())
+                    rumdl_lib::utils::atomic_write::write_atomically(path, &write.bytes).map_err(|e| e.to_string())
                 })
                 .map_err(|message| PreflightFailure {
                     path: path.clone(),
@@ -148,5 +174,25 @@ impl PreflightPlan {
             written += 1;
         }
         Ok(written)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn partial_apply_replaces_only_the_written_prefix_in_path_order() {
+        let plan = PreflightPlan::read(&[]).unwrap();
+        let index = |hash: &str| FileIndex::with_hash(hash.into());
+        // Workers stage out of order. The middle file reused its cached index.
+        for path in ["c.md", "b.md", "a.md"] {
+            plan.stage(Path::new(path), vec![], Some(index("fixed")));
+        }
+        let mut updates = vec![("a.md".into(), index("original")), ("c.md".into(), index("original"))];
+        plan.publish_indices(2, &mut updates);
+        updates.sort_by(|a, b| a.0.cmp(&b.0));
+        let hashes: Vec<_> = updates.iter().map(|(_, index)| index.content_hash.as_str()).collect();
+        assert_eq!(hashes, ["fixed", "fixed", "original"]);
     }
 }

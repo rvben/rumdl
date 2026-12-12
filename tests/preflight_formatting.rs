@@ -478,3 +478,106 @@ fn denied_static_tool_configuration_discards_preflight_changes() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("Unknown tool"));
     assert_unchanged(dir.path(), original);
 }
+
+#[test]
+fn cross_file_findings_follow_only_successful_writes() {
+    for preflight in [false, true] {
+        for readonly in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let source = dir.path().join("a.md");
+            let target = dir.path().join("b.md");
+            let original = "# Source\n[Jump](b.md#target)\n";
+            let fixed = "# Source\n\n[Jump](b.md#target)\n";
+            fs::write(&source, original).unwrap();
+            fs::write(&target, "\u{feff}#Target\r\n").unwrap();
+            let permissions = fs::metadata(&target).unwrap().permissions();
+            if readonly {
+                let mut protected = permissions.clone();
+                protected.set_readonly(true);
+                fs::set_permissions(&target, protected).unwrap();
+            }
+
+            let mut args = vec![
+                "check",
+                "--fix",
+                "--isolated",
+                "--no-cache",
+                "--enable",
+                "MD018,MD022,MD051",
+                "--output-format",
+                "json",
+                "a.md",
+                "b.md",
+            ];
+            if preflight {
+                args.push("--preflight");
+            }
+            let output = run(dir.path(), &args);
+            if readonly {
+                fs::set_permissions(&target, permissions).unwrap();
+            }
+
+            let discarded = preflight && readonly;
+            assert_eq!(
+                fs::read_to_string(source).unwrap(),
+                if discarded { original } else { fixed }
+            );
+            assert_eq!(
+                fs::read_to_string(target).unwrap(),
+                if readonly {
+                    "\u{feff}#Target\r\n"
+                } else {
+                    "\u{feff}# Target\r\n"
+                }
+            );
+            let findings: Vec<serde_json::Value> = serde_json::from_slice(&output.stdout).unwrap();
+            if readonly {
+                assert_eq!(output.status.code(), Some(2), "{output:?}");
+                let links: Vec<_> = findings.iter().filter(|w| w["rule"] == "MD051").collect();
+                assert_eq!(links.len(), 1, "{findings:?}");
+                assert_eq!(links[0]["line"], if discarded { 2 } else { 3 });
+            } else {
+                assert!(output.status.success(), "{output:?}");
+                assert!(findings.is_empty(), "{findings:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn cross_file_positions_include_external_formatter_edits() {
+    for heading in ["# Source", "#Source"] {
+        let dir = tempfile::tempdir().unwrap();
+        tool_config(dir.path(), "fmt");
+        let source = dir.path().join("a.md");
+        fs::write(
+            &source,
+            format!("{heading}\n\n```python\nx\ny\n```\n\n[Jump](b.md#missing)\n"),
+        )
+        .unwrap();
+        fs::write(dir.path().join("b.md"), "# Target\n").unwrap();
+        let output = run(
+            dir.path(),
+            &[
+                "check",
+                "--fix",
+                "--no-cache",
+                "--enable",
+                "MD018,MD051",
+                "--output-format",
+                "json",
+                "a.md",
+                "b.md",
+            ],
+        );
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert_eq!(
+            fs::read_to_string(source).unwrap(),
+            "# Source\n\n```python\nincorrect output\n```\n\n[Jump](b.md#missing)\n"
+        );
+        let findings: Vec<serde_json::Value> = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert_eq!(findings[0]["rule"], "MD051");
+        assert_eq!(findings[0]["line"], 7);
+    }
+}

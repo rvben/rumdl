@@ -407,6 +407,9 @@ const CACHE_MAGIC: &[u8; 4] = b"RWSI";
 /// encoding is positional, so an entry written with them would be decoded
 /// with every later field shifted.
 ///
+/// Version 21 records the configuration and rule selection for each file.
+/// Different selections can extract different data from the same document.
+///
 /// Version 20 stops recording destinations wrapped in backticks as MD057 link
 /// targets: an older entry holds ``[t](`m:Mod#fun/1`)`` as the path
 /// `` `m:Mod ``, which MD057 would still resolve against the filesystem.
@@ -419,7 +422,7 @@ const CACHE_MAGIC: &[u8; 4] = b"RWSI";
 /// has none of these links, so it would answer a run with `html-comments` on
 /// as if the document had no commented links.
 #[cfg(feature = "postcard")]
-const CACHE_FORMAT_VERSION: u32 = 20;
+const CACHE_FORMAT_VERSION: u32 = 21;
 
 /// Cache file name within the version directory
 #[cfg(feature = "postcard")]
@@ -473,6 +476,10 @@ pub struct FileIndex {
     pub md057_link_targets: Vec<Md057LinkTarget>,
     /// Content hash for change detection
     pub content_hash: String,
+    /// CLI cache identity of the configuration and rules that contributed
+    /// this entry. For example, MD057 indexes links but not heading anchors.
+    #[serde(default)]
+    pub indexing_config: Option<[u8; 32]>,
     /// The flavor the file was indexed as. Headings and links depend on it
     /// (a heading inside an MkDocs admonition is code in standard Markdown),
     /// so an entry only stands in for a file of the same content and flavor.
@@ -1128,8 +1135,8 @@ impl FileIndex {
         }
     }
 
-    /// Whether this entry was built from content with `hash` indexed as
-    /// `flavor`, and so can stand in for indexing it again.
+    /// Whether the source text and flavor match. Cache users must also
+    /// check that the same rules contributed to the index.
     pub fn indexes(&self, hash: &str, flavor: crate::config::MarkdownFlavor) -> bool {
         self.content_hash == hash && self.flavor == flavor
     }
@@ -1159,6 +1166,7 @@ impl FileIndex {
             root_relative_links,
             md057_link_targets,
             content_hash: _,
+            indexing_config: _,
             // A flavor change that extracts the same data changes no answer.
             flavor: _,
             anchor_to_heading,
@@ -2066,7 +2074,7 @@ mod tests {
         // Version 16 still contains the removed reference bookkeeping fields.
         // Use a valid payload so decoding alone cannot mask a reused version.
         let cache_file = temp_dir.join("workspace_index.bin");
-        for version in [16u32, 999u32] {
+        for version in [16u32, 20, 999] {
             WorkspaceIndex::new().save_to_cache(&temp_dir).unwrap();
             let mut data = fs::read(&cache_file).unwrap();
             data[4..8].copy_from_slice(&version.to_le_bytes());

@@ -702,3 +702,291 @@ fn md051_toggling_html_comments_reuses_the_index_but_follows_the_option() {
     let (again_success, again) = run_with_status(dir, &["check", "a.md", "b.md", "--enable", "MD051"]);
     assert!(again_success, "option off again must pass:\n{again}");
 }
+
+#[test]
+fn fixes_refresh_cached_link_positions_and_ignored_target_anchors() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join(".rumdl.toml"), "[per-file-ignores]\n\"b.md\" = [\"MD051\"]\n").unwrap();
+    fs::write(root.join("a.md"), "# Source\n[Good](b.md#target) [Bad](b.md#missing)\n").unwrap();
+    fs::write(root.join("b.md"), "#Target\n").unwrap();
+    let mut args = vec![
+        "check",
+        "--enable",
+        "MD018,MD022,MD051",
+        "--output-format",
+        "json",
+        "a.md",
+        "b.md",
+    ];
+    // A preview primes the fix-mode cache while leaving both files untouched.
+    args.push("--diff");
+    let (success, before) = run_with_status(root, &args);
+    assert!(!success, "{before}");
+    let preview: Vec<serde_json::Value> = serde_json::from_str(&before).unwrap();
+    let links: Vec<_> = preview.iter().filter(|w| w["rule"] == "MD051").collect();
+    assert_eq!(links.len(), 2, "{before}");
+    assert!(links.iter().all(|w| w["line"] == 2));
+    assert!(root.join(".rumdl_cache/workspace_index.bin").exists());
+
+    args.pop();
+    args.push("--fix");
+    let (success, fixed) = run_with_status(root, &args);
+    assert!(!success, "{fixed}");
+    assert_eq!(
+        fs::read_to_string(root.join("a.md")).unwrap(),
+        "# Source\n\n[Good](b.md#target) [Bad](b.md#missing)\n"
+    );
+    assert_eq!(fs::read_to_string(root.join("b.md")).unwrap(), "# Target\n");
+    args.pop();
+    args.push("--no-cache");
+    let (success, fresh) = run_with_status(root, &args);
+    assert!(!success, "{fresh}");
+    let findings: Vec<serde_json::Value> = serde_json::from_str(&fresh).unwrap();
+    assert_eq!(findings.len(), 1, "{fresh}");
+    assert_eq!(findings[0]["rule"], "MD051");
+    assert_eq!(findings[0]["line"], 3);
+    assert_eq!(fixed, fresh);
+}
+
+#[test]
+fn fix_reports_a_newly_broken_link_when_a_heading_loses_its_anchor() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join(".rumdl.toml"), "[MD026]\npunctuation = \"-\"\n").unwrap();
+    fs::write(root.join("a.md"), "# Source\n\n[Jump](b.md#target-)\n").unwrap();
+    fs::write(root.join("b.md"), "# Target-\n").unwrap();
+    let mut args = vec![
+        "check",
+        "--no-cache",
+        "--enable",
+        "MD026,MD051",
+        "--output-format",
+        "json",
+        "a.md",
+        "b.md",
+    ];
+    let (_, before) = run_with_status(root, &args);
+    assert!(before.contains("MD026") && !before.contains("MD051"), "{before}");
+
+    args.push("--fix");
+    let (success, fixed) = run_with_status(root, &args);
+    assert_eq!(fs::read_to_string(root.join("b.md")).unwrap(), "# Target\n");
+    assert!(!success, "{fixed}");
+    let findings: Vec<serde_json::Value> = serde_json::from_str(&fixed).unwrap();
+    assert_eq!(findings.len(), 1, "{fixed}");
+    assert_eq!(findings[0]["rule"], "MD051");
+    assert_eq!(findings[0]["file"], "a.md");
+    assert_eq!(findings[0]["line"], 3);
+}
+
+#[test]
+fn cached_link_checks_require_the_rules_that_built_the_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let source = root.join("a.md");
+    let target = root.join("b.md");
+    fs::write(root.join(".rumdl.toml"), "").unwrap();
+    fs::write(&source, "# Source\n\n[Jump](b.md#target)\n").unwrap();
+    fs::write(&target, "# Target\n").unwrap();
+    let links = ["check", "--enable", "MD051", "a.md", "b.md"];
+    assert!(run_with_status(root, &links).0);
+
+    // Restore the original bytes with a selection that does not index headings.
+    fs::write(&target, "#Target\n").unwrap();
+    assert!(run_with_status(root, &["check", "--fix", "--enable", "MD018,MD057", "b.md"]).0);
+    assert_eq!(fs::read_to_string(&target).unwrap(), "# Target\n");
+    let (success, output) = run_with_status(root, &links);
+    assert!(success, "a repaired anchor must resolve on a cache hit: {output}");
+
+    // The same cache hit must still validate links when no file was fixed.
+    assert!(run_with_status(root, &["check", "--enable", "MD057", "b.md"]).0);
+    let (success, output) = run_with_status(root, &links);
+    assert!(success, "an unchanged anchor must resolve on a cache hit: {output}");
+}
+
+#[test]
+fn alternating_check_and_fix_reuses_the_document_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join(".rumdl.toml"), "").unwrap();
+    fs::write(root.join("a.md"), "# Source\n\n[Jump](b.md#target)\n").unwrap();
+    fs::write(root.join("b.md"), "# Target\n").unwrap();
+    // Warm both lint modes. MD057 requires a matching index even on a hit.
+    for pass in 0..4 {
+        let mut args = vec!["check", "--enable", "MD051,MD057", "--verbose", "a.md", "b.md"];
+        if pass % 2 == 1 {
+            args.push("--fix");
+        }
+        let (success, output) = run_with_status(root, &args);
+        assert!(success, "{output}");
+        if pass >= 2 {
+            assert_eq!(output.matches("Cache hit for").count(), 2, "{output}");
+            assert!(output.contains("Workspace index: 0 updated, 2 unchanged"), "{output}");
+        }
+    }
+}
+
+#[test]
+fn a_conflict_exposed_by_fixing_a_target_prevents_anchor_resolution() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("a.md"), "# Source\n\n[Jump](b.md#target)\n").unwrap();
+    fs::write(root.join(".rumdl.toml"), "[MD084]\nallow = [\"U+FEFF\"]\n").unwrap();
+    let mut args = vec![
+        "check",
+        "--no-cache",
+        "--enable",
+        "MD018,MD051,MD084,MD092",
+        "--output-format",
+        "json",
+        "a.md",
+        "b.md",
+    ];
+    // Removing the zero-width space can also expose a new leading BOM.
+    // Exactly one leading mark is metadata. A second one is document text.
+    for (prefix, fixed_prefix, conflicted) in [
+        ("\u{200b}", "", true),
+        ("\u{200b}\u{feff}", "\u{feff}", true),
+        ("\u{feff}\u{200b}\u{feff}", "\u{feff}\u{feff}", false),
+    ] {
+        fs::write(root.join("b.md"), format!("{prefix}<<<<<<< HEAD\n\n#Target\n")).unwrap();
+        args.push("--fix");
+        let (success, fixed) = run_with_status(root, &args);
+        assert_eq!(
+            fs::read_to_string(root.join("b.md")).unwrap(),
+            format!("{fixed_prefix}<<<<<<< HEAD\n\n# Target\n")
+        );
+        args.pop();
+        let (fresh_success, fresh) = run_with_status(root, &args);
+        assert_eq!(fresh_success, !conflicted, "{fresh}");
+        assert_eq!(fresh.contains("MD051"), conflicted, "{fresh}");
+        assert_eq!(fresh.contains("MD092"), conflicted, "{fresh}");
+        assert_eq!(fixed, fresh, "prefix {prefix:?}");
+        assert_eq!(success, fresh_success);
+    }
+}
+
+#[test]
+fn identical_files_after_fix_keep_their_own_per_file_ignores() {
+    for ignored in ["a.md", "b.md"] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::write(
+            root.join(".rumdl.toml"),
+            format!("[per-file-ignores]\n\"{ignored}\" = [\"MD051\"]\n"),
+        )
+        .unwrap();
+        let fixed = "# Title\n\n[link](#missing)\n";
+        fs::write(root.join("a.md"), fixed).unwrap();
+        fs::write(root.join("b.md"), "#Title\n\n[link](#missing)\n").unwrap();
+        let args = [
+            "check",
+            "--fix",
+            "--enable",
+            "MD018,MD051,MD057",
+            "--verbose",
+            "a.md",
+            "b.md",
+        ];
+        let (success, first) = run_with_status(root, &args);
+        assert!(!success && first.contains("[MD051]"), "{first}");
+        assert_eq!(fs::read_to_string(root.join("b.md")).unwrap(), fixed);
+
+        // The first repeat checks the fixed bytes. The next one must hit
+        // both reports even though the files have identical content.
+        let reported = if ignored == "a.md" { "b.md" } else { "a.md" };
+        for pass in 0..2 {
+            let (success, report) = run_with_status(root, &args);
+            assert!(!success, "{report}");
+            assert_eq!(report.matches("[MD051]").count(), 1, "{report}");
+            assert!(report.contains(&format!("{reported}:3:1: [MD051]")), "{report}");
+            if pass == 1 {
+                assert_eq!(report.matches("Cache hit for").count(), 2, "{report}");
+            }
+        }
+    }
+}
+
+#[test]
+fn fixes_do_not_hide_mkdocs_navigation_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let docs = root.join("docs");
+    fs::create_dir(&docs).unwrap();
+    fs::write(
+        root.join("mkdocs.yml"),
+        "site_name: Test\nnav:\n  - Home: index.md\n  - Guide: guide.md\n",
+    )
+    .unwrap();
+    let page = docs.join("index.md");
+    let guide = docs.join("guide.md");
+    fs::write(&page, "# Title\n").unwrap();
+    fs::write(&guide, "# Guide\n").unwrap();
+    let mut args = vec![
+        "check",
+        "--flavor",
+        "mkdocs",
+        "--enable",
+        "MD018,MD057,MD074",
+        "--output-format",
+        "json",
+        "docs/index.md",
+    ];
+    assert!(run_with_status(root, &args).0);
+
+    fs::remove_file(&guide).unwrap();
+    fs::write(&page, "#Title\n").unwrap();
+    args.push("--fix");
+    let fixed = run_with_status(root, &args);
+    assert_eq!(fs::read_to_string(&page).unwrap(), "# Title\n");
+    args.pop();
+    let cached = run_with_status(root, &args);
+    args.push("--no-cache");
+    let fresh = run_with_status(root, &args);
+    assert!(
+        !fresh.0 && fresh.1.contains("MD074") && fresh.1.contains("guide.md"),
+        "{fresh:?}"
+    );
+    assert_eq!(cached, fresh);
+    assert_eq!(fixed, fresh);
+    fs::write(guide, "# Guide\n").unwrap();
+    args.pop();
+    assert!(run_with_status(root, &args).0);
+}
+
+#[test]
+fn cached_heading_fix_uses_the_current_filename_after_an_edit() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(
+        root.join(".rumdl.toml"),
+        "[global]\nfixable = [\"MD047\"]\n[MD041]\nfix = true\n",
+    )
+    .unwrap();
+    let note = "!!! note\n    This is a note.\n";
+    fs::write(root.join("setup-guide.md"), note).unwrap();
+    fs::write(root.join("install.md"), note.trim_end()).unwrap();
+    let mut args = vec![
+        "check",
+        "--flavor",
+        "mkdocs",
+        "--enable",
+        "MD041,MD047,MD057",
+        "--output-format",
+        "json",
+        "setup-guide.md",
+    ];
+    let (_, first) = run_with_status(root, &args);
+    assert!(first.contains("# Setup Guide"), "{first}");
+    args.pop();
+    args.extend(["install.md", "--fix"]);
+    run(root, &args);
+    assert_eq!(fs::read_to_string(root.join("install.md")).unwrap(), note);
+    args.pop();
+    let cached = run_with_status(root, &args);
+    args.push("--no-cache");
+    let fresh = run_with_status(root, &args);
+    assert!(!fresh.0 && fresh.1.contains("# Install"), "{fresh:?}");
+    assert_eq!(cached, fresh);
+}

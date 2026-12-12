@@ -783,6 +783,23 @@ impl Rule for MD041FirstLineHeading {
         }
     }
 
+    #[cfg(feature = "blake3")]
+    fn cache_dependency_fingerprint(
+        &self,
+        source_file: &std::path::Path,
+        _flavor: crate::config::MarkdownFlavor,
+        _file_index: Option<&crate::workspace_index::FileIndex>,
+    ) -> crate::rule::CacheDependency {
+        // A suggested title can come from the filename or its parent, even
+        // when the invocation only reports the fix without applying it.
+        if self.fix_enabled {
+            let path = blake3::hash(source_file.as_os_str().as_encoded_bytes());
+            crate::rule::CacheDependency::Fingerprint(path.to_hex().to_string())
+        } else {
+            crate::rule::CacheDependency::NotRequired
+        }
+    }
+
     fn check(&self, ctx: &crate::lint_context::LintContext) -> LintResult {
         let mut warnings = Vec::new();
 
