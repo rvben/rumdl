@@ -49,6 +49,8 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: ci
+          # Let the test build populate the cache with test dependencies too.
+          save-if: 'false'
 
       - name: Check version references in sync with Cargo.toml
         run: make check-versions
@@ -79,7 +81,11 @@ jobs:
         run: make check-fuzz
 
   test:
-    name: Test
+    name: Test (Linux, shard ${{ matrix.shard }})
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -115,32 +121,42 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: ci
+          save-if: ${{ matrix.shard == 1 }}
 
       - name: Run tests
+        env:
+          CI_PARTITION: count:${{ matrix.shard }}/${{ strategy.job-total }}
         run: make test-ci
 
       - name: Test experimental custom-rule example
+        if: matrix.shard == 2
         run: RUMDL=target/debug/rumdl python3 -m unittest discover -s examples/custom-rules
 
       - name: Check every non-ignored test belongs to a CI profile
+        if: matrix.shard == 2
         run: make check-test-selection
 
       - name: Run doctests
+        if: matrix.shard == 2
         run: make test-doc
 
       # The checks below run the rumdl binary the test run just built, so
       # they cost seconds here. Each used to sit in a job of its own or in
       # Lint, where the same binary was built again from scratch.
       - name: Check rule-count docs in sync with registry
+        if: matrix.shard == 1
         run: make check-rule-docs
 
       - name: Check code-block-tools docs in sync with registry
+        if: matrix.shard == 1
         run: make check-code-block-tools
 
       - name: Check rumdl.schema.json in sync with config
+        if: matrix.shard == 1
         run: make check-schema
 
       - name: Assert docs/ is fmt-clean
+        if: matrix.shard == 1
         run: make docs-check
 
   # Run the full test suite on Windows to catch platform-divergent behavior.

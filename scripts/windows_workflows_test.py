@@ -1,4 +1,4 @@
-"""Check the Windows bootstrap on runners without an unzip executable."""
+"""Check CI test partitions and the Windows bootstrap without unzip."""
 
 import subprocess
 import unittest
@@ -26,11 +26,11 @@ class WindowsBootstrap(unittest.TestCase):
             for step in job[:tests]
         ), "Windows needs the nextest tarball before the test suite")
 
-    def test_every_windows_partition_runs_and_gates_ci(self):
+    def check_partitions(self, name, key, target, flags):
         root = Path(__file__).resolve().parents[1]
         jobs = yaml.safe_load((root / ".github/workflows/ci.yml").read_text(encoding="utf-8"))["jobs"]
-        job = jobs["test-windows"]
-        self.assertIn("test-windows", jobs["all-checks-passed"]["needs"])
+        job = jobs[name]
+        self.assertIn(name, jobs["all-checks-passed"]["needs"])
         self.assertFalse(job.get("continue-on-error", False))
         self.assertIn("strategy", job)
         self.assertIs(job["strategy"]["fail-fast"], False)
@@ -38,17 +38,35 @@ class WindowsBootstrap(unittest.TestCase):
         self.assertEqual(shards, list(range(1, len(shards) + 1)))
         self.assertGreater(len(shards), 1)
         cache = next(s for s in job["steps"] if s.get("uses", "").startswith("Swatinem/rust-cache@"))
-        self.assertEqual(cache["with"]["shared-key"], "ci-windows")
+        self.assertEqual(cache["with"]["shared-key"], key)
         self.assertEqual(cache["with"]["save-if"], "${{ matrix.shard == 1 }}")
-        step = next(s for s in job["steps"] if s.get("run") == "make test-ci-no-fail-fast")
+        step = next(s for s in job["steps"] if s.get("run") == f"make {target}")
         self.assertEqual(step["env"]["CI_PARTITION"], "count:${{ matrix.shard }}/${{ strategy.job-total }}")
         for shard in shards:
             part = f"count:{shard}/{len(shards)}"
             result = subprocess.run(
-                ["make", "-n", "test-ci-no-fail-fast", f"CI_PARTITION={part}"],
+                ["make", "-n", target, f"CI_PARTITION={part}"],
                 cwd=root, check=True, capture_output=True, text=True,
             )
-            self.assertIn(f"cargo nextest run --profile ci --no-fail-fast --partition {part}", result.stdout)
+            self.assertIn(f"cargo nextest run --profile ci{flags} --partition {part}", result.stdout)
+
+    def test_windows_partitions(self):
+        self.check_partitions("test-windows", "ci-windows", "test-ci-no-fail-fast", " --no-fail-fast")
+
+    def test_linux_partitions(self):
+        self.check_partitions("test", "ci", "test-ci", "")
+        job = steps("ci.yml", "test")
+        start = next(i for i, step in enumerate(job) if step.get("run") == "make test-ci")
+        checks = job[start + 1:]
+        self.assertCountEqual([step["run"] for step in checks], [
+            "RUMDL=target/debug/rumdl python3 -m unittest discover -s examples/custom-rules",
+            "make check-test-selection", "make test-doc", "make check-rule-docs",
+            "make check-code-block-tools", "make check-schema", "make docs-check",
+        ])
+        for step in checks:
+            self.assertIn(step.get("if"), ["matrix.shard == 1", "matrix.shard == 2"])
+        lint = next(s for s in steps("ci.yml", "lint") if s.get("uses", "").startswith("Swatinem/rust-cache@"))
+        self.assertEqual(lint["with"]["save-if"], "false")
 
     def test_only_linux_release_targets_bootstrap_cargo_zigbuild(self):
         installers = [

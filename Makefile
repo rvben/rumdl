@@ -266,8 +266,13 @@ test-push:
 	cargo nextest run --archive-file /tmp/rumdl-nextest-archive.tar.zst --profile ci
 	@rm -f /tmp/rumdl-nextest-archive.tar.zst
 
+# CI partitions the same selection across runners. Local and release
+# invocations without a partition run the entire selection.
+CI_PARTITION_ARG = $(if $(CI_PARTITION),--partition $(CI_PARTITION))
+
+.PHONY: test-ci
 test-ci:
-	cargo nextest run --profile ci
+	cargo nextest run --profile ci $(CI_PARTITION_ARG)
 
 .PHONY: check-test-selection
 check-test-selection:
@@ -280,11 +285,9 @@ check-test-selection:
 test-doc:
 	cargo test --doc
 
-# Windows partitions the same CI selection across runners. Without a
-# partition, run the full selection locally and report every failure.
 .PHONY: test-ci-no-fail-fast
 test-ci-no-fail-fast:
-	cargo nextest run --profile ci --no-fail-fast $(if $(CI_PARTITION),--partition $(CI_PARTITION))
+	cargo nextest run --profile ci --no-fail-fast $(CI_PARTITION_ARG)
 
 test-performance:
 	@echo "Running performance tests (this may take a few minutes)..."
