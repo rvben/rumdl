@@ -101,7 +101,8 @@ impl PreflightPlan {
         if fs::read(path).map_err(|error| error.to_string())? != original.bytes {
             return Err("input content changed while formatting was planned".into());
         }
-        let permissions = fs::metadata(path).map_err(|error| error.to_string())?.permissions();
+        let metadata = fs::metadata(path).map_err(|error| error.to_string())?;
+        let permissions = metadata.permissions();
         let changed = permissions.readonly() != original.permissions.readonly();
         #[cfg(unix)]
         let changed = {
@@ -111,8 +112,8 @@ impl PreflightPlan {
         if changed {
             return Err("input permissions changed while formatting was planned".into());
         }
-        if writing && permissions.readonly() {
-            return Err("planned output would replace a read-only file".into());
+        if writing {
+            rumdl_lib::utils::atomic_write::check_writable(path, &metadata).map_err(|error| error.to_string())?;
         }
         Ok(())
     }
