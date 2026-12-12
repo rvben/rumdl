@@ -616,6 +616,7 @@ impl Rule for MD089CjkSpacing {
             return Ok(Vec::new());
         }
         let specials = collect_specials(ctx);
+        let source = ctx.native_list_source();
         let mut cursor = 0;
         let mut warnings = Vec::new();
         let mut positions = SourcePositions::new(ctx.content, &ctx.lines);
@@ -643,6 +644,10 @@ impl Rule for MD089CjkSpacing {
             }
             let units = line_units(line.content, line_start, &specials[cursor..]);
             for gap in self.missing_spaces(&units) {
+                // A math boundary can fall inside code for a reader without math.
+                if source.insertion_splits_code_span(gap.insert_at) {
+                    continue;
+                }
                 // A marker followed straight by CJK is an enumeration label,
                 // not prose touching prose. The whole warning goes, not just
                 // the fix: the reader cannot act on it without turning the
