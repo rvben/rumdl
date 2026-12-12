@@ -211,6 +211,15 @@ impl NativeListSource<'_, '_> {
         inside(self.inline_code_ranges) || self.in_code_span_reading(inside)
     }
 
+    /// A replacement can cover a whole code span even if both endpoints are outside it.
+    pub(crate) fn overlaps_code_span(&self, range: &std::ops::Range<usize>) -> bool {
+        let overlaps = |ranges: &[(usize, usize)]| {
+            let idx = ranges.partition_point(|&(start, _)| start < range.end);
+            idx > 0 && ranges[idx - 1].1 > range.start
+        };
+        !range.is_empty() && (overlaps(self.inline_code_ranges) || self.in_code_span_reading(overlaps))
+    }
+
     /// Whether `line` begins inside a code span opened on an earlier line, as
     /// rumdl reads the document, as a reader without math does, or as a
     /// supplemental MkDocs or MDX scan finds the spans. A span that opens at the
@@ -316,7 +325,7 @@ mod tests {
     }
 
     #[test]
-    fn insertion_splits_only_the_interior_of_each_code_span() {
+    fn edits_respect_the_boundaries_of_each_code_span() {
         for (flavor, input) in [
             (MarkdownFlavor::Standard, "中文`a中`文"),
             (MarkdownFlavor::Standard, "$x`a$中文`"),
@@ -330,6 +339,12 @@ mod tests {
             assert!(source.insertion_splits_code_span(start + 1), "{input}");
             assert!(source.insertion_splits_code_span(end - 1), "{input}");
             assert!(!source.insertion_splits_code_span(end), "{input}");
+            assert!(!source.overlaps_code_span(&(0..start)), "{input}");
+            assert!(!source.overlaps_code_span(&(end..input.len())), "{input}");
+            assert!(!source.overlaps_code_span(&(start + 1..start + 1)), "{input}");
+            assert!(source.overlaps_code_span(&(0..start + 1)), "{input}");
+            assert!(source.overlaps_code_span(&(end - 1..input.len())), "{input}");
+            assert!(source.overlaps_code_span(&(0..input.len())), "{input}");
         }
     }
 
