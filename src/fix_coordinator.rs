@@ -77,11 +77,12 @@ type StableAnalysis<'a> = dyn FnMut(&LintContext<'_>, &mut RawRuleChecks) + 'a;
 /// list it, and `fixable`, when set, does.
 ///
 /// Config rule lists are canonical (`Config::canonicalize_rule_lists`), so a
-/// name compares exactly with `Rule::name()`.
+/// name compares exactly with `Rule::name()`, except for the `"all"` keyword
+/// which canonicalization deliberately preserves.
 pub fn config_allows_fix(config: &Config, rule_name: &str) -> bool {
     let global = &config.global;
-    !global.unfixable.iter().any(|name| name == rule_name)
-        && (global.fixable.is_empty() || global.fixable.iter().any(|name| name == rule_name))
+    let matches = |name: &String| name == rule_name || name.eq_ignore_ascii_case("all");
+    !global.unfixable.iter().any(&matches) && (global.fixable.is_empty() || global.fixable.iter().any(&matches))
 }
 
 /// Where the fix loop spends its time, printed as `[FIX]` lines when
@@ -1587,6 +1588,32 @@ mod tests {
         assert_eq!(content, "BAD content"); // Should not be changed
         assert_eq!(result.rules_fixed, 0);
         assert!(result.converged);
+    }
+
+    #[test]
+    fn test_fixable_all_keyword_allows_every_rule() {
+        let coordinator = FixCoordinator::new();
+        let rules: Vec<Box<dyn Rule>> = vec![
+            Box::new(ConditionalFixRule {
+                name: "MD001",
+                check_fn: |content| content.contains('A'),
+                fix_fn: |content| content.replace('A', "X"),
+            }),
+            Box::new(ConditionalFixRule {
+                name: "MD002",
+                check_fn: |content| content.contains('B'),
+                fix_fn: |content| content.replace('B', "Y"),
+            }),
+        ];
+        let mut content = "AB".to_string();
+        let mut config = Config::default();
+        config.global.fixable = vec!["all".to_string()];
+        config.canonicalize_rule_lists();
+        let result = coordinator
+            .apply_fixes_iterative(&rules, &[], &mut content, &config, 5, None)
+            .unwrap();
+        assert_eq!(content, "XY");
+        assert_eq!(result.rules_fixed, 2);
     }
 
     #[test]
