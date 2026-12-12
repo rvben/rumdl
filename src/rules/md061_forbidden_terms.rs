@@ -2,7 +2,7 @@ use crate::filtered_lines::FilteredLinesExt;
 use regex::{Match, Regex, RegexBuilder};
 
 use crate::rule::{FixCapability, LintError, LintResult, LintWarning, Rule, RuleCategory, Severity};
-use crate::utils::range_utils::byte_to_char_count;
+use crate::utils::range_utils::ColumnCursor;
 
 mod md061_config;
 pub(super) use md061_config::MD061Config;
@@ -98,6 +98,7 @@ impl Rule for MD061ForbiddenTerms {
             .skip_obsidian_comments()
         {
             let content = line.content;
+            let mut columns = ColumnCursor::default();
 
             let mut pos = Some(0);
             let mut previous_match_end = None;
@@ -124,9 +125,7 @@ impl Rule for MD061ForbiddenTerms {
                 }
                 previous_match_end = Some(end);
 
-                // Skip if inside inline code (col is a 1-indexed character column)
-                let column = byte_to_char_count(content, start);
-                if ctx.is_in_code_span(line.line_num, column) {
+                if ctx.is_byte_offset_in_code_span(line.line_info.byte_offset + start) {
                     continue;
                 }
 
@@ -135,6 +134,7 @@ impl Rule for MD061ForbiddenTerms {
                 // differ from the configured spelling, so any case-folded form would
                 // name something that appears in neither the document nor the config.
                 let matched_term = term.as_str();
+                let (_, column, _, end_column) = columns.range(line.line_num, content, start, matched_term.len());
 
                 warnings.push(LintWarning {
                     rule_name: Some(self.name().to_string()),
@@ -143,7 +143,7 @@ impl Rule for MD061ForbiddenTerms {
                     line: line.line_num,
                     column,
                     end_line: line.line_num,
-                    end_column: byte_to_char_count(content, end),
+                    end_column,
                     fix: None, // No auto-fix for warning comments
                 });
             }
@@ -394,6 +394,28 @@ mod tests {
         let result = rule.check(&ctx).unwrap();
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].line, 5);
+    }
+
+    #[test]
+    fn test_inline_code_and_unicode_warning_ranges() {
+        let rule = MD061ForbiddenTerms::new(vec!["TODO".to_string()], true);
+        for (flavor, content, expected) in [
+            (
+                MarkdownFlavor::Standard,
+                "é TODO `TODO\r\nTODO\r\nTODO` 😄 TODO `TODO` TODO\r\n",
+                vec![(1, 3, 7), (3, 9, 13), (3, 21, 25)],
+            ),
+            (
+                MarkdownFlavor::MkDocs,
+                "!!! note\n\n    日本 `TODO` TODO\n\nTODO\n",
+                vec![(3, 15, 19), (5, 1, 5)],
+            ),
+        ] {
+            let ctx = LintContext::new(content, flavor, None);
+            let warnings = rule.check(&ctx).unwrap();
+            let ranges: Vec<_> = warnings.iter().map(|w| (w.line, w.column, w.end_column)).collect();
+            assert_eq!(ranges, expected);
+        }
     }
 
     #[test]

@@ -443,6 +443,34 @@ fn test_md057_warning_columns_linear_complexity() {
     }
 }
 
+#[test]
+fn test_md061_inline_code_linear_complexity() {
+    let rule = MD061ForbiddenTerms::new(vec!["TODO".to_string()], true);
+    let times = [1024, 2048, 4096].map(|count| {
+        let content = format!("{}TODO\n", "`TODO`\n".repeat(count));
+        let ctx = LintContext::new(&content, MarkdownFlavor::Standard, None);
+        let warnings = rule.check(&ctx).unwrap();
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0].line, count + 1);
+        measure_rule_time_with_context(&rule, &ctx, 5)
+    });
+    assert_linear_complexity("MD061 inline code", &times, 3.0);
+}
+
+#[test]
+fn test_md061_warning_columns_linear_complexity() {
+    let rule = MD061ForbiddenTerms::new(vec!["TODO".to_string()], true);
+    let times = [1024, 2048, 4096].map(|count| {
+        let content = "é😄 TODO ".repeat(count);
+        let ctx = LintContext::new(&content, MarkdownFlavor::Standard, None);
+        let warnings = rule.check(&ctx).unwrap();
+        assert_eq!(warnings.len(), count);
+        assert_eq!(warnings[count - 1].end_column, count * 8);
+        measure_rule_time_with_context(&rule, &ctx, 5)
+    });
+    assert_linear_complexity("MD061 warning columns", &times, 3.0);
+}
+
 /// Literal directives in many code ranges must not make every live directive
 /// search the entire range list in parsing, observation or warning filtering.
 #[test]

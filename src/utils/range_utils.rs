@@ -42,6 +42,25 @@ pub(crate) fn byte_to_char_count(s: &str, byte_idx: usize) -> usize {
     s[..safe_byte_idx].chars().count() + 1 // 1-indexed
 }
 
+/// Convert ordered, non-overlapping byte ranges on one line to diagnostic
+/// positions. Each character contributes to the running count once.
+#[derive(Default)]
+pub(crate) struct ColumnCursor {
+    byte: usize,
+    chars: usize,
+}
+
+impl ColumnCursor {
+    pub(crate) fn range(&mut self, line: usize, text: &str, start: usize, len: usize) -> (usize, usize, usize, usize) {
+        debug_assert!(start >= self.byte);
+        self.chars += text[self.byte..start].chars().count();
+        let column = self.chars + 1;
+        self.byte = start + len;
+        self.chars += text[start..self.byte].chars().count();
+        (line, column, line, self.chars + 1)
+    }
+}
+
 #[derive(Debug)]
 pub struct LineIndex<'a> {
     line_starts: Cow<'a, [usize]>,
