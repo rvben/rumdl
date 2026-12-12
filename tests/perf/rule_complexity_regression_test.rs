@@ -158,13 +158,17 @@ fn measure_rule_time_with_context<R: Rule + ?Sized>(rule: &R, ctx: &LintContext,
 
 /// Measure LintContext construction time
 fn measure_context_time(content: &str, iterations: usize) -> Duration {
+    measure_context_time_for_flavor(content, MarkdownFlavor::Standard, iterations)
+}
+
+fn measure_context_time_for_flavor(content: &str, flavor: MarkdownFlavor, iterations: usize) -> Duration {
     // Warm-up
-    let _ = LintContext::new(content, MarkdownFlavor::Standard, None);
+    let _ = LintContext::new(content, flavor, None);
 
     let mut times: Vec<Duration> = (0..iterations)
         .map(|_| {
             let start = MeasurementClock::now();
-            let _ = LintContext::new(content, MarkdownFlavor::Standard, None);
+            let _ = LintContext::new(content, flavor, None);
             start.elapsed()
         })
         .collect();
@@ -2042,6 +2046,19 @@ fn test_lint_context_construction_linear_complexity() {
         .collect();
 
     assert_linear_complexity("LintContext::new", &durations, 6.0);
+}
+
+#[test]
+fn test_myst_html_blocks_linear_complexity() {
+    // Both the number of HTML blocks and the lines outside them grow together.
+    let durations: Vec<_> = [1024, 2048, 4096]
+        .into_iter()
+        .map(|count| {
+            let content = "<div>word</div>\n\n(label)=\n\n".repeat(count);
+            measure_context_time_for_flavor(&content, MarkdownFlavor::MyST, 3)
+        })
+        .collect();
+    assert_linear_complexity("MyST targets between HTML blocks", &durations, 3.0);
 }
 
 #[test]

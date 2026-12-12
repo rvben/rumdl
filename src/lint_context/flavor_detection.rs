@@ -1625,8 +1625,8 @@ fn myst_body_start(source: &str, start: usize, end: usize) -> usize {
 /// three or more `+`, and whatever follows them is its JSON metadata.
 ///
 /// Targets are recognized in Markdown directive bodies. Code, directive options,
-/// front matter, comments, HTML and math are skipped. `html_block_lines` also
-/// covers HTML blocks opened inside a container.
+/// front matter, comments, HTML and math are skipped. `html_block_lines` lists
+/// the parser's blocks in document order, including those opened in a container.
 pub(super) fn detect_myst_targets(
     content: &str,
     lines: &mut [LineInfo],
@@ -1638,23 +1638,26 @@ pub(super) fn detect_myst_targets(
         return;
     }
 
-    let in_html_run = |idx: usize| html_block_lines.iter().any(|run| run.contains(&idx));
-
+    let mut html_runs = html_block_lines.iter().peekable();
+    let mut html_end_line = 0;
     exclusions.sort_unstable();
     let mut exclusions = exclusions.into_iter().peekable();
-    let mut opaque_until = 0;
+    let mut opaque_end_byte = 0;
     for (idx, line) in lines.iter_mut().enumerate() {
+        while let Some(run) = html_runs.next_if(|run| run.start <= idx) {
+            html_end_line = html_end_line.max(run.end);
+        }
         while let Some((_, end)) = exclusions.next_if(|&(start, _)| start <= line.byte_offset) {
-            opaque_until = opaque_until.max(end);
+            opaque_end_byte = opaque_end_byte.max(end);
         }
         if line.in_code_block
             || line.in_front_matter
             || line.in_html_comment
             || line.in_html_block
             || line.in_math_block
-            || line.byte_offset < opaque_until
+            || line.byte_offset < opaque_end_byte
             || line.is_myst_comment
-            || in_html_run(idx)
+            || idx < html_end_line
         {
             continue;
         }
@@ -2030,6 +2033,25 @@ mod myst_tests {
                 target_flags(content).iter().all(|&flag| !flag),
                 "target flagged inside an opaque block: {content:?}"
             );
+        }
+    }
+
+    #[test]
+    fn myst_targets_and_breaks_resume_after_container_html() {
+        // A list marker before the tag leaves the block out of the line-level HTML flags.
+        let content = concat!(
+            "(before)=\n",
+            "- <pre>\n  (raw)=\n  +++\n  text</pre>\n",
+            "(between)=\n+++\n",
+            "- <pre>\n  +++\n  (raw)=\n  text</pre>\n",
+            "+++\n(after)=\n",
+        );
+        let ctx = myst_ctx(content);
+        for line in &ctx.lines {
+            let text = line.content(content);
+            let target = matches!(text, "(before)=" | "(between)=" | "(after)=");
+            assert_eq!(line.is_myst_target, target, "target on {text:?}");
+            assert_eq!(line.is_myst_block_break, text == "+++", "break on {text:?}");
         }
     }
 
