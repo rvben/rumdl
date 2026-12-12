@@ -266,3 +266,12 @@ fn test_md012_fix_blanks_before_code_block_at_eof() {
     let fixed = rule.fix(&ctx).unwrap();
     assert_eq!(fixed, "# Install\n\nRun this:\n\n```bash\nnpm install\n```\n");
 }
+
+#[test]
+fn test_md012_fix_does_not_delete_code_lines_before_an_eof_blank() {
+    let rule = MD012NoMultipleBlanks::default();
+    let content = "A\n\n\n```\nx\n\n";
+    let ctx = LintContext::new(content, rumdl_lib::config::MarkdownFlavor::Standard, None);
+    let fixed = rule.fix(&ctx).unwrap();
+    assert_eq!(fixed, "A\n\n```\nx\n\n");
+}
