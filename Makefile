@@ -560,6 +560,7 @@ test-exdoc-render:
 # (scripts/release_assets.py), which otherwise executes only when a tag is
 # released.
 test-release-scripts:
+	uv run --no-project --with pyyaml==6.0.4 python scripts/windows_workflows_test.py
 	python3 scripts/schemastore_pr_test.py
 	python3 scripts/release_assets_test.py
 	python3 scripts/artifact_sizes_test.py

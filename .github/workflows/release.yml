@@ -184,10 +184,10 @@ jobs:
       # the mise registry's `core:zig@0.13.0` download is currently broken on
       # Windows and macOS runners, so we omit it on platforms that never use it.
       #
-      # The prebuilt cargo-binstall comes first so mise does not compile it
-      # from source before it can binstall cargo-zigbuild; see the Test job
-      # in ci.yml.
+      # Only Linux targets need cargo-zigbuild. The Windows binstall
+      # archive also requires unzip, which the runner does not provide.
       - uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
+        if: runner.os == 'Linux'
         with:
           tool: cargo-binstall
 

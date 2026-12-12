@@ -167,26 +167,8 @@ jobs:
           experimental: true
           install: false
 
-      # Prebuilt cargo-binstall so mise does not compile it first; see the
-      # Test job above.
-      - uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
-        with:
-          tool: cargo-binstall
-
-      - name: Install mise tools
-        env:
-          MISE_GITHUB_TOKEN: ${{ github.token }}
-        # Only what the test run needs. A bare install also pulls
-        # cargo-zigbuild, lychee and friends, and Windows has no prebuilt
-        # binaries for several of them, so cargo-binstall falls back to building
-        # from source and blows past the installer's 600s per-attempt timeout.
-        # That failed this job twice on unrelated commits.
-        #
-        # cargo-binstall is named even though .mise.toml already declares it:
-        # mise resolves a cargo: tool's install dependency only when that
-        # dependency is itself in the requested set, and reports the shortfall
-        # as an offline failure.
-        run: ./scripts/mise-install.sh rust "cargo:cargo-binstall" "cargo:cargo-nextest"
+      - name: Install Rust
+        run: ./scripts/mise-install.sh rust
 
       - name: Put the installed tools ahead of the mise shims on PATH
         # mise-action puts its shims directory on PATH, so every rustc, rustup
@@ -200,6 +182,12 @@ jobs:
         # rust-toolchain.toml pins the same toolchain for the bare rustup
         # proxies.
         run: mise bin-paths >> "$GITHUB_PATH"
+
+      # The Windows nextest tarball needs no unzip executable. Use the same
+      # prebuilt version as the Windows code-block tests.
+      - uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
+        with:
+          tool: cargo-nextest@0.9.148
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
