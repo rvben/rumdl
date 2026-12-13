@@ -30,7 +30,8 @@ struct SourceDestination {
 
 impl SourceDestination {
     fn locate(content: &str, link: &ParsedLink<'_>) -> Option<Self> {
-        let range = inline_destination_range(content, link)?;
+        let close = link.byte_offset + 1 + link.text.len();
+        let range = inline_destination_range(content, close, link.byte_end, &link.url)?;
         let verbatim = content[range.clone()] == *link.url;
         Some(Self { range, verbatim })
     }
@@ -175,6 +176,12 @@ pub(crate) struct BodyLinkDestination<'a> {
 }
 
 impl<'a> BodyLinkDestination<'a> {
+    /// The complete written destination, including escapes and the fragment.
+    /// The fallback diagnostic span starts at the label, outside the URL.
+    pub(crate) fn written_range(&self) -> Option<Range<usize>> {
+        (self.url_range.start != self.link_start).then(|| self.fix_range.as_ref().unwrap_or(&self.url_range).clone())
+    }
+
     pub(crate) fn full_url(&self) -> Cow<'a, str> {
         if self.fragment.is_empty() {
             Cow::Borrowed(self.url)
@@ -187,6 +194,16 @@ impl<'a> BodyLinkDestination<'a> {
 impl<'a> LintContext<'a> {
     fn link_destinations(&self) -> &LinkDestinations {
         self.link_destinations_cache.get_or_init(|| LinkDestinations::new(self))
+    }
+
+    /// Locate the written destination after the description. A path in the
+    /// description or title can be identical to the resolved destination.
+    pub(crate) fn image_destination_range(&self, image: &ParsedImage<'_>) -> Option<Range<usize>> {
+        if image.link_type != LinkType::Inline {
+            return None;
+        }
+        let close = image.byte_offset + 2 + image.alt_text.len();
+        inline_destination_range(self.content, close, image.byte_end, &image.url)
     }
 
     /// Whether the byte at `offset`, on 1-based `line`, is Markdown the renderer
@@ -423,11 +440,9 @@ pub(crate) struct BodyLinkFragment<'a> {
 /// when it reads as the parser's destination. A container marker, or anything
 /// else mistaken for the destination, thus yields no range rather than a
 /// wrong one.
-fn inline_destination_range(content: &str, link: &ParsedLink<'_>) -> Option<Range<usize>> {
-    let span = content.get(link.byte_offset..link.byte_end)?;
-    let open = 1 + link.text.len();
-    span.get(open..)?.strip_prefix("](")?;
-    destination_after(content, link.byte_offset + open + 2, link.byte_end, &link.url)
+fn inline_destination_range(content: &str, close: usize, end: usize, dest: &str) -> Option<Range<usize>> {
+    content.get(close..end)?.strip_prefix("](")?;
+    destination_after(content, close + 2, end, dest)
 }
 
 /// Byte range of a reference definition's destination, without angle
