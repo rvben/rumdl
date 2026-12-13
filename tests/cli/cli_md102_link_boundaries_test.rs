@@ -367,46 +367,92 @@ fn reports_a_config_error_in_every_checked_file_and_applies_the_other_boundaries
     assert_eq!(run.code, Some(1));
 }
 
-/// A config reached through `extends` is a file that the project only points
-/// at, so its text stays out of the diagnostics. The same boundaries give the
-/// same findings, with the deny pattern, the reason and the invalid glob
-/// withheld.
-#[test]
-fn boundaries_through_extends_give_the_same_findings_without_their_text() {
+/// A workspace whose `.rumdl.toml` reaches its MD102 settings through
+/// `extends`. The settings have a valid boundary with a reason, and a boundary
+/// with an invalid glob.
+fn extends_workspace() -> (tempfile::TempDir, PathBuf) {
     let shared = format!(
         "{ENABLE}{BOUNDARY}\n[[MD102.boundaries]]\nsource = [\"docs/[secret-glob\"]\ndeny = [\"internal/**\"]\n"
     );
-    let (_temp, ws) = workspace(
+    workspace(
         "extends = \"shared/md102.toml\"\n",
         &[
             ("shared/md102.toml", &shared),
             ("specs/s.md", "# Spec\n"),
             ("docs/user/a.md", "# A\n\n[s](../../specs/s.md)\n"),
         ],
-    );
+    )
+}
 
-    let directly = check(&ws, &["--config", "shared/md102.toml", "docs"]);
-    let through_extends = check(&ws, &["docs"]);
+const DIRECT_CONFIG: [&str; 2] = ["--config", "shared/md102.toml"];
 
+/// Asserts that `run` reports the findings of [`extends_workspace`] with the
+/// text of the settings withheld.
+fn assert_withheld(run: &Run) {
     assert_eq!(
-        directly.md102(""),
-        [
-            "docs/user/a.md:1:1: [MD102] [config error] boundary 2 is not applied: invalid glob 'docs/[secret-glob': error parsing glob 'docs/[secret-glob': invalid range; 't' > 'g'",
-            "docs/user/a.md:3:5: [MD102] Link to 'specs/s.md' crosses boundary 'specs/**': user docs must not reference specs",
-        ],
-        "{}",
-        directly.stderr
-    );
-    assert_eq!(
-        through_extends.md102(""),
+        run.md102(""),
         [
             "docs/user/a.md:1:1: [MD102] [config error] boundary 2 is not applied: invalid glob <withheld>",
             "docs/user/a.md:3:5: [MD102] Link to 'specs/s.md' crosses boundary <withheld>",
         ],
         "{}",
-        through_extends.stderr
+        run.stderr
     );
+    for text in ["specs/**", "user docs must not reference specs", "secret-glob"] {
+        assert!(
+            !run.stdout.contains(text) && !run.stderr.contains(text),
+            "the run shows {text:?}:\n{}{}",
+            run.stdout,
+            run.stderr
+        );
+    }
+}
+
+/// Asserts that `run` reports the findings of [`extends_workspace`] with the
+/// text of the settings.
+fn assert_quoted(run: &Run) {
+    let findings = run.md102("");
+    assert_eq!(findings.len(), 2, "{}", run.stdout);
+    assert!(
+        findings[0].starts_with(
+            "docs/user/a.md:1:1: [MD102] [config error] boundary 2 is not applied: invalid glob 'docs/[secret-glob': "
+        ),
+        "{}",
+        findings[0]
+    );
+    assert_eq!(
+        findings[1],
+        "docs/user/a.md:3:5: [MD102] Link to 'specs/s.md' crosses boundary 'specs/**': user docs must not reference specs"
+    );
+}
+
+/// A config reached through `extends` is a file that the project only points
+/// at, so its text stays out of the diagnostics. The same boundaries give the
+/// same findings, with the deny pattern, the reason and the invalid glob
+/// withheld.
+#[test]
+fn boundaries_through_extends_give_the_same_findings_without_their_text() {
+    let (_temp, ws) = extends_workspace();
+
+    let directly = check(&ws, &[&DIRECT_CONFIG[..], &["docs"]].concat());
+    let through_extends = check(&ws, &["docs"]);
+
+    assert_quoted(&directly);
+    assert_withheld(&through_extends);
     assert_eq!(through_extends.code, directly.code);
+}
+
+/// The lint cache keeps the warnings of a run. A run through `extends` does
+/// not get the quoted warnings of a direct run of the same settings from the
+/// cache, and the reverse.
+#[test]
+fn the_lint_cache_keeps_the_withheld_and_the_quoted_findings_apart() {
+    let (_temp, ws) = extends_workspace();
+    let direct_args = [&["check"], &DIRECT_CONFIG[..], &["docs"]].concat();
+
+    assert_quoted(&rumdl(&ws, &direct_args));
+    assert_withheld(&rumdl(&ws, &["check", "docs"]));
+    assert_quoted(&rumdl(&ws, &direct_args));
 }
 
 #[test]
