@@ -892,6 +892,65 @@ fn a_closed_world_batch_matches_a_supplied_only_target_through_a_disk_symlink_by
     assert_eq!(with_symlink.md102(""), expected, "{}", with_symlink.stdout);
 }
 
+/// In an open-world batch, a supplied target that is also on disk is matched
+/// by its canonical path, as in a run from disk. A symlink on disk thus does
+/// not hide a crossing from the batch run.
+#[cfg(unix)]
+#[test]
+fn an_open_world_batch_matches_a_supplied_target_on_disk_by_its_canonical_path() {
+    let doc = "# A\n\n[p](../public/p.md)\n";
+    let (_temp, ws) = workspace(
+        &format!("{ENABLE}{DOCS_TO_SPECS}"),
+        &[("specs/p.md", "# P\n"), ("docs/a.md", doc)],
+    );
+    std::os::unix::fs::symlink(ws.join("specs"), ws.join("public")).unwrap();
+    let expected = ["docs/a.md:3:5: [MD102] Link to 'specs/p.md' crosses boundary 'specs/**'"];
+
+    let disk = check(&ws, &["docs"]);
+    let open_world = check_stdin(
+        &ws,
+        &["--stdin-batch"],
+        &batch(&[("docs/a.md", doc), ("public/p.md", "# P\n")]),
+    );
+
+    assert_eq!(disk.md102(""), expected, "{}", disk.stdout);
+    assert_eq!(
+        open_world.md102(""),
+        expected,
+        "{}{}",
+        open_world.stdout,
+        open_world.stderr
+    );
+}
+
+/// Absolute supplied paths can reach the workspace through a symlinked
+/// ancestor, as `/var` reaches `/private/var` on macOS. The targets are then
+/// matched as for the paths through the workspace itself.
+#[cfg(unix)]
+#[test]
+fn a_closed_world_batch_matches_supplied_targets_through_a_symlinked_ancestor_of_the_workspace() {
+    let doc = "# A\n\n[dir](../specs/)\n\n[file](../specs/b.md)\n";
+    let (temp, ws) = workspace(&format!("{ENABLE}{DOCS_TO_SPECS}"), &[]);
+    let link = temp.path().canonicalize().unwrap().join("link");
+    std::os::unix::fs::symlink(&ws, &link).unwrap();
+    let expected = [
+        "docs/a.md:3:7: [MD102] Link to 'specs' crosses boundary 'specs/**'",
+        "docs/a.md:5:8: [MD102] Link to 'specs/b.md' crosses boundary 'specs/**'",
+    ];
+
+    for base in [&ws, &link] {
+        let source = base.join("docs/a.md");
+        let target = base.join("specs/b.md");
+        let run = check_stdin(
+            &ws,
+            &["--stdin-batch", "--stdin-batch-closed-world"],
+            &batch(&[(source.to_str().unwrap(), doc), (target.to_str().unwrap(), "# B\n")]),
+        );
+        let prefix = format!("{}/", base.display());
+        assert_eq!(run.md102(&prefix), expected, "{}{}", run.stdout, run.stderr);
+    }
+}
+
 /// Markdown linted inside another file is not a document for MD102, as for
 /// MD057: no boundary warning and no not-evaluated warning.
 #[test]
