@@ -56,8 +56,11 @@ impl FullLinkTarget {
 /// Link titles start after whitespace followed by `"`, `'`, or `(`.
 /// E.g., `guide.md "My Title"` -> `guide.md`
 fn strip_link_title(target: &str) -> &str {
-    for (i, _) in target.match_indices(' ') {
-        let after = &target[i + 1..];
+    for (i, c) in target.char_indices() {
+        if !c.is_whitespace() {
+            continue;
+        }
+        let after = &target[i + c.len_utf8()..];
         if after.starts_with('"') || after.starts_with('\'') || after.starts_with('(') {
             return target[..i].trim_end();
         }
@@ -1654,6 +1657,11 @@ mod tests {
         let link = result.unwrap();
         assert_eq!(link.file_path, "guide.md");
         assert_eq!(link.anchor, "install");
+    }
+
+    #[test]
+    fn test_strip_link_title_after_tab() {
+        assert_eq!(strip_link_title("file.md\t\"Title\""), "file.md");
     }
 
     #[test]
