@@ -42,7 +42,10 @@ fn artifact_uri(file_path: &str) -> String {
     } else if file_path.starts_with('/') {
         // A POSIX absolute path becomes `file:///path`.
         format!("file://{encoded}")
-    } else if file_path.as_bytes().get(1) == Some(&b':') {
+    } else if file_path.as_bytes().get(1) == Some(&b':')
+        && file_path.as_bytes()[0].is_ascii_alphabetic()
+        && matches!(file_path.as_bytes().get(2), Some(b'/' | b'\\'))
+    {
         // A normalized Windows drive path (`C:/...`).
         format!("file:///{encoded}")
     } else {
@@ -217,6 +220,11 @@ mod tests {
     use crate::rules::MD032BlanksAroundLists;
     use serde_json::Value;
     use std::path::PathBuf;
+
+    #[test]
+    fn relative_path_with_colon_stays_relative() {
+        assert_eq!(artifact_uri("1:notes.md"), "1:notes.md");
+    }
 
     #[test]
     fn test_sarif_formatter_default() {
