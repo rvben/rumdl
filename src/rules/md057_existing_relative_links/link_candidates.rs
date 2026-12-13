@@ -10,10 +10,17 @@
 use super::MD057Config;
 use super::link_resolver::is_non_file_destination;
 use crate::config::MarkdownFlavor;
-use crate::lint_context::{BodyDefinition, BodyLinkDestination, CommentLinkDestination, LintContext, ParsedImage};
+use crate::lint_context::{BodyDefinition, BodyLinkDestination, CommentLinkDestination, LintContext};
 use crate::utils::frontmatter_values::{self, FrontMatterLink};
 use crate::workspace_index::{FileIndex, LinkOrigin, Md057LinkTarget};
 use pulldown_cmark::LinkType;
+
+/// A clipped image has a diagnostic position but no editable source span.
+pub(crate) struct ImageLocation {
+    pub line: usize,
+    pub start_col: usize,
+    pub editable_span: Option<std::ops::Range<usize>>,
+}
 
 /// Where in the document a candidate is written, with the parse data that a
 /// report on it needs.
@@ -21,7 +28,7 @@ pub(crate) enum CandidateKind<'c> {
     /// A link in the body.
     Body(BodyLinkDestination<'c>),
     /// An image in the body.
-    Image(&'c ParsedImage<'c>),
+    Image(ImageLocation),
     /// A reference definition in the body.
     Reference(BodyDefinition<'c>),
     /// An inline link in an HTML comment.
@@ -124,22 +131,46 @@ pub(crate) fn link_candidates<'c>(ctx: &'c LintContext<'_>) -> Vec<LinkCandidate
         });
     }
 
-    for image in ctx.images() {
+    let images = ctx
+        .images()
+        .iter()
+        .filter(|image| !matches!(image.link_type, LinkType::WikiLink { .. }))
+        .map(|image| {
+            (
+                image.line,
+                image.start_col,
+                image.byte_offset,
+                Some(image.byte_end),
+                image.url.as_ref(),
+            )
+        });
+    let clipped = ctx.clipped_labels.iter().filter_map(|label| {
+        Some((
+            label.line,
+            label.start_col,
+            label.span.start,
+            None,
+            label.image_url.as_deref()?,
+        ))
+    });
+    for (line, start_col, start, end, url) in images.chain(clipped) {
         if ctx
-            .line_info(image.line)
+            .line_info(line)
             .is_some_and(|info| info.in_front_matter || info.in_pymdown_block)
-            || matches!(image.link_type, LinkType::WikiLink { .. })
-            || ctx.is_in_shortcode(image.byte_offset)
+            || ctx.is_in_shortcode(start)
         {
             continue;
         }
-        let url = image.url.as_ref();
         if is_backtick_reference(url) || !names_file(url, flavor) {
             continue;
         }
         candidates.push(LinkCandidate {
             url,
-            kind: CandidateKind::Image(image),
+            kind: CandidateKind::Image(ImageLocation {
+                line,
+                start_col,
+                editable_span: end.map(|end| start..end),
+            }),
         });
     }
 

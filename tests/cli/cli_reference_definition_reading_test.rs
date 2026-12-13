@@ -218,6 +218,36 @@ fn links(document: &str) -> Vec<(String, String)> {
 }
 
 #[test]
+fn md054_keeps_code_brackets_in_image_descriptions() {
+    for bracket in ["[", "]"] {
+        let input = format!("![see `{bracket}`](img.png)\n");
+        let expected = format!("![see `{bracket}`][see]\n\n[see]: img.png\n");
+        let codes = |text: &str| {
+            Parser::new(text)
+                .filter_map(|event| match event {
+                    Event::Code(code) => Some(code.into_string()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(codes(&input), [bracket]);
+        for args in [
+            &["fmt", "--enable", "MD054"][..],
+            &["check", "--fix", "--enable", "MD054"][..],
+        ] {
+            let mut source = input.clone();
+            for _ in 0..2 {
+                let (_, fixed, status) = run(args, &source, Some("[MD054]\ninline = false\n"));
+                assert_eq!(status, Some(0), "{args:?} {fixed}");
+                assert_eq!(codes(&fixed), [bracket], "{fixed}");
+                assert_eq!(fixed, expected);
+                source = fixed;
+            }
+        }
+    }
+}
+
+#[test]
 fn md054_fix_keeps_every_link_destination_and_title() {
     let cases = [
         // A multi-line titled definition must not attach its title to an untitled link.
