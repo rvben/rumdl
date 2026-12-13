@@ -6,7 +6,7 @@
 //! and its resolver, also when MD057 is disabled.
 
 use crate::config::{Config, WITHHELD};
-use crate::lint_context::LintContext;
+use crate::lint_context::{LinkTargetPolicy, LintContext};
 use crate::rule::{CrossFileScope, FixCapability, LintError, LintResult, LintWarning, Rule, RuleCategory, Severity};
 use crate::rule_config_serde::RuleConfig;
 use crate::rules::md057_existing_relative_links::{begin_resolution_scope, contribute_link_targets, link_candidates};
@@ -293,11 +293,38 @@ impl MD102LinkBoundaries {
     }
 
     /// A resolved target as the globs match it. That is its path relative to
-    /// the glob root, spelled with `/`, and whether it is a directory on
-    /// disk. `None` when the target is outside the glob root.
-    fn matched_target(&self, target: &Path, origin: TargetOrigin) -> Option<(String, bool)> {
-        let path = self.root_relative_path(target)?;
-        Some((slash_path(&path), origin == TargetOrigin::Disk && target.is_dir()))
+    /// the glob root, spelled with `/`, and whether it is a directory.
+    /// `None` when the target is outside the glob root.
+    ///
+    /// A disk target is matched by its canonical path. A target from the
+    /// supplied set of `policy` is matched by its supplied path, because the
+    /// disk can hold something else at that path, or nothing.
+    fn matched_target(
+        &self,
+        target: &Path,
+        origin: TargetOrigin,
+        policy: Option<&LinkTargetPolicy>,
+    ) -> Option<(String, bool)> {
+        let (path, is_dir) = match origin {
+            TargetOrigin::Disk => (self.root_relative_path(target)?, target.is_dir()),
+            TargetOrigin::Supplied => (
+                self.supplied_root_relative_path(target)?,
+                policy.is_some_and(|policy| policy.is_supplied_directory(target)),
+            ),
+        };
+        Some((slash_path(&path), is_dir))
+    }
+
+    /// A supplied `path` relative to the glob root, without filesystem
+    /// canonicalization. A relative path is relative to the working
+    /// directory. `None` when the path is outside the glob root.
+    fn supplied_root_relative_path(&self, path: &Path) -> Option<PathBuf> {
+        let absolute = crate::workspace_index::normalize_relative_path(&std::path::absolute(path).ok()?);
+        [self.glob_root.as_deref(), self.canonical_glob_root.as_deref()]
+            .into_iter()
+            .flatten()
+            .find_map(|root| absolute.strip_prefix(root).ok())
+            .map(Path::to_path_buf)
     }
 
     fn warning(
@@ -376,7 +403,7 @@ impl Rule for MD102LinkBoundaries {
             else {
                 continue;
             };
-            let Some((target_path, is_dir)) = self.matched_target(&target, origin) else {
+            let Some((target_path, is_dir)) = self.matched_target(&target, origin, ctx.link_target_policy()) else {
                 continue;
             };
             let Some((boundary, pattern)) = boundaries
@@ -465,8 +492,10 @@ impl Rule for MD102LinkBoundaries {
             let document = self.resolver.for_document(source_file);
             for dependency in &file_index.md057_link_targets {
                 hash(dependency.target.as_bytes());
-                match document.resolve(&dependency.target, None) {
-                    LinkResolution::Target(target, origin) => match self.matched_target(&target, origin) {
+                // The lint cache does not run with a supplied set.
+                let policy = None;
+                match document.resolve(&dependency.target, policy) {
+                    LinkResolution::Target(target, origin) => match self.matched_target(&target, origin, policy) {
                         Some((path, is_dir)) => {
                             hash(if is_dir { b"directory" } else { b"file" });
                             hash(path.as_bytes());

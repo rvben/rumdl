@@ -803,6 +803,49 @@ fn a_closed_world_batch_checks_a_supplied_only_target_by_its_workspace_path() {
     );
 }
 
+const DOCS_TO_SPECS: &str = "[[MD102.boundaries]]\nsource = [\"docs/**\"]\ndeny = [\"specs/**\"]\n";
+
+/// A directory that only the supplied paths imply is a directory for the
+/// globs, as it is for MD057.
+#[test]
+fn a_closed_world_batch_matches_a_supplied_only_directory_as_a_directory() {
+    let (_temp, ws) = workspace(&format!("{ENABLE}{DOCS_TO_SPECS}"), &[]);
+    let args = ["--stdin-batch", "--stdin-batch-closed-world"];
+
+    let run = check_stdin(
+        &ws,
+        &args,
+        &batch(&[("docs/a.md", "# A\n\n[dir](../specs/)\n"), ("specs/b.md", "# B\n")]),
+    );
+
+    assert_eq!(
+        run.md102(""),
+        ["docs/a.md:3:7: [MD102] Link to 'specs' crosses boundary 'specs/**'"],
+        "{}{}",
+        run.stdout,
+        run.stderr
+    );
+    assert!(!ws.join("specs").exists(), "control: the directory is not on disk");
+}
+
+/// A target that only the batch supplies is matched by its supplied path. A
+/// symlink on disk at the same path does not change it.
+#[cfg(unix)]
+#[test]
+fn a_closed_world_batch_matches_a_supplied_only_target_through_a_disk_symlink_by_its_supplied_path() {
+    let (_temp, ws) = workspace(&format!("{ENABLE}{DOCS_TO_SPECS}"), &[("public/p.md", "# P\n")]);
+    let args = ["--stdin-batch", "--stdin-batch-closed-world"];
+    let input = batch(&[("docs/a.md", "# A\n\n[file](../specs/b.md)\n"), ("specs/b.md", "# B\n")]);
+    let expected = ["docs/a.md:3:8: [MD102] Link to 'specs/b.md' crosses boundary 'specs/**'"];
+
+    let without_symlink = check_stdin(&ws, &args, &input);
+    std::os::unix::fs::symlink(ws.join("public"), ws.join("specs")).unwrap();
+    let with_symlink = check_stdin(&ws, &args, &input);
+
+    assert_eq!(without_symlink.md102(""), expected, "{}", without_symlink.stdout);
+    assert_eq!(with_symlink.md102(""), expected, "{}", with_symlink.stdout);
+}
+
 /// Markdown linted inside another file is not a document for MD102, as for
 /// MD057: no boundary warning and no not-evaluated warning.
 #[test]
