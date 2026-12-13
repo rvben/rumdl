@@ -158,13 +158,17 @@ fn measure_rule_time_with_context<R: Rule + ?Sized>(rule: &R, ctx: &LintContext,
 
 /// Measure LintContext construction time
 fn measure_context_time(content: &str, iterations: usize) -> Duration {
+    measure_context_time_for_flavor(content, MarkdownFlavor::Standard, iterations)
+}
+
+fn measure_context_time_for_flavor(content: &str, flavor: MarkdownFlavor, iterations: usize) -> Duration {
     // Warm-up
-    let _ = LintContext::new(content, MarkdownFlavor::Standard, None);
+    let _ = LintContext::new(content, flavor, None);
 
     let mut times: Vec<Duration> = (0..iterations)
         .map(|_| {
             let start = MeasurementClock::now();
-            let _ = LintContext::new(content, MarkdownFlavor::Standard, None);
+            let _ = LintContext::new(content, flavor, None);
             start.elapsed()
         })
         .collect();
@@ -437,6 +441,34 @@ fn test_md057_warning_columns_linear_complexity() {
             .collect();
         assert_linear_complexity(&format!("MD057 {name}"), &times, 3.0);
     }
+}
+
+#[test]
+fn test_md061_inline_code_linear_complexity() {
+    let rule = MD061ForbiddenTerms::new(vec!["TODO".to_string()], true);
+    let times = [1024, 2048, 4096].map(|count| {
+        let content = format!("{}TODO\n", "`TODO`\n".repeat(count));
+        let ctx = LintContext::new(&content, MarkdownFlavor::Standard, None);
+        let warnings = rule.check(&ctx).unwrap();
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0].line, count + 1);
+        measure_rule_time_with_context(&rule, &ctx, 5)
+    });
+    assert_linear_complexity("MD061 inline code", &times, 3.0);
+}
+
+#[test]
+fn test_md061_warning_columns_linear_complexity() {
+    let rule = MD061ForbiddenTerms::new(vec!["TODO".to_string()], true);
+    let times = [1024, 2048, 4096].map(|count| {
+        let content = "é😄 TODO ".repeat(count);
+        let ctx = LintContext::new(&content, MarkdownFlavor::Standard, None);
+        let warnings = rule.check(&ctx).unwrap();
+        assert_eq!(warnings.len(), count);
+        assert_eq!(warnings[count - 1].end_column, count * 8);
+        measure_rule_time_with_context(&rule, &ctx, 5)
+    });
+    assert_linear_complexity("MD061 warning columns", &times, 3.0);
 }
 
 /// Literal directives in many code ranges must not make every live directive
@@ -2042,6 +2074,33 @@ fn test_lint_context_construction_linear_complexity() {
         .collect();
 
     assert_linear_complexity("LintContext::new", &durations, 6.0);
+}
+
+#[test]
+fn test_mkdocs_container_code_spans_linear_complexity() {
+    // Both the primary parse and the dedented admonitions contribute spans.
+    let durations: Vec<_> = [512, 1024, 2048]
+        .into_iter()
+        .map(|count| {
+            let spans = "`a` `b` `c` `d` `e` `f` `g` `h`";
+            let content = format!("{spans}\n\n!!! note\n\n    {spans}\n\n").repeat(count);
+            measure_context_time_for_flavor(&content, MarkdownFlavor::MkDocs, 3)
+        })
+        .collect();
+    assert_linear_complexity("MkDocs container code spans", &durations, 3.0);
+}
+
+#[test]
+fn test_myst_html_blocks_linear_complexity() {
+    // Both the number of HTML blocks and the lines outside them grow together.
+    let durations: Vec<_> = [1024, 2048, 4096]
+        .into_iter()
+        .map(|count| {
+            let content = "<div>word</div>\n\n(label)=\n\n".repeat(count);
+            measure_context_time_for_flavor(&content, MarkdownFlavor::MyST, 3)
+        })
+        .collect();
+    assert_linear_complexity("MyST targets between HTML blocks", &durations, 3.0);
 }
 
 #[test]

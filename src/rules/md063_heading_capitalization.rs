@@ -1711,58 +1711,11 @@ impl Rule for MD063HeadingCapitalization {
     }
 
     fn fix(&self, ctx: &crate::lint_context::LintContext) -> Result<String, LintError> {
-        let content = ctx.content;
-
-        if content.is_empty() {
-            return Ok(content.to_string());
-        }
-
-        let lines = ctx.raw_lines();
-        let mut fixed_lines: Vec<String> = lines.iter().map(|&s| s.to_string()).collect();
-
-        let style = self.resolve_style(ctx);
-        for parsed in self.enabled_headings(ctx) {
-            let line_num = parsed.line_num - 1;
-            let line_info = parsed.line_info;
-            let heading = parsed.heading;
-            let original_text = &heading.raw_text;
-            let fixed_text = self.apply_heading_capitalization(ctx, line_num, heading, style);
-
-            if original_text != &fixed_text {
-                let line = line_info.content(ctx.content);
-                // A setext heading's text is the whole paragraph its
-                // underline ends, so each of those lines keeps its own words.
-                if heading.text_lines > 1 {
-                    let first_idx = line_num + 1 - heading.text_lines;
-                    if let Some(rewritten) = self.fix_setext_heading_span(
-                        ctx,
-                        first_idx,
-                        line_num,
-                        heading,
-                        parsed.is_blockquote(),
-                        &fixed_text,
-                    ) {
-                        fixed_lines[first_idx..=line_num].clone_from_slice(&rewritten);
-                    }
-                    continue;
-                }
-                fixed_lines[line_num] = match heading.style {
-                    crate::lint_context::HeadingStyle::ATX => self.fix_atx_heading(line, heading, &fixed_text),
-                    _ => self.fix_setext_heading(line, heading, &fixed_text),
-                };
-            }
-        }
-
-        // Reconstruct content preserving line endings
-        let mut result = String::with_capacity(content.len());
-        for (i, line) in fixed_lines.iter().enumerate() {
-            result.push_str(line);
-            if i < fixed_lines.len() - 1 || content.ends_with('\n') {
-                result.push('\n');
-            }
-        }
-
-        Ok(result)
+        let warnings = self.check(ctx)?;
+        let warnings =
+            crate::utils::fix_utils::filter_warnings_by_inline_config(warnings, ctx.inline_config(), self.name());
+        crate::utils::fix_utils::apply_warning_fixes(ctx.content, &warnings)
+            .map_err(crate::rule::LintError::InvalidInput)
     }
 
     fn as_any(&self) -> &dyn std::any::Any {
@@ -5022,5 +4975,19 @@ mod mdx_tag_capitalization_tests {
             fixed(HeadingCapStyle::TitleCase, html),
             "Hello <span title=\"literal\nfriend\">world</span> After\n===\n"
         );
+    }
+}
+
+#[cfg(test)]
+mod crlf_fix_tests {
+    use super::*;
+    use crate::{lint_context::LintContext, rule::Rule};
+
+    #[test]
+    fn fix_preserves_crlf_line_endings() {
+        let rule = MD063HeadingCapitalization::default();
+        let content = "# hello world\r\n\r\nbody\r\n";
+        let ctx = LintContext::new(content, crate::config::MarkdownFlavor::Standard, None);
+        assert_eq!(rule.fix(&ctx).unwrap(), "# Hello World\r\n\r\nbody\r\n");
     }
 }

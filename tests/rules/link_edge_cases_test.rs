@@ -289,14 +289,15 @@ fn test_md039_escaped_characters() {
     // All four are valid links and should have spaces detected
     assert_eq!(result.len(), 4, "Should detect spaces in all links with escaped chars");
 
-    // Escaped characters should be preserved
     let fixed = rule.fix(&ctx).unwrap();
-    println!("Fixed content:\n{fixed}");
-    // MD039 removes spaces while preserving escaped characters
-    assert!(fixed.contains("[link\\]](url1)"));
-    assert!(fixed.contains("[\\[link](url2)"));
-    assert!(fixed.contains("[link\\](url3)")); // Trailing spaces removed, backslash preserved
-    assert!(fixed.contains("[\\tlink](url4)"));
+    // The third backslash would escape the closing bracket and break the link.
+    assert!(result[2].fix.is_none());
+    assert_eq!(
+        fixed,
+        "[link\\]](url1)\n[\\[link](url2)\n[ link\\  ](url3)\n[\\tlink](url4)"
+    );
+    let reparsed = LintContext::new(&fixed, rumdl_lib::config::MarkdownFlavor::Standard, None);
+    assert_eq!(reparsed.links().len(), 4);
 }
 
 #[test]

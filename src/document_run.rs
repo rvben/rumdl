@@ -146,7 +146,7 @@ impl<'a> DocumentRun<'a> {
 
     pub fn analyze_raw(&self) -> (Result<Vec<LintWarning>, LintError>, FileIndex) {
         if let Some(scan) = self.conflict_scan {
-            let result = crate::analyze_scanned_document(
+            let (result, _) = crate::analyze_scanned_document(
                 scan,
                 self.rules,
                 self.verbose,
@@ -171,6 +171,12 @@ impl<'a> DocumentRun<'a> {
     /// still available. Every rewrite invalidates that analysis; subsequent
     /// iterations build a fresh context as they do in `fix`.
     pub fn analyze_and_fix(&self, max_iterations: usize) -> DocumentFormatResult {
+        self.analyze_and_fix_with_index(max_iterations).0
+    }
+
+    /// Also return the index computed alongside `remaining_warnings`. It belongs
+    /// to the prepared text only and expires on any further edit.
+    pub fn analyze_and_fix_with_index(&self, max_iterations: usize) -> (DocumentFormatResult, Option<FileIndex>) {
         // The fix engine works on LF input. Preserve the separate operations'
         // diagnostic offsets and line-ending restoration for other input.
         // Virtual link policies also belong to analysis, while `fix` uses the
@@ -179,12 +185,15 @@ impl<'a> DocumentRun<'a> {
             let (warnings, file_index) = self.analyze_raw();
             let fixes = self.invalid_utf8.is_none() && warnings.as_ref().is_ok_and(|warnings| !warnings.is_empty());
             let fixes = fixes.then(|| self.fix(max_iterations));
-            return DocumentFormatResult {
-                warnings,
-                file_index,
-                fixes,
-                remaining_warnings: None,
-            };
+            return (
+                DocumentFormatResult {
+                    warnings,
+                    file_index,
+                    fixes,
+                    remaining_warnings: None,
+                },
+                None,
+            );
         }
         let scan;
         let scan = match self.conflict_scan {
@@ -403,15 +412,17 @@ mod tests {
             .into_iter()
             .filter(|r| r.name() == "MD009" || r.name() == "MD018")
             .collect();
-        let result = DocumentRun::new("\u{feff}#Title\n\ntext   \n", &rules, &config).analyze_and_fix(100);
+        let (result, fixed_index) =
+            DocumentRun::new("\u{feff}#Title\n\ntext   \n", &rules, &config).analyze_and_fix_with_index(100);
         let (text, _) = result.fixes.expect("prepared fix").unwrap();
         assert_eq!(text, "\u{feff}#Title\n\ntext\n");
         let remaining = result.remaining_warnings.expect("final analysis was reused").unwrap();
         assert_eq!(remaining.len(), 1);
         assert!(remaining[0].fix.is_some());
         assert_eq!(remaining[0].fix.as_ref().unwrap().range, 3..9);
-        let fresh = DocumentRun::new(&text, &rules, &config).analyze().unwrap().warnings;
-        assert_eq!(remaining, fresh);
+        let fresh = DocumentRun::new(&text, &rules, &config).analyze().unwrap();
+        assert_eq!(remaining, fresh.warnings);
+        assert_eq!(fixed_index.unwrap().content_hash, fresh.file_index.content_hash);
     }
 
     #[test]
