@@ -304,6 +304,24 @@ fn a_gap_that_would_complete_a_list_marker_is_not_reported() {
 // --- Opaque units: spaced on the outside, never changed inside ---
 
 #[test]
+fn spacing_does_not_split_code_across_math_delimiters() {
+    let rule = rule();
+    assert_keeps(&rule, "$x`a$ 中文test中文`\n");
+    assert_keeps(&rule, "$x`a$中文`\n");
+    assert_fixes(
+        &rule,
+        "é 中文`a中b`中文 and $x`a$中文test` and 中文test\r\n",
+        "é 中文 `a中b` 中文 and $x`a$中文test` and 中文 test\r\n",
+    );
+    // The same backtick can open a span in one reading and close it in the other.
+    assert_fixes(
+        &rule,
+        "中文$x`a$中` and `常test` and 中文test\n",
+        "中文 $x`a$中` and `常test` and 中文 test\n",
+    );
+}
+
+#[test]
 fn code_spans_math_spans_links_and_urls_are_one_latin_unit() {
     let rule = rule();
     assert_fixes(&rule, "中文`code`中文\n", "中文 `code` 中文\n");

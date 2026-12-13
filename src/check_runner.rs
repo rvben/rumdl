@@ -954,6 +954,92 @@ pub fn perform_check_run(ctx: &CheckRunContext<'_>) -> CheckRunOutcome {
         )
     };
 
+    // An aborted traversal is incomplete, irrespective of finding severity filters.
+    had_tool_error |= tool_run_state.aborted();
+
+    // Policy warnings are gathered from workers and emitted once per invocation.
+    let mut tool_policy_warnings = tool_run_state.warnings();
+    let mut invocation_error = None;
+    if !tool_run_state.checked_anything() {
+        use rumdl_lib::code_block_tools::OnMissing;
+        let policies: Vec<_> = config_groups
+            .iter()
+            .filter(|g| g.config.code_block_tools.enabled)
+            .map(|g| g.config.code_block_tools.on_no_tools_run)
+            .collect();
+        if policies
+            .iter()
+            .any(|p| matches!(p, OnMissing::Fail | OnMissing::FailFast))
+        {
+            had_tool_error = true;
+            invocation_error = Some(NO_TOOLS_MESSAGE);
+            report_no_tools_error(args);
+        } else if policies.contains(&OnMissing::Warn) {
+            tool_policy_warnings
+                .push("code-block-tools: no tools executed and no valid cached tool results were used".into());
+        }
+    }
+    config_warning |= !tool_policy_warnings.is_empty();
+    if !args.silent {
+        for message in tool_policy_warnings {
+            if args.stderr {
+                println!("{} {message}", rumdl_lib::utils::warning_label("config warning"));
+            } else {
+                eprintln!("{} {message}", rumdl_lib::utils::warning_label("config warning"));
+            }
+        }
+    }
+
+    if let Some(plan) = &preflight {
+        if had_tool_error
+            || tool_run_state.aborted()
+            || (args.deny_config_warnings && (config_warning || external_config_warning))
+        {
+            reflow_hint = None;
+            files_fixed = 0;
+            summary_issues_fixed = 0;
+            restore_preflight_diagnostics(plan, 0, &mut batch_file_warnings, args, project_root);
+            report_preflight_notice(
+                args,
+                "Preflight failed; no files were written by rumdl. Planned changes were discarded.",
+            );
+        } else {
+            match plan.apply() {
+                Ok(written) => files_fixed = written,
+                Err(failure) => {
+                    reflow_hint = None;
+                    had_tool_error = true;
+                    has_errors = true;
+                    has_issues = true;
+                    files_fixed = failure.written;
+                    summary_issues_fixed = 0;
+                    restore_preflight_diagnostics(plan, failure.written, &mut batch_file_warnings, args, project_root);
+                    total_issues += 1;
+                    let display_path = crate::file_processor::resolve_discovered_display_path(
+                        &failure.path.to_string_lossy(),
+                        args.show_full_path,
+                        project_root,
+                    );
+                    if let Some((_, warnings)) = batch_file_warnings.iter_mut().find(|(path, _)| *path == display_path)
+                    {
+                        warnings.push(failure.warning());
+                    } else {
+                        batch_file_warnings.push((display_path, vec![failure.warning()]));
+                    }
+                    let message = if failure.written == 0 {
+                        "Preflight failed; no files were written by rumdl.".to_string()
+                    } else {
+                        format!(
+                            "Preflight apply failed after writing {} file(s); earlier writes were retained.",
+                            failure.written
+                        )
+                    };
+                    report_preflight_notice(args, &message);
+                }
+            }
+        }
+    }
+
     // Phase 2: Run cross-file checks if needed
     // Joined before returning: see the spawn below.
     let mut index_drop: Option<std::thread::JoinHandle<()>> = None;
@@ -974,11 +1060,21 @@ pub fn perform_check_run(ctx: &CheckRunContext<'_>) -> CheckRunOutcome {
             );
         }
 
+        // Cross-file checks and the persisted snapshot describe the same
+        // writes, including a partially applied preflight batch.
+        if let Some(plan) = &preflight {
+            plan.publish_indices(files_fixed, &mut file_indices);
+        }
+
         // Incremental update: only files the snapshot did not already hold
         let updated_count = file_indices.len();
         let skipped_count = total_files_processed - updated_count;
         rumdl_lib::time_section!("workspace: update stale file indexes", {
-            for (path, file_index) in file_indices {
+            for (path, mut file_index) in file_indices {
+                file_index.indexing_config = file_group_map
+                    .get(&path)
+                    .and_then(|&group| config_groups[group].cache_hashes.as_ref())
+                    .map(|hashes| hashes.indexing_config);
                 workspace_index.update_file(&path, file_index);
             }
         });
@@ -1120,92 +1216,6 @@ pub fn perform_check_run(ctx: &CheckRunContext<'_>) -> CheckRunOutcome {
         // killed mid-free leaves mimalloc's delayed-free state set, so its exit
         // cleanup spins forever.
         index_drop = Some(std::thread::spawn(move || drop(workspace_index)));
-    }
-
-    // An aborted traversal is incomplete, irrespective of finding severity filters.
-    had_tool_error |= tool_run_state.aborted();
-
-    // Policy warnings are gathered from workers and emitted once per invocation.
-    let mut tool_policy_warnings = tool_run_state.warnings();
-    let mut invocation_error = None;
-    if !tool_run_state.checked_anything() {
-        use rumdl_lib::code_block_tools::OnMissing;
-        let policies: Vec<_> = config_groups
-            .iter()
-            .filter(|g| g.config.code_block_tools.enabled)
-            .map(|g| g.config.code_block_tools.on_no_tools_run)
-            .collect();
-        if policies
-            .iter()
-            .any(|p| matches!(p, OnMissing::Fail | OnMissing::FailFast))
-        {
-            had_tool_error = true;
-            invocation_error = Some(NO_TOOLS_MESSAGE);
-            report_no_tools_error(args);
-        } else if policies.contains(&OnMissing::Warn) {
-            tool_policy_warnings
-                .push("code-block-tools: no tools executed and no valid cached tool results were used".into());
-        }
-    }
-    config_warning |= !tool_policy_warnings.is_empty();
-    if !args.silent {
-        for message in tool_policy_warnings {
-            if args.stderr {
-                println!("{} {message}", rumdl_lib::utils::warning_label("config warning"));
-            } else {
-                eprintln!("{} {message}", rumdl_lib::utils::warning_label("config warning"));
-            }
-        }
-    }
-
-    if let Some(plan) = &preflight {
-        if had_tool_error
-            || tool_run_state.aborted()
-            || (args.deny_config_warnings && (config_warning || external_config_warning))
-        {
-            reflow_hint = None;
-            files_fixed = 0;
-            summary_issues_fixed = 0;
-            restore_preflight_diagnostics(plan, 0, &mut batch_file_warnings, args, project_root);
-            report_preflight_notice(
-                args,
-                "Preflight failed; no files were written by rumdl. Planned changes were discarded.",
-            );
-        } else {
-            match plan.apply() {
-                Ok(written) => files_fixed = written,
-                Err(failure) => {
-                    reflow_hint = None;
-                    had_tool_error = true;
-                    has_errors = true;
-                    has_issues = true;
-                    files_fixed = failure.written;
-                    summary_issues_fixed = 0;
-                    restore_preflight_diagnostics(plan, failure.written, &mut batch_file_warnings, args, project_root);
-                    total_issues += 1;
-                    let display_path = crate::file_processor::resolve_discovered_display_path(
-                        &failure.path.to_string_lossy(),
-                        args.show_full_path,
-                        project_root,
-                    );
-                    if let Some((_, warnings)) = batch_file_warnings.iter_mut().find(|(path, _)| *path == display_path)
-                    {
-                        warnings.push(failure.warning());
-                    } else {
-                        batch_file_warnings.push((display_path, vec![failure.warning()]));
-                    }
-                    let message = if failure.written == 0 {
-                        "Preflight failed; no files were written by rumdl.".to_string()
-                    } else {
-                        format!(
-                            "Preflight apply failed after writing {} file(s); earlier writes were retained.",
-                            failure.written
-                        )
-                    };
-                    report_preflight_notice(args, &message);
-                }
-            }
-        }
     }
 
     // Emit batch output for collection formats

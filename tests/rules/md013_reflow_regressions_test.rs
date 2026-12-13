@@ -2612,7 +2612,7 @@ fn a_tab_padded_item_keeps_the_blocks_a_later_line_opens() {
         "-\t`x.  E` w w w w w w w\n      > H j\n",
         10,
         &[Mode::SemanticLineBreaks],
-        "-\t`x.  E`\n  w w w w\n  w w w\n      > H\n      > j\n",
+        "-\t`x.  E`\n    w w w\n    w w w\n    w\n      > H\n      > j\n",
     );
 }
 

@@ -7,9 +7,9 @@ fn test_all_rules_returns_all_rules() {
     let config = Config::default();
     let rules = all_rules(&config);
 
-    // Should return all <!-- RULE_COUNT -->94<!-- /RULE_COUNT --> rules as defined
-    // in the RULES array (highest rule <!-- RULE_MAX -->MD100<!-- /RULE_MAX -->)
-    const EXPECTED_RULE_COUNT: usize = 94;
+    // Should return all <!-- RULE_COUNT -->95<!-- /RULE_COUNT --> rules as defined
+    // in the RULES array (highest rule <!-- RULE_MAX -->MD101<!-- /RULE_MAX -->)
+    const EXPECTED_RULE_COUNT: usize = 95;
     assert_eq!(rules.len(), EXPECTED_RULE_COUNT);
 
     // Verify some specific rules are present

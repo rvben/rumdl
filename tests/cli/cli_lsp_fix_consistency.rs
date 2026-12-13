@@ -480,6 +480,7 @@ fn get_test_content_for_rule(rule_name: &str) -> Option<&'static str> {
         "MD098" => Some("<!-- rumdl-disable-line -->"),
         "MD099" => Some("Press &uarr; to move."),
         "MD100" => Some(r"foo\.bar"),
+        "MD101" => Some("```\ncode\n  ```\n"),
         // Invalid UTF-8 cannot be expressed in a &str; the rule is Unfixable either way.
         "MD094" => Some("Caf\u{FFFD}"),
         "MD095" => Some("[Trust me bro!](https://\u{0435}xample.com)"),

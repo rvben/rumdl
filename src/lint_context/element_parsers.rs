@@ -216,12 +216,19 @@ pub(super) fn container_code_spans(
     existing_ranges: &[(usize, usize)],
 ) -> Vec<(usize, usize)> {
     let mut extra_ranges = Vec::new();
+    let mut remaining = existing_ranges;
     visit_container_inline_sources(flavor, content, lines, &['`'], false, |source, line_map| {
         for (event, range) in Parser::new(source).into_offset_iter() {
             if let Event::Code(_) = event {
                 let start = dedented_to_original(range.start, line_map);
                 let end = dedented_to_original(range.end, line_map);
-                if !existing_ranges.iter().any(|&(s, e)| s < end && e > start) {
+                // Both the primary spans and the mapped container spans arrive in
+                // source order. Keep a primary span until it ends, since it can
+                // overlap several spans in the dedented reading.
+                while remaining.first().is_some_and(|&(_, stop)| stop <= start) {
+                    remaining = &remaining[1..];
+                }
+                if remaining.first().is_none_or(|&(begin, _)| begin >= end) {
                     extra_ranges.push((start, end));
                 }
             }
@@ -786,6 +793,45 @@ fn byte_to_line(line_offsets: &[usize], byte_offset: usize) -> usize {
     match line_offsets.binary_search(&byte_offset) {
         Ok(idx) => idx + 1,
         Err(idx) => idx.max(1),
+    }
+}
+
+#[test]
+fn container_code_spans_respect_half_open_primary_ranges() {
+    use crate::lint_context::LintContext;
+
+    for (flavor, source) in [
+        (
+            MarkdownFlavor::MkDocs,
+            "!!! note\n\n    `α` `b`\n\ntext\n\n!!! tip\n\n    `c` `d`\n",
+        ),
+        (
+            MarkdownFlavor::MDX,
+            "<Box>\n`α` `b`\n</Box>\n\ntext\n\n<Box>\n`c` `d`\n</Box>\n",
+        ),
+    ] {
+        let ctx = LintContext::new(source, flavor, None);
+        let [a, b, c, d] = ["`α`", "`b`", "`c`", "`d`"].map(|text| {
+            let start = source.find(text).unwrap();
+            (start, start + text.len())
+        });
+        for existing in [
+            vec![],
+            vec![(a.1, b.0), (c.1, d.0)],
+            vec![a, c],
+            vec![(a.1 - 1, c.0 + 1)],
+            vec![(b.0 + 1, b.1 - 1), d],
+        ] {
+            let expected: Vec<_> = [a, b, c, d]
+                .into_iter()
+                .filter(|&(start, end)| !existing.iter().any(|&(s, e)| s < end && e > start))
+                .collect();
+            assert_eq!(
+                container_code_spans(flavor, source, &ctx.lines, &existing),
+                expected,
+                "{flavor:?} with {existing:?}"
+            );
+        }
     }
 }
 

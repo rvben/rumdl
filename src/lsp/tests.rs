@@ -127,7 +127,7 @@ fn test_is_valid_rule_name() {
     // Invalid rule names - not in alias map
     assert!(!is_valid_rule_name("MD000")); // doesn't exist
     assert!(!is_valid_rule_name("MD999")); // doesn't exist
-    assert!(!is_valid_rule_name("MD101")); // doesn't exist
+    assert!(!is_valid_rule_name("MD102")); // doesn't exist
     assert!(!is_valid_rule_name("INVALID"));
     assert!(!is_valid_rule_name("not-a-rule"));
     assert!(!is_valid_rule_name(""));

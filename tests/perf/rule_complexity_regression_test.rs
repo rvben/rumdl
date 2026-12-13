@@ -158,13 +158,17 @@ fn measure_rule_time_with_context<R: Rule + ?Sized>(rule: &R, ctx: &LintContext,
 
 /// Measure LintContext construction time
 fn measure_context_time(content: &str, iterations: usize) -> Duration {
+    measure_context_time_for_flavor(content, MarkdownFlavor::Standard, iterations)
+}
+
+fn measure_context_time_for_flavor(content: &str, flavor: MarkdownFlavor, iterations: usize) -> Duration {
     // Warm-up
-    let _ = LintContext::new(content, MarkdownFlavor::Standard, None);
+    let _ = LintContext::new(content, flavor, None);
 
     let mut times: Vec<Duration> = (0..iterations)
         .map(|_| {
             let start = MeasurementClock::now();
-            let _ = LintContext::new(content, MarkdownFlavor::Standard, None);
+            let _ = LintContext::new(content, flavor, None);
             start.elapsed()
         })
         .collect();
@@ -437,6 +441,34 @@ fn test_md057_warning_columns_linear_complexity() {
             .collect();
         assert_linear_complexity(&format!("MD057 {name}"), &times, 3.0);
     }
+}
+
+#[test]
+fn test_md061_inline_code_linear_complexity() {
+    let rule = MD061ForbiddenTerms::new(vec!["TODO".to_string()], true);
+    let times = [1024, 2048, 4096].map(|count| {
+        let content = format!("{}TODO\n", "`TODO`\n".repeat(count));
+        let ctx = LintContext::new(&content, MarkdownFlavor::Standard, None);
+        let warnings = rule.check(&ctx).unwrap();
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0].line, count + 1);
+        measure_rule_time_with_context(&rule, &ctx, 5)
+    });
+    assert_linear_complexity("MD061 inline code", &times, 3.0);
+}
+
+#[test]
+fn test_md061_warning_columns_linear_complexity() {
+    let rule = MD061ForbiddenTerms::new(vec!["TODO".to_string()], true);
+    let times = [1024, 2048, 4096].map(|count| {
+        let content = "é😄 TODO ".repeat(count);
+        let ctx = LintContext::new(&content, MarkdownFlavor::Standard, None);
+        let warnings = rule.check(&ctx).unwrap();
+        assert_eq!(warnings.len(), count);
+        assert_eq!(warnings[count - 1].end_column, count * 8);
+        measure_rule_time_with_context(&rule, &ctx, 5)
+    });
+    assert_linear_complexity("MD061 warning columns", &times, 3.0);
 }
 
 /// Literal directives in many code ranges must not make every live directive
@@ -1576,6 +1608,115 @@ fn test_md088_spaces_on_one_line_linear_complexity() {
     }
 }
 
+/// Attribute lists that never close are each settled in one lookup, so a
+/// paragraph full of them is not rescanned once per opener. Wide openers make a
+/// rescan of their line cost more than the linear work.
+#[test]
+fn test_md088_unclosed_attribute_lists_linear_complexity() {
+    let rule = MD088QuotesDashes::from_config(&rumdl_lib::config::Config::default());
+    for (name, flavor, unit) in [
+        (
+            "one line",
+            MarkdownFlavor::MkDocs,
+            "{.x                                                             ",
+        ),
+        ("one Pandoc paragraph", MarkdownFlavor::Pandoc, "Para {.x and\n"),
+    ] {
+        let durations: Vec<_> = [4000, 8000, 16000]
+            .into_iter()
+            .map(|count| {
+                let content = format!("{}and \u{201C}q\u{201D}.\n", unit.repeat(count));
+                let ctx = LintContext::new(&content, flavor, None);
+                let warnings = rule.check(&ctx).unwrap();
+                assert_eq!(warnings.len(), 2, "{name}");
+                assert!(warnings.iter().all(|w| w.fix.is_some()), "{name}");
+                measure_rule_time_with_context(&*rule, &ctx, 3)
+            })
+            .collect();
+        assert_linear_complexity(&format!("MD088 unclosed attribute lists, {name}"), &durations, 3.0);
+    }
+    // Lists a quote line ends are settled together, not rescanned per opener.
+    let durations: Vec<_> = [4000, 8000, 16000]
+        .into_iter()
+        .map(|count| {
+            let content = format!(
+                "> {}\n>\n> and \u{201C}q\u{201D}.}}\n",
+                "{.x                                                             ".repeat(count)
+            );
+            let ctx = LintContext::new(&content, MarkdownFlavor::Pandoc, None);
+            let warnings = rule.check(&ctx).unwrap();
+            assert_eq!(warnings.len(), 2);
+            assert!(warnings.iter().all(|w| w.fix.is_some()));
+            measure_rule_time_with_context(&*rule, &ctx, 3)
+        })
+        .collect();
+    assert_linear_complexity("MD088 attribute lists a quote line ends", &durations, 3.0);
+    // Closed lists in prose on one long line find that line's end once.
+    let durations: Vec<_> = [20000, 40000, 80000]
+        .into_iter()
+        .map(|count| {
+            let content = format!("Para {}and \u{201C}q\u{201D}.\n", "{.x} ".repeat(count));
+            let ctx = LintContext::new(&content, MarkdownFlavor::Pandoc, None);
+            let warnings = rule.check(&ctx).unwrap();
+            assert_eq!(warnings.len(), 2);
+            assert!(warnings.iter().all(|w| w.fix.is_some()));
+            measure_rule_time_with_context(&*rule, &ctx, 3)
+        })
+        .collect();
+    assert_linear_complexity("MD088 closed attribute lists on one line", &durations, 3.0);
+}
+
+/// MD088 reads the HTML of a MkDocs container once per container depth, not
+/// once per distinct indentation of its lines: a body whose lines are each
+/// indented differently costs about what one of the same size at a single
+/// indentation does.
+#[test]
+fn test_md088_container_html_indentation_scaling() {
+    let rule = MD088QuotesDashes::from_config(&rumdl_lib::config::Config::default());
+    let count = 400;
+    let time = |indent: &dyn Fn(usize) -> usize| {
+        // Each line is the same size whatever its indentation.
+        let body: String = (0..count)
+            .map(|i| {
+                let pad = 4 * count - indent(i);
+                format!(
+                    "{}<b>x</b> \u{201C}q\u{201D}{}\n",
+                    " ".repeat(indent(i)),
+                    "z".repeat(pad)
+                )
+            })
+            .collect();
+        let content = format!("!!! note\n\n{body}");
+        let ctx = LintContext::new(&content, MarkdownFlavor::MkDocs, None);
+        rule.check(&ctx).unwrap();
+        measure_rule_time_with_context(&*rule, &ctx, 3)
+    };
+    let uniform = time(&|_| 4);
+    let distinct = time(&|i| 4 + 4 * i);
+    let ratio = distinct.as_secs_f64() / uniform.as_secs_f64();
+    println!("MD088 container HTML, distinct over uniform indentation: {ratio:.2}x");
+    assert!(ratio < 5.0, "each indentation is read again: {ratio:.2}x");
+}
+
+/// MD088 looks for the end tag of a `<script>` start tag once, not once per start
+/// tag in a document full of unclosed ones.
+#[test]
+fn test_md088_unclosed_script_elements_linear_complexity() {
+    let rule = MD088QuotesDashes::from_config(&rumdl_lib::config::Config::default());
+    let durations: Vec<_> = [2000, 4000, 8000]
+        .into_iter()
+        .map(|count| {
+            let content = format!("Say \u{201C}q\u{201D}.\n\n{}", "A <script> b\n\n".repeat(count));
+            let ctx = LintContext::new(&content, MarkdownFlavor::Standard, None);
+            let warnings = rule.check(&ctx).unwrap();
+            assert_eq!(warnings.len(), 2);
+            assert!(warnings.iter().all(|w| w.fix.is_some()));
+            measure_rule_time_with_context(&*rule, &ctx, 3)
+        })
+        .collect();
+    assert_linear_complexity("MD088 unclosed script elements", &durations, 3.0);
+}
+
 /// Assert linear complexity by checking growth ratios
 fn assert_linear_complexity(name: &str, durations: &[Duration], threshold: f64) {
     assert!(durations.len() >= 3, "Need at least 3 measurements for ratio check");
@@ -1933,6 +2074,33 @@ fn test_lint_context_construction_linear_complexity() {
         .collect();
 
     assert_linear_complexity("LintContext::new", &durations, 6.0);
+}
+
+#[test]
+fn test_mkdocs_container_code_spans_linear_complexity() {
+    // Both the primary parse and the dedented admonitions contribute spans.
+    let durations: Vec<_> = [512, 1024, 2048]
+        .into_iter()
+        .map(|count| {
+            let spans = "`a` `b` `c` `d` `e` `f` `g` `h`";
+            let content = format!("{spans}\n\n!!! note\n\n    {spans}\n\n").repeat(count);
+            measure_context_time_for_flavor(&content, MarkdownFlavor::MkDocs, 3)
+        })
+        .collect();
+    assert_linear_complexity("MkDocs container code spans", &durations, 3.0);
+}
+
+#[test]
+fn test_myst_html_blocks_linear_complexity() {
+    // Both the number of HTML blocks and the lines outside them grow together.
+    let durations: Vec<_> = [1024, 2048, 4096]
+        .into_iter()
+        .map(|count| {
+            let content = "<div>word</div>\n\n(label)=\n\n".repeat(count);
+            measure_context_time_for_flavor(&content, MarkdownFlavor::MyST, 3)
+        })
+        .collect();
+    assert_linear_complexity("MyST targets between HTML blocks", &durations, 3.0);
 }
 
 #[test]
@@ -2879,6 +3047,36 @@ fn test_md054_long_line_linear_complexity() {
     }
 }
 
+/// A label left open is read up to the next bracket, each definition the line
+/// reading takes is found in one lookup, and so is the close of each fence, so
+/// neither a paragraph of open labels, a long list of definitions nor a run of
+/// unclosed fences is rescanned once per line.
+#[test]
+fn test_md054_definition_reading_linear_complexity() {
+    let rule = MD054LinkImageStyle::new(true, true, true, false, true, true);
+    for (name, flavor, unit) in [
+        ("open labels", MarkdownFlavor::MkDocs, "[a\n"),
+        ("definitions", MarkdownFlavor::Standard, "[d{}]: /d{}\n"),
+        ("unclosed fences", MarkdownFlavor::MkDocs, "```a\n"),
+    ] {
+        let durations: Vec<_> = [4000, 8000, 16000]
+            .into_iter()
+            .map(|count| {
+                let lines: String = (0..count).map(|i| unit.replace("{}", &i.to_string())).collect();
+                let content = if name == "open labels" {
+                    format!("{lines}[x](/u)\n")
+                } else {
+                    format!("[x](/u)\n\n{lines}")
+                };
+                let ctx = LintContext::new(&content, flavor, None);
+                assert_eq!(rule.check(&ctx).unwrap().len(), 1, "{name}");
+                measure_rule_time_with_context(&rule, &ctx, 3)
+            })
+            .collect();
+        assert_linear_complexity(&format!("MD054 definition reading, {name}"), &durations, 3.0);
+    }
+}
+
 #[test]
 fn test_md054_fix_planning_linear_complexity() {
     let rule = MD054LinkImageStyle::new(true, true, true, false, true, true);
@@ -3045,6 +3243,23 @@ fn test_md053_linear_complexity() {
         .collect();
 
     assert_linear_complexity("MD053", &durations, 6.0);
+}
+
+#[test]
+fn test_md053_tab_separated_links_linear_complexity() {
+    let rule = MD053LinkImageReferenceDefinitions::default();
+    for (name, unit) in [("after a link", "[a](/u)\t"), ("after a bracket", "[t]\t[a](/u)")] {
+        let durations: Vec<_> = [4000, 8000, 16000]
+            .into_iter()
+            .map(|count| {
+                let content = format!("{}\n\n[b]: /u\n", unit.repeat(count));
+                let ctx = LintContext::new(&content, MarkdownFlavor::MkDocs, None);
+                assert_eq!(rule.check(&ctx).unwrap().len(), 1, "{name}");
+                measure_rule_time_with_context(&rule, &ctx, 3)
+            })
+            .collect();
+        assert_linear_complexity(&format!("MD053 tab-separated links, {name}"), &durations, 3.0);
+    }
 }
 
 // =============================================================================
