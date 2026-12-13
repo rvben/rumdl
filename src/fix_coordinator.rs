@@ -76,12 +76,11 @@ type StableAnalysis<'a> = dyn FnMut(&LintContext<'_>, &mut RawRuleChecks) + 'a;
 /// Whether configuration lets `rule_name` apply fixes: `unfixable` does not
 /// list it, and `fixable`, when set, does.
 ///
-/// Config rule lists are canonical (`Config::canonicalize_rule_lists`), so a
-/// name compares exactly with `Rule::name()`, except for the `"all"` keyword
-/// which canonicalization deliberately preserves.
+/// Rule lists resolve aliases to rule IDs and preserve the special `all`
+/// keyword. Both the CLI and the fix engine match them case-insensitively.
 pub fn config_allows_fix(config: &Config, rule_name: &str) -> bool {
     let global = &config.global;
-    let matches = |name: &String| name == rule_name || name.eq_ignore_ascii_case("all");
+    let matches = |name: &String| name.eq_ignore_ascii_case(rule_name) || name.eq_ignore_ascii_case("all");
     !global.unfixable.iter().any(&matches) && (global.fixable.is_empty() || global.fixable.iter().any(&matches))
 }
 

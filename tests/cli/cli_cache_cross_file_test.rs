@@ -55,6 +55,33 @@ fn write_target(dir: &Path) {
 }
 
 #[test]
+fn fixable_all_rechecks_inline_md057_when_the_target_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(
+        root.join(".rumdl.toml"),
+        "[global]\nenable = [\"MD057\"]\nfixable = [\"all\"]\n",
+    )
+    .unwrap();
+    let source = root.join("a.md");
+    let original = "<!-- rumdl-configure-file {\"MD057\":{\"self-referential-links\":true}} -->\n\n[link](a#top)\n";
+    fs::write(&source, original).unwrap();
+    fs::write(root.join("a"), "other").unwrap();
+    let format = || {
+        let (success, output) = run_with_status(root, &["fmt", "--silent", "a.md"]);
+        assert!(success, "{output}");
+        fs::read_to_string(&source).unwrap()
+    };
+    assert_eq!(format(), original);
+
+    // With no exact match, the extensionless link resolves to a.md itself.
+    fs::remove_file(root.join("a")).unwrap();
+    let expected = original.replace("a#top", "#top");
+    assert_eq!(format(), expected);
+    assert_eq!(format(), expected);
+}
+
+#[test]
 fn md057_cache_misses_when_a_missing_target_appears() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();

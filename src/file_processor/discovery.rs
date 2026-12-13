@@ -123,7 +123,7 @@ impl RuleSets {
                     // MD047 is passed through the formatter, but its newline
                     // change is restored at the fenced-content boundary.
                     .filter(|rule| rule.name() != "MD047")
-                    .filter(|rule| super::processing::is_rule_actually_fixable(config, rule.name()))
+                    .filter(|rule| rumdl_lib::fix_coordinator::config_allows_fix(config, rule.name()))
                     .filter(|rule| rule.fix_capability() != FixCapability::Unfixable)
                     .map(|rule| rule.name().to_string()),
             );
