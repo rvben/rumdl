@@ -331,11 +331,14 @@ impl MD102LinkBoundaries {
             return Some(relative.to_path_buf());
         }
         // The path can reach the root through a symlinked ancestor of the
-        // root (`/var` for `/private/var`). Then the ancestor of the path that
-        // canonicalizes to the root is the root.
+        // root (`/var` for `/private/var`). Then the outermost ancestor of the
+        // path that canonicalizes to the root is the root. A deeper one is a
+        // symlink below the root, which stays as supplied.
         let root = self.canonical_glob_root.as_deref()?;
-        absolute
-            .ancestors()
+        let ancestors: Vec<&Path> = absolute.ancestors().collect();
+        ancestors
+            .into_iter()
+            .rev()
             .find(|ancestor| crate::discovery::canonicalize_for_matching(ancestor).as_deref() == Some(root))
             .and_then(|ancestor| absolute.strip_prefix(ancestor).ok())
             .map(Path::to_path_buf)

@@ -923,6 +923,46 @@ fn an_open_world_batch_matches_a_supplied_target_on_disk_by_its_canonical_path()
     );
 }
 
+/// A disk run follows the symlink of `sub/../s.md` to `s.md` next to the
+/// directory that `sub` points to. When the batch supplies `s.md` next to the
+/// document, the rule matches that file, the one a browser opens, also when it
+/// is on disk.
+#[cfg(unix)]
+#[test]
+fn an_open_world_batch_matches_dot_dot_after_a_symlinked_directory_as_a_browser_reads_it() {
+    let doc = "# A\n\n[s](sub/../s.md)\n";
+    let (_temp, ws) = workspace(
+        &format!("{ENABLE}{DOCS_TO_SPECS}"),
+        &[
+            ("specs/s.md", "# Spec\n"),
+            ("specs/sub/x.md", "# X\n"),
+            ("docs/s.md", "# Doc\n"),
+            ("docs/a.md", doc),
+        ],
+    );
+    std::os::unix::fs::symlink(ws.join("specs/sub"), ws.join("docs/sub")).unwrap();
+
+    let disk = check(&ws, &["docs"]);
+    let open_world = check_stdin(
+        &ws,
+        &["--stdin-batch"],
+        &batch(&[("docs/a.md", doc), ("docs/s.md", "# Doc\n")]),
+    );
+
+    assert_eq!(
+        disk.md102(""),
+        ["docs/a.md:3:5: [MD102] Link to 'specs/s.md' crosses boundary 'specs/**'"],
+        "{}",
+        disk.stdout
+    );
+    assert!(
+        open_world.md102("").is_empty(),
+        "{}{}",
+        open_world.stdout,
+        open_world.stderr
+    );
+}
+
 /// Absolute supplied paths can reach the workspace through a symlinked
 /// ancestor, as `/var` reaches `/private/var` on macOS. The targets are then
 /// matched as for the paths through the workspace itself.
