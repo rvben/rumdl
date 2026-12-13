@@ -26,8 +26,10 @@ exclude = ["vendor"]
     )
     .unwrap();
 
-    let mut cli = SourcedGlobalConfig::default();
-    cli.disable = SourcedValue::new(vec!["MD013".to_string()], ConfigSource::Cli);
+    let cli = SourcedGlobalConfig {
+        disable: SourcedValue::new(vec!["MD013".to_string()], ConfigSource::Cli),
+        ..Default::default()
+    };
     let sourced = SourcedConfig::load_with_discovery(Some(config_path.to_str().unwrap()), Some(&cli), true).unwrap();
 
     assert_eq!(sourced.global.disable.value, vec!["MD013".to_string()]);
