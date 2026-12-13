@@ -1056,16 +1056,16 @@ impl Rule for MD088QuotesDashes {
                 };
 
                 let absolute_byte = line.line_info.byte_offset + byte_idx;
-                let code_span = !literal_line && ctx.is_byte_offset_in_code_span(absolute_byte);
-                if code_span && !self.config.code_blocks {
+                let primary_literal = literal_line || ctx.is_byte_offset_in_code_span(absolute_byte);
+                // Keep math notation such as primes out of code diagnostics
+                // even if a reader without math sees backticks inside it.
+                if !primary_literal && is_in_math_context(ctx, absolute_byte) {
                     continue;
                 }
-                let report_only = literal_line || code_span;
 
-                // Math is notation, not prose: `′` and `″` are the prime and double
-                // prime of a derivative or a unit, and their ASCII look-alikes do not
-                // typeset as primes.
-                if !report_only && is_in_math_context(ctx, absolute_byte) {
+                // A code span can extend past a dollar sign that ends math.
+                let report_only = primary_literal || ctx.is_in_code_span_byte_with_or_without_math(absolute_byte);
+                if report_only && !literal_line && !self.config.code_blocks {
                     continue;
                 }
 
@@ -1464,6 +1464,37 @@ mod tests {
         assert_eq!(warnings.len(), 1);
         assert_eq!(warnings[0].column, 7);
         assert_eq!(rule.fix(&ctx).unwrap(), "Prose 'quote and `code \u{2019}quote`");
+    }
+
+    #[test]
+    fn code_crossing_a_math_delimiter_is_never_rewritten() {
+        let input = "é $x`a$ “q”x\u{2014}y\u{a0}b` and it’s\r\n\r\n$x`“math”`$\r\n";
+        let ctx = LintContext::new(input, MarkdownFlavor::Standard, None);
+        for code_blocks in [false, true] {
+            let rule = MD088QuotesDashes::from_config_struct(MD088Config {
+                code_blocks,
+                normalize_spaces: true,
+                normalize_dashes: true,
+                ..Default::default()
+            });
+            let warnings = rule.check(&ctx).unwrap();
+            let findings: Vec<_> = warnings.iter().map(|w| (w.line, w.column, w.fix.is_some())).collect();
+            if code_blocks {
+                assert_eq!(
+                    findings,
+                    [
+                        (1, 9, false),
+                        (1, 11, false),
+                        (1, 13, false),
+                        (1, 15, false),
+                        (1, 25, true)
+                    ]
+                );
+            } else {
+                assert_eq!(findings, [(1, 25, true)]);
+            }
+            assert_eq!(rule.fix(&ctx).unwrap(), input.replace("it’s", "it's"));
+        }
     }
 
     #[test]

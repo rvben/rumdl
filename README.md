@@ -1425,6 +1425,10 @@ cargo build --target wasm32-wasip1-threads --no-default-features --features wasi
 # Or simply: make build-wasi
 ```
 
+WASI cannot preserve host file permissions during replacement. Use
+`rumdl fmt -` for stdin or `rumdl fmt --diff PATH` to preview changes.
+In-place fixes that would replace a file exit with code 2.
+
 The browser/npm package uses a separate `wasm` feature (via `wasm-bindgen`)
 targeting `wasm32-unknown-unknown`:
 

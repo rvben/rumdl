@@ -29,6 +29,7 @@ use crate::filtered_lines::FilteredLinesExt;
 use crate::rule::{Fix, LintError, LintResult, LintWarning, Rule, RuleCategory, Severity};
 use crate::rule_config_serde::RuleConfig;
 use crate::utils::blockquote::parse_blockquote_prefix;
+use crate::utils::range_utils::ColumnCursor;
 use crate::utils::sentence_utils::{SentenceEmphasis, get_abbreviations};
 use crate::utils::skip_context::is_table_line;
 use serde::{Deserialize, Serialize};
@@ -113,13 +114,6 @@ impl MD064NoMultipleConsecutiveSpaces {
 
     pub fn from_config_struct(config: MD064Config) -> Self {
         Self { config }
-    }
-
-    /// Check if a byte position is inside an inline code span
-    fn is_in_code_span(&self, code_spans: &[crate::lint_context::SourceCodeSpan], byte_pos: usize) -> bool {
-        code_spans
-            .iter()
-            .any(|span| byte_pos >= span.byte_offset && byte_pos < span.byte_end)
     }
 
     /// Check if a match is trailing whitespace at the end of a line
@@ -401,7 +395,6 @@ impl Rule for MD064NoMultipleConsecutiveSpaces {
 
         // Config is already correct - engine applies inline overrides before calling check()
         let mut warnings = Vec::new();
-        let code_spans = ctx.source_code_spans();
         let sentence_spacing = self
             .config
             .allow_sentence_double_space
@@ -448,7 +441,7 @@ impl Rule for MD064NoMultipleConsecutiveSpaces {
                 continue;
             }
 
-            let line_start_byte = ctx.line_start_byte(line.line_num).unwrap_or(0);
+            let mut columns = ColumnCursor::default();
 
             // Find all occurrences of multiple consecutive spaces
             for mat in MULTIPLE_SPACES_REGEX.find_iter(line.content) {
@@ -504,7 +497,7 @@ impl Rule for MD064NoMultipleConsecutiveSpaces {
 
                 // Allow exactly 2 spaces after sentence-ending punctuation if configured
                 // This supports the traditional typewriter convention of two spaces after sentences
-                let abs_byte_start = line_start_byte + match_start;
+                let abs_byte_start = line.line_info.byte_offset + match_start;
                 let after_sentence = sentence_spacing.as_ref().is_some_and(|(emphasis, abbreviations)| {
                     SentenceEmphasis::for_prefix(&content[..abs_byte_start], || {
                         emphasis.get_or_init(|| ctx.sentence_emphasis())
@@ -515,8 +508,7 @@ impl Rule for MD064NoMultipleConsecutiveSpaces {
                     continue;
                 }
 
-                // Skip if inside an inline code span
-                if self.is_in_code_span(code_spans, abs_byte_start) {
+                if ctx.is_code_span_text_byte(abs_byte_start) {
                     continue;
                 }
 
@@ -527,7 +519,7 @@ impl Rule for MD064NoMultipleConsecutiveSpaces {
                 }
 
                 // Calculate byte range for the fix
-                let abs_byte_end = line_start_byte + match_end;
+                let abs_byte_end = line.line_info.byte_offset + match_end;
 
                 // Determine the replacement: if allow_sentence_double_space is enabled
                 // and this is after a sentence ending, collapse to 2 spaces, otherwise to 1
@@ -537,13 +529,14 @@ impl Rule for MD064NoMultipleConsecutiveSpaces {
                     " ".to_string() // Collapse to single space
                 };
 
+                let (_, column, _, end_column) = columns.range(line.line_num, line.content, match_start, space_count);
                 warnings.push(LintWarning {
                     rule_name: Some(self.name().to_string()),
                     message: format!("Multiple consecutive spaces ({space_count}) found"),
                     line: line.line_num,
-                    column: match_start + 1, // 1-indexed
+                    column,
                     end_line: line.line_num,
-                    end_column: match_end + 1, // 1-indexed
+                    end_column,
                     severity: Severity::Warning,
                     fix: Some(Fix::new(abs_byte_start..abs_byte_end, replacement)),
                 });
@@ -639,6 +632,39 @@ mod tests {
         let ctx = LintContext::new(content, crate::config::MarkdownFlavor::Standard, None);
         let result = rule.check(&ctx).unwrap();
         assert!(result.is_empty());
+    }
+
+    #[test]
+    fn test_code_spans_with_and_without_math() {
+        let rule = MD064NoMultipleConsecutiveSpaces::new();
+        for content in ["$x `a  b` y$ end  prose\n", "$x`a$  b` end  prose\n"] {
+            let ctx = LintContext::new(content, crate::config::MarkdownFlavor::Standard, None);
+            let warnings = rule.check(&ctx).unwrap();
+            assert_eq!(warnings.len(), 1);
+            assert_eq!(rule.fix(&ctx).unwrap(), content.replace("end  prose", "end prose"));
+        }
+    }
+
+    #[test]
+    fn test_keep_mkdocs_container_code() {
+        let rule = MD064NoMultipleConsecutiveSpaces::new();
+        let content = "!!! note\n\n    日本 `a  b`  end\n";
+        let ctx = LintContext::new(content, crate::config::MarkdownFlavor::MkDocs, None);
+        assert_eq!(rule.fix(&ctx).unwrap(), "!!! note\n\n    日本 `a  b` end\n");
+    }
+
+    #[test]
+    fn test_unicode_columns_and_fix_bytes() {
+        let rule = MD064NoMultipleConsecutiveSpaces::new();
+        let content = "Intro\r\né😄  a `b  c` 日本  end\r\n";
+        let ctx = LintContext::new(content, crate::config::MarkdownFlavor::Standard, None);
+        let warnings = rule.check(&ctx).unwrap();
+        let ranges: Vec<_> = warnings
+            .iter()
+            .map(|w| (w.line, w.column, w.end_column, w.fix.as_ref().unwrap().range.clone()))
+            .collect();
+        assert_eq!(ranges, vec![(2, 3, 5, 13..15), (2, 16, 18, 30..32)]);
+        assert_eq!(rule.fix(&ctx).unwrap(), "Intro\r\né😄 a `b  c` 日本 end\r\n");
     }
 
     #[test]
