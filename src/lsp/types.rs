@@ -222,9 +222,10 @@ fn diagnostic_in(warning: &crate::rule::LintWarning, lines: &[&str], mark_units:
     // Only generate documentation URLs for rumdl rule names (MD001, MD007, etc.),
     // not for external tool names (jq, tombi, shellcheck, etc.)
     let code_description = warning.rule_name.as_ref().and_then(|rule_name| {
-        let is_rumdl_rule = rule_name.len() > 2
-            && rule_name[..2].eq_ignore_ascii_case("MD")
-            && rule_name[2..].chars().all(|c| c.is_ascii_digit());
+        let is_rumdl_rule = rule_name.get(..2).is_some_and(|p| p.eq_ignore_ascii_case("MD"))
+            && rule_name
+                .get(2..)
+                .is_some_and(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit()));
         if is_rumdl_rule {
             Url::parse(&format!("https://rumdl.dev/{}/", rule_name.to_lowercase()))
                 .ok()
@@ -1143,6 +1144,21 @@ mod tests {
 
         // The additional EOF-insert edit is a zero-width range at end-of-document.
         assert_eq!(edits[1].range.start, edits[1].range.end);
+    }
+
+    #[test]
+    fn non_ascii_rule_name_does_not_panic_in_diagnostic() {
+        let warning = LintWarning {
+            line: 1,
+            column: 1,
+            end_line: 1,
+            end_column: 2,
+            rule_name: Some("aé".to_string()),
+            message: "x".to_string(),
+            severity: Severity::Warning,
+            fix: None,
+        };
+        assert!(warning_to_diagnostic(&warning, "x\n").code_description.is_none());
     }
 
     #[test]
