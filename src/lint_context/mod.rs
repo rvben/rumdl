@@ -31,7 +31,7 @@ mod native_structure;
 pub(crate) use native_structure::{NativeListSource, NativePreparedStructure};
 mod scratch;
 mod source_positions;
-pub(crate) use mdx::structure_signature as mdx_structure_signature;
+pub(crate) use mdx::{image_label as image_label_from_suffix, structure_signature as mdx_structure_signature};
 pub(crate) use source_positions::SourcePositions;
 mod table_confirm;
 #[cfg(test)]
@@ -423,6 +423,7 @@ pub struct LintContext<'a> {
     invalid_utf8: Option<&'a [crate::encoding::InvalidSeq]>, // Set only for lossily decoded input
     jsx_expression_ranges: Vec<(usize, usize)>, // Pre-computed JSX expression ranges (MDX: {expression})
     mdx_esm_ranges: Vec<(usize, usize)>, // Native MDX module source, retained for literal-safe edits
+    mdx_parsed: bool,             // Whether the MDX parser read the document
     mdx_comment_ranges: Vec<(usize, usize)>, // Pre-computed MDX comment ranges ({/* ... */})
     citation_ranges: Vec<crate::utils::skip_context::ByteRange>, // Pre-computed Pandoc/Quarto citation ranges (@key, [@key])
     pandoc_div_ranges: Vec<crate::utils::skip_context::ByteRange>, // Pre-computed Pandoc/Quarto div block ranges (::: ... :::)
@@ -931,6 +932,7 @@ impl<'a> LintContext<'a> {
         );
 
         let mdx_esm_ranges = mdx_context.as_ref().map_or_else(Vec::new, |mdx| mdx.esm.clone());
+        let mdx_parsed = mdx_context.is_some();
         let (jsx_expression_ranges, mdx_comment_ranges) = if let Some(mdx) = &mdx_context {
             mdx.apply_lines(content, &mut lines, &parser_code_blocks);
             (mdx.expressions.clone(), mdx.comments.clone())
@@ -2030,6 +2032,7 @@ impl<'a> LintContext<'a> {
                 invalid_utf8: None,
                 jsx_expression_ranges,
                 mdx_esm_ranges,
+                mdx_parsed,
                 mdx_comment_ranges,
                 citation_ranges,
                 pandoc_div_ranges,
@@ -2166,6 +2169,36 @@ impl<'a> LintContext<'a> {
     /// Lines are 0-indexed (line 0 corresponds to line number 1 in the document).
     pub fn raw_lines(&self) -> &[&'a str] {
         &self.content_lines
+    }
+
+    /// Per zero-indexed line, whether Python-Markdown's HTML preprocessor keeps the
+    /// line as raw HTML. This differs from CommonMark's HTML blocks: an element
+    /// stays raw across blank lines until its closing tag.
+    pub(crate) fn python_markdown_raw_html_lines(&self) -> Vec<bool> {
+        self.raw_html_lines(crate::utils::mkdocs_html_markdown::HtmlBlockReader::PythonMarkdown)
+    }
+
+    /// Per zero-indexed line, whether kramdown's block HTML parser keeps the line
+    /// raw: any element but a span-level one stays raw across blank lines until
+    /// its closing tag.
+    pub(crate) fn kramdown_raw_html_lines(&self) -> Vec<bool> {
+        self.raw_html_lines(crate::utils::mkdocs_html_markdown::HtmlBlockReader::Kramdown)
+    }
+
+    fn raw_html_lines(&self, reader: crate::utils::mkdocs_html_markdown::HtmlBlockReader) -> Vec<bool> {
+        if !self.content_lines.iter().any(|line| line.trim_start().starts_with('<')) {
+            return vec![false; self.content_lines.len()];
+        }
+        // The lines after each fence opener, which hold no tags.
+        let fenced = self
+            .code_block_details
+            .iter()
+            .filter(|block| block.is_fenced)
+            .flat_map(|block| {
+                self.line_number_at_offset(block.start)..self.line_number_at_offset(block.end.saturating_sub(1))
+            })
+            .collect();
+        crate::utils::mkdocs_html_markdown::raw_block_lines(&self.content_lines, &fenced, reader)
     }
 
     /// Zero-indexed source lines that can contain the requested syntax. The
@@ -2838,21 +2871,22 @@ impl<'a> LintContext<'a> {
         ends[count - 1] != 0 && ends[count - 1] >= range.end
     }
 
-    /// Find a reference definition by its case-insensitive identifier.
+    /// Find a reference definition by its label, matched the way CommonMark
+    /// matches labels: case folded, with runs of whitespace collapsed.
     ///
     /// A link resolves to the first definition of its label in the document
     /// body; a later one defines nothing. Text shaped like a definition in
     /// front matter or another region outside the body never shadows a body
     /// definition, and is used only when the body defines no such label.
     pub fn reference_definition(&self, ref_id: &str) -> Option<&ReferenceDef> {
-        let normalized_id = ref_id.to_lowercase();
+        let normalized_id = crate::utils::text_reflow::normalize_reference_label(ref_id);
         self.reference_defs_map
             .get_or_init(|| {
                 let mut chosen: HashMap<String, (usize, bool)> = HashMap::with_capacity(self.reference_defs.len());
                 for (idx, def) in self.reference_defs.iter().enumerate() {
                     let in_body =
                         self.is_body_markdown(def.line, link_parser::definition_label_start(self.content, def));
-                    match chosen.entry(def.id.to_lowercase()) {
+                    match chosen.entry(crate::utils::text_reflow::normalize_reference_label(&def.id)) {
                         std::collections::hash_map::Entry::Vacant(entry) => {
                             entry.insert((idx, in_body));
                         }
@@ -3113,6 +3147,13 @@ impl<'a> LintContext<'a> {
     #[inline]
     pub fn is_in_jsx_expression(&self, byte_pos: usize) -> bool {
         Self::binary_search_ranges(&self.jsx_expression_ranges, byte_pos)
+    }
+
+    /// Whether the MDX parser read the document, so that tag, expression and module
+    /// ranges are exact. False for other flavors and for MDX it rejects.
+    #[inline]
+    pub(crate) fn has_mdx_parse(&self) -> bool {
+        self.mdx_parsed
     }
 
     /// Check if a byte position is within an MDX comment ({/* ... */}). O(log n).

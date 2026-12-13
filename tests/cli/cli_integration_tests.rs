@@ -4494,3 +4494,53 @@ fn entity_and_escape_rules_preserve_rendering_and_technical_strings() {
     };
     assert_eq!(render(&fixed), render(source));
 }
+
+#[test]
+fn closing_fence_indent_fix_preserves_rendering_and_never_edits_the_opener() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("test.md");
+    let source = "```rust\nlet a = 1;\n  ```\n\n  ```\n  indented\n```\n\n- item\n\n  ```sh\n  make\n   ```\n\n> ```\n> quoted\n>   ```\n";
+    fs::write(&path, source).unwrap();
+    cargo_bin_cmd!("rumdl")
+        .current_dir(dir.path())
+        .args(["check", "--isolated", "--no-cache", "--enable", "MD101", "test.md"])
+        .assert()
+        .code(1)
+        .stdout(predicate::str::contains("[MD101]").count(4));
+    cargo_bin_cmd!("rumdl")
+        .current_dir(dir.path())
+        .args(["fmt", "--isolated", "--no-cache", "--enable", "MD101", "test.md"])
+        .assert()
+        .success();
+    let fixed = fs::read_to_string(&path).unwrap();
+    assert_eq!(
+        fixed,
+        "```rust\nlet a = 1;\n```\n\n  ```\n  indented\n  ```\n\n- item\n\n  ```sh\n  make\n  ```\n\n> ```\n> quoted\n> ```\n"
+    );
+    let render = |markdown: &str| {
+        let mut html = String::new();
+        pulldown_cmark::html::push_html(&mut html, pulldown_cmark::Parser::new(markdown));
+        html
+    };
+    assert_eq!(render(&fixed), render(source));
+}
+
+#[test]
+fn closing_fence_left_of_list_content_is_reported_but_not_fixed() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("test.md");
+    let source = "- item\n\n  ```bash\n  run\n```\n\nafter\n";
+    fs::write(&path, source).unwrap();
+    cargo_bin_cmd!("rumdl")
+        .current_dir(dir.path())
+        .args(["fmt", "--isolated", "--no-cache", "--enable", "MD101", "test.md"])
+        .assert()
+        .success();
+    assert_eq!(fs::read_to_string(&path).unwrap(), source);
+    cargo_bin_cmd!("rumdl")
+        .current_dir(dir.path())
+        .args(["check", "--isolated", "--no-cache", "--enable", "MD101", "test.md"])
+        .assert()
+        .code(1)
+        .stdout(predicate::str::contains("[MD101]").count(1));
+}

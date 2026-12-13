@@ -73,7 +73,7 @@ caching, and editor integration in a single tool.
 It offers:
 
 - ⚡️ **Built for fast feedback** with a native Rust binary and result caching
-- 🔍 **<!-- RULE_COUNT -->94<!-- /RULE_COUNT --> lint rules** covering common Markdown issues
+- 🔍 **<!-- RULE_COUNT -->95<!-- /RULE_COUNT --> lint rules** covering common Markdown issues
 - 🛠️ **Automatic formatting** with `--fix` for files and stdin/stdout
 - 🦀 **[Rust doc comments](https://rumdl.dev/rust-doc-comments/)** - lint and fix the Markdown in `///` and `//!` comments
 - 📦 **Zero dependencies** - single binary with no runtime requirements
@@ -231,7 +231,7 @@ mise ls-remote rumdl
 mise install rumdl
 
 # Use a specific version for the project
-mise use rumdl@0.4.1
+mise use rumdl@0.4.2
 ```
 
 ### Using Nix (macOS/Linux)
@@ -463,10 +463,10 @@ Add the following to your `.pre-commit-config.yaml`:
 ```yaml
 repos:
   - repo: https://github.com/rvben/rumdl-pre-commit
-    rev: v0.4.1
+    rev: v0.4.2
     hooks:
       - id: rumdl      # Lint only; add args [--fix] to auto-fix
-      - id: rumdl-fmt  # Pure format, exits 0 on violations
+      - id: rumdl-fmt  # Applies fixes in place, exits 0 on violations
 ```
 
 Two hooks are available:
@@ -474,12 +474,16 @@ Two hooks are available:
 - **`rumdl`** - Lints files and exits 1 if violations are found; non-destructive by default (recommended as the primary hook)
 - **`rumdl-fmt`** - Formats files in place and exits 0 whether or not violations remain; relies on pre-commit's file-change detection
 
-This mirrors the `ruff` + `ruff-format` split: the linter hook reports by default and never rewrites your files unless you opt in. To auto-fix violations in place, add `args: [--fix]`:
+Both `rumdl fmt` and `rumdl check --fix` apply every enabled rule's fixes. Most only change whitespace or style, but some
+change how the document renders, for example by turning `#Title` into a heading or joining two adjacent lists. Review the
+diff, or disable the rules whose fixes you do not want.
+
+The hook split mirrors `ruff` + `ruff-format`: the linter hook reports by default and never rewrites your files unless you opt in. To auto-fix violations in place, add `args: [--fix]`:
 
 ```yaml
 repos:
   - repo: https://github.com/rvben/rumdl-pre-commit
-    rev: v0.4.1
+    rev: v0.4.2
     hooks:
       - id: rumdl
         args: [--fix]  # Auto-fix violations in place
@@ -496,7 +500,7 @@ However, for pre-commit workflows where you want to include all files, even when
 ```yaml
 repos:
   - repo: https://github.com/rvben/rumdl-pre-commit
-    rev: v0.4.1
+    rev: v0.4.2
     hooks:
       - id: rumdl
         args: [--no-exclude]  # Disable all exclude patterns
@@ -596,7 +600,7 @@ rumdl is also embedded out of the box in [MegaLinter](https://megalinter.io/), a
 
 ## Rules
 
-rumdl implements <!-- RULE_COUNT -->94<!-- /RULE_COUNT --> lint rules for Markdown files. Here are some key rule categories:
+rumdl implements <!-- RULE_COUNT -->95<!-- /RULE_COUNT --> lint rules for Markdown files. Here are some key rule categories:
 
 | Category       | Description                              | Example Rules       |
 | -------------- | ---------------------------------------- | ------------------- |
@@ -1008,6 +1012,16 @@ The schema is registered with [SchemaStore](https://www.schemastore.org/), so ed
 
 **VS Code:** Install the "Even Better TOML" extension - schema association is automatic.
 
+**Schema directive:**
+
+A `.rumdl.toml` created by `rumdl init` starts with a `#:schema` comment naming this schema. Tools that read the directive, such as `taplo lint`, validate the file without further setup.
+
+Add the same line to the top of an existing config to get the same result:
+
+```toml
+#:schema https://raw.githubusercontent.com/rvben/rumdl/main/rumdl.schema.json
+```
+
 **Manual Schema Association:**
 
 If your editor doesn't support SchemaStore, associate this schema URL with `.rumdl.toml` or `rumdl.toml` in the editor's TOML schema settings:
@@ -1410,6 +1424,10 @@ rustup target add wasm32-wasip1-threads
 cargo build --target wasm32-wasip1-threads --no-default-features --features wasi
 # Or simply: make build-wasi
 ```
+
+WASI cannot preserve host file permissions during replacement. Use
+`rumdl fmt -` for stdin or `rumdl fmt --diff PATH` to preview changes.
+In-place fixes that would replace a file exit with code 2.
 
 The browser/npm package uses a separate `wasm` feature (via `wasm-bindgen`)
 targeting `wasm32-unknown-unknown`:

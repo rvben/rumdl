@@ -18,6 +18,7 @@ use std::sync::Once;
 
 pub(super) struct MdxContext {
     root: Node,
+    image_labels: Vec<(usize, usize)>,
     pub code_blocks: Vec<(usize, usize)>,
     code_block_details: Vec<CodeBlockDetail>,
     pub code_spans: Vec<(usize, usize)>,
@@ -320,6 +321,7 @@ impl MdxContext {
         let source = std::str::from_utf8(&input).expect("masked UTF-8");
         let markdown::ParsedMdx {
             root,
+            image_labels,
             attribute_ranges,
             fences,
         } = match parse_without_crashing(|| markdown::parse_with_source_facts(source, &options, definitions)) {
@@ -332,6 +334,7 @@ impl MdxContext {
         let mut fences = fences.into_iter().peekable();
         let mut ctx = Self {
             root,
+            image_labels,
             code_blocks: Vec::new(),
             code_block_details: Vec::new(),
             code_spans: Vec::new(),
@@ -769,11 +772,13 @@ impl MdxContext {
                     .map_or(start + 1, |p| p.end.offset);
                 Cow::Borrowed(&content[start + 1..label_end])
             } else {
-                let Some(label) = image_label(&content[start..end], link_type, title.is_some()) else {
+                // Nested images can have tokens without a corresponding AST
+                // node, so match the image by its opening byte offset.
+                let Ok(index) = self.image_labels.binary_search_by_key(&start, |&(open, _)| open) else {
                     log::debug!("MDX image label unavailable at {start}..{end}");
                     continue;
                 };
-                Cow::Borrowed(label)
+                Cow::Borrowed(&content[start + 2..self.image_labels[index].1 - 1])
             };
             let url = Cow::Owned(url.to_owned());
             let title = title.or_else(|| {
@@ -932,7 +937,7 @@ fn reference_type(kind: &ReferenceKind) -> LinkType {
 /// Image nodes store decoded alt text rather than children. Find the label
 /// from the resource/reference suffix so brackets inside JSX and code in the
 /// alt text cannot truncate a link-style fix.
-fn image_label(source: &str, kind: LinkType, has_title: bool) -> Option<&str> {
+pub(crate) fn image_label(source: &str, kind: LinkType, has_title: bool) -> Option<&str> {
     let bytes = source.as_bytes();
     let suffix = bytes.len().checked_sub(1)?;
     let label_end = match kind {
@@ -1507,6 +1512,35 @@ mod tests {
             assert_eq!(ctx.images[0].alt_text, expected, "{source}");
         }
     }
+
+    #[test]
+    fn image_labels_use_the_mdx_closing_bracket() {
+        let label = r#"{"[x]( <foo)"}"#;
+        let source = format!("![{label}]( url> ) ![a ![b](b)](c) ![](d)");
+        let ctx = context(&source);
+        let images: Vec<_> = ctx
+            .images
+            .iter()
+            .map(|i| (i.alt_text.as_ref(), i.url.as_ref()))
+            .collect();
+        assert_eq!(images, [(label, "url>"), ("a ![b](b)", "c"), ("", "d")]);
+    }
+
+    #[test]
+    fn image_labels_end_before_a_quoted_destination_and_title() {
+        for sample in [
+            "> ![a\n> b](u\n>\"see ]( text\")",
+            "> ![a\n> b](u\n> \"see ]( text\")",
+            "> ![a\n> b](u\n>'see ]( text')",
+        ] {
+            let ctx = context(sample);
+            assert_eq!(ctx.images.len(), 1, "{sample}");
+            assert_eq!(ctx.images[0].alt_text, "a\n> b", "{sample}");
+            assert_eq!(ctx.images[0].url, "u", "{sample}");
+            assert_eq!(ctx.images[0].title.as_deref(), Some("see ]( text"), "{sample}");
+        }
+    }
+
     #[test]
     fn image_suffixes_do_not_confuse_label_brackets_with_destinations() {
         for alt in ["plain", "a `]` b", "a <Badge title=\"]\" /> b", "a [nested](url) b"] {

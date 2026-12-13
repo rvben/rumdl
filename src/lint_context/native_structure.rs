@@ -204,6 +204,22 @@ impl NativeListSource<'_, '_> {
         self.in_code_span_reading(|ranges| LintContext::binary_search_ranges(ranges, pos))
     }
 
+    /// An insertion immediately before or after a span leaves its text intact.
+    /// Check each reading separately because their delimiters can overlap.
+    pub(crate) fn insertion_splits_code_span(&self, pos: usize) -> bool {
+        let inside = |ranges: &[(usize, usize)]| CodeBlockUtils::is_strictly_inside(ranges, pos);
+        inside(self.inline_code_ranges) || self.in_code_span_reading(inside)
+    }
+
+    /// A replacement can cover a whole code span even if both endpoints are outside it.
+    pub(crate) fn overlaps_code_span(&self, range: &std::ops::Range<usize>) -> bool {
+        let overlaps = |ranges: &[(usize, usize)]| {
+            let idx = ranges.partition_point(|&(start, _)| start < range.end);
+            idx > 0 && ranges[idx - 1].1 > range.start
+        };
+        !range.is_empty() && (overlaps(self.inline_code_ranges) || self.in_code_span_reading(overlaps))
+    }
+
     /// Whether `line` begins inside a code span opened on an earlier line, as
     /// rumdl reads the document, as a reader without math does, or as a
     /// supplemental MkDocs or MDX scan finds the spans. A span that opens at the
@@ -211,8 +227,7 @@ impl NativeListSource<'_, '_> {
     /// than continuing one. A rewrite of the line's leading whitespace must leave
     /// it alone when this is true, since the whitespace is then code.
     pub(crate) fn line_starts_inside_code_span(&self, line: &LineInfo) -> bool {
-        CodeBlockUtils::is_strictly_inside(self.inline_code_ranges, line.byte_offset)
-            || self.line_starts_inside_code_span_with_or_without_math(line)
+        self.insertion_splits_code_span(line.byte_offset)
     }
 
     /// [`Self::line_starts_inside_code_span`] for the primary spans and the
@@ -306,6 +321,30 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn edits_respect_the_boundaries_of_each_code_span() {
+        for (flavor, input) in [
+            (MarkdownFlavor::Standard, "中文`a中`文"),
+            (MarkdownFlavor::Standard, "$x`a$中文`"),
+            (MarkdownFlavor::MkDocs, "!!! note\n\n    text `a中` more\n"),
+        ] {
+            let ctx = LintContext::new(input, flavor, None);
+            let source = ctx.native_list_source();
+            let start = input.find('`').unwrap();
+            let end = input.rfind('`').unwrap() + 1;
+            assert!(!source.insertion_splits_code_span(start), "{input}");
+            assert!(source.insertion_splits_code_span(start + 1), "{input}");
+            assert!(source.insertion_splits_code_span(end - 1), "{input}");
+            assert!(!source.insertion_splits_code_span(end), "{input}");
+            assert!(!source.overlaps_code_span(&(0..start)), "{input}");
+            assert!(!source.overlaps_code_span(&(end..input.len())), "{input}");
+            assert!(!source.overlaps_code_span(&(start + 1..start + 1)), "{input}");
+            assert!(source.overlaps_code_span(&(0..start + 1)), "{input}");
+            assert!(source.overlaps_code_span(&(end - 1..input.len())), "{input}");
+            assert!(source.overlaps_code_span(&(0..input.len())), "{input}");
         }
     }
 
