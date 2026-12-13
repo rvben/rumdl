@@ -203,6 +203,15 @@ documentation.
 Files that are not valid UTF-8 are reported by [MD094](../md094.md) and are
 also left byte-for-byte unchanged.
 
+If a read-only file needs changes, `fmt` and `check --fix` leave it unchanged
+and exit with code 2. They still format other writable files. Use
+[`--preflight`](#preflight-formatting) to check the whole batch before writing.
+
+The WASI build cannot preserve host permissions when replacing a file.
+If a file needs changes, in-place formatting exits with code 2 and leaves it
+unchanged. Use `rumdl fmt -` to format stdin or `rumdl fmt --diff PATH` to
+preview changes.
+
 `fmt --diff`, `fmt --check` and `check --diff` print a unified diff per changed
 file, line endings included, and leave the files alone. The `fmt` previews print
 that diff alone, so it is a patch: `rumdl fmt --diff . > fmt.patch` followed by
@@ -385,7 +394,7 @@ These options are commonly used with `check` and `fmt`:
 !!! note "fmt vs check --fix"
     - `rumdl fmt` exits 0 whether or not violations remain (formatter mode). It
       exits `2` only when the run could not be completed: a file it could not
-      read, or a code-block tool that could not run under a `fail` setting.
+      read or write, or a code-block tool that could not run under a `fail` setting.
     - `rumdl check --fix` exits 1 if unfixable issues remain
 
 !!! note "Failing on configuration problems"

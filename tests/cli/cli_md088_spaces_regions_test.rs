@@ -44,6 +44,31 @@ fn stdout(output: &Output) -> String {
 const SPACES_ON: [&str; 2] = ["--config", "MD088.normalize-spaces=true"];
 
 #[test]
+fn md088_keeps_code_literal_across_math_delimiters() {
+    let input = "> - $x`a$\n>   “code”\n>   end` and “prose”.\n";
+    let expected = input.replace("“prose”", "\"prose\"");
+    let code = |source: &str| {
+        Parser::new(source)
+            .filter_map(|event| match event {
+                Event::Code(text) => Some(text.into_string()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let before = code(input);
+    assert_eq!(before, ["a$ “code” end"]);
+    for (command, args) in [("fmt", &[][..]), ("check", &["--fix"][..])] {
+        let (after, output) = run(command, input, args);
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(code(&after), before);
+        assert_eq!(after, expected);
+        let (again, output) = run(command, &after, args);
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(again, after);
+    }
+}
+
+#[test]
 fn check_names_the_code_point_and_never_prints_the_glyph() {
     let (_, output) = run("check", &format!("a{NBSP}b\n"), &SPACES_ON);
     let out = stdout(&output);

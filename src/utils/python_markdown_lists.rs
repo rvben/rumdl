@@ -673,7 +673,9 @@ pub(crate) struct Source<'a> {
     pub fence_inside: &'a BTreeSet<usize>,
 }
 
-fn expand_tabs(line: &str) -> String {
+/// `line` with each tab expanded to the next stop of four columns, counted in
+/// characters, as Python-Markdown expands the source before reading it.
+pub(crate) fn expand_tabs(line: &str) -> String {
     let mut out = String::with_capacity(line.len());
     let mut col = 0;
     for ch in line.chars() {

@@ -3,7 +3,7 @@
 use colored::*;
 use rumdl_lib::config as rumdl_config;
 use rumdl_lib::rule::Rule;
-use rumdl_lib::rules::MD013Config;
+use rumdl_lib::rules::{MD013Config, MD073TocValidation};
 use unicode_width::UnicodeWidthStr;
 
 /// Arguments for printing check results
@@ -482,6 +482,9 @@ pub fn print_config_with_provenance_no_defaults(sourced: &rumdl_config::SourcedC
             apply_inherited_md013_line_length(&rule_name, &mut lines, sourced, root);
         }
         if !lines.is_empty() {
+            apply_effective_md073_indent(&rule_name, &mut lines, sourced, root, false);
+        }
+        if !lines.is_empty() {
             all_lines.push((format!("[{rule_name}]"), String::new()));
             all_lines.extend(lines);
             all_lines.push((String::new(), String::new()));
@@ -578,6 +581,39 @@ fn apply_inherited_md013_line_length(
     // Both spellings reach here: a section prints the key as the user wrote it.
     lines.retain(|(text, _)| !(text.starts_with("line-length =") || text.starts_with("line_length =")));
     lines.push(inherited);
+    lines.sort_by(|a, b| a.0.cmp(&b.0));
+}
+
+/// Show the TOC indent MD073 enforces under `[MD073]`.
+///
+/// MD073 follows MD007's `indent` unless it sets its own, so the option has no
+/// written default: writing one would end the inheritance. The value comes from
+/// the same [`MD073TocValidation::effective_indent`] the rule is built with and
+/// is attributed to the setting that supplies it. `show_default` is false where
+/// the listing leaves options at their default out.
+fn apply_effective_md073_indent(
+    rule_name: &str,
+    lines: &mut Vec<(String, String)>,
+    sourced: &rumdl_config::SourcedConfig,
+    root: Option<&std::path::Path>,
+    show_default: bool,
+) {
+    if rule_name != "MD073" {
+        return;
+    }
+    let config: rumdl_config::Config = sourced.clone().into_validated_unchecked().into();
+    let (indent, supplier) = MD073TocValidation::effective_indent(&config);
+    let provenance = match supplier
+        .and_then(|rule| sourced.rules.get(rule))
+        .and_then(|section| section.values.get("indent"))
+    {
+        Some(value) => provenance_label(value, root),
+        None if show_default => format!("[from {}]", format_provenance(rumdl_config::ConfigSource::Default)),
+        None => return,
+    };
+    // A written indent outside the accepted range is shown as it is enforced.
+    lines.retain(|(text, _)| !text.starts_with("indent ="));
+    lines.push((format!("indent = {indent}"), provenance));
     lines.sort_by(|a, b| a.0.cmp(&b.0));
 }
 
@@ -727,6 +763,8 @@ pub fn print_config_with_provenance(sourced: &rumdl_config::SourcedConfig, all_r
             }
         }
         apply_inherited_md013_line_length(&rule_name, &mut lines, sourced, root);
+        let section_is_written = sourced.rules.contains_key(&norm_rule_name);
+        apply_effective_md073_indent(&rule_name, &mut lines, sourced, root, !section_is_written);
         if !lines.is_empty() {
             all_lines.push((format!("[{rule_name}]"), String::new()));
             all_lines.extend(lines);
