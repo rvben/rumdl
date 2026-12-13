@@ -8,7 +8,7 @@ description: "Every lint rule rumdl implements, grouped by headings, lists, whit
 
 ## Introduction
 
-rumdl implements <!-- RULE_COUNT -->94<!-- /RULE_COUNT --> rules for checking Markdown files. This document provides a comprehensive reference of all available rules, organized by category.
+rumdl implements <!-- RULE_COUNT -->95<!-- /RULE_COUNT --> rules for checking Markdown files. This document provides a comprehensive reference of all available rules, organized by category.
 Each rule has a brief description and a link to its detailed documentation.
 
 For information on global configuration settings (file selection, rule enablement, etc.), see the [Global Settings Reference](global-settings.md).
@@ -251,15 +251,16 @@ Severity affects:
 
 ## Code Block Rules
 
-| Rule ID           | Rule Name            | Description                                         |
-| ----------------- | -------------------- | --------------------------------------------------- |
-| [MD014](md014.md) | Commands show output | Code blocks should show output when appropriate     |
-| [MD040](md040.md) | Fenced code language | Fenced code blocks should have a language specified |
-| [MD046](md046.md) | Code block style     | Code block style                                    |
-| [MD048](md048.md) | Code fence style     | Code fence style                                    |
-| [MD070](md070.md) | Nested code fence    | Nested code fences should use a longer outer fence  |
-| [MD078](md078.md) | Missing chunk labels | Executable Quarto chunks should have a label        |
-| [MD079](md079.md) | Chunk label spaces   | Quarto chunk labels must not contain whitespace     |
+| Rule ID           | Rule Name            | Description                                              |
+| ----------------- | -------------------- | -------------------------------------------------------- |
+| [MD014](md014.md) | Commands show output | Code blocks should show output when appropriate          |
+| [MD040](md040.md) | Fenced code language | Fenced code blocks should have a language specified      |
+| [MD046](md046.md) | Code block style     | Code block style                                         |
+| [MD048](md048.md) | Code fence style     | Code fence style                                         |
+| [MD070](md070.md) | Nested code fence    | Nested code fences should use a longer outer fence       |
+| [MD078](md078.md) | Missing chunk labels | Executable Quarto chunks should have a label             |
+| [MD079](md079.md) | Chunk label spaces   | Quarto chunk labels must not contain whitespace          |
+| [MD101](md101.md) | Closing fence indent | Closing code fences should be indented like their opener |
 
 ## Link and Image Rules
 

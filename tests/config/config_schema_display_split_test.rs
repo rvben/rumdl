@@ -378,3 +378,132 @@ fn frontmatter_config_value_accessor_accepts_alias_queries() {
         );
     }
 }
+
+#[test]
+fn exported_defaults_preserve_md073_indent_inheritance() {
+    let dir = tempdir().unwrap();
+    let run = |args: &[&str]| {
+        Command::new(rumdl_bin())
+            .current_dir(dir.path())
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let defaults = run(&["config", "--defaults", "--output", "toml"]);
+    assert!(defaults.status.success());
+    fs::write(dir.path().join("rumdl.toml"), defaults.stdout).unwrap();
+    fs::write(
+        dir.path().join("toc.md"),
+        "# Contents\n\n<!-- toc -->\n\n- [Parent](#parent)\n    - [Child](#child)\n\n<!-- tocstop -->\n\n## Parent\n\n### Child\n",
+    )
+    .unwrap();
+    let args = [
+        "check",
+        "--enable",
+        "MD073",
+        "--no-cache",
+        "--config",
+        "MD073.enabled=true",
+        "--config",
+        "MD007.style='fixed'",
+        "--config",
+        "MD007.indent=4",
+        "toc.md",
+    ];
+    let result = run(&args);
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stdout));
+    let mut args = args.to_vec();
+    args.extend(["--config", "MD073.indent=2"]);
+    let overridden = run(&args);
+    assert_eq!(overridden.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&overridden.stdout).contains("has 4 spaces, expected 2 spaces"));
+}
+
+#[test]
+fn config_get_reports_effective_toc_indent() {
+    let dir = tempdir().unwrap();
+    for (config, expected) in [
+        ("", "2 [from default]"),
+        ("[MD007]\nindent = 4\n", "4 [from project config]"),
+        ("[MD007]\nindent = 4\n[MD073]\nindent = 2\n", "2 [from project config]"),
+    ] {
+        fs::write(dir.path().join(".rumdl.toml"), config).unwrap();
+        for field in ["MD073.indent", "MD073"] {
+            let output = Command::new(rumdl_bin())
+                .current_dir(dir.path())
+                .args(["config", "get", field])
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            assert!(
+                stdout.lines().any(|line| line == format!("MD073.indent = {expected}")),
+                "{stdout}"
+            );
+        }
+    }
+}
+
+#[test]
+fn config_listing_shows_effective_toc_indent() {
+    let dir = tempdir().unwrap();
+    let section = |args: &[&str]| {
+        let output = Command::new(rumdl_bin())
+            .current_dir(dir.path())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        stdout
+            .lines()
+            .skip_while(|line| *line != "[MD073]")
+            .skip(1)
+            .take_while(|line| !line.is_empty())
+            .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+            .collect::<Vec<_>>()
+    };
+    let unset = [
+        "enabled = false [from default]",
+        "enforce-order = true [from default]",
+        "indent = 2 [from default]",
+        "max-level = 4 [from default]",
+        "min-level = 2 [from default]",
+    ];
+    for (config, full, non_default) in [
+        ("", &unset[..], &[][..]),
+        (
+            "[MD007]\nindent = 4\n",
+            &[unset[0], unset[1], "indent = 4 [from .rumdl.toml]", unset[3], unset[4]][..],
+            &[][..],
+        ),
+        (
+            "[MD073]\nenabled = true\n",
+            &["enabled = true [from .rumdl.toml]"][..],
+            &["enabled = true [from .rumdl.toml]"][..],
+        ),
+        (
+            "[MD007]\nindent = 4\n[MD073]\nenabled = true\n",
+            &["enabled = true [from .rumdl.toml]", "indent = 4 [from .rumdl.toml]"][..],
+            &["enabled = true [from .rumdl.toml]", "indent = 4 [from .rumdl.toml]"][..],
+        ),
+        (
+            "[MD007]\nindent = 4\n[MD073]\nindent = 3\n",
+            &["indent = 3 [from .rumdl.toml]"][..],
+            &["indent = 3 [from .rumdl.toml]"][..],
+        ),
+        (
+            "[MD073]\nindent = 12\n",
+            &["indent = 8 [from .rumdl.toml]"][..],
+            &["indent = 8 [from .rumdl.toml]"][..],
+        ),
+    ] {
+        fs::write(dir.path().join(".rumdl.toml"), config).unwrap();
+        assert_eq!(section(&["config"]), full, "full listing for {config:?}");
+        assert_eq!(
+            section(&["config", "--no-defaults"]),
+            non_default,
+            "non-default listing for {config:?}"
+        );
+    }
+}

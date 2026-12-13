@@ -431,6 +431,9 @@ pub struct MD057ExistingRelativeLinks {
     base_path: Arc<Mutex<Option<PathBuf>>>,
     /// Configuration for the rule
     config: MD057Config,
+    /// `config.ignore_patterns`, compiled once; a pattern that does not
+    /// compile is left out.
+    ignore_patterns: Vec<Regex>,
 }
 
 impl Default for MD057ExistingRelativeLinks {
@@ -438,6 +441,7 @@ impl Default for MD057ExistingRelativeLinks {
         Self {
             base_path: Arc::new(Mutex::new(None)),
             config: MD057Config::default(),
+            ignore_patterns: Vec::new(),
         }
     }
 }
@@ -464,10 +468,36 @@ impl MD057ExistingRelativeLinks {
     }
 
     pub fn from_config_struct(config: MD057Config) -> Self {
+        Self::build(config, false)
+    }
+
+    /// The shared constructor. `values_withheld` says whether a message about
+    /// `ignore-patterns` may quote a pattern. See
+    /// [`crate::rule_config_serde::compile_config_regex`].
+    fn build(config: MD057Config, values_withheld: bool) -> Self {
+        let ignore_patterns = config
+            .ignore_patterns
+            .iter()
+            .filter_map(|pattern| {
+                crate::rule_config_serde::compile_config_regex(pattern, "MD057", "ignore-patterns", values_withheld)
+            })
+            .collect();
         Self {
             base_path: Arc::new(Mutex::new(None)),
             config,
+            ignore_patterns,
         }
+    }
+
+    /// Whether `ignore-patterns` exempts the candidate from validation.
+    fn is_ignored(&self, candidate: &link_candidates::LinkCandidate<'_>) -> bool {
+        if self.ignore_patterns.is_empty() {
+            return false;
+        }
+        let destination = candidate.destination();
+        self.ignore_patterns
+            .iter()
+            .any(|pattern| pattern.is_match(&destination))
     }
 
     /// Resolve a config-supplied path string (from `roots` or `search-paths`)
@@ -1755,7 +1785,7 @@ impl Rule for MD057ExistingRelativeLinks {
         let mut position = |offset| Self::diagnostic_position(ctx, &mut positions, offset);
 
         for candidate in link_candidates(ctx) {
-            if !self.config.admits(&candidate) {
+            if !self.config.admits(&candidate) || self.is_ignored(&candidate) {
                 continue;
             }
             match candidate.kind {
@@ -1844,7 +1874,7 @@ impl Rule for MD057ExistingRelativeLinks {
         // The flavor is deliberately not captured here: Obsidian attachment-folder
         // detection reads `ctx.flavor`, which resolves per file, so a rule built
         // once for a workspace still honors a per-file flavor override.
-        Box::new(Self::from_config_struct(rule_config))
+        Box::new(Self::build(rule_config, config.withheld_rule_values.contains("MD057")))
     }
 
     #[cfg(feature = "blake3")]
@@ -6225,5 +6255,129 @@ mod cached_position_tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod ignore_patterns_tests {
+    use super::self_referential_links_tests::check_as_file;
+    use super::*;
+    use tempfile::tempdir;
+
+    fn with_ignore_patterns(patterns: &[&str]) -> MD057Config {
+        MD057Config {
+            ignore_patterns: patterns.iter().map(|p| (*p).to_string()).collect(),
+            ..Default::default()
+        }
+    }
+
+    const TABLEAU: &str = r"^\$(site|ref):";
+
+    #[test]
+    fn ignore_patterns_skip_matching_inline_links_images_and_definitions() {
+        let temp_dir = tempdir().unwrap();
+        let content = "[a]($site:posts/index.html)\n\n[b]($ref:2024-01-20-second-post.md#top)\n\n![c]($site:img/x.png)\n\n[d][ref]\n\n[ref]: $ref:other.md\n";
+
+        let without = check_as_file(temp_dir.path(), "test.md", content, MD057Config::default());
+        assert_eq!(
+            without.len(),
+            4,
+            "Every destination is missing by default. Got: {without:?}"
+        );
+
+        let with = check_as_file(temp_dir.path(), "test.md", content, with_ignore_patterns(&[TABLEAU]));
+        assert!(with.is_empty(), "Matching destinations are skipped. Got: {with:?}");
+    }
+
+    #[test]
+    fn ignore_patterns_still_report_non_matching_links() {
+        let temp_dir = tempdir().unwrap();
+        let content = "[a]($site:posts/index.html)\n\n[b](missing.md)\n\n[c]($other:x.md)\n";
+        let result = check_as_file(temp_dir.path(), "test.md", content, with_ignore_patterns(&[TABLEAU]));
+
+        assert_eq!(result.len(), 2, "Only the non-matching links remain. Got: {result:?}");
+        assert!(result[0].message.contains("missing.md"));
+        assert!(result[1].message.contains("$other:x.md"));
+    }
+
+    #[test]
+    fn ignore_patterns_match_the_destination_with_its_fragment_and_query() {
+        let temp_dir = tempdir().unwrap();
+        let content = "[a](gone.md#section)\n\n[b](gone.md?raw=true)\n";
+
+        let fragment = check_as_file(
+            temp_dir.path(),
+            "test.md",
+            content,
+            with_ignore_patterns(&[r"\.md#section$"]),
+        );
+        assert_eq!(fragment.len(), 1, "Only the fragment link matches. Got: {fragment:?}");
+        assert!(fragment[0].message.contains("gone.md?raw=true"));
+
+        let query = check_as_file(
+            temp_dir.path(),
+            "test.md",
+            content,
+            with_ignore_patterns(&[r"\?raw=true$"]),
+        );
+        assert_eq!(query.len(), 1, "Only the query link matches. Got: {query:?}");
+    }
+
+    #[test]
+    fn ignore_patterns_match_before_percent_decoding() {
+        let temp_dir = tempdir().unwrap();
+        let content = "[a](my%20file.md)\n";
+
+        let encoded = check_as_file(
+            temp_dir.path(),
+            "test.md",
+            content,
+            with_ignore_patterns(&["my%20file"]),
+        );
+        assert!(encoded.is_empty(), "The written form matches. Got: {encoded:?}");
+
+        let decoded = check_as_file(temp_dir.path(), "test.md", content, with_ignore_patterns(&["my file"]));
+        assert_eq!(decoded.len(), 1, "The decoded form does not. Got: {decoded:?}");
+    }
+
+    #[test]
+    fn ignore_patterns_apply_to_frontmatter_and_html_comment_links() {
+        let temp_dir = tempdir().unwrap();
+        let content =
+            "---\ntemplate: ./$ref:a.md\nother: ./gone.md\n---\n\n<!-- [x](./$ref:b.md) [y](./gone2.md) -->\n";
+        let config = MD057Config {
+            check_frontmatter: true,
+            html_comments: true,
+            ignore_patterns: vec![r"\$ref:".to_string()],
+            ..Default::default()
+        };
+        let result = check_as_file(temp_dir.path(), "test.md", content, config);
+
+        assert_eq!(result.len(), 2, "Only the non-matching ones remain. Got: {result:?}");
+        let messages: Vec<&str> = result.iter().map(|w| w.message.as_str()).collect();
+        assert!(messages.iter().any(|m| m.contains("./gone.md")), "Got: {messages:?}");
+        assert!(messages.iter().any(|m| m.contains("./gone2.md")), "Got: {messages:?}");
+    }
+
+    #[test]
+    fn an_invalid_ignore_pattern_is_skipped_and_valid_ones_still_apply() {
+        let temp_dir = tempdir().unwrap();
+        let content = "[a]($site:x.md)\n\n[b](missing.md)\n";
+        let result = check_as_file(
+            temp_dir.path(),
+            "test.md",
+            content,
+            with_ignore_patterns(&["[", TABLEAU]),
+        );
+
+        assert_eq!(result.len(), 1, "The invalid pattern hides nothing. Got: {result:?}");
+        assert!(result[0].message.contains("missing.md"));
+    }
+
+    #[test]
+    fn ignore_patterns_is_read_from_config() {
+        let config: MD057Config = toml::from_str(r"ignore-patterns = ['^\$ref:']").unwrap();
+        assert_eq!(config.ignore_patterns, vec![r"^\$ref:".to_string()]);
+        assert!(MD057Config::default().ignore_patterns.is_empty());
     }
 }

@@ -7,6 +7,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.2](https://github.com/rvben/rumdl/compare/v0.4.1...v0.4.2) - 2026-12-11
+
+### Added
+
+- **lsp**: report where a document's configuration comes from ([0f0a43d](https://github.com/rvben/rumdl/commit/0f0a43dba47778a507b4628b235b86be60b9b981))
+
+### Fixed
+
+- **MD057**: recognize backtick-wrapped ExDoc link destinations ([5d71454](https://github.com/rvben/rumdl/commit/5d71454c9a3881876ba4d05f7c9e3645154b2083))
+- **lint_context**: end a multi-line `<pre>` or `<script>` block at its end tag ([35ce593](https://github.com/rvben/rumdl/commit/35ce593b6e99d06b7aa09814b1e5e3722dad0934))
+- **MD013**: indent to the content column a tab after the marker reaches ([5df0bd1](https://github.com/rvben/rumdl/commit/5df0bd1dbb14aa9882ea04b1be5bd061d6f2a6da))
+- **MD013**: keep text after a block in a task item a paragraph ([5ac7119](https://github.com/rvben/rumdl/commit/5ac7119355f4819863171cdde75278c44ab0b963))
+- **MD013**: keep a thematic break out of the reflowed paragraph ([4e08c10](https://github.com/rvben/rumdl/commit/4e08c1007c40208a2a93805ba9139bf5d5f9d9bb))
+- **MD004**: keep a list marker whose rewrite would make a thematic break ([7d6fe86](https://github.com/rvben/rumdl/commit/7d6fe861c1c75cfc97275f098067ea815ea79fc9))
+- **MD013**: show how to enable wrapping when it clears a warning ([e6585eb](https://github.com/rvben/rumdl/commit/e6585eb838f541411d78e3ff93aaef5d01832ffa))
+- **MD060**: respect MD013 disable and enable precedence ([7261369](https://github.com/rvben/rumdl/commit/7261369ee1a1471196435226977f4f81a3aa96ad))
+- **MD013**: accept inline reflow-mode aliases ([1e3d7eb](https://github.com/rvben/rumdl/commit/1e3d7ebb8562f5f1f22f6d6811ffa12b3774a008))
+- **MD035**: check dash rules that follow code blocks, headings and lists (#1072) ([a41bb55](https://github.com/rvben/rumdl/commit/a41bb551909fd98017fb9c90a30c06a93b905404))
+- **anchors**: decode character references and escapes in GitHub anchors (#1068) ([d6d2bf0](https://github.com/rvben/rumdl/commit/d6d2bf0a7f738be9c2163db20b390d18241a01b8))
+- **mkdocs**: keep an admonition below an indented comment in its list item ([459f63d](https://github.com/rvben/rumdl/commit/459f63d3f6158db92771fe55cc6993ffab86a3c0))
+- **MD074**: guard one-character quoted YAML values (#1067) ([cc74ac3](https://github.com/rvben/rumdl/commit/cc74ac3449a939b9e802669d6bc205b542a9a4de))
+- **anchors**: truncate oversized headings at a UTF-8 char boundary (#1062) ([af8f621](https://github.com/rvben/rumdl/commit/af8f62180f7ee1bfa0a21b6e309bf92df405337a))
+- **lsp**: drop cached per-file configs on every reload, even mid-resolve ([e12b0d8](https://github.com/rvben/rumdl/commit/e12b0d84472daebc6bd92bf1ff8cfcc90993d481))
+- **lsp**: reload a config named with --config or configPath when it changes ([7a672ad](https://github.com/rvben/rumdl/commit/7a672adf7d56d227b1cc13c72bbb9d96468a5ee9))
+- **lsp**: apply edits to every markdownlint config name discovery reads ([d563738](https://github.com/rvben/rumdl/commit/d563738b403071a0865e09a37d688eec9ba974c2))
+- **lint_context**: read MDX lists and breaks indented under a paragraph ([a0d8bb5](https://github.com/rvben/rumdl/commit/a0d8bb55ab88e3205e41a911bbedb49d325a1fc0))
+
 ## [0.4.1](https://github.com/rvben/rumdl/compare/v0.4.0...v0.4.1) - 2026-12-08
 
 ### Added

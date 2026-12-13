@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::rule::{Fix, LintError, LintResult, LintWarning, Rule, RuleCategory, Severity};
 use crate::rule_config_serde::RuleConfig;
+use crate::utils::range_utils::ColumnCursor;
 use crate::utils::regex_cache::{
     EMAIL_PATTERN, URL_IPV6_REGEX, URL_STANDARD_REGEX, URL_WWW_REGEX, URL_WWW_STR, XMPP_URI_REGEX,
 };
@@ -645,26 +646,6 @@ impl ConstructRanges {
     }
 }
 
-/// Both match streams run forwards. Count each intervening character once,
-/// rather than recounting the line prefix for every diagnostic. URLs and emails
-/// use separate cursors because email scanning restarts at the beginning.
-#[derive(Default)]
-struct ColumnCursor {
-    byte: usize,
-    chars: usize,
-}
-
-impl ColumnCursor {
-    fn range(&mut self, line: usize, text: &str, start: usize, len: usize) -> (usize, usize, usize, usize) {
-        debug_assert!(start >= self.byte);
-        self.chars += text[self.byte..start].chars().count();
-        let column = self.chars + 1;
-        self.byte = start + len;
-        self.chars += text[start..self.byte].chars().count();
-        (line, column, line, self.chars + 1)
-    }
-}
-
 /// Reusable buffers for check_line to reduce allocations
 #[derive(Default)]
 struct LineCheckBuffers {
@@ -992,7 +973,7 @@ impl MD034NoBareUrls {
             }
         }
 
-        // Check for bare email addresses
+        // Email scanning restarts at the beginning of the line.
         let mut email_columns = ColumnCursor::default();
         for cap in EMAIL_PATTERN.captures_iter(line) {
             if let Some(mat) = cap.get(0) {

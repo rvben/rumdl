@@ -102,7 +102,11 @@ pub fn handle_rule(
             code: code.clone(),
             summary: r.description().to_string(),
             category: category_to_string(r.category()).to_string(),
-            fix: fix_desc.to_string(),
+            fix: if code == "MD013" {
+                "Automatic paragraph wrapping requires MD013.reflow = true.".to_string()
+            } else {
+                fix_desc.to_string()
+            },
             fix_availability: fix_avail.to_string(),
             url: format!("https://rumdl.dev/{}/", code.to_lowercase()),
             explanation,

@@ -872,6 +872,16 @@ pub fn process_stdin(
                     }
                 }
             }
+            if let Some(hint) = file_processor::ReflowHint::for_run(args, quiet, &output_format) {
+                hint.observe(
+                    &fixed_content,
+                    &remaining_warnings,
+                    effective_rules,
+                    config,
+                    config_path.as_deref(),
+                );
+                hint.report(&fix_writer);
+            }
             // Stdout holds the rewritten document here, so this stream is
             // where a machine-readable format is read from, and prose ends
             // it the same way it would end stdout in check mode. A run that

@@ -1333,6 +1333,7 @@ fn process_with_panicking_rule(path: &Path, fix_mode: crate::FixMode) -> FilePro
         None,
         false,
         false,
+        None,
     )
 }
 
@@ -1411,6 +1412,7 @@ fn embedded_formatting_invalidates_prepared_document_diagnostics() {
         None,
         false,
         false,
+        None,
     );
     assert!(!result.errored);
     assert!(result.content_changed);

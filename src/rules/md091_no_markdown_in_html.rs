@@ -452,4 +452,23 @@ mod tests {
         let ctx = LintContext::new("# Just a heading\n", MarkdownFlavor::Standard, None);
         assert!(MD091NoMarkdownInHtml::new().should_skip(&ctx));
     }
+
+    #[test]
+    fn reports_a_reference_link_whose_label_matches_after_whitespace_normalization() {
+        let warnings = check("<div>\n[text][my  label]\n</div>\n\n[my label]: https://example.com\n");
+        assert_eq!(warnings.len(), 1, "got: {warnings:?}");
+        assert_eq!((warnings[0].line, warnings[0].column), (2, 1));
+    }
+
+    #[test]
+    fn reports_a_reference_link_whose_label_matches_after_unicode_case_folding() {
+        let warnings = check("<div>\n[text][STRASSE]\n</div>\n\n[straße]: https://example.com\n");
+        assert_eq!(warnings.len(), 1, "got: {warnings:?}");
+    }
+
+    #[test]
+    fn ignores_a_reference_link_whose_label_differs_beyond_normalization() {
+        let warnings = check("<div>\n[text][my label two]\n</div>\n\n[my label]: https://example.com\n");
+        assert!(warnings.is_empty(), "got: {warnings:?}");
+    }
 }

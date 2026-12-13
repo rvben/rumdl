@@ -12211,8 +12211,10 @@ fn sentence_per_line_list_item_keeps_structure_on_the_marker_line() {
     // The prose after it is still reflowed on its own.
     for (input, expected) in [
         ("- # Heading\n  One. Two.\n", "- # Heading\n  One.\n  Two.\n"),
-        ("- ---\n  One. Two.\n", "- ---\n  One.\n  Two.\n"),
         ("- ***\n  One. Two.\n", "- ***\n  One.\n  Two.\n"),
+        // `- ---` is a thematic break, not an item holding one, so the text
+        // below it is a paragraph of the document and takes no item indent.
+        ("- ---\n  One. Two.\n", "- ---\nOne.\nTwo.\n"),
         ("- [ref]: /url\n  One. Two.\n", "- [ref]: /url\n  One.\n  Two.\n"),
         (
             "- - [ref]: /url\n    One. Two.\n",

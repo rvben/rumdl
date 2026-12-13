@@ -24,16 +24,23 @@ rumdl init
 rumdl check .
 ```
 
-For example, set a project-wide line length in `.rumdl.toml`:
+### Wrap long paragraphs
+
+To find a formatting setting, look up the behavior in the
+[rules reference](../rules.md), or use the rule ID from a `rumdl check` warning.
+For example, [MD013](../md013.md) checks line length. Its settings go under
+`[MD013]` in `.rumdl.toml`.
 
 ```toml
 [MD013]
 line-length = 100
+reflow = true
 ```
 
-This changes the [MD013 line-length rule](../md013.md); it does not turn on
-automatic line wrapping. See [MD013 automatic fixes](../md013.md#automatic-fixes)
-if you want rumdl to reflow prose.
+`rumdl check .` reports lines over the configured limit. With `reflow = true`,
+`rumdl fmt .` wraps long paragraphs at word boundaries. To keep your existing
+line breaks and only report long lines, leave out `reflow`.
+See [MD013 automatic fixes](../md013.md#automatic-fixes) for wrapping options.
 
 Use [global settings](../global-settings.md) to select rules or exclude files,
 and [inline comments](../inline-configuration.md#disable-for-next-line) for an

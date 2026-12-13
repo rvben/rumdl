@@ -176,12 +176,18 @@ fn test_md027_self_closing_tags() {
 #[test]
 fn test_md027_style_tag_allows_blanks() {
     let rule = MD027MultipleSpacesBlockquote::default();
-    let content = "<style>\n.class {\n  color: red;\n}\n\n.other {\n  color: blue;\n}\n</style>\n>  After style\n";
+    let content = "<style>\n.class {\n  color: red;\n}\n\n>  Inside style\n.other {\n  color: blue;\n}\n</style>\n>  After style\n";
     let ctx = LintContext::new(content, rumdl_lib::config::MarkdownFlavor::Standard, None);
     let result = rule.check(&ctx).unwrap();
-    // Style tag context should continue through blank lines
-    // And content after </style> (no blank) should not flag
-    assert!(result.is_empty(), "Content after style tag should not flag");
+    // Style tag context should continue through blank lines, so line 6 is CSS text.
+    // The block ends with its `</style>` line (CommonMark example 172), so the
+    // line after it is a blockquote.
+    let lines: Vec<usize> = result.iter().map(|w| w.line).collect();
+    assert_eq!(
+        lines,
+        vec![11],
+        "only the blockquote after </style> should flag: {result:?}"
+    );
 }
 
 // =============================================================================
@@ -266,11 +272,18 @@ fn test_md027_check_fix_roundtrip() {
 #[test]
 fn test_md027_script_tag_allows_blanks() {
     let rule = MD027MultipleSpacesBlockquote::default();
-    let content = "<script>\nfunction test() {\n  return true;\n}\n\nconsole.log();\n</script>\n>  After script\n";
+    let content = "<script>\nfunction test() {\n  return true;\n}\n\n>  Inside script\nconsole.log();\n</script>\n>  After script\n";
     let ctx = LintContext::new(content, rumdl_lib::config::MarkdownFlavor::Standard, None);
     let result = rule.check(&ctx).unwrap();
-    // Script tag context should continue through blank lines
-    assert!(result.is_empty(), "Content after script tag should not flag");
+    // Script tag context should continue through blank lines, so line 6 is script text.
+    // The block ends with its `</script>` line (CommonMark example 170), so the
+    // line after it is a blockquote.
+    let lines: Vec<usize> = result.iter().map(|w| w.line).collect();
+    assert_eq!(
+        lines,
+        vec![9],
+        "only the blockquote after </script> should flag: {result:?}"
+    );
 }
 
 #[test]
