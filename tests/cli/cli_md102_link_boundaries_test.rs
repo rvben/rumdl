@@ -923,6 +923,58 @@ fn an_open_world_batch_matches_a_supplied_target_on_disk_by_its_canonical_path()
     );
 }
 
+/// In an open-world batch, a supplied target that is not on disk yet is
+/// matched through its deepest directory on disk, as a disk run matches it
+/// after the save. A disk symlink above the target thus does not hide a
+/// crossing.
+#[cfg(unix)]
+#[test]
+fn an_open_world_batch_matches_an_unsaved_target_under_a_disk_symlink_through_the_symlink() {
+    let doc = "# A\n\n[n](../public/new.md)\n";
+    let (_temp, ws) = workspace(
+        &format!("{ENABLE}{DOCS_TO_SPECS}"),
+        &[("specs/p.md", "# P\n"), ("docs/a.md", doc)],
+    );
+    std::os::unix::fs::symlink(ws.join("specs"), ws.join("public")).unwrap();
+
+    let open_world = check_stdin(
+        &ws,
+        &["--stdin-batch"],
+        &batch(&[("docs/a.md", doc), ("public/new.md", "# New\n")]),
+    );
+
+    assert_eq!(
+        open_world.md102(""),
+        ["docs/a.md:3:5: [MD102] Link to 'specs/new.md' crosses boundary 'specs/**'"],
+        "{}{}",
+        open_world.stdout,
+        open_world.stderr
+    );
+    assert!(!ws.join("specs/new.md").exists(), "control: the target is not on disk");
+}
+
+/// In an open-world batch, a directory that only the supplied paths imply is
+/// a directory for the globs, as in a closed-world batch.
+#[test]
+fn an_open_world_batch_matches_a_supplied_only_directory_as_a_directory() {
+    let (_temp, ws) = workspace(&format!("{ENABLE}{DOCS_TO_SPECS}"), &[]);
+
+    let run = check_stdin(
+        &ws,
+        &["--stdin-batch"],
+        &batch(&[("docs/a.md", "# A\n\n[dir](../specs/)\n"), ("specs/b.md", "# B\n")]),
+    );
+
+    assert_eq!(
+        run.md102(""),
+        ["docs/a.md:3:7: [MD102] Link to 'specs' crosses boundary 'specs/**'"],
+        "{}{}",
+        run.stdout,
+        run.stderr
+    );
+    assert!(!ws.join("specs").exists(), "control: the directory is not on disk");
+}
+
 /// A disk run follows the symlink of `sub/../s.md` to `s.md` next to the
 /// directory that `sub` points to. When the batch supplies `s.md` next to the
 /// document, the rule matches that file, the one a browser opens, also when it

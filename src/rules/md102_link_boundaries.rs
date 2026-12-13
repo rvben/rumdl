@@ -296,24 +296,27 @@ impl MD102LinkBoundaries {
     /// the glob root, spelled with `/`, and whether it is a directory.
     /// `None` when the target is outside the glob root.
     ///
-    /// A target on disk is matched by its canonical path. A target from the
-    /// supplied set of `policy` is matched by its supplied path when the run
-    /// is closed world, because the disk does not count there, or when the
-    /// disk has nothing at that path.
+    /// A target is matched by its path resolved through its deepest existing
+    /// ancestor, as a disk run matches it. In a closed world the disk does
+    /// not count, so a target from the supplied set of `policy` is matched by
+    /// its supplied path there. A directory that the supplied set implies is
+    /// a directory in both.
     fn matched_target(
         &self,
         target: &Path,
         origin: TargetOrigin,
         policy: Option<&LinkTargetPolicy>,
     ) -> Option<(String, bool)> {
-        let by_supplied_path = policy
-            .filter(|policy| origin == TargetOrigin::Supplied && (!policy.allow_disk_fallback() || !target.exists()));
-        let (path, is_dir) = match by_supplied_path {
-            Some(policy) => (
+        let supplied_by = policy.filter(|_| origin == TargetOrigin::Supplied);
+        let (path, is_dir) = match supplied_by {
+            Some(policy) if !policy.allow_disk_fallback() => (
                 self.supplied_root_relative_path(target)?,
                 policy.is_supplied_directory(target),
             ),
-            None => (self.root_relative_path(target)?, target.is_dir()),
+            _ => (
+                self.root_relative_path(target)?,
+                target.is_dir() || supplied_by.is_some_and(|policy| policy.is_supplied_directory(target)),
+            ),
         };
         Some((slash_path(&path), is_dir))
     }
