@@ -68,6 +68,41 @@ fn md089_reports_and_fixes_the_issue_example() {
 }
 
 #[test]
+fn md089_preserves_multiline_code_across_math_delimiters() {
+    use pulldown_cmark::{Event, Parser};
+
+    let dir = tempdir().unwrap();
+    let file = dir.path().join("test.md");
+    let input = "> - $x`a$\n>   中文test\n>   end` and 中文test\n";
+    let expected = input.replace("and 中文test", "and 中文 test");
+    let code = |source: &str| {
+        Parser::new(source)
+            .filter_map(|event| match event {
+                Event::Code(text) => Some(text.into_string()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let before = code(input);
+    assert_eq!(before, ["a$ 中文test end"]);
+    for args in [&["fmt"][..], &["check", "--fix"][..]] {
+        fs::write(&file, input).unwrap();
+        for _ in 0..2 {
+            let output = Command::new(rumdl_bin())
+                .args(args)
+                .args(["--isolated", "--no-cache", "--enable", "MD089"])
+                .arg(&file)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            let after = fs::read_to_string(&file).unwrap();
+            assert_eq!(code(&after), before);
+            assert_eq!(after, expected);
+        }
+    }
+}
+
+#[test]
 fn md089_honours_inline_disable() {
     let dir = tempdir().unwrap();
     let file = dir.path().join("test.md");

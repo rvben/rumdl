@@ -302,9 +302,16 @@ impl Rule for MD012NoMultipleBlanks {
         // which aren't truly "trailing blanks". We need to verify the actual last line is blank.
         let last_line_is_blank = lines.last().is_some_and(|l| is_blank_line(l));
 
+        // The filtered loop can stop before the last raw line, for example when a
+        // fenced code block runs to EOF. Leftover blanks then belong to a run
+        // before that skipped region, not to the end of the file.
+        let trailing_blanks_are_real = last_line_is_blank
+            && last_line_num == Some(lines.len() - 1)
+            && lines.iter().rev().take(blank_count).all(|l| is_blank_line(l));
+
         // Blanks left over before a skipped region that runs to EOF are mid-document
         // blanks, so they use the same limits as the skip handling inside the loop.
-        if blank_count > 0 && !last_line_is_blank {
+        if blank_count > 0 && !trailing_blanks_are_real {
             let effective_max = if prev_content_line_num.is_some_and(|idx| is_heading_context(ctx, idx)) {
                 self.effective_max_below()
             } else {
@@ -318,7 +325,7 @@ impl Rule for MD012NoMultipleBlanks {
         // Check for trailing blank lines
         // EOF semantics: ANY blank line at EOF should be flagged (stricter than mid-document)
         // Only fire if the actual last line(s) of the file are blank
-        if blank_count > 0 && last_line_is_blank {
+        if blank_count > 0 && trailing_blanks_are_real {
             // 1-based line number of the first trailing blank line.
             let first_blank = lines.len() - blank_count + 1;
             let fix_start = ctx.line_start_byte(first_blank).unwrap_or(0);

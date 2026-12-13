@@ -96,10 +96,13 @@ pub(crate) fn opener_lines(lines: &[&str], in_fence: &[bool]) -> Vec<bool> {
         (openers, inside)
     });
     let raw_html = LazyCell::new(|| {
-        lines
-            .iter()
-            .any(|line| line.trim_start().starts_with('<'))
-            .then(|| super::mkdocs_html_markdown::raw_block_lines(lines, &fences.1))
+        lines.iter().any(|line| line.trim_start().starts_with('<')).then(|| {
+            super::mkdocs_html_markdown::raw_block_lines(
+                lines,
+                &fences.1,
+                super::mkdocs_html_markdown::HtmlBlockReader::PythonMarkdown,
+            )
+        })
     });
     let nested = LazyCell::new(|| {
         // Raw HTML is stashed before Python-Markdown parses lists. A list

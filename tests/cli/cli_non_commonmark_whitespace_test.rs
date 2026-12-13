@@ -50,6 +50,31 @@ fn check_output(content: &str, extra: &[&str]) -> String {
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
+#[test]
+fn md062_preserves_literal_code_and_text_after_nested_links() {
+    let input = "> - $x`a$ [a]( u ) ![i]( v )`\n\n[outer ![img]( i )]( u )中文\n";
+    let expected = input.replace("[img]( i )]( u )", "[img](i)](u)");
+    let before = events(input);
+    assert!(before.iter().any(|e| e.starts_with("Code(") && e.contains("[a]( u )")));
+    let dir = tempdir().unwrap();
+    let file = dir.path().join("doc.md");
+    for args in [&["fmt"][..], &["check", "--fix"][..]] {
+        fs::write(&file, input).unwrap();
+        for _ in 0..2 {
+            let output = Command::new(env!("CARGO_BIN_EXE_rumdl"))
+                .args(args)
+                .args(["--isolated", "--no-cache", "--enable", "MD062"])
+                .arg(&file)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            let after = fs::read_to_string(&file).unwrap();
+            assert_eq!(events(&after), before);
+            assert_eq!(after, expected);
+        }
+    }
+}
+
 /// The rule configurations every document is run under: the default rule set, and
 /// each rule alone.
 fn configurations() -> Vec<Vec<&'static str>> {

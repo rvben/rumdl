@@ -46,6 +46,8 @@ pub(crate) struct ParserDefinition {
     /// The destination with backslash escapes and character references
     /// resolved, without angle brackets.
     pub dest: String,
+    /// The title with backslash escapes and character references resolved.
+    pub title: Option<String>,
 }
 
 /// Compact, source-only facts used by line classification. These contain no
@@ -363,6 +365,7 @@ impl<'a> ParsedDocument<'a> {
             .map(|(_, definition)| ParserDefinition {
                 span: definition.span.clone(),
                 dest: definition.dest.to_string(),
+                title: definition.title.as_ref().map(ToString::to_string),
             })
             .collect();
         definitions.sort_unstable_by_key(|definition| definition.span.start);

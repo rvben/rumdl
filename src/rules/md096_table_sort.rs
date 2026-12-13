@@ -13,7 +13,6 @@ use crate::rule_config_serde::RuleConfig;
 use crate::utils::fix_utils::{apply_warning_fixes, filter_warnings_by_inline_config};
 use crate::utils::parser_options::rumdl_parser_options;
 use crate::utils::table_utils::TableUtils;
-use crate::utils::text_reflow::normalize_reference_label;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 enum SortOrder {
@@ -61,7 +60,7 @@ impl MD096TableSort {
             options.remove(Options::ENABLE_WIKILINKS);
         }
         let resolve = |link: BrokenLink<'_>| {
-            ctx.reference_definition(&normalize_reference_label(&link.reference))
+            ctx.reference_definition(&link.reference)
                 .map(|_| (CowStr::Borrowed(""), CowStr::Borrowed("")))
         };
         let mut text = String::new();
