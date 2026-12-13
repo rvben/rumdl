@@ -5,7 +5,7 @@
 //! the ones MD057 finds. The rule reads MD057's link candidates, its toggles
 //! and its resolver, also when MD057 is disabled.
 
-use crate::config::Config;
+use crate::config::{Config, WITHHELD};
 use crate::lint_context::LintContext;
 use crate::rule::{CrossFileScope, FixCapability, LintError, LintResult, LintWarning, Rule, RuleCategory, Severity};
 use crate::rule_config_serde::RuleConfig;
@@ -62,12 +62,16 @@ struct Boundary {
     source: Vec<GlobMatcher>,
     deny: Vec<DenyPattern>,
     reason: Option<String>,
+    /// Whether the boundary comes from a config reached through `extends`.
+    /// A message then does not quote its patterns or its reason.
+    values_withheld: bool,
 }
 
 impl Boundary {
     /// The boundary that `config` describes, or the problems that stop it
-    /// from being applied.
-    fn compile(config: &BoundaryConfig) -> Result<Self, Vec<String>> {
+    /// from being applied. With `values_withheld`, the problems do not quote
+    /// the patterns.
+    fn compile(config: &BoundaryConfig, values_withheld: bool) -> Result<Self, Vec<String>> {
         let mut errors = Vec::new();
         if config.source.is_empty() {
             errors.push("'source' is empty".to_string());
@@ -78,7 +82,7 @@ impl Boundary {
         let mut compile_all = |patterns: &[String]| {
             patterns
                 .iter()
-                .filter_map(|pattern| match compile_glob(pattern) {
+                .filter_map(|pattern| match compile_glob(pattern, values_withheld) {
                     Ok(matcher) => Some((pattern.clone(), matcher)),
                     Err(error) => {
                         errors.push(error);
@@ -103,7 +107,22 @@ impl Boundary {
                 })
                 .collect(),
             reason: config.reason.clone(),
+            values_withheld,
         })
+    }
+
+    /// The warning for a link to `target` that crosses the deny pattern
+    /// `pattern` of this boundary.
+    fn crossing_message(&self, target: &str, pattern: &str) -> String {
+        if self.values_withheld {
+            return format!("Link to '{target}' crosses boundary {WITHHELD}");
+        }
+        let mut message = format!("Link to '{target}' crosses boundary '{pattern}'");
+        if let Some(reason) = &self.reason {
+            message.push_str(": ");
+            message.push_str(reason);
+        }
+        message
     }
 
     fn applies_to(&self, source: &Path) -> bool {
@@ -132,17 +151,30 @@ impl Boundary {
 }
 
 /// Compiles a pattern the way `per-file-flavor` compiles it. An absolute
-/// pattern is an error.
-fn compile_glob(pattern: &str) -> Result<GlobMatcher, String> {
+/// pattern is an error. With `values_withheld`, the error does not quote the
+/// pattern. The glob error is left out too, because it can quote characters
+/// of the pattern.
+fn compile_glob(pattern: &str, values_withheld: bool) -> Result<GlobMatcher, String> {
     let prepared = crate::discovery::prepare_pattern(pattern);
     if crate::discovery::has_absolute_spelling(&prepared) {
+        let shown = if values_withheld {
+            WITHHELD.to_string()
+        } else {
+            format!("'{pattern}'")
+        };
         return Err(format!(
-            "absolute pattern '{pattern}' (patterns are relative to the project root)"
+            "absolute pattern {shown} (patterns are relative to the project root)"
         ));
     }
     crate::discovery::path_glob(&prepared, true)
         .map(|glob| glob.compile_matcher())
-        .map_err(|error| format!("invalid glob '{pattern}': {error}"))
+        .map_err(|error| {
+            if values_withheld {
+                format!("invalid glob {WITHHELD}")
+            } else {
+                format!("invalid glob '{pattern}': {error}")
+            }
+        })
 }
 
 /// A relative path, spelled with `/` on every platform.
@@ -205,10 +237,11 @@ pub struct MD102LinkBoundaries {
 impl MD102LinkBoundaries {
     fn new(config: &Config) -> Self {
         let rule_config = crate::rule_config_serde::load_rule_config::<MD102Config>(config);
+        let values_withheld = config.withheld_rule_values.contains(MD102Config::RULE_NAME);
         let mut boundaries = Vec::new();
         let mut config_errors = Vec::new();
         for (index, boundary) in rule_config.boundaries.iter().enumerate() {
-            match Boundary::compile(boundary) {
+            match Boundary::compile(boundary, values_withheld) {
                 Ok(boundary) => boundaries.push(boundary),
                 Err(errors) => {
                     config_errors.push(format!("boundary {} is not applied: {}", index + 1, errors.join("; ")))
@@ -354,11 +387,7 @@ impl Rule for MD102LinkBoundaries {
             };
             // The project root itself has the empty relative path.
             let shown = if target_path.is_empty() { "." } else { &target_path };
-            let mut message = format!("Link to '{shown}' crosses boundary '{pattern}'");
-            if let Some(reason) = &boundary.reason {
-                message.push_str(": ");
-                message.push_str(reason);
-            }
+            let message = boundary.crossing_message(shown, pattern);
             let (line, column) = ctx.offset_to_line_col(candidate.offset(ctx));
             let end_column = column + candidate.url.chars().count();
             warnings.push(self.warning(line, column, end_column, message, Severity::Warning));
@@ -883,6 +912,26 @@ mod tests {
             .map(|warning| warning.message.as_str())
             .collect();
         assert_eq!(crossings, ["Link to 'internal/i.md' crosses boundary 'internal/**'"]);
+    }
+
+    #[test]
+    fn a_config_error_from_extends_names_the_boundary_without_its_patterns() {
+        let project = Project::new(&[]);
+        let mut config = project.config(
+            r#"
+            [[MD102.boundaries]]
+            source = ["docs/**"]
+            deny = ["/secret/abs/**"]
+            "#,
+        );
+        config.withheld_rule_values.insert("MD102".to_string());
+
+        assert_eq!(
+            project.messages(&config, "docs/a.md", "No links.\n"),
+            [
+                "[config error] boundary 1 is not applied: absolute pattern <withheld> (patterns are relative to the project root)"
+            ]
+        );
     }
 
     #[test]
