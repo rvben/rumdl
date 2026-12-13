@@ -153,8 +153,8 @@ pub fn effective_indent_in_blockquote(line_content: &str, expected_bq_level: usi
         if c == '>' {
             found_markers += 1;
             if found_markers == line_bq_level {
-                // Skip optional space after final >
-                if line_content.get(pos..pos + 1) == Some(" ") {
+                // Skip the optional space or tab after the final >.
+                if matches!(line_content.get(pos..pos + 1), Some(" " | "\t")) {
                     pos += 1;
                 }
                 break;
@@ -210,8 +210,8 @@ pub fn content_after_blockquote(line_content: &str, expected_bq_level: usize) ->
         if c == '>' {
             found_markers += 1;
             if found_markers == expected_bq_level {
-                // Skip optional space after final >
-                if line_content.get(pos..pos + 1) == Some(" ") {
+                // Skip the optional space or tab after the final >.
+                if matches!(line_content.get(pos..pos + 1), Some(" " | "\t")) {
                     pos += 1;
                 }
                 break;
@@ -722,5 +722,14 @@ mod tests {
         // If level doesn't match, return original
         assert_eq!(content_after_blockquote("> text", 2), "> text");
         assert_eq!(content_after_blockquote(">> text", 1), ">> text");
+    }
+
+    #[test]
+    fn test_blockquote_helpers_accept_tab_after_marker() {
+        let line = ">\ttext";
+        let parsed = parse_blockquote_prefix(line).expect("tab after marker is valid");
+        assert_eq!(parsed.content, "text");
+        assert_eq!(content_after_blockquote(line, 1), "text");
+        assert_eq!(effective_indent_in_blockquote(line, 1, 99), 0);
     }
 }
