@@ -618,14 +618,24 @@ impl Config {
         for (rule_name, json_override) in overrides {
             // Get or create the rule config entry
             let rule_config = merged.rules.entry(rule_name.clone()).or_default();
+            // The values that the document writes, keyed as the rule's config keys them.
+            let mut written = RuleConfig::default();
 
             // Merge JSON values into the rule's config
             if let Some(obj) = json_override.as_object() {
                 for (key, value) in obj {
                     if let Some(toml_value) = json_to_toml(value) {
-                        rule_config.set_option(rule_name, &key.replace('_', "-"), toml_value);
+                        let key = key.replace('_', "-");
+                        written.set_option(rule_name, &key, toml_value.clone());
+                        rule_config.set_option(rule_name, &key, toml_value);
                     }
                 }
+            }
+
+            // A section that holds only values the document writes holds no
+            // value from an `extends` target, so a message can quote it.
+            if rule_config.values.keys().all(|key| written.values.contains_key(key)) {
+                merged.withheld_rule_values.remove(rule_name);
             }
         }
 
