@@ -1043,6 +1043,38 @@ fn a_closed_world_batch_matches_supplied_targets_through_a_symlinked_ancestor_of
     }
 }
 
+/// Through a symlinked ancestor of the workspace, the rule follows the
+/// symlink only up to the root. The supplied part below the root stays as
+/// supplied, so a disk symlink `public -> specs` does not make `public/b.md` a
+/// crossing. The link to `specs/c.md` shows that the boundary applies.
+#[cfg(unix)]
+#[test]
+fn a_closed_world_batch_keeps_the_part_below_the_root_as_supplied_through_a_symlinked_ancestor() {
+    let doc = "# A\n\n[p](../public/b.md)\n\n[c](../specs/c.md)\n";
+    let (temp, ws) = workspace(&format!("{ENABLE}{DOCS_TO_SPECS}"), &[("specs/p.md", "# P\n")]);
+    let link = temp.path().canonicalize().unwrap().join("link");
+    std::os::unix::fs::symlink(&ws, &link).unwrap();
+    std::os::unix::fs::symlink(ws.join("specs"), ws.join("public")).unwrap();
+    let expected = ["docs/a.md:5:5: [MD102] Link to 'specs/c.md' crosses boundary 'specs/**'"];
+
+    for base in [&ws, &link] {
+        let source = base.join("docs/a.md");
+        let public = base.join("public/b.md");
+        let specs = base.join("specs/c.md");
+        let run = check_stdin(
+            &ws,
+            &["--stdin-batch", "--stdin-batch-closed-world"],
+            &batch(&[
+                (source.to_str().unwrap(), doc),
+                (public.to_str().unwrap(), "# B\n"),
+                (specs.to_str().unwrap(), "# C\n"),
+            ]),
+        );
+        let prefix = format!("{}/", base.display());
+        assert_eq!(run.md102(&prefix), expected, "{}{}", run.stdout, run.stderr);
+    }
+}
+
 /// Boundaries that the document supplies through `configure-file` are the
 /// document's own text, so the rule shows them also when `extends` supplies
 /// the configured MD102 settings.
