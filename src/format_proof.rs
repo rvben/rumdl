@@ -520,6 +520,9 @@ impl<'a> FormatProof<'a> {
                             {
                                 facts.reject(&[40]);
                             }
+                            if crate::rules::MD014CommandsShowOutput::default_block_would_edit(text) {
+                                facts.reject(&[14]);
+                            }
                             let mut block_lines = text.lines();
                             block_lines.next();
                             let closing = block_lines.last().unwrap_or("");
@@ -819,9 +822,6 @@ impl<'a> FormatProof<'a> {
         };
         let mut blank_run = 0;
         let mut hr_style = None;
-        let mut raw_prompt_block = false;
-        let mut raw_prompt_opener = "";
-        let mut raw_prompt_lines = Vec::new();
         let mut code_index = 0;
         let mut link_index = 0;
         let mut item_lines: Vec<_> = items.iter().map(|item| item.line).collect();
@@ -851,24 +851,6 @@ impl<'a> FormatProof<'a> {
                 if text.len() != text.trim_start().len() || hr_style.replace(style).is_some_and(|old| old != style) {
                     facts.reject(&[35]);
                 }
-            }
-            // MD014 deliberately has a raw triple-backtick reading; it is
-            // not interchangeable with the structural parser's code blocks.
-            if text.trim_start().starts_with("```") {
-                if raw_prompt_block {
-                    if crate::rules::MD014CommandsShowOutput::default_block_would_edit(
-                        raw_prompt_opener,
-                        &raw_prompt_lines,
-                    ) {
-                        facts.reject(&[14]);
-                    }
-                    raw_prompt_lines.clear();
-                } else {
-                    raw_prompt_opener = text;
-                }
-                raw_prompt_block = !raw_prompt_block;
-            } else if raw_prompt_block {
-                raw_prompt_lines.push(text);
             }
             if text.trim_end_matches(' ').len() != text.len() {
                 facts.reject(&[9]);
@@ -2324,6 +2306,8 @@ mod tests {
             "---\nkey: value\n---",
             "---\n<!-- open\n---\n\n# Hidden\n",
             "```console\n$ cargo run\n```\n",
+            "~~~console\n$ echo yes\n~~~\n",
+            "````shell\n$ echo yes\n````\n",
             "```console\n$ mkdir directory\n```\n",
             "```console\n$ cargo run\n# comment\n```\n",
             "```console\n$ cargo run\n",

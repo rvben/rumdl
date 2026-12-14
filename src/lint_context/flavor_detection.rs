@@ -1159,7 +1159,7 @@ pub(super) fn detect_azure_colon_fences(
         let line_content = line.content(content);
 
         if open_fence.is_none() {
-            if is_colon_fence_opener(line_content) {
+            if !line.in_code_block && is_colon_fence_opener(line_content) {
                 // The opener guarantees `:::` sits right after the leading spaces.
                 let info = line_content[count_leading_spaces(line_content) + 3..]
                     .trim()

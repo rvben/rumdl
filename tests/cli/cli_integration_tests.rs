@@ -2191,6 +2191,73 @@ fn obsidian_fmt(rules: &str) -> assert_cmd::Command {
 }
 
 #[test]
+fn md014_shell_prompts_follow_the_fence_and_flavor() {
+    for (flavor, input) in [
+        ("standard", "~~~console\n$ echo real\n~~~\n"),
+        (
+            "azure_devops",
+            "```markdown\n::: mermaid\n```\n\n```bash\n$ echo real\n```\n",
+        ),
+        (
+            "mkdocs",
+            "<div markdown=\"span\">\n~~~bash\n$ echo literal\n~~~\n</div>\n",
+        ),
+        (
+            "mkdocs",
+            "```markdown\n=== \"Linux\"\n\n    ~~~console\n    $ echo literal\n    ~~~\n```\n",
+        ),
+        (
+            "mkdocs",
+            "!!! note\n\n    ~~~\n\n!!! warning\n\n    ```bash\n    $ echo real\n    ```\n",
+        ),
+        ("azure_devops", "::: markdown\n~~~console\n$ echo literal\n~~~\n:::\n"),
+        (
+            "standard",
+            "```~bash\n$ echo literal\n```\n\n```shell\n$ echo real\n```\n",
+        ),
+        (
+            "standard",
+            "~~~markdown\n```console\n$ echo literal\n```\n~~~\n\n~~~console\r\n\t$ echo real\r\n~~~\r\n",
+        ),
+        ("mkdocs", "!!! note\n\n    ```bash\n    $ echo real\n    ```\n"),
+        ("mkdocs", "=== \"Linux\"\n\n    ```bash\n    $ echo real\n    ```\n"),
+        ("mdx", "<Pane>\n```bash\n$ echo real\n```\n</Pane>\n"),
+    ] {
+        cargo_bin_cmd!("rumdl")
+            .args([
+                "fmt",
+                "--isolated",
+                "--no-cache",
+                "--flavor",
+                flavor,
+                "--enable",
+                "MD014",
+                "-",
+            ])
+            .write_stdin(input)
+            .assert()
+            .success()
+            .stdout(input.replace("$ echo real", "echo real"));
+    }
+}
+
+#[test]
+fn obsidian_hidden_command_examples_keep_their_prompts() {
+    for hidden in [
+        "%%\n```console\n$ echo hidden\n```\n%%\n\n",
+        "---\nexample: |\n  ```console\n  $ echo hidden\n  ```\n---\n\n",
+        "~~~markdown\n```console\n$ echo hidden\n```\n~~~\n\n",
+    ] {
+        obsidian_fmt("MD014")
+            .arg("-")
+            .write_stdin(format!("{hidden}```console\n$ echo visible\n```\n"))
+            .assert()
+            .success()
+            .stdout(format!("{hidden}```console\necho visible\n```\n"));
+    }
+}
+
+#[test]
 fn obsidian_directives_apply_only_outside_comments() {
     let args = [
         "--isolated",
