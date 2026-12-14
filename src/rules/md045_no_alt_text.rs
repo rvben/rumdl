@@ -130,6 +130,15 @@ mod tests {
     }
 
     #[test]
+    fn image_description_brackets_in_code_and_html_are_content() {
+        let content = "![`[`](a) ![<i title=\"[\">text</i>](b)\n![](c)\n";
+        let ctx = LintContext::new(content, crate::config::MarkdownFlavor::Standard, None);
+        let warnings = MD045NoAltText::new().check(&ctx).unwrap();
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0].line, 2);
+    }
+
+    #[test]
     fn test_image_without_alt_text() {
         let rule = MD045NoAltText::new();
         let content = "![](sunset.jpg)";
