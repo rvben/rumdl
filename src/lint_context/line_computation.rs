@@ -4,7 +4,7 @@ use crate::config::MarkdownFlavor;
 use crate::utils::blockquote::parse_blockquote_prefix;
 use crate::utils::calculate_indentation_width_default;
 use crate::utils::code_block_utils::CodeBlockUtils;
-use pulldown_cmark::{Options, Parser};
+use pulldown_cmark::Options;
 
 use super::types::*;
 use super::{ListItemMap, SkipByteRanges};
@@ -471,7 +471,8 @@ pub(super) fn detect_list_items_and_emphasis_with_pulldown(
     // Suppress unused variable warning
     let _ = flavor;
 
-    let parser = Parser::new_ext(content, options).into_offset_iter();
+    let body = crate::utils::parser_options::MarkdownBody::new(content, line_offsets, front_matter_end);
+    let parser = body.metadata_events().chain(body.events(options));
     collect_list_items_and_emphasis(
         content,
         line_offsets,

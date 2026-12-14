@@ -331,8 +331,8 @@ impl<'a> FormatProof<'a> {
     }
 
     pub(crate) fn analyze(source: &'a str, flavor: MarkdownFlavor) -> Self {
-        Self::analyze_with(source, flavor, |offsets, observe| {
-            ParsedDocument::parse_for_format_proof(source, offsets, observe)
+        Self::analyze_with(source, flavor, |offsets, front_matter_end, observe| {
+            ParsedDocument::parse_for_format_proof(source, offsets, front_matter_end, observe)
         })
     }
 
@@ -354,7 +354,7 @@ impl<'a> FormatProof<'a> {
         {
             return Self::default();
         }
-        Self::analyze_with(source, flavor, |_, observe| {
+        Self::analyze_with(source, flavor, |_, _, observe| {
             let mut parsed = handoff.take().expect("matching proof handoff");
             let events = parsed.take_format_proof_events().expect("captured proof observations");
             events.observe(|event, range| observe(event, range));
@@ -365,7 +365,11 @@ impl<'a> FormatProof<'a> {
     fn analyze_with(
         source: &'a str,
         flavor: MarkdownFlavor,
-        parse: impl FnOnce(&[usize], &mut dyn FnMut(&Event<'a>, &Range<usize>)) -> (ParsedDocument<'a>, Vec<Range<usize>>),
+        parse: impl FnOnce(
+            &[usize],
+            usize,
+            &mut dyn FnMut(&Event<'a>, &Range<usize>),
+        ) -> (ParsedDocument<'a>, Vec<Range<usize>>),
     ) -> Self {
         // A settings override can change a policy even when its base instance
         // has a certificate. Flavors and multiline literal regions whose
@@ -475,18 +479,13 @@ impl<'a> FormatProof<'a> {
             .chain(memchr::memchr_iter(b'\n', source.as_bytes()).map(|byte| byte + 1))
             .collect();
         let mut unsupported = false;
-        let (parsed, references) = parse(&offsets, &mut |event, range| {
+        let (parsed, references) = parse(&offsets, front_matter_end, &mut |event, range| {
             // Continue native parsing for the handoff, but stop collecting a
             // certificate after its unsupported syntax has made it unusable.
             if unsupported {
                 return;
             }
-            if range.start < front_matter_byte_end {
-                // A construct crossing the native metadata boundary has a
-                // different source view; keep its complete native analysis.
-                unsupported |= range.end > front_matter_byte_end;
-                return;
-            }
+            debug_assert!(range.start >= front_matter_byte_end);
             match event {
                 Event::Start(Tag::Paragraph) if !list_stack.is_empty() => {
                     // Paragraph events are emitted for loose lists. Their

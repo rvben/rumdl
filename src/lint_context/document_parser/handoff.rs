@@ -12,6 +12,7 @@ use std::ops::Range;
 
 pub(crate) struct OwnedParsedDocument {
     source: String,
+    front_matter_end: usize,
 
     list_guard_policy: Option<crate::utils::list_fix_guard::Allowed>,
 
@@ -32,6 +33,7 @@ impl ParsedDocument<'_> {
     pub(crate) fn into_handoff(self) -> OwnedParsedDocument {
         OwnedParsedDocument {
             source: self.pending_links.content.to_owned(),
+            front_matter_end: self.front_matter_end,
 
             list_guard_policy: None,
 
@@ -85,6 +87,7 @@ impl OwnedParsedDocument {
     pub(crate) fn into_document(self, source: &str) -> ParsedDocument<'_> {
         debug_assert!(self.matches(source));
         ParsedDocument {
+            front_matter_end: self.front_matter_end,
             structure: self.structure,
 
             has_math: self.has_math,
@@ -124,6 +127,7 @@ mod tests {
                 "!!! note\n    # Heading\n    - list `span`\n\n=== \"Tab\"\n    *text*\n",
                 "<div markdown=\"1\">\n    - [item](target)\n    | head |\n    | --- |\n</div>\n",
                 "---\ntitle: Doc\n---\n\n{::comment}\n- ignored\n{:/comment}\n\n## Real\n",
+                "+++\nexample = '''\n~~~\n'''\n+++\n\n# Page\n\n~~~\nreal\n~~~\n\n- [link](url)\n",
                 "::: note\n- list $*math*$\n:::\n\n{role}`text` and [@cite] and [[note|label]]\n",
                 "import A from './a';\n\n<Tabs>\n- [text](target)\n</Tabs>\n\n{1 + 2}\n",
                 "- text <!-- complete -->\n  [link](a\\(b) \"title\")\n\n> <!-- unclosed\n> text\n",

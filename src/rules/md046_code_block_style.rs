@@ -1857,7 +1857,9 @@ impl MD046CodeBlockStyle {
         }
 
         if converted_fenced_to_indented {
-            let reparsed_block_count = crate::utils::CodeBlockUtils::detect_code_blocks(&result).len();
+            let reparsed_block_count = crate::utils::CodeBlockUtils::detect_code_blocks_and_spans(&result)
+                .code_block_details
+                .len();
             if reparsed_block_count != ctx.code_block_details.len() {
                 // A fenced block can interrupt structures that an indented
                 // block cannot. In consistent mode, fenced is the only

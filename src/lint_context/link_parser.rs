@@ -193,30 +193,39 @@ pub(super) fn parse_links_images_pulldown<'a>(
     html_comment_ranges: &[crate::utils::skip_context::ByteRange],
 ) -> ParsedLinks<'a> {
     let mut broken_links = Vec::new();
-    let options = rumdl_parser_options_for(content);
+    // Use the line classification as an independent boundary oracle.
+    let start = lines
+        .iter()
+        .find(|line| !line.in_front_matter)
+        .map_or(content.len(), |line| line.byte_offset);
+    let body = &content[start..];
+    let options = rumdl_parser_options_for(body);
 
     let parser = pulldown_cmark::Parser::new_with_broken_link_callback(
-        content,
+        body,
         options,
         Some(|link: BrokenLink<'_>| {
-            let span_end = extend_collapsed_byte_end(content, link.link_type, link.span.end);
+            let span_end = extend_collapsed_byte_end(body, link.link_type, link.span.end);
             broken_links.push(BrokenLinkInfo {
                 reference: link.reference.to_string(),
-                span: link.span.start..span_end,
+                span: start + link.span.start..start + span_end,
                 link_type: link.link_type,
             });
             None
         }),
     )
-    .into_offset_iter();
+    .into_offset_iter()
+    .map(|(event, range)| (event, start + range.start..start + range.end));
 
+    let prefix = &content[..start];
+    let metadata = pulldown_cmark::Parser::new_ext(prefix, rumdl_parser_options_for(prefix)).into_offset_iter();
     let mut result = collect_links_images(
         content,
         lines,
         code_blocks,
         flavor,
         html_comment_ranges,
-        parser,
+        metadata.chain(parser),
         Vec::new(),
     );
     result.broken_links = broken_links;

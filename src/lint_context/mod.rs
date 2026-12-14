@@ -39,7 +39,6 @@ mod tests;
 
 use crate::config::MarkdownFlavor;
 use crate::inline_config::InlineConfig;
-use crate::rules::front_matter_utils::FrontMatterUtils;
 use crate::utils::code_block_utils::{CodeBlockDetail, CodeBlockUtils};
 use crate::utils::range_utils::byte_to_char_count;
 use std::collections::{HashMap, HashSet};
@@ -517,8 +516,14 @@ impl<'a> LintContext<'a> {
     }
 
     pub(crate) fn parser_blocks(&self) -> &document_parser::blocks::BlockFacts {
-        self.parser_blocks
-            .get_or_init(|| document_parser::blocks::BlockFacts::parse(self.content))
+        self.parser_blocks.get_or_init(|| {
+            let body = crate::utils::parser_options::MarkdownBody::new(
+                self.content,
+                &self.line_offsets,
+                self.front_matter_end,
+            );
+            document_parser::blocks::BlockFacts::parse(body)
+        })
     }
 
     pub(crate) fn with_merge_conflicts(mut self, markers: &[crate::merge_conflict::Marker]) -> Self {
@@ -662,15 +667,6 @@ impl<'a> LintContext<'a> {
             line_computation::source_layout(content)
         );
 
-        // Detect front matter boundaries once for all functions that need it.
-        // This is the single allowed call site; rules read the cached value
-        // via front_matter_end_line().
-        #[allow(clippy::disallowed_methods)]
-        let front_matter_end = FrontMatterUtils::get_front_matter_end_line(content);
-        // The delimiter line is 1-indexed, so indexing the offsets at that
-        // number gives the first body byte (or byte zero without front matter).
-        let body_start = line_offsets.get(front_matter_end).copied().unwrap_or(content.len());
-
         // Complete proof facts take precedence over a guard handoff. Both
         // must address these exact bytes, even for internal release callers.
         let proof_parsed = proof_parsed.filter(|parsed| parsed.matches_source(content));
@@ -679,6 +675,7 @@ impl<'a> LintContext<'a> {
         // Code structure, links and compatible line facts share one parse.
         // Links are resolved against line classifications later in construction.
         let document_parser::ParsedDocument {
+            front_matter_end,
             structure: parse_result,
 
             has_math: parser_has_math,
@@ -696,6 +693,7 @@ impl<'a> LintContext<'a> {
                 )
             })
         });
+        let body_start = line_offsets.get(front_matter_end).copied().unwrap_or(content.len());
         let mut code_blocks = parse_result.code_blocks;
         let parser_code_blocks = code_blocks.clone();
         let table_ranges = parse_result.table_ranges;

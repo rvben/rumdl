@@ -1337,6 +1337,16 @@ mod tests {
     }
 
     #[test]
+    fn whole_words_recognizes_emphasis_in_front_matter_values() {
+        let rule = whole_word_rule(&["ABC"]);
+        for body in ["Body.", "$x$"] {
+            let content = format!("---\ntitle: \"foo-__abc__-bar\"\n---\n\n{body}\n");
+            let ctx = create_context(&content);
+            assert_eq!(rule.fix(&ctx).unwrap(), content.replace("__abc__", "__ABC__"));
+        }
+    }
+
+    #[test]
     fn whole_words_preserves_identifiers_inside_emphasis() {
         let rule = whole_word_rule(&["ABC"]);
         let content = "_123-abc-def_ _foo_abc_bar_ __foo__abc__bar__\n\

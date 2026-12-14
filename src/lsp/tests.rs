@@ -14245,6 +14245,24 @@ async fn ignore_line_protects_code_after_literal_markers() {
 }
 
 #[tokio::test]
+async fn ignore_line_after_a_front_matter_fence_only_edits_body_prose() {
+    let server = create_test_server();
+    server.rumdl_config.write().await.global.enable = vec!["MD013".into()];
+    let uri = Url::parse("untitled:markers.md").unwrap();
+    let words = format!("{}end", "word ".repeat(24));
+    let text = format!("---\nexample: |\n  ~~~\n---\n\n~~~\n{words}\n~~~\n\n{words}");
+    let all = Range::new(Position::default(), server.get_end_position(&text));
+    let actions = server.get_code_actions(&uri, &text, all).await.unwrap();
+    let ignores: Vec<_> = actions.iter().filter(|a| a.title.starts_with("Ignore ")).collect();
+    assert_eq!(ignores.len(), 1);
+    let edited = apply_code_action(ignores[0], &uri, &text);
+    assert_eq!(edited, format!("{text} <!-- rumdl-disable-line line-length -->"));
+    let after = server.lint_document(&uri, &edited, true).await.unwrap();
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0].range.start.line, 6);
+}
+
+#[tokio::test]
 async fn ignore_line_in_mkdocs_admonition_distinguishes_prose_from_code() {
     let server = create_test_server();
     {

@@ -225,7 +225,35 @@ impl FrontMatterUtils {
         } else {
             return None;
         };
+        let mut scalar_indent = None;
+        let mut after_blank = false;
         for (index, line) in lines.enumerate() {
+            // A leading thematic break can precede a fenced YAML example.
+            // Its document separator belongs to the example. An indented
+            // fence inside a YAML field or block scalar is literal data.
+            if kind == FrontMatterType::Yaml {
+                let text = line.trim_start_matches(' ');
+                if text.trim_end().is_empty() {
+                    after_blank = true;
+                    continue;
+                }
+                let indent = line.len() - text.len();
+                if scalar_indent.is_some_and(|parent| indent > parent) {
+                    continue;
+                }
+                if indent <= 3 && (text.starts_with("```") || text.starts_with("~~~")) {
+                    return None;
+                }
+                let field = text.strip_prefix("- ").unwrap_or(text).trim_start();
+                // A paragraph ending in a colon can introduce a code sample.
+                // Keep indented values under a mapping, even across blank lines.
+                let key = field.contains(": ")
+                    || field.contains(":\t")
+                    || (field.ends_with(':') && (!after_blank || !field.contains(char::is_whitespace)));
+                scalar_indent =
+                    (!text.starts_with('#') && (key || field.starts_with(['|', '>', '"', '\'']))).then_some(indent);
+                after_blank = false;
+            }
             let closes = match kind {
                 FrontMatterType::Yaml => Self::is_delimiter(line, "---"),
                 FrontMatterType::Toml => Self::is_delimiter(line, "+++"),

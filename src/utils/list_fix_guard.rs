@@ -14,8 +14,8 @@
 use crate::lint_context::LintContext;
 use crate::rule::LintWarning;
 use crate::utils::fix_utils::apply_warning_fixes;
-use crate::utils::parser_options::rumdl_parser_options_for;
-use pulldown_cmark::{Event, Parser, Tag, TagEnd};
+use crate::utils::parser_options::{MarkdownBody, rumdl_parser_options_for};
+use pulldown_cmark::{Event, Tag, TagEnd};
 use std::collections::HashSet;
 use std::ops::Range;
 
@@ -596,7 +596,8 @@ impl<'a> Parsed<'a> {
         #[cfg(test)]
         Self::record_parse();
         let mut parsed = Self::empty(text);
-        for (event, range) in Parser::new_ext(text, rumdl_parser_options_for(text)).into_offset_iter() {
+        let body = MarkdownBody::detect(text, parsed.line_starts());
+        for (event, range) in body.events(rumdl_parser_options_for(body.text())) {
             parsed.push(event, &range);
         }
         parsed

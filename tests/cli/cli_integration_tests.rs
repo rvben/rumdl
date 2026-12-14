@@ -2177,6 +2177,52 @@ fn stdin_check_moves_findings_to_stderr_on_request() {
 }
 
 #[test]
+fn fmt_keeps_yaml_document_separators_in_code_after_a_thematic_break() {
+    for (intro, fence) in [
+        ("# Example", "~~~"),
+        ("# Example", "```"),
+        ("Use this configuration:", "  ~~~"),
+    ] {
+        let input = format!("---\n\n{intro}\n\n{fence}yaml\n---\nkey: value\n{fence}\n\nBody.\n");
+        cargo_bin_cmd!("rumdl")
+            .args(["fmt", "--isolated", "--no-cache", "--enable", "MD040,MD046,MD071", "-"])
+            .write_stdin(input.clone())
+            .assert()
+            .success()
+            .stdout(input);
+    }
+}
+
+#[test]
+fn fmt_keeps_literal_fences_in_front_matter_separate_from_body_code() {
+    for metadata in [
+        "---\nexample: |\n  ~~~\n---\n",
+        "---\nexample: >-\n\n  literal\n  ~~~\n---\n",
+        "---\nexample: &snippet |\n  ~~~\n---\n",
+        "---\nexample: !!str |\n  ~~~\n---\n",
+        "---\nexample:\n  ~~~\n---\n",
+        "---\nexample:\n\n  ~~~\n---\n",
+        "---\nog:description: |\n  ~~~\n---\n",
+        "---\nexample: plain\n  ~~~\n---\n",
+        "---\nexample: |\n  ~~~\n  <!-- rumdl-disable MD040 -->\n  ~~~\n---\n",
+        "+++\nexample = '''\n~~~\n'''\n+++\n",
+        "---\nexample: |\n  ```\n  code\n  ```\n---\n",
+    ] {
+        for (body, expected) in [("Body.\n", "Body.\n"), ("~~~\nexample\n", "~~~text\nexample\n~~~\n")] {
+            let expected = format!("{metadata}\n# Page\n\n{expected}");
+            for input in [format!("{metadata}\n# Page\n\n{body}"), expected.clone()] {
+                cargo_bin_cmd!("rumdl")
+                    .args(["fmt", "--isolated", "--no-cache", "-"])
+                    .write_stdin(input)
+                    .assert()
+                    .success()
+                    .stdout(expected.clone());
+            }
+        }
+    }
+}
+
+#[test]
 fn stdin_fmt_keeps_stdout_for_the_document() {
     // Fix and format modes are the reason the check-mode stream was ever in
     // question: there stdout carries the rewritten document.
