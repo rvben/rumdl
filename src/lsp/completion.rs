@@ -151,7 +151,7 @@ impl RumdlLanguageServer {
         let (path, file_config) = self.document_config(uri).await;
         let lsp_config = self.config.read().await.clone();
         let mut config = self.merge_lsp_settings(file_config, &lsp_config);
-        if let Some(text) = self.get_document_content(uri).await {
+        if let Some(text) = self.get_analysis_content(uri).await {
             config = super::linting::with_inline_overrides(config, &text, path.as_deref());
         }
 

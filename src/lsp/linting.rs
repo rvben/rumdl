@@ -13,6 +13,7 @@ use crate::embedded_lint::should_lint_embedded_markdown;
 use crate::rule::FixCapability;
 use crate::rules;
 
+use super::line_endings::EditorText;
 use super::server::RumdlLanguageServer;
 use super::types::{IndexState, quick_fix_actions, warnings_to_diagnostics};
 use crate::rules::md013_line_length::MD013Config;
@@ -140,6 +141,8 @@ impl RumdlLanguageServer {
             self.report_site_config_problem(&rumdl_config, path).await;
         }
 
+        let document = EditorText::new(text);
+        let text = document.text.as_ref();
         let all_rules = rules::all_rules(&rumdl_config);
         // Use the standard filter_rules function which respects config's disabled rules
         let mut filtered_rules = rules::filter_rules(&all_rules, &rumdl_config.global);
@@ -342,6 +345,14 @@ impl RumdlLanguageServer {
 
     /// Apply all available fixes to a document
     pub(super) async fn apply_all_fixes(&self, uri: &Url, text: &str) -> Result<Option<String>> {
+        let document = EditorText::new(text);
+        Ok(self
+            .fix_document_text(uri, &document.text)
+            .await?
+            .map(|fixed| document.restore(fixed)))
+    }
+
+    async fn fix_document_text(&self, uri: &Url, text: &str) -> Result<Option<String>> {
         // Check if file should be excluded based on exclude patterns
         if !super::reads_as_markdown(uri) || self.should_exclude_uri(uri).await {
             return Ok(None);
@@ -419,29 +430,31 @@ impl RumdlLanguageServer {
     /// change.
     pub(super) async fn format_document(&self, uri: &Url, options: &FormattingOptions) -> Option<(String, String)> {
         let text = self.get_document_content(uri).await?;
+        let document = EditorText::new(&text);
         // FormattingOptions also mutate text, independently of the fix engine.
         if !super::reads_as_markdown(uri)
             || self.should_exclude_uri(uri).await
-            || self.has_unsuppressed_conflict(uri, &text).await
+            || self.has_unsuppressed_conflict(uri, &document.text).await
         {
             return Some((text.clone(), text));
         }
         // Lint fixes first, iterated to a fixpoint through the same
         // `FixCoordinator` engine as `rumdl check --fix` and the fix-all action,
         // so a cascade (MD030 widening a marker, then MD007 re-indenting the
-        // nested content) converges in one request. `apply_all_fixes` also
+        // nested content) converges in one request. `fix_document_text` also
         // handles config resolution, rule filtering, LSP overrides and excludes.
-        let fixed = match self.apply_all_fixes(uri, &text).await {
+        let fixed = match self.fix_document_text(uri, &document.text).await {
             Ok(Some(fixed)) => fixed,
-            Ok(None) => text.clone(),
+            Ok(None) => document.text.to_string(),
             Err(e) => {
                 log::error!("Failed to apply fixes during formatting: {e}");
-                text.clone()
+                document.text.to_string()
             }
         };
         // Then the editor's own formatting options.
         let flavor = self.resolve_flavor_for_uri(uri).await;
         let formatted = Self::apply_formatting_options(fixed, options, flavor);
+        let formatted = document.restore(formatted);
         Some((text, formatted))
     }
 
@@ -455,8 +468,8 @@ impl RumdlLanguageServer {
     /// at the start of a line, as a selection of whole lines does, does not
     /// include that line.
     pub(super) fn range_edits(original: &str, formatted: &str, range: Range) -> Vec<TextEdit> {
-        let old: Vec<&str> = original.split_inclusive('\n').collect();
-        let new: Vec<&str> = formatted.split_inclusive('\n').collect();
+        let old: Vec<&str> = super::position::lines_inclusive(original).collect();
+        let new: Vec<&str> = super::position::lines_inclusive(formatted).collect();
         let first = range.start.line as usize;
         let last = if range.end.character == 0 && range.end.line > range.start.line {
             range.end.line as usize - 1
@@ -620,6 +633,8 @@ impl RumdlLanguageServer {
         if !super::reads_as_markdown(uri) || self.should_exclude_uri(uri).await {
             return Ok(Vec::new());
         }
+        let document = EditorText::new(text);
+        let text = document.text.as_ref();
         let config_guard = self.config.read().await;
         let lsp_config = config_guard.clone();
         drop(config_guard);
@@ -685,6 +700,7 @@ impl RumdlLanguageServer {
                         })
                         .collect();
                     actions = quick_fix_actions(&selected, uri, text, Some(&md013_config));
+                    document.restore_actions(uri, &mut actions);
                 }
 
                 // Fix All always covers the document, even for a cursor request.
@@ -735,7 +751,7 @@ impl RumdlLanguageServer {
                                                 start: Position { line: 0, character: 0 },
                                                 end: document_end,
                                             },
-                                            new_text: fixed_content,
+                                            new_text: document.restore(fixed_content),
                                         }],
                                     )]
                                     .into_iter()

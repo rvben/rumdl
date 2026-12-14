@@ -395,6 +395,14 @@ impl RumdlLanguageServer {
         None
     }
 
+    /// Get the document for requests that use line positions without
+    /// rewriting line endings. Formatting and code actions need the raw text.
+    pub(super) async fn get_analysis_content(&self, uri: &Url) -> Option<String> {
+        self.get_document_content(uri)
+            .await
+            .map(super::line_endings::analysis_text)
+    }
+
     /// Get document content only if the document is currently open in the editor.
     ///
     /// We intentionally do not read from disk here because diagnostics should be
@@ -756,7 +764,7 @@ impl LanguageServer for RumdlLanguageServer {
         let position = params.text_document_position.position;
 
         // Get document content
-        let Some(text) = self.get_document_content(&uri).await else {
+        let Some(text) = self.get_analysis_content(&uri).await else {
             return Ok(None);
         };
 
@@ -1582,7 +1590,7 @@ impl LanguageServer for RumdlLanguageServer {
         }
 
         let uri = params.text_document.uri;
-        let Some(text) = self.get_document_content(&uri).await else {
+        let Some(text) = self.get_analysis_content(&uri).await else {
             return Ok(None);
         };
 
