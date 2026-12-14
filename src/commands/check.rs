@@ -232,6 +232,7 @@ pub fn run_check(args: &CheckArgs, global_config_path: Option<&str>, isolated: b
         args.cache_dir.as_deref(),
         cache_dir_from_config.as_deref(),
         project_root.as_deref(),
+        global_config_path.is_some(),
     );
 
     let cache = if cache_enabled {

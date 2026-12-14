@@ -1254,7 +1254,10 @@ cache-dir = "~/.cache/rumdl"    # Shared across projects
 ```
 
 See [Paths and the Home Directory](#paths-and-the-home-directory). A relative
-path resolves against the project root.
+path resolves against the project root (the directory containing the active
+config file), or the current working directory if no config file is found. When
+`--config` is passed explicitly, the default `.rumdl_cache` resolves against the
+current working directory instead of the config file's directory.
 
 **Behavior**:
 
@@ -1264,7 +1267,7 @@ path resolves against the project root.
 
 **Usage Notes**:
 
-- Default `.rumdl_cache` is relative to the current working directory
+- Default `.rumdl_cache` resolves against the project root for auto-discovered configs, and against the current working directory when `--config` is explicit or no config is found
 - Use absolute paths for consistent behavior across different working directories
 - Consider adding the cache directory to `.gitignore`
 - Environment variable `RUMDL_CACHE_DIR` can override config file settings
