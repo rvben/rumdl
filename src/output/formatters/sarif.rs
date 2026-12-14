@@ -48,6 +48,12 @@ fn artifact_uri(file_path: &str) -> String {
     {
         // A normalized Windows drive path (`C:/...`).
         format!("file:///{encoded}")
+    } else if !file_path.starts_with("file://")
+        && encoded.split('/').next().is_some_and(|segment| segment.contains(':'))
+    {
+        // RFC 3986 §4.2 forbids a colon in the first segment of a relative-path
+        // reference (`a:notes.md` would otherwise parse `a` as a URI scheme).
+        format!("./{encoded}")
     } else {
         encoded
     }
@@ -223,7 +229,20 @@ mod tests {
 
     #[test]
     fn relative_path_with_colon_stays_relative() {
-        assert_eq!(artifact_uri("1:notes.md"), "1:notes.md");
+        let base = url::Url::parse("https://example.org/repo/").unwrap();
+        for (path, expected_uri, expected_resolved) in [
+            ("a:notes.md", "./a:notes.md", "https://example.org/repo/a:notes.md"),
+            ("1:notes.md", "./1:notes.md", "https://example.org/repo/1:notes.md"),
+            (
+                "dir/a:notes.md",
+                "dir/a:notes.md",
+                "https://example.org/repo/dir/a:notes.md",
+            ),
+        ] {
+            let uri = artifact_uri(path);
+            assert_eq!(uri, expected_uri, "URI for {path}");
+            assert_eq!(base.join(&uri).unwrap().as_str(), expected_resolved, "resolved {path}");
+        }
     }
 
     #[test]
