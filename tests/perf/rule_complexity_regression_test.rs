@@ -2588,6 +2588,57 @@ fn test_md001_linear_complexity() {
 }
 
 #[test]
+fn md003_setext_links_linear_complexity() {
+    let rule = MD003HeadingStyle::new(heading_utils::HeadingStyle::Atx);
+    let times = [1000, 2000, 4000].map(|count| {
+        let content = "line one [text](target)\nline two ![alt](target)\n=======\n\n".repeat(count);
+        let ctx = LintContext::new(&content, MarkdownFlavor::Standard, None);
+        let warnings = rule.check(&ctx).unwrap();
+        assert_eq!(warnings.len(), count);
+        assert!(warnings.iter().all(|w| w.fix.is_some()));
+        measure_rule_time_with_context(&rule, &ctx, 5)
+    });
+    assert_linear_complexity("MD003 setext links and images", &times, 3.2);
+}
+
+#[test]
+fn md013_display_math_linear_complexity() {
+    let rule = MD013LineLength::from_config_struct(MD013Config {
+        math_blocks: false,
+        line_length: LineLength::new(20),
+        ..Default::default()
+    });
+    let times = [1500, 3000, 6000].map(|count| {
+        let mut content = "$$ a + b + c + d + e + f $$\n\n".repeat(count);
+        content.push_str("Prose after the last equation.\n");
+        let ctx = LintContext::new(&content, MarkdownFlavor::Standard, None);
+        let warnings = rule.check(&ctx).unwrap();
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0].line, 2 * count + 1);
+        measure_rule_time_with_context(&rule, &ctx, 5)
+    });
+    assert_linear_complexity("MD013 display math", &times, 3.2);
+}
+
+#[test]
+fn md094_dense_columns_linear_complexity() {
+    use rumdl_lib::encoding::{Decoded, MD094InvalidEncoding, decode};
+
+    let times = [8000, 16000, 32000].map(|count| {
+        let bytes = b"a\xff ".repeat(count);
+        let Decoded::Lossy { text, invalid } = decode(&bytes) else {
+            panic!("expected invalid UTF-8");
+        };
+        let ctx = LintContext::new(&text, MarkdownFlavor::Standard, None).with_invalid_utf8(&invalid);
+        let warnings = MD094InvalidEncoding.check(&ctx).unwrap();
+        assert_eq!(warnings.len(), count);
+        assert_eq!(warnings[count - 1].column, 3 * count - 1);
+        measure_rule_time_with_context(&MD094InvalidEncoding, &ctx, 5)
+    });
+    assert_linear_complexity("MD094 dense columns", &times, 3.2);
+}
+
+#[test]
 fn test_md003_linear_complexity() {
     let sizes = [500, 1000, 2000];
     let iterations = 5;

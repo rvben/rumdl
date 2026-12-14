@@ -2368,10 +2368,21 @@ impl<'a> LintContext<'a> {
 
     /// Get math spans - computed lazily on first access
     pub fn math_spans(&self) -> Arc<Vec<MathSpan>> {
-        Arc::clone(
-            self.math_spans_cache
-                .get_or_init(|| Arc::new(element_parsers::parse_math_spans(self.content, &self.lines))),
-        )
+        Arc::clone(self.cached_math_spans())
+    }
+
+    fn cached_math_spans(&self) -> &Arc<Vec<MathSpan>> {
+        self.math_spans_cache
+            .get_or_init(|| Arc::new(element_parsers::parse_math_spans(self.content, &self.lines)))
+    }
+
+    /// Math events are disjoint and ordered, so both endpoints are
+    /// monotone. Include spans that start or end on the requested line.
+    pub(crate) fn math_spans_on_line(&self, line: usize) -> &[MathSpan] {
+        let spans = self.cached_math_spans();
+        let first = spans.partition_point(|span| span.end_line < line);
+        let count = spans[first..].partition_point(|span| span.line <= line);
+        &spans[first..first + count]
     }
 
     /// Standalone TeX bracket display math, read only by MD013 when opted in.
@@ -2382,7 +2393,7 @@ impl<'a> LintContext<'a> {
 
     /// Check if a byte position is within a math span (inline $...$ or display $$...$$)
     pub fn is_in_math_span(&self, byte_pos: usize) -> bool {
-        let math_spans = self.math_spans();
+        let math_spans = self.cached_math_spans();
         // Binary search: find the last span whose byte_offset <= byte_pos
         let idx = math_spans.partition_point(|span| span.byte_offset <= byte_pos);
         idx > 0 && byte_pos < math_spans[idx - 1].byte_end

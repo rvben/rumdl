@@ -532,6 +532,36 @@ mod tests {
     }
 
     #[test]
+    fn lossy_report_bounds_storage_and_tracks_suppression_after_the_cap() {
+        use crate::encoding::{Decoded, MAX_REPORTED, MD094InvalidEncoding, decode};
+
+        let mut bytes = b"x\xff ".repeat(4096);
+        bytes.extend_from_slice(b"\n<!-- rumdl-disable-next-line MD094 -->\ny\xff\n");
+        let Decoded::Lossy { text, invalid } = decode(&bytes) else {
+            panic!("expected invalid UTF-8");
+        };
+        let config = Config::default();
+        let rules: Vec<Box<dyn Rule>> = vec![
+            Box::new(MD094InvalidEncoding),
+            crate::rules::create_rule_by_name("MD087", &config).unwrap(),
+        ];
+        let report = DocumentRun::new(&text, &rules, &config)
+            .invalid_utf8(Some(&invalid))
+            .analyze()
+            .unwrap();
+        let warnings = report.warnings;
+        assert_eq!(warnings.len(), MAX_REPORTED + 1);
+        let summary = &warnings[MAX_REPORTED];
+        assert_eq!((summary.line, summary.column), (1, 62));
+        assert_eq!(summary.message, "4076 more invalid UTF-8 sequences not shown");
+        assert!(
+            warnings.capacity() < 4 * MAX_REPORTED,
+            "reserved {} warnings",
+            warnings.capacity()
+        );
+    }
+
+    #[test]
     fn combined_run_never_prepares_fixes_for_lossy_input() {
         let config = Config::default();
         let (rule, checks) = counting_rule("MD009", "bad", "good");

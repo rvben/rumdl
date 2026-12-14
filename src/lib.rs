@@ -433,48 +433,15 @@ pub(crate) fn retain_reportable_warnings(
     rule_warnings: Vec<crate::rule::LintWarning>,
     mut suppressed: Option<&mut Vec<crate::rule::SuppressedWarning>>,
 ) -> Vec<crate::rule::LintWarning> {
-    let inline_config = lint_ctx.inline_config();
     let mut kept = Vec::with_capacity(rule_warnings.len());
-
     for mut warning in rule_warnings {
-        if lint_ctx
-            .line_info(warning.line)
-            .is_some_and(|info| info.in_kramdown_extension_block)
-        {
-            continue;
-        }
-
-        // Use the warning's rule_name if available, otherwise use the rule's name
         let rule_name_to_check = warning.rule_name.as_deref().unwrap_or(rule_name);
-
-        // Extract the base rule name for sub-rules like "MD029-style" -> "MD029"
-        let base_rule_name = if let Some(dash_pos) = rule_name_to_check.find('-') {
-            &rule_name_to_check[..dash_pos]
-        } else {
-            rule_name_to_check
-        };
-
-        // Check if the rule is disabled at any line the warning covers.
-        // Multi-line warnings (e.g., reflow) report on the first line,
-        // but inline disable comments may appear later in the range.
-        let disabled_at = warning.covered_lines().find_map(|line| {
-            inline_config
-                .disabling_layer(base_rule_name, line)
-                .map(|layer| (line, layer))
-        });
-        // A blanket-disable policy must be able to inspect the comments that
-        // suppress diagnostics, including its own. Configure exceptions outside
-        // the document so a blanket directive cannot silence the policy.
-        if let Some((line, layer)) = disabled_at
-            && base_rule_name != "MD098"
-        {
-            if let Some(record) = suppressed.as_deref_mut() {
-                record.push(crate::rule::SuppressedWarning {
-                    rule_name: base_rule_name.to_string(),
-                    line,
-                    layer,
-                });
-            }
+        if !reportable_lines(
+            lint_ctx,
+            rule_name_to_check,
+            warning.covered_lines(),
+            suppressed.as_deref_mut(),
+        ) {
             continue;
         }
 
@@ -489,6 +456,53 @@ pub(crate) fn retain_reportable_warnings(
     }
 
     kept
+}
+
+fn reportable_lines(
+    lint_ctx: &crate::lint_context::LintContext,
+    rule_name_to_check: &str,
+    mut lines: std::ops::RangeInclusive<usize>,
+    suppressed: Option<&mut Vec<crate::rule::SuppressedWarning>>,
+) -> bool {
+    let inline_config = lint_ctx.inline_config();
+    if lint_ctx
+        .line_info(*lines.start())
+        .is_some_and(|info| info.in_kramdown_extension_block)
+    {
+        return false;
+    }
+
+    // Extract the base rule name for sub-rules like "MD029-style" -> "MD029"
+    let base_rule_name = if let Some(dash_pos) = rule_name_to_check.find('-') {
+        &rule_name_to_check[..dash_pos]
+    } else {
+        rule_name_to_check
+    };
+
+    // Check if the rule is disabled at any line the warning covers.
+    // Multi-line warnings (e.g., reflow) report on the first line,
+    // but inline disable comments may appear later in the range.
+    let disabled_at = lines.find_map(|line| {
+        inline_config
+            .disabling_layer(base_rule_name, line)
+            .map(|layer| (line, layer))
+    });
+    // A blanket-disable policy must be able to inspect the comments that
+    // suppress diagnostics, including its own. Configure exceptions outside
+    // the document so a blanket directive cannot silence the policy.
+    if let Some((line, layer)) = disabled_at
+        && base_rule_name != "MD098"
+    {
+        if let Some(record) = suppressed {
+            record.push(crate::rule::SuppressedWarning {
+                rule_name: base_rule_name.to_string(),
+                line,
+                layer,
+            });
+        }
+        return false;
+    }
+    true
 }
 
 /// Lint a file and contribute to workspace index for cross-file analysis
@@ -831,6 +845,7 @@ fn check_document_context(
     let mut suppressed = Vec::new();
     // Raw checks precede severity, suppression and report-limit filtering.
     // Reusing the report instead could hide a fixable finding from the engine.
+    let mut omitted_encoding = 0;
     let mut checked_rules = collect_fix_checks.then(std::collections::HashMap::new);
 
     {
@@ -850,9 +865,29 @@ fn check_document_context(
             }
 
             // Run single-file check with the effective rule (possibly with inline config applied)
-            let result = cached_checks
-                .remove(&fix_coordinator::rule_check_key(rule.as_ref()))
-                .map_or_else(|| effective_rule.check(lint_ctx), Ok);
+            let result = if paths.invalid_utf8.is_some_and(|seq| seq.len() > encoding::MAX_REPORTED)
+                && effective_rule.as_any().is::<encoding::MD094InvalidEncoding>()
+            {
+                // Leave one location for the summary. Even after reaching
+                // the cap, count only visible findings and record suppressions.
+                let mut visible = 0;
+                Ok(encoding::MD094InvalidEncoding::findings(lint_ctx, |line| {
+                    let record = (!suppression_observers.is_empty()).then_some(&mut suppressed);
+                    if !reportable_lines(lint_ctx, encoding::RULE_NAME, line..=line, record) {
+                        return false;
+                    }
+                    visible += 1;
+                    if visible > encoding::MAX_REPORTED + 1 {
+                        omitted_encoding += 1;
+                        return false;
+                    }
+                    true
+                }))
+            } else {
+                cached_checks
+                    .remove(&fix_coordinator::rule_check_key(rule.as_ref()))
+                    .map_or_else(|| effective_rule.check(lint_ctx), Ok)
+            };
 
             match result {
                 Ok(rule_warnings) => {
@@ -979,7 +1014,7 @@ fn check_document_context(
     }
 
     if paths.invalid_utf8.is_some() {
-        crate::encoding::settle_lossy_warnings(&mut warnings);
+        crate::encoding::settle_lossy_report(&mut warnings, omitted_encoding);
     }
 
     conform_fix_line_endings(content, &mut warnings);

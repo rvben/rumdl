@@ -1223,9 +1223,9 @@ impl MD013LineLength {
     /// True when `line_num` (1-indexed) sits inside a `$$` span covering more
     /// than one line, as seen by the byte-level math parser.
     fn line_in_multiline_math_span(&self, line_num: usize, ctx: &crate::lint_context::LintContext) -> bool {
-        ctx.math_spans()
+        ctx.math_spans_on_line(line_num)
             .iter()
-            .any(|span| span.is_display && span.end_line > span.line && (span.line..=span.end_line).contains(&line_num))
+            .any(|span| span.is_display && span.end_line > span.line)
     }
 
     /// True when `line_num` (1-indexed) holds nothing but display math, whether
@@ -1282,8 +1282,8 @@ impl MD013LineLength {
         };
         let line = info.content(ctx.content);
 
-        ctx.math_spans().iter().any(|span| {
-            if !span.is_display || span.end_line <= span.line || !(span.line..=span.end_line).contains(&line_num) {
+        ctx.math_spans_on_line(line_num).iter().any(|span| {
+            if !span.is_display || span.end_line <= span.line {
                 return false;
             }
             if line_num == span.line {
