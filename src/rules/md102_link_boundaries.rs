@@ -274,13 +274,20 @@ impl MD102LinkBoundaries {
     }
 
     /// The source file with its path relative to the glob root, or why there
-    /// is none.
-    fn source_path<'p>(&self, source_file: Option<&'p Path>) -> Result<(&'p Path, PathBuf), NoRoot> {
+    /// is none. In a closed world the disk does not count, so the source is
+    /// matched by its supplied path, as a target is.
+    fn source_path<'p>(
+        &self,
+        source_file: Option<&'p Path>,
+        policy: Option<&LinkTargetPolicy>,
+    ) -> Result<(&'p Path, PathBuf), NoRoot> {
         let source_file = source_file.ok_or(NoRoot::NoPath)?;
         let root = self.glob_root.as_ref().ok_or(NoRoot::NoProjectRoot)?;
-        let source = self
-            .root_relative_path(source_file)
-            .ok_or_else(|| NoRoot::OutsideRoot(root.clone()))?;
+        let source = match policy {
+            Some(policy) if !policy.allow_disk_fallback() => self.supplied_root_relative_path(source_file),
+            _ => self.root_relative_path(source_file),
+        }
+        .ok_or_else(|| NoRoot::OutsideRoot(root.clone()))?;
         Ok((source_file, source))
     }
 
@@ -404,7 +411,7 @@ impl Rule for MD102LinkBoundaries {
         if candidates.is_empty() {
             return Ok(warnings);
         }
-        let (source_file, source) = match self.source_path(ctx.source_file()) {
+        let (source_file, source) = match self.source_path(ctx.source_file(), ctx.link_target_policy()) {
             Ok(found) => found,
             Err(no_root) => {
                 warnings.push(self.warning(1, 1, 1, no_root.message(), Severity::Warning));
@@ -499,7 +506,9 @@ impl Rule for MD102LinkBoundaries {
             hasher.update(part);
         };
         hash(b"rumdl-md102-dependencies-v1");
-        let source = match self.source_path(Some(source_file)) {
+        // The lint cache does not run with a supplied set.
+        let policy = None;
+        let source = match self.source_path(Some(source_file), policy) {
             Ok((_, source)) => source,
             Err(no_root) => {
                 hash(no_root.message().as_bytes());
@@ -512,8 +521,6 @@ impl Rule for MD102LinkBoundaries {
             let document = self.resolver.for_document(source_file);
             for dependency in &file_index.md057_link_targets {
                 hash(dependency.target.as_bytes());
-                // The lint cache does not run with a supplied set.
-                let policy = None;
                 match document.resolve(&dependency.target, policy) {
                     LinkResolution::Target(target, origin) => match self.matched_target(&target, origin, policy) {
                         Some((path, is_dir)) => {

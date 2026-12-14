@@ -1016,8 +1016,8 @@ fn an_open_world_batch_matches_dot_dot_after_a_symlinked_directory_as_a_browser_
 }
 
 /// Absolute supplied paths can reach the workspace through a symlinked
-/// ancestor, as `/var` reaches `/private/var` on macOS. The targets are then
-/// matched as for the paths through the workspace itself.
+/// ancestor, as `/var` reaches `/private/var` on macOS. The source and the
+/// targets are then matched as for the paths through the workspace itself.
 #[cfg(unix)]
 #[test]
 fn a_closed_world_batch_matches_supplied_targets_through_a_symlinked_ancestor_of_the_workspace() {
@@ -1073,6 +1073,78 @@ fn a_closed_world_batch_keeps_the_part_below_the_root_as_supplied_through_a_syml
         let prefix = format!("{}/", base.display());
         assert_eq!(run.md102(&prefix), expected, "{}{}", run.stdout, run.stderr);
     }
+}
+
+/// In a closed-world batch, the source matches the `source` globs by its
+/// supplied path, as a target does. A disk symlink at the source directory
+/// does not change the result: not to an empty directory, not to a directory
+/// at another depth, and not to a directory out of the project root. Each
+/// directory is empty: a file `a.md` there makes MD057 resolve the link from
+/// that directory, which is a separate limit.
+#[cfg(unix)]
+#[test]
+fn a_closed_world_batch_matches_the_source_by_its_supplied_path_through_a_disk_symlink() {
+    let args = ["--stdin-batch", "--stdin-batch-closed-world"];
+    let input = batch(&[("docs/a.md", "# A\n\n[spec](../specs/b.md)\n"), ("specs/b.md", "# B\n")]);
+    let expected = ["docs/a.md:3:8: [MD102] Link to 'specs/b.md' crosses boundary 'specs/**'"];
+    let outside = tempfile::tempdir().unwrap();
+    let symlinks: [(&str, Option<PathBuf>); 4] = [
+        ("no symlink", None),
+        ("docs -> public", Some(PathBuf::from("public"))),
+        ("docs -> x/y", Some(PathBuf::from("x/y"))),
+        ("docs -> out of the root", Some(outside.path().canonicalize().unwrap())),
+    ];
+
+    for (case, symlink) in symlinks {
+        let (_temp, ws) = workspace(&format!("{ENABLE}{DOCS_TO_SPECS}"), &[]);
+        if let Some(target) = symlink {
+            let target = ws.join(target);
+            fs::create_dir_all(&target).unwrap();
+            std::os::unix::fs::symlink(&target, ws.join("docs")).unwrap();
+        }
+
+        let run = check_stdin(&ws, &args, &input);
+
+        assert_eq!(run.md102(""), expected, "{case}: {}{}", run.stdout, run.stderr);
+    }
+}
+
+/// A run from disk and an open-world batch match the source by its canonical
+/// path. Through a disk symlink `docs -> public`, the source `docs/a.md` thus
+/// matches `public/**`. A closed-world batch matches the supplied path, which
+/// does not match.
+#[cfg(unix)]
+#[test]
+fn an_open_world_batch_matches_the_source_by_its_canonical_path_as_a_disk_run_does() {
+    let doc = "# A\n\n[spec](../specs/b.md)\n";
+    let config = "[[MD102.boundaries]]\nsource = [\"public/**\"]\ndeny = [\"specs/**\"]\n";
+    let (_temp, ws) = workspace(
+        &format!("{ENABLE}{config}"),
+        &[("public/a.md", doc), ("specs/b.md", "# B\n")],
+    );
+    std::os::unix::fs::symlink(ws.join("public"), ws.join("docs")).unwrap();
+    let input = batch(&[("docs/a.md", doc), ("specs/b.md", "# B\n")]);
+    // Both runs show the file by its canonical path.
+    let expected = ["public/a.md:3:8: [MD102] Link to 'specs/b.md' crosses boundary 'specs/**'"];
+
+    let disk = check(&ws, &["docs/a.md"]);
+    let open_world = check_stdin(&ws, &["--stdin-batch"], &input);
+    let closed_world = check_stdin(&ws, &["--stdin-batch", "--stdin-batch-closed-world"], &input);
+
+    assert_eq!(disk.md102(""), expected, "{}{}", disk.stdout, disk.stderr);
+    assert_eq!(
+        open_world.md102(""),
+        expected,
+        "{}{}",
+        open_world.stdout,
+        open_world.stderr
+    );
+    assert!(
+        closed_world.md102("").is_empty(),
+        "{}{}",
+        closed_world.stdout,
+        closed_world.stderr
+    );
 }
 
 /// Boundaries that the document supplies through `configure-file` are the
