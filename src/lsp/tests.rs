@@ -14139,6 +14139,153 @@ async fn reflow_preserves_editor_boundaries_across_a_lone_cr() {
 }
 
 #[tokio::test]
+async fn ignore_line_protects_code_and_still_suppresses_adjacent_prose() {
+    let server = create_test_server();
+    server.rumdl_config.write().await.global.enable = vec!["MD013".into()];
+    let uri = Url::parse("untitled:ignore.md").unwrap();
+    let words = format!("{}end", "word ".repeat(24));
+    for (block, code_line) in [
+        (format!("~~~python\nprint(\"{words}\")\n~~~"), 1),
+        (format!("> ```text\n> {words}\n> ```"), 1),
+        (format!("    {words}"), 0),
+    ] {
+        let text = format!("\u{feff}{block}\n\n{words}").replace('\n', "\r\n");
+        let last = server.get_end_position(&text);
+        let before = server.lint_document(&uri, &text, true).await.unwrap();
+        let lines = |diagnostics: &[Diagnostic]| diagnostics.iter().map(|d| d.range.start.line).collect::<Vec<_>>();
+        assert_eq!(lines(&before), [code_line, last.line]);
+        let actions = server
+            .get_code_actions(&uri, &text, Range::new(Position::default(), last))
+            .await
+            .unwrap();
+        let ignores: Vec<_> = actions.iter().filter(|a| a.title.starts_with("Ignore ")).collect();
+        assert_eq!(ignores.len(), 1, "{block:?}");
+        let edited = apply_code_action(ignores[0], &uri, &text);
+        assert_eq!(edited, format!("{text} <!-- rumdl-disable-line line-length -->"));
+        let after = server.lint_document(&uri, &edited, true).await.unwrap();
+        assert_eq!(lines(&after), [code_line]);
+    }
+}
+
+#[tokio::test]
+async fn ignore_line_protects_opening_and_closing_fences_but_keeps_both_fixes() {
+    let server = md048_server("backtick").await;
+    let uri = Url::parse("untitled:fences.md").unwrap();
+    let text = "~~~text\ncode\n~~~";
+    for line in [0, 2] {
+        let cursor = Position::new(line, 0);
+        let actions = server
+            .get_code_actions(&uri, text, Range::new(cursor, cursor))
+            .await
+            .unwrap();
+        assert!(actions.iter().all(|a| !a.title.starts_with("Ignore ")));
+        let fix = actions.iter().find(|a| a.title.starts_with("Fix: ")).unwrap();
+        assert_eq!(apply_code_action(fix, &uri, text), "```text\ncode\n```");
+    }
+}
+
+#[tokio::test]
+async fn ignore_line_checks_the_insertion_point_in_multiline_code() {
+    let server = create_test_server();
+    server.rumdl_config.write().await.global.enable = vec!["MD013".into()];
+    let uri = Url::parse("untitled:span.md").unwrap();
+    let words = format!("{}end", "word ".repeat(24));
+    let text = format!("\u{feff}É `{words}\r\n{words}\r\n{words}`");
+    let all = Range::new(Position::default(), server.get_end_position(&text));
+    let before = server.lint_document(&uri, &text, true).await.unwrap();
+    assert_eq!(before.len(), 3);
+    let actions = server.get_code_actions(&uri, &text, all).await.unwrap();
+    let ignores: Vec<_> = actions.iter().filter(|a| a.title.starts_with("Ignore ")).collect();
+    assert_eq!(ignores.len(), 1);
+    let edited = apply_code_action(ignores[0], &uri, &text);
+    assert_eq!(edited, format!("{text} <!-- rumdl-disable-line line-length -->"));
+    let after = server.lint_document(&uri, &edited, true).await.unwrap();
+    let lines: Vec<_> = after.iter().map(|d| d.range.start.line).collect();
+    assert_eq!(lines, [0, 1]);
+}
+
+#[tokio::test]
+async fn ignore_line_protects_code_after_literal_markers() {
+    use crate::config::MarkdownFlavor;
+
+    let uri = Url::parse("untitled:markers.md").unwrap();
+    let words = format!("{}end", "word ".repeat(24));
+    let fence = format!("~~~\n{words}\n~~~");
+    let indented = format!("    {words}");
+    for (flavor, prefix, code) in [
+        (MarkdownFlavor::Standard, "---\nexample: |\n  ~~~\n---\n\n", &fence),
+        (MarkdownFlavor::Kramdown, "{::comment}\n~~~\n{:/comment}\n\n", &fence),
+        (
+            MarkdownFlavor::Standard,
+            "+++\ndescription = '''\n- item\n'''\n+++\n\n",
+            &indented,
+        ),
+        (
+            MarkdownFlavor::Kramdown,
+            "{::comment}\n- item\n{:/comment}\n\n",
+            &indented,
+        ),
+    ] {
+        let server = create_test_server();
+        {
+            let mut config = server.rumdl_config.write().await;
+            config.global.enable = vec!["MD013".into()];
+            config.global.flavor = flavor;
+        }
+        let text = format!("{prefix}{code}");
+        let before = server.lint_document(&uri, &text, true).await.unwrap();
+        assert_eq!(before.len(), 1);
+        let cursor = before[0].range;
+        let actions = server.get_code_actions(&uri, &text, cursor).await.unwrap();
+        assert!(
+            actions.iter().all(|a| !a.title.starts_with("Ignore ")),
+            "{flavor}: {text:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn ignore_line_in_mkdocs_admonition_distinguishes_prose_from_code() {
+    let server = create_test_server();
+    {
+        let mut config = server.rumdl_config.write().await;
+        config.global.enable = vec!["MD013".into()];
+        config.global.flavor = crate::config::MarkdownFlavor::MkDocs;
+    }
+    let uri = Url::parse("untitled:note.md").unwrap();
+    let words = format!("{}end", "word ".repeat(24));
+    let text = format!("---\ntitle: Page\n---\n\n!!! note\n\n    ~~~python\n    {words}\n    ~~~\n\n    {words}");
+    let all = Range::new(Position::default(), server.get_end_position(&text));
+    let before = server.lint_document(&uri, &text, true).await.unwrap();
+    assert_eq!(before.len(), 2);
+    let actions = server.get_code_actions(&uri, &text, all).await.unwrap();
+    let ignores: Vec<_> = actions.iter().filter(|a| a.title.starts_with("Ignore ")).collect();
+    assert_eq!(ignores.len(), 1);
+    let edited = apply_code_action(ignores[0], &uri, &text);
+    assert_eq!(edited, format!("{text} <!-- rumdl-disable-line line-length -->"));
+    let after = server.lint_document(&uri, &edited, true).await.unwrap();
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0].range.start.line, 7);
+}
+
+#[tokio::test]
+async fn ignore_line_keeps_myst_note_prose_editable_after_metadata() {
+    let server = create_test_server();
+    {
+        let mut config = server.rumdl_config.write().await;
+        config.global.enable = vec!["MD013".into()];
+        config.global.flavor = crate::config::MarkdownFlavor::MyST;
+    }
+    let uri = Url::parse("untitled:note.md").unwrap();
+    let text = format!("---\nx: 1\n---\n\n```{{note}}\n{}end\n```", "word ".repeat(24));
+    let all = Range::new(Position::default(), server.get_end_position(&text));
+    let actions = server.get_code_actions(&uri, &text, all).await.unwrap();
+    let ignore = actions.iter().find(|a| a.title.starts_with("Ignore ")).unwrap();
+    let edited = apply_code_action(ignore, &uri, &text);
+    assert!(server.lint_document(&uri, &edited, true).await.unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn manual_reflow_respects_kramdown_comment_boundaries() {
     use crate::config::MarkdownFlavor;
 
@@ -14338,6 +14485,9 @@ async fn paragraph_reflow_code_actions_linear_complexity() {
                 text
             }
         };
+        // Even when every action is withheld, exercise all the warnings.
+        let diagnostics = server.lint_document(&uri, &content, true).await.unwrap();
+        assert_eq!(diagnostics.len(), count as usize, "{document:?}");
         let end = content.lines().count() as u32;
         server.documents.write().await.insert(
             uri.clone(),
@@ -14362,16 +14512,13 @@ async fn paragraph_reflow_code_actions_linear_complexity() {
             let start = std::time::Instant::now();
             let actions = server.code_action(params.clone()).await.unwrap().unwrap();
             fastest = fastest.min(start.elapsed());
-            let (paragraphs, lines_per_paragraph) = match document {
-                Document::Crlf | Document::Mixed => (count, 1),
-                Document::SingleParagraph => (1, count),
-                Document::Metadata
-                | Document::AfterToml
-                | Document::QuotedCode
-                | Document::FencedCode
-                | Document::IndentedSpan => (0, 0),
+            let (paragraphs, lines_per_paragraph, ignores) = match document {
+                Document::Crlf | Document::Mixed => (count, 1, count),
+                Document::SingleParagraph => (1, count, count),
+                Document::AfterToml | Document::IndentedSpan => (0, 0, count),
+                Document::Metadata | Document::QuotedCode | Document::FencedCode => (0, 0, 0),
             };
-            assert_eq!(actions.len(), (count + paragraphs) as usize);
+            assert_eq!(actions.len(), (ignores + paragraphs) as usize, "{document:?}");
             let mut seen = 0;
             for action in actions {
                 let CodeActionOrCommand::CodeAction(action) = action else {

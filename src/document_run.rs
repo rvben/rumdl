@@ -145,26 +145,18 @@ impl<'a> DocumentRun<'a> {
     }
 
     pub fn analyze_raw(&self) -> (Result<Vec<LintWarning>, LintError>, FileIndex) {
-        if let Some(scan) = self.conflict_scan {
-            let (result, _) = crate::analyze_scanned_document(
-                scan,
-                self.rules,
-                self.verbose,
-                self.flavor(),
-                self.paths(),
-                Some(self.config),
-                None,
-            );
-            return (result.warnings, result.file_index);
-        }
-        crate::lint_and_index_with_paths(
-            self.content,
-            self.rules,
-            self.verbose,
-            self.flavor(),
-            self.paths(),
-            Some(self.config),
-        )
+        let (result, _, _) = self.analyze_scanned(None);
+        (result.warnings, result.file_index)
+    }
+
+    /// Keep the original code ranges for editor actions. They address
+    /// the same BOM-stripped text as inline directives.
+    #[cfg(feature = "native")]
+    pub(crate) fn analyze_for_actions(
+        &self,
+    ) -> Result<(Vec<LintWarning>, Option<crate::lint_context::CodeRanges>), LintError> {
+        let (result, _, code) = self.analyze_scanned(None);
+        result.warnings.map(|warnings| (warnings, code))
     }
 
     /// Analyze and prepare a fix while the first context and rule checks are
@@ -195,6 +187,18 @@ impl<'a> DocumentRun<'a> {
                 None,
             );
         }
+        let (result, fixed_index, _) = self.analyze_scanned(Some(max_iterations));
+        (result, fixed_index)
+    }
+
+    fn analyze_scanned(
+        &self,
+        prepare_fixes: Option<usize>,
+    ) -> (
+        DocumentFormatResult,
+        Option<FileIndex>,
+        Option<crate::lint_context::CodeRanges>,
+    ) {
         let scan;
         let scan = match self.conflict_scan {
             Some(scan) => scan,
@@ -210,7 +214,7 @@ impl<'a> DocumentRun<'a> {
             self.flavor(),
             self.paths(),
             Some(self.config),
-            Some(max_iterations),
+            prepare_fixes,
         )
     }
 

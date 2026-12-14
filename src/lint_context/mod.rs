@@ -474,11 +474,7 @@ pub struct CodeRanges {
 /// Building a context costs a parse, so callers filter with it only once they
 /// hold something to filter, and both kinds come back from the one parse.
 pub fn code_ranges(content: &str, flavor: MarkdownFlavor) -> CodeRanges {
-    let ctx = LintContext::new(content, flavor, None);
-    CodeRanges {
-        spans: ctx.inline_code_ranges.clone(),
-        blocks: ctx.code_blocks,
-    }
+    LintContext::new(content, flavor, None).into_code_ranges()
 }
 
 /// The byte ranges of parsed code spans, as the plain pairs inline config works in.
@@ -490,6 +486,13 @@ pub fn code_span_byte_ranges(code_spans: &[CodeSpan]) -> Vec<(usize, usize)> {
 }
 
 impl<'a> LintContext<'a> {
+    pub(crate) fn into_code_ranges(self) -> CodeRanges {
+        CodeRanges {
+            spans: self.inline_code_ranges,
+            blocks: self.code_blocks,
+        }
+    }
+
     pub(crate) fn native_list_spacing_plan(
         &self,
         prepare: impl FnOnce() -> NativeListSpacingPlan,

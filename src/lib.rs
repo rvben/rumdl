@@ -578,7 +578,7 @@ pub fn lint_and_index_with_paths(
     paths: DocumentPaths<'_>,
     config: Option<&crate::config::Config>,
 ) -> (LintResult, crate::workspace_index::FileIndex) {
-    let (result, _) = analyze_scanned_document(
+    let (result, _, _) = analyze_scanned_document(
         &crate::merge_conflict::ConflictScan::new(content),
         rules,
         verbose,
@@ -601,6 +601,7 @@ pub(crate) fn analyze_scanned_document(
 ) -> (
     document_run::DocumentFormatResult,
     Option<crate::workspace_index::FileIndex>,
+    Option<crate::lint_context::CodeRanges>,
 ) {
     use document_run::DocumentFormatResult;
     let content = scan.content();
@@ -616,6 +617,7 @@ pub(crate) fn analyze_scanned_document(
         return (
             DocumentFormatResult::without_fixes(Ok(vec![conflict]), file_index),
             None,
+            None,
         );
     }
 
@@ -625,7 +627,11 @@ pub(crate) fn analyze_scanned_document(
 
     // Early return for empty content
     if content.is_empty() {
-        return (DocumentFormatResult::without_fixes(Ok(Vec::new()), file_index), None);
+        return (
+            DocumentFormatResult::without_fixes(Ok(Vec::new()), file_index),
+            None,
+            None,
+        );
     }
 
     // Parse LintContext once (includes inline config parsing)
@@ -728,6 +734,7 @@ pub(crate) fn analyze_scanned_document(
             remaining_warnings,
         },
         fixed_index,
+        Some(lint_ctx.into_code_ranges()),
     )
 }
 

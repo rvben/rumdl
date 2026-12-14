@@ -15,7 +15,7 @@ use crate::rules;
 
 use super::line_endings::EditorText;
 use super::server::RumdlLanguageServer;
-use super::types::{IndexState, quick_fix_actions, warnings_to_diagnostics};
+use super::types::{IndexState, QuickFixContext, quick_fix_actions, warnings_to_diagnostics};
 use crate::rules::md013_line_length::MD013Config;
 
 /// `config` with the document's own `rumdl-configure-file` overrides applied.
@@ -676,8 +676,10 @@ impl RumdlLanguageServer {
             Some(path) => run.file_path(path),
             None => run,
         };
-        match run.analyze().map(|analysis| analysis.warnings) {
-            Ok(warnings) => {
+        match run.analyze_for_actions() {
+            // Empty and conflicted documents have no parsed edit context.
+            Ok((_, None)) => Ok(Vec::new()),
+            Ok((warnings, Some(code))) => {
                 let mut actions = Vec::new();
 
                 if quick_fixes {
@@ -699,7 +701,12 @@ impl RumdlLanguageServer {
                             start <= range.end.line && end >= range.start.line
                         })
                         .collect();
-                    actions = quick_fix_actions(&selected, uri, text, Some((&md013_config, run.flavor())));
+                    let context = QuickFixContext {
+                        md013: &md013_config,
+                        flavor: run.flavor(),
+                        code: &code,
+                    };
+                    actions = quick_fix_actions(&selected, uri, text, Some(&context));
                     document.restore_actions(uri, &mut actions);
                 }
 

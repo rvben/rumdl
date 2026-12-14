@@ -5,6 +5,7 @@
 
 use super::position::{byte_ranges_to_lsp_ranges, char_column_to_utf16, utf16_len};
 use crate::config::MarkdownFlavor;
+use crate::lint_context::CodeRanges;
 use crate::rules::md013_line_length::MD013Config;
 use serde::{Deserialize, Serialize};
 use std::cell::LazyCell;
@@ -287,22 +288,41 @@ fn edit_ranges(
     offsets.into_iter().zip(positions).collect()
 }
 
+pub(super) struct QuickFixContext<'a> {
+    pub md013: &'a MD013Config,
+    pub flavor: MarkdownFlavor,
+    pub code: &'a CodeRanges,
+}
+
 /// Build the quick fixes in warning order, sharing the document's line table
 /// and edit positions across all diagnostics in the requested range.
 pub(super) fn quick_fix_actions(
     warnings: &[&crate::rule::LintWarning],
     uri: &Url,
     document_text: &str,
-    md013_config: Option<(&MD013Config, MarkdownFlavor)>,
+    context: Option<&QuickFixContext<'_>>,
 ) -> Vec<CodeAction> {
     let mut actions = Vec::new();
     if warnings.is_empty() {
         return actions;
     }
-    let front_matter = front_matter_end(document_text);
-    let in_front_matter = |line: usize| front_matter.is_some_and(|end| line > 0 && line <= end);
+    let text = crate::utils::bom::strip_bom(document_text);
+    // Match paragraph selection even when another mark precedes the delimiter.
+    let metadata_lines = front_matter_end(text).unwrap_or(0);
     let positions = edit_ranges(warnings, document_text);
     let line_table = LazyCell::new(|| analysis_lines(document_text));
+    let flavor = context.map_or(MarkdownFlavor::Standard, |ctx| ctx.flavor);
+    let code_lines = LazyCell::new(|| {
+        let fallback;
+        let code = if let Some(ctx) = context {
+            ctx.code
+        } else {
+            fallback = crate::lint_context::code_ranges(text, flavor);
+            &fallback
+        };
+        code_line_ends(text, code)
+    });
+    let body_code_lines = LazyCell::new(|| body_code_line_ends(text, metadata_lines, flavor));
     let mut reflows = None;
     for (index, warning) in warnings.iter().enumerate() {
         // A warning without an applicable action needs neither a diagnostic
@@ -342,15 +362,17 @@ pub(super) fn quick_fix_actions(
         }
 
         // Reflow and HTML suppression comments can change front matter data.
-        if in_front_matter(warning.line) {
+        if warning.line <= metadata_lines {
             continue;
         }
         let Some(rule_id) = warning.rule_name.as_deref() else {
             continue;
         };
         if rule_id == "MD013" && warning.fix.is_none() {
-            let groups = reflows
-                .get_or_insert_with(|| ReflowEdits::new(document_text, &line_table.0, md013_config).grouped(warnings));
+            let groups = reflows.get_or_insert_with(|| {
+                let config = context.map(|ctx| (ctx.md013, ctx.flavor));
+                ReflowEdits::new(document_text, &line_table.0, config).grouped(warnings)
+            });
             if let Some((edit, others)) = groups.remove(&index) {
                 let mut reflow = action("Reflow paragraph".to_string(), vec![edit], false);
                 reflow.diagnostics.get_or_insert_default().extend(
@@ -361,7 +383,11 @@ pub(super) fn quick_fix_actions(
                 actions.push(reflow);
             }
         }
-        if let Some((title, edit)) = ignore_line_edit(rule_id, warning.line, &line_table.0, line_table.1) {
+        let line = warning.line - 1;
+        if code_lines.get(line) == Some(&true) || body_code_lines.get(line - metadata_lines) == Some(&true) {
+            continue;
+        }
+        if let Some((title, edit)) = ignore_line_edit(rule_id, line, &line_table.0, line_table.1) {
             actions.push(action(title, vec![edit], false));
         }
     }
@@ -564,9 +590,66 @@ fn extract_domain_for_placeholder(url: &str) -> &str {
     url.split("://").nth(1).and_then(|s| s.split('/').next()).unwrap_or(url)
 }
 
+/// A literal marker in metadata or a Kramdown extension can hide actual
+/// code from the full parse. Check the Markdown body under the same flavor
+/// so MkDocs admonitions and MyST notes still accept directives in prose.
+fn body_code_line_ends(text: &str, metadata_lines: usize, flavor: MarkdownFlavor) -> Vec<bool> {
+    if metadata_lines == 0 && !flavor.supports_kramdown_syntax() {
+        return Vec::new();
+    }
+    let start = text
+        .split_inclusive('\n')
+        .take(metadata_lines)
+        .map(str::len)
+        .sum::<usize>();
+    let body = &text[start..];
+    // Plain text without a backtick, fence or code indentation needs no
+    // second reading, even in a document with front matter.
+    if !body.contains(['`', '\t']) && !body.contains("~~~") && !body.contains("    ") {
+        return Vec::new();
+    }
+    let masked;
+    let input = if flavor.supports_kramdown_syntax() && body.contains("{::") {
+        (masked, _) = crate::lint_context::LintContext::kramdown_reflow_input(body);
+        masked.as_str()
+    } else if start > 0 {
+        body
+    } else {
+        return Vec::new();
+    };
+    code_line_ends(input, &crate::lint_context::code_ranges(input, flavor))
+}
+
+/// A comment in code is literal text. Appending to the opening fence
+/// changes its info string and appending to the closing fence invalidates it.
+fn code_line_ends(text: &str, code: &CodeRanges) -> Vec<bool> {
+    let without_math = if text.contains('$') {
+        crate::utils::parser_options::code_span_ranges_without_math(text)
+    } else {
+        Vec::new()
+    };
+    if code.blocks.is_empty() && code.spans.is_empty() && without_math.is_empty() {
+        return Vec::new();
+    }
+    let breaks: Vec<_> = memchr::memchr_iter(b'\n', text.as_bytes()).collect();
+    let line_at = |byte| breaks.partition_point(|&offset| offset < byte);
+    let mut protected = vec![false; breaks.len() + 1];
+    for &(start, end) in &code.blocks {
+        if start < end {
+            protected[line_at(start)..=line_at(end - 1)].fill(true);
+        }
+    }
+    // The insertion point is outside the backticks on the closing line.
+    for &(start, end) in code.spans.iter().chain(&without_math) {
+        if start < end {
+            protected[line_at(start)..line_at(end - 1)].fill(true);
+        }
+    }
+    protected
+}
+
 /// Append a disable comment at the end of the editor line.
-fn ignore_line_edit(rule_id: &str, line: usize, lines: &[&str], mark_units: u32) -> Option<(String, TextEdit)> {
-    let warning_line = line.saturating_sub(1);
+fn ignore_line_edit(rule_id: &str, warning_line: usize, lines: &[&str], mark_units: u32) -> Option<(String, TextEdit)> {
     let line_content = lines.get(warning_line)?;
 
     // Check if this line already has a rumdl-disable-line comment
@@ -1071,7 +1154,7 @@ mod tests {
             ),
         ] {
             for ending in ["\n", "\r\n"] {
-                for bom in ["", "\u{feff}"] {
+                for bom in ["", "\u{feff}", "\u{feff}\u{feff}"] {
                     let content = format!(
                         "{bom}{delimiter}{ending}{field}{ending}{delimiter}{ending}{ending}{paragraph}{ending}"
                     );
@@ -1467,6 +1550,25 @@ mod tests {
         let md013 = settings.rules.get("MD013").unwrap();
         assert_eq!(md013.get("lineLength").unwrap().as_u64(), Some(120));
         assert_eq!(md013.get("tables").unwrap().as_bool(), Some(false));
+    }
+
+    #[test]
+    fn ignore_line_preserves_code_spans_for_readers_without_math() {
+        let uri = Url::parse("untitled:price.md").unwrap();
+        let warning = LintWarning {
+            line: 1,
+            column: 81,
+            end_line: 1,
+            end_column: 134,
+            rule_name: Some("MD013".into()),
+            message: "Line length 133 exceeds 80 characters".into(),
+            severity: Severity::Warning,
+            fix: None,
+        };
+        let line = format!("{}$x and `cost$", "word ".repeat(24));
+        assert!(ignore_action(&warning, &uri, &line).is_some());
+        let span = format!("{line}\nmore` per unit");
+        assert!(ignore_action(&warning, &uri, &span).is_none());
     }
 
     #[test]
