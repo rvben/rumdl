@@ -11,6 +11,8 @@ pub enum HardBreakStyle {
     Preserve,
     /// Use a backslash for hard line breaks in Standard Markdown.
     Backslash,
+    /// Match the first hard line break style used in the document (Standard Markdown).
+    Consistent,
 }
 
 /// Configuration for MD009 (Trailing spaces)

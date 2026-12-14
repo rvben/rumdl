@@ -14,6 +14,8 @@ use md009_config::{HardBreakStyle, MD009Config};
 
 struct BackslashBreaks {
     hard_starts: HashSet<usize>,
+    backslash_hard_starts: Vec<usize>,
+    first_hard_break_is_backslash: Option<bool>,
     soft_starts: HashSet<usize>,
     literal_regions: SkipRegions,
     reference_labels: SkipRegions,
@@ -23,6 +25,8 @@ impl BackslashBreaks {
     fn parse(ctx: &crate::lint_context::LintContext) -> Self {
         let content = ctx.content;
         let mut hard_starts = HashSet::new();
+        let mut backslash_hard_starts = Vec::new();
+        let mut first_hard_break_is_backslash = None;
         let mut soft_starts = HashSet::new();
         let mut literal_regions = Vec::new();
         let mut reference_labels = Vec::new();
@@ -48,6 +52,13 @@ impl BackslashBreaks {
             match event {
                 Event::HardBreak => {
                     hard_starts.insert(span.start);
+                    let is_backslash = content.as_bytes().get(span.start) == Some(&b'\\');
+                    if first_hard_break_is_backslash.is_none() {
+                        first_hard_break_is_backslash = Some(is_backslash);
+                    }
+                    if is_backslash {
+                        backslash_hard_starts.push(span.start);
+                    }
                 }
                 Event::SoftBreak => {
                     soft_starts.insert(span.start);
@@ -81,6 +92,8 @@ impl BackslashBreaks {
         }
         Self {
             hard_starts,
+            backslash_hard_starts,
+            first_hard_break_is_backslash,
             soft_starts,
             literal_regions: SkipRegions::new(literal_regions),
             reference_labels: SkipRegions::new(reference_labels),
@@ -166,6 +179,95 @@ impl MD009TrailingSpaces {
             false
         }
     }
+
+    /// Whether replacing a trailing backslash hard break on a line whose prefix
+    /// before `\` is `line_prefix` with trailing spaces could change the block
+    /// structure (blank line, setext heading underline, thematic break, ATX
+    /// heading, list item, fenced code block, Type 7 HTML block, link reference
+    /// definition, or GFM table delimiter row).
+    fn backslash_to_spaces_changes_block_structure(line_prefix: &str) -> bool {
+        // Strip leading blockquote container prefixes (`>` with up to 3 leading
+        // spaces and an optional single space/tab after `>`).
+        let mut rest = line_prefix;
+        loop {
+            let leading_spaces = rest.bytes().take_while(|&b| b == b' ').count();
+            if leading_spaces <= 3 && rest.as_bytes().get(leading_spaces) == Some(&b'>') {
+                rest = &rest[leading_spaces + 1..];
+                if rest.starts_with(' ') || rest.starts_with('\t') {
+                    rest = &rest[1..];
+                }
+            } else {
+                break;
+            }
+        }
+
+        let body = rest.trim_matches(Self::is_trailing_char);
+
+        // Blank line (e.g. `\` or `> \` or `   \`): splits the paragraph.
+        if body.is_empty() {
+            return true;
+        }
+
+        // Setext heading underline (`---`, `===`, `-`, `=`).
+        if body.bytes().all(|b| b == b'-') || body.bytes().all(|b| b == b'=') {
+            return true;
+        }
+
+        // Thematic break (`---`, `***`, `___` with optional spaces/tabs).
+        if let Some(&first) = body.as_bytes().first()
+            && matches!(first, b'-' | b'*' | b'_')
+            && body.bytes().all(|b| b == first || b == b' ' || b == b'\t')
+            && body.bytes().filter(|&b| b == first).count() >= 3
+        {
+            return true;
+        }
+
+        // ATX heading (`#`..`######` followed only by trailing spaces).
+        if body.len() <= 6 && body.bytes().all(|b| b == b'#') {
+            return true;
+        }
+
+        // Empty unordered list item (`-`, `+`, `*`).
+        if matches!(body, "-" | "+" | "*") {
+            return true;
+        }
+
+        // Empty ordered list item (`1.`, `1)` with 1..=9 digits).
+        if let Some(digits) = body.strip_suffix('.').or_else(|| body.strip_suffix(')'))
+            && !digits.is_empty()
+            && digits.len() <= 9
+            && digits.bytes().all(|b| b.is_ascii_digit())
+        {
+            return true;
+        }
+
+        // Fenced code block opening (`` ``` `` or `~~~`).
+        if body.len() >= 3 && (body.bytes().all(|b| b == b'`') || body.bytes().all(|b| b == b'~')) {
+            return true;
+        }
+
+        // Type 1/6/7 HTML block (e.g. `<div\`, `<script\`, or `<span>\`).
+        if crate::utils::html_block::parse_html_block_start(body).is_some()
+            || (body.starts_with('<') && body.ends_with('>'))
+        {
+            return true;
+        }
+
+        // Link reference definition (`[label]:` with destination on next line).
+        if body.starts_with('[') && body.ends_with("]:") {
+            return true;
+        }
+
+        // GFM table delimiter row (`---|---`, `| --- | --- |`).
+        if body.contains('|')
+            && body.contains('-')
+            && body.bytes().all(|b| matches!(b, b'|' | b'-' | b':' | b' ' | b'\t'))
+        {
+            return true;
+        }
+
+        false
+    }
 }
 
 impl Rule for MD009TrailingSpaces {
@@ -185,27 +287,89 @@ impl Rule for MD009TrailingSpaces {
         let content = ctx.content;
 
         let mut warnings = Vec::new();
-        let backslash_breaks = if self.config.hard_break_style == HardBreakStyle::Backslash {
-            if Self::supports_backslash(ctx.flavor) {
-                Some(BackslashBreaks::parse(ctx))
-            } else {
-                warnings.push(LintWarning {
-                    rule_name: Some(self.name().to_string()),
-                    line: 1,
-                    column: 1,
-                    end_line: 1,
-                    end_column: 1,
-                    message: format!(
-                        "hard-break-style = \"backslash\" is unavailable for the {} flavor",
-                        ctx.flavor
-                    ),
-                    severity: Severity::Warning,
-                    fix: None,
-                });
-                None
+        let backslash_breaks = match self.config.hard_break_style {
+            HardBreakStyle::Preserve => None,
+            HardBreakStyle::Backslash | HardBreakStyle::Consistent => {
+                if Self::supports_backslash(ctx.flavor) {
+                    let parsed = BackslashBreaks::parse(ctx);
+                    if self.config.hard_break_style == HardBreakStyle::Consistent {
+                        match parsed.first_hard_break_is_backslash {
+                            Some(true) => Some(parsed),
+                            Some(false) => {
+                                let spaces = " ".repeat(self.config.br_spaces.get().max(2));
+                                for &offset in &parsed.backslash_hard_starts {
+                                    let (line, col) = ctx.offset_to_line_col(offset);
+                                    let line_start = *ctx.line_offsets.get(line.saturating_sub(1)).unwrap_or(&0);
+                                    let line_prefix = &content[line_start..offset];
+                                    let ws_len = line_prefix
+                                        .bytes()
+                                        .rev()
+                                        .take_while(|&b| b == b' ' || b == b'\t')
+                                        .count();
+                                    let replace_start = offset - ws_len;
+                                    let (message, fix) = if parsed.reference_labels.contains(offset) {
+                                        (
+                                            "Trailing spaces for hard line break would change the reference label"
+                                                .to_string(),
+                                            None,
+                                        )
+                                    } else if Self::backslash_to_spaces_changes_block_structure(line_prefix) {
+                                        (
+                                            "Trailing spaces for hard line break would change the block structure"
+                                                .to_string(),
+                                            None,
+                                        )
+                                    } else {
+                                        (
+                                            "Use trailing spaces for hard line break to match document style"
+                                                .to_string(),
+                                            Some(Fix {
+                                                range: replace_start..offset + 1,
+                                                replacement: spaces.clone(),
+                                                additional_edits: Vec::new(),
+                                            }),
+                                        )
+                                    };
+                                    warnings.push(LintWarning {
+                                        rule_name: Some(self.name().to_string()),
+                                        line,
+                                        column: col,
+                                        end_line: line,
+                                        end_column: col + 1,
+                                        message,
+                                        severity: Severity::Warning,
+                                        fix,
+                                    });
+                                }
+                                None
+                            }
+                            None => None,
+                        }
+                    } else {
+                        Some(parsed)
+                    }
+                } else {
+                    let style_name = match self.config.hard_break_style {
+                        HardBreakStyle::Backslash => "backslash",
+                        HardBreakStyle::Consistent => "consistent",
+                        HardBreakStyle::Preserve => unreachable!(),
+                    };
+                    warnings.push(LintWarning {
+                        rule_name: Some(self.name().to_string()),
+                        line: 1,
+                        column: 1,
+                        end_line: 1,
+                        end_column: 1,
+                        message: format!(
+                            "hard-break-style = \"{style_name}\" is unavailable for the {} flavor",
+                            ctx.flavor
+                        ),
+                        severity: Severity::Warning,
+                        fix: None,
+                    });
+                    None
+                }
             }
-        } else {
-            None
         };
 
         // Use pre-computed lines (needed for looking back at prev_line)
@@ -1438,5 +1602,99 @@ mod tests {
         let content = "a  \n\nb\n";
         let ctx = LintContext::new(content, crate::config::MarkdownFlavor::Standard, None);
         assert_eq!(rule.fix(&ctx).unwrap(), "a\n\nb\n");
+    }
+
+    #[test]
+    fn test_hard_break_style_consistent() {
+        let rule = MD009TrailingSpaces::from_config_struct(MD009Config {
+            hard_break_style: HardBreakStyle::Consistent,
+            ..Default::default()
+        });
+
+        // First hard break is backslash -> trailing-space hard break is converted to backslash
+        let backslash_first = "line 1\\\nline 2  \nline 3\n";
+        let ctx = LintContext::new(backslash_first, crate::config::MarkdownFlavor::Standard, None);
+        let warnings = rule.check(&ctx).unwrap();
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(rule.fix(&ctx).unwrap(), "line 1\\\nline 2\\\nline 3\n");
+
+        // First hard break is spaces -> backslash hard break is converted to spaces
+        let spaces_first = "line 1  \nline 2\\\nline 3\n";
+        let ctx = LintContext::new(spaces_first, crate::config::MarkdownFlavor::Standard, None);
+        let warnings = rule.check(&ctx).unwrap();
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(rule.fix(&ctx).unwrap(), "line 1  \nline 2  \nline 3\n");
+
+        // Consistent documents produce no warnings
+        for consistent in ["line 1\\\nline 2\\\nline 3\n", "line 1  \nline 2  \nline 3\n"] {
+            let ctx = LintContext::new(consistent, crate::config::MarkdownFlavor::Standard, None);
+            assert!(rule.check(&ctx).unwrap().is_empty(), "{consistent:?}");
+        }
+
+        // Converting a backslash break inside a reference label to spaces would
+        // turn `[foo\ bar]` (literal text) into a link to `/x`; flag without a fix.
+        let ref_label = "a  \n[foo\\\nbar]\n\n[foo bar]: /x\n";
+        let ctx = LintContext::new(ref_label, crate::config::MarkdownFlavor::Standard, None);
+        let warnings = rule.check(&ctx).unwrap();
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].fix.is_none());
+        assert_eq!(rule.fix(&ctx).unwrap(), ref_label);
+
+        // Converting a backslash break to trailing spaces must not change block structure.
+        let render = |s: &str| {
+            let mut out = String::new();
+            pulldown_cmark::html::push_html(&mut out, pulldown_cmark::Parser::new(s));
+            out
+        };
+        for unsafe_case in [
+            "a  \n---\\\nb\n",
+            "a  \n===\\\nb\n",
+            "a  \n***\\\nb\n",
+            "a  \n\\\nb\n",
+            "a  \n   \\\nb\n",
+            "> a  \n> \\\n> b\n",
+            "a  \n#\\\nb\n",
+            "a  \nc\n\n+\\\nb\n",
+            "a  \nc\n\n1.\\\nb\n",
+            "a  \nc\n\n<span>\\\nb\n",
+            "a  \n<div\\\nb\n",
+            "a  \n<script\\\nb\n",
+        ] {
+            let ctx = LintContext::new(unsafe_case, crate::config::MarkdownFlavor::Standard, None);
+            let warnings = rule.check(&ctx).unwrap();
+            assert_eq!(warnings.len(), 1, "expected 1 warning for {unsafe_case:?}");
+            assert!(warnings[0].fix.is_none(), "expected no fix for {unsafe_case:?}");
+            let fixed = rule.fix(&ctx).unwrap();
+            assert_eq!(fixed, unsafe_case);
+            assert_eq!(render(&fixed), render(unsafe_case));
+        }
+
+        // Existing whitespace immediately before a backslash is folded into the
+        // br_spaces run so a subsequent pass does not strip the break.
+        for ws_case in ["a  \nfoo \\\nb\n", "a  \nfoo   \\\nb\n", "a  \nfoo\t\\\nb\n"] {
+            let ctx = LintContext::new(ws_case, crate::config::MarkdownFlavor::Standard, None);
+            let fixed = rule.fix(&ctx).unwrap();
+            assert_eq!(fixed, "a  \nfoo  \nb\n", "for {ws_case:?}");
+            let recheck_ctx = LintContext::new(&fixed, crate::config::MarkdownFlavor::Standard, None);
+            assert!(
+                rule.check(&recheck_ctx).unwrap().is_empty(),
+                "expected clean recheck for {ws_case:?}, got {:?}",
+                rule.check(&recheck_ctx).unwrap()
+            );
+            assert_eq!(render(&fixed), "<p>a<br />\nfoo<br />\nb</p>\n", "for {ws_case:?}");
+        }
+
+        // Rendered HTML matches before and after formatting in both directions.
+        for (source, expected) in [
+            ("line 1\\\nline 2  \nline 3\n", "line 1\\\nline 2\\\nline 3\n"),
+            ("line 1  \nline 2\\\nline 3\n", "line 1  \nline 2  \nline 3\n"),
+            ("line 1  \nline 2\\\\\\\nline 3\n", "line 1  \nline 2\\\\  \nline 3\n"),
+            ("line 1\\\nline 2\\  \nline 3\n", "line 1\\\nline 2\\\\\\\nline 3\n"),
+        ] {
+            let ctx = LintContext::new(source, crate::config::MarkdownFlavor::Standard, None);
+            let fixed = rule.fix(&ctx).unwrap();
+            assert_eq!(fixed, expected, "for {source:?}");
+            assert_eq!(render(&fixed), render(source), "rendered HTML differed for {source:?}");
+        }
     }
 }
