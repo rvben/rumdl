@@ -69,7 +69,7 @@ pub fn format_junit_report(
         }
     }
 
-    let warnings_for = |file: &str| -> &[&LintWarning] { warnings_by_file.get(file).map(Vec::as_slice).unwrap_or(&[]) };
+    let warnings_for = |file: &str| -> &[&LintWarning] { warnings_by_file.get(file).map_or(&[][..], Vec::as_slice) };
 
     let total_tests = files.len();
     let files_with_issues = files.iter().filter(|f| !warnings_for(f).is_empty()).count();
