@@ -208,9 +208,15 @@ fn convert_to_first_readable(
     labels: &mut LabelGenerator,
     mut convert: impl FnMut(Style, &mut LabelGenerator) -> Option<(SpanEdit, Option<RefDefInsert>)>,
 ) -> Option<(SpanEdit, Option<RefDefInsert>)> {
+    // Both pulldown-cmark and the MDX reader count bytes, including any suffix.
+    const MAX_LABEL_BYTES: usize = 999;
+
     for target in target_styles(source, facts, cfg) {
-        if needs_definition(source, target) && unreadable_as_definition(ctx, url, title) {
-            continue;
+        if needs_definition(source, target) {
+            if unreadable_as_definition(ctx, url, title) {
+                continue;
+            }
+            labels.reserve_unresolved(ctx);
         }
         if matches!(target, Style::Inline | Style::UrlInline) && writes_kept_escape(ctx, url, title) {
             continue;
@@ -229,7 +235,8 @@ fn convert_to_first_readable(
         // So is one Python-Markdown would not match: it finds a label written with
         // other whitespace than single spaces between words under no reference.
         if let Some(def) = &new_ref
-            && (writes_kept_escape(ctx, &def.url, def.title.as_deref())
+            && (def.label.len() > MAX_LABEL_BYTES
+                || writes_kept_escape(ctx, &def.url, def.title.as_deref())
                 || (ctx.flavor == crate::config::MarkdownFlavor::MkDocs
                     && !label_written_plainly(&format!("[{}]", def.label))))
         {

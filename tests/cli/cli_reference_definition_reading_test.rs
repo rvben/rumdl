@@ -248,6 +248,32 @@ fn md057_compacts_image_destinations_and_keeps_reference_labels() {
 }
 
 #[test]
+fn md054_keeps_literal_brackets_in_commonmark_and_extended_markdown() {
+    let input = "[a](guide.md) and [[a]] and $[A-2]$ and `[a-3]`.\n";
+    let expected = "[a][a-3] and [[a]] and $[A-2]$ and `[a-3]`.\n\n[a-3]: guide.md\n";
+    for args in [
+        &["fmt", "--enable", "MD054"][..],
+        &["check", "--fix", "--enable", "MD054"][..],
+    ] {
+        let mut source = input.to_owned();
+        for _ in 0..2 {
+            let (_, fixed, status) = run(args, &source, Some("[MD054]\ninline = false\n"));
+            assert_eq!(status, Some(0), "{args:?} {fixed}");
+            assert_eq!(links(&fixed), links(input));
+            assert_eq!(
+                Parser::new(&fixed)
+                    .filter(|e| matches!(e, Event::Start(Tag::Link { .. })))
+                    .count(),
+                1,
+                "{fixed}"
+            );
+            assert_eq!(fixed, expected);
+            source = fixed;
+        }
+    }
+}
+
+#[test]
 fn md054_keeps_code_brackets_in_image_descriptions() {
     for bracket in ["[", "]"] {
         let input = format!("![see `{bracket}`](img.png)\n");

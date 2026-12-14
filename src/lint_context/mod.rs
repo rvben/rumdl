@@ -3181,6 +3181,21 @@ impl<'a> LintContext<'a> {
         &self.mdx_comment_ranges
     }
 
+    /// MDX module, expression, comment and tag ranges grouped by kind.
+    /// Masking these leaves the Markdown children of JSX elements visible.
+    pub(crate) fn mdx_code_ranges(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+        self.mdx_esm_ranges
+            .iter()
+            .copied()
+            .chain(self.mdx_inline_code_ranges(0, self.content.len()))
+            .chain(
+                self.html_tags_shared()
+                    .iter()
+                    .chain(self.jsx_component_tags_shared().iter())
+                    .map(|tag| (tag.byte_offset, tag.byte_end)),
+            )
+    }
+
     /// Cached MDX expression and comment ranges intersecting a nonempty span.
     pub(crate) fn mdx_inline_code_ranges(&self, start: usize, end: usize) -> impl Iterator<Item = (usize, usize)> + '_ {
         [&self.jsx_expression_ranges, &self.mdx_comment_ranges]
