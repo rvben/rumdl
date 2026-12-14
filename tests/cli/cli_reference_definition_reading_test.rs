@@ -278,15 +278,7 @@ fn md054_keeps_code_brackets_in_image_descriptions() {
     for bracket in ["[", "]"] {
         let input = format!("![see `{bracket}`](img.png)\n");
         let expected = format!("![see `{bracket}`][see]\n\n[see]: img.png\n");
-        let codes = |text: &str| {
-            Parser::new(text)
-                .filter_map(|event| match event {
-                    Event::Code(code) => Some(code.into_string()),
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(codes(&input), [bracket]);
+        assert_eq!(code_literals(&input), [bracket]);
         for args in [
             &["fmt", "--enable", "MD054"][..],
             &["check", "--fix", "--enable", "MD054"][..],
@@ -295,7 +287,41 @@ fn md054_keeps_code_brackets_in_image_descriptions() {
             for _ in 0..2 {
                 let (_, fixed, status) = run(args, &source, Some("[MD054]\ninline = false\n"));
                 assert_eq!(status, Some(0), "{args:?} {fixed}");
-                assert_eq!(codes(&fixed), [bracket], "{fixed}");
+                assert_eq!(code_literals(&fixed), [bracket], "{fixed}");
+                assert_eq!(fixed, expected);
+                source = fixed;
+            }
+        }
+    }
+}
+
+fn code_literals(source: &str) -> Vec<String> {
+    Parser::new(source)
+        .filter_map(|event| match event {
+            Event::Code(code) => Some(code.into_string()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn md054_keeps_code_examples_without_reserving_their_labels() {
+    let settings = "[MD054]\ninline = false\npreferred-style = \"full\"\n";
+    for prefix in ["", "!"] {
+        let example = format!("> - $x`a$ {prefix}[a](u)`");
+        let input = format!("{example} and [a](v)\n");
+        let expected = format!("{example} and [a][a]\n\n[a]: v\n");
+        let code = code_literals(&input);
+        assert_eq!(code, [format!("a$ {prefix}[a](u)")]);
+        for args in [
+            &["fmt", "--enable", "MD054"][..],
+            &["check", "--fix", "--enable", "MD054"][..],
+        ] {
+            let mut source = input.clone();
+            for _ in 0..2 {
+                let (_, fixed, status) = run(args, &source, Some(settings));
+                assert_eq!(status, Some(0), "{args:?} {fixed}");
+                assert_eq!(code_literals(&fixed), code);
                 assert_eq!(fixed, expected);
                 source = fixed;
             }

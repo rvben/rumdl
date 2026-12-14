@@ -556,18 +556,16 @@ pub(super) fn plan(ctx: &LintContext, cfg: &MD054Config) -> FixPlan {
     let mut pending: Vec<(SpanEdit, Option<RefDefInsert>)> = Vec::new();
 
     for link in ctx.links() {
-        if skip_link(ctx, link.line, link.byte_offset, link.byte_end)
-            || unreadable_fallback_link(ctx, link.line, &link.url, link.title.as_deref())
-            || keeps_backslash(ctx, &content[link.byte_offset..link.byte_end])
-            || reads_paren_title_as_destination(ctx, &content[link.byte_offset..link.byte_end], link.title.is_some())
-        {
-            continue;
-        }
         let text_eq_url = super::link_text_matches_url(&link.text, &link.url);
         let Some(source) = Style::from_link_type(link.link_type, text_eq_url) else {
             continue;
         };
-        if source.allowed(cfg) {
+        if source.allowed(cfg)
+            || skip_link(ctx, link.line, link.byte_offset..link.byte_end, &link.text)
+            || unreadable_fallback_link(ctx, link.line, &link.url, link.title.as_deref())
+            || keeps_backslash(ctx, &content[link.byte_offset..link.byte_end])
+            || reads_paren_title_as_destination(ctx, &content[link.byte_offset..link.byte_end], link.title.is_some())
+        {
             continue;
         }
         // Empty-destination references cannot be rewritten losslessly — same guard as check().
@@ -607,18 +605,16 @@ pub(super) fn plan(ctx: &LintContext, cfg: &MD054Config) -> FixPlan {
     }
 
     for image in ctx.images() {
-        if skip_link(ctx, image.line, image.byte_offset, image.byte_end)
-            || unreadable_fallback_link(ctx, image.line, &image.url, image.title.as_deref())
-            || keeps_backslash(ctx, &content[image.byte_offset..image.byte_end])
-            || reads_paren_title_as_destination(ctx, &content[image.byte_offset..image.byte_end], image.title.is_some())
-        {
-            continue;
-        }
         let text_eq_url = image.alt_text == image.url;
         let Some(source) = Style::from_link_type(image.link_type, text_eq_url) else {
             continue;
         };
-        if source.allowed(cfg) {
+        if source.allowed(cfg)
+            || skip_link(ctx, image.line, image.byte_offset..image.byte_end, &image.alt_text)
+            || unreadable_fallback_link(ctx, image.line, &image.url, image.title.as_deref())
+            || keeps_backslash(ctx, &content[image.byte_offset..image.byte_end])
+            || reads_paren_title_as_destination(ctx, &content[image.byte_offset..image.byte_end], image.title.is_some())
+        {
             continue;
         }
         if matches!(source, Style::Full | Style::Collapsed | Style::Shortcut) && image.url.is_empty() {
@@ -699,16 +695,38 @@ fn finalize_plan(pending: Vec<(SpanEdit, Option<RefDefInsert>)>) -> FixPlan {
 }
 
 /// Share source exclusions without changing framework diagnostic filtering.
-pub(super) fn skip_non_prose(ctx: &LintContext, line: usize, start: usize, end: usize) -> bool {
+pub(super) fn skip_non_prose(ctx: &LintContext, line: usize, span: Range<usize>, text: &str) -> bool {
     ctx.line_info(line)
         .is_some_and(|info| info.in_front_matter || info.in_code_block || info.is_myst_structural_line())
-        || ctx.overlaps_template_code(start, end)
+        || ctx.overlaps_template_code(span.start, span.end)
+        || syntax_in_code(ctx, span, text)
+}
+
+/// A reader without math can see a code span across the link syntax.
+/// Only a complete span inside the unchanged display text is safe.
+fn syntax_in_code(ctx: &LintContext, span: Range<usize>, text: &str) -> bool {
+    let source = ctx.native_list_source();
+    if !source.overlaps_code_span(&span) {
+        return false;
+    }
+
+    // Use the parsed text, which can itself contain brackets. Autolinks
+    // and labels that do not match the source have no exempt region.
+    let raw = &ctx.content[span.clone()];
+    let Some(body) = raw.strip_prefix("![").or_else(|| raw.strip_prefix('[')) else {
+        return true;
+    };
+    if !body.strip_prefix(text).is_some_and(|suffix| suffix.starts_with(']')) {
+        return true;
+    }
+    let start = span.end - body.len();
+    source.overlaps_code_span(&(span.start..start)) || source.overlaps_code_span(&(start + text.len()..span.end))
 }
 
 /// The planner runs before framework warning filtering, so it must honor
 /// disabled rules independently of the source exclusions used by `check()`.
-fn skip_link(ctx: &LintContext, line: usize, start: usize, end: usize) -> bool {
-    skip_non_prose(ctx, line, start, end) || ctx.is_rule_disabled("MD054", line)
+fn skip_link(ctx: &LintContext, line: usize, span: Range<usize>, text: &str) -> bool {
+    ctx.is_rule_disabled("MD054", line) || skip_non_prose(ctx, line, span, text)
 }
 
 /// Whether a link or image the parser did not read (MkDocs containers) keeps a

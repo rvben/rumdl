@@ -208,11 +208,9 @@ impl Rule for MD054LinkImageStyle {
                 _ => continue,
             };
 
-            if transform::skip_non_prose(ctx, link.line, link.byte_offset, link.byte_end) {
-                continue;
-            }
-
-            if !self.is_style_allowed(style) {
+            if !self.is_style_allowed(style)
+                && !transform::skip_non_prose(ctx, link.line, link.byte_offset..link.byte_end, &link.text)
+            {
                 warnings.push(LintWarning {
                     rule_name: Some(self.name().to_string()),
                     line: link.line,
@@ -254,11 +252,9 @@ impl Rule for MD054LinkImageStyle {
                 _ => continue,
             };
 
-            if transform::skip_non_prose(ctx, image.line, image.byte_offset, image.byte_end) {
-                continue;
-            }
-
-            if !self.is_style_allowed(style) {
+            if !self.is_style_allowed(style)
+                && !transform::skip_non_prose(ctx, image.line, image.byte_offset..image.byte_end, &image.alt_text)
+            {
                 warnings.push(LintWarning {
                     rule_name: Some(self.name().to_string()),
                     line: image.line,
@@ -1230,6 +1226,44 @@ mod fix_tests {
             fixed.contains(r#"[docs](https://example.com "Site Title")"#),
             "title not preserved, got:\n{fixed}"
         );
+    }
+
+    #[test]
+    fn code_examples_do_not_claim_reference_labels_or_get_quick_fixes() {
+        let rule = MD054LinkImageStyle::new(false, false, true, false, false, false);
+        for example in [
+            "$x`b$ [a](u)`",
+            "$x`b$ ![a](u)`",
+            "$x`b$ <https://example.com>`",
+            "[a $x`b$](u`)",
+            "![a $x`b$](u`)",
+        ] {
+            let input = format!("{example} and [a](v)\n");
+            let ctx = LintContext::new(&input, MarkdownFlavor::Standard, None);
+            let warnings = rule.check(&ctx).unwrap();
+            assert_eq!(warnings.len(), 1, "{input}");
+            let fix = warnings[0].fix.as_ref().unwrap();
+            assert_eq!(&input[fix.range.clone()], "[a](v)");
+            assert_eq!(fix.replacement, "[a][a]");
+            assert_eq!(fix.additional_edits.len(), 1);
+            assert_eq!(fix.additional_edits[0].replacement, "\n[a]: v\n");
+            assert_eq!(rule.fix(&ctx).unwrap(), format!("{example} and [a][a]\n\n[a]: v\n"));
+        }
+    }
+
+    #[test]
+    fn reference_conversion_preserves_code_across_the_closing_bracket() {
+        let rule = rule_only_inline();
+        for prefix in ["", "!"] {
+            let example = format!("{prefix}[a $x`b$][ref] tail`");
+            let input = format!("{example}\n\n{prefix}[`code`][ref]\n\n[ref]: u\n");
+            let ctx = LintContext::new(&input, MarkdownFlavor::Standard, None);
+            let warnings = rule.check(&ctx).unwrap();
+            assert_eq!(warnings.len(), 1, "{input}");
+            assert_eq!(warnings[0].line, 3);
+            let expected = format!("{example}\n\n{prefix}[`code`](u)\n\n[ref]: u\n");
+            assert_eq!(rule.fix(&ctx).unwrap(), expected);
+        }
     }
 
     #[test]
