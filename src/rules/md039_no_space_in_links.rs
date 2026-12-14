@@ -1,5 +1,5 @@
 use crate::rule::{Fix, LintError, LintResult, LintWarning, Rule, RuleCategory, Severity};
-use crate::utils::header_id_utils::is_backslash_escaped;
+use crate::utils::header_id_utils::{balanced_end, is_backslash_escaped};
 use pulldown_cmark::LinkType;
 
 /// Rule MD039: No space inside link text
@@ -98,9 +98,13 @@ impl MD039NoSpaceInLinks {
         Some(trimmed)
     }
 
-    /// A bracket in code or HTML can fool the forward image scan. Check
-    /// competing boundaries independently from the destination end.
+    /// Trimming can change inline parsing, including emphasis around code.
+    /// Require the raw brackets to agree with the parsed label before editing.
     fn image_boundary_matches(original: &str, image: &crate::lint_context::ParsedImage) -> bool {
+        let after_label = 2 + image.alt_text.len() + 1;
+        if balanced_end(original.as_bytes(), 2, b'[', b']') != Some(after_label) {
+            return false;
+        }
         if original.matches("](").nth(1).is_none() {
             return true;
         }
@@ -447,6 +451,24 @@ mod tests {
                 assert_eq!(warnings[0].line, 3);
                 assert_eq!(rule.fix(&ctx).unwrap(), input.replace("[ `ok` ]", "[`ok`]"));
             }
+        }
+    }
+
+    #[test]
+    fn image_edits_require_unambiguous_brackets() {
+        for sample in [
+            "![ *`[` *foo** ](u)",
+            "![ *`[` ~~*foo~~ bar* baz** ](u)",
+            "label | ![ a `[` b\n](u)\n--- | ---",
+            "![ [a `[`] $ ](img) `x$ ]]`",
+            "> ![\n> a `[` ](img)",
+        ] {
+            let input = format!("{sample}\n\n![ `[]` ](v)\n");
+            let ctx = LintContext::new(&input, MarkdownFlavor::Standard, None);
+            assert_eq!(
+                MD039NoSpaceInLinks.fix(&ctx).unwrap(),
+                input.replace("![ `[]` ]", "![`[]`]")
+            );
         }
     }
 

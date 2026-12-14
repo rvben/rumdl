@@ -377,13 +377,14 @@ pub struct LintContext<'a> {
     document_anchors_cache: OnceLock<anchors::DocumentAnchors>,
     link_destinations_cache: OnceLock<link_destinations::LinkDestinations>,
     html_comment_links_cache: OnceLock<Vec<comment_links::CommentLink>>,
-    links: Vec<ParsedLink<'a>>,                     // Pre-parsed links
-    rendered_link_ends_cache: OnceLock<Vec<usize>>, // Prefix maxima for containment queries
-    parsed_link_ranges: Vec<(usize, usize)>,        // Native links, without undefined-reference fallbacks
-    images: Vec<ParsedImage<'a>>,                   // Pre-parsed images
-    unresolved_links: Vec<ParsedLink<'a>>,          // Reference candidates with no definition (literal text)
-    unresolved_images: Vec<ParsedImage<'a>>,        // Image reference candidates with no definition (literal text)
-    broken_links: Vec<BrokenLinkInfo>,              // Broken/undefined references
+    links: Vec<ParsedLink<'a>>,                         // Pre-parsed links
+    rendered_link_ends_cache: OnceLock<Vec<usize>>,     // Prefix maxima for containment queries
+    parsed_link_ranges: Vec<(usize, usize)>,            // Native links, without undefined-reference fallbacks
+    images: Vec<ParsedImage<'a>>,                       // Pre-parsed images
+    pub(crate) clipped_labels: Box<[ClippedLabel<'a>]>, // Resolved targets without a full source span
+    unresolved_links: Vec<ParsedLink<'a>>,              // Reference candidates with no definition (literal text)
+    unresolved_images: Vec<ParsedImage<'a>>,            // Image reference candidates with no definition (literal text)
+    broken_links: Vec<BrokenLinkInfo>,                  // Broken/undefined references
     footnote_definition_labels: Vec<String>,
     resolved_footnote_labels: OnceLock<HashSet<String>>,
     footnote_refs: Vec<FootnoteRef>,   // Pre-parsed footnote references
@@ -1543,6 +1544,7 @@ impl<'a> LintContext<'a> {
             } = structure;
             // Finalize links and images: filter by code_spans and run regex fallbacks
             let link_parser::FinalizedLinks {
+                clipped_labels,
                 links,
                 images,
                 unresolved_links,
@@ -1984,6 +1986,7 @@ impl<'a> LintContext<'a> {
                 rendered_link_ends_cache: OnceLock::new(),
                 parsed_link_ranges,
                 images,
+                clipped_labels: clipped_labels.into_boxed_slice(),
                 unresolved_links,
                 unresolved_images,
                 broken_links,
@@ -2802,6 +2805,17 @@ impl<'a> LintContext<'a> {
             .filter(|link| byte_offset < link.byte_end)
     }
 
+    /// A wiki separator can cut through a link or image. Its reported span
+    /// covers the destination, but lacks a reliable boundary for prose edits.
+    pub(crate) fn clipped_label_containing(&self, byte_offset: usize) -> Option<&ClippedLabel<'a>> {
+        let index = self
+            .clipped_labels
+            .partition_point(|image| image.span.start <= byte_offset);
+        self.clipped_labels
+            .get(index.checked_sub(1)?)
+            .filter(|image| byte_offset < image.span.end)
+    }
+
     /// Find the parsed image containing `byte_offset`. O(log n).
     pub fn image_containing(&self, byte_offset: usize) -> Option<&ParsedImage<'a>> {
         let index = self.images.partition_point(|image| image.byte_offset <= byte_offset);
@@ -3165,6 +3179,21 @@ impl<'a> LintContext<'a> {
     /// Cached, ordered MDX comment ranges for consumers of visible prose.
     pub(crate) fn mdx_comment_ranges(&self) -> &[(usize, usize)] {
         &self.mdx_comment_ranges
+    }
+
+    /// MDX module, expression, comment and tag ranges grouped by kind.
+    /// Masking these leaves the Markdown children of JSX elements visible.
+    pub(crate) fn mdx_code_ranges(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+        self.mdx_esm_ranges
+            .iter()
+            .copied()
+            .chain(self.mdx_inline_code_ranges(0, self.content.len()))
+            .chain(
+                self.html_tags_shared()
+                    .iter()
+                    .chain(self.jsx_component_tags_shared().iter())
+                    .map(|tag| (tag.byte_offset, tag.byte_end)),
+            )
     }
 
     /// Cached MDX expression and comment ranges intersecting a nonempty span.

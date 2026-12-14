@@ -315,6 +315,16 @@ pub struct FootnoteRef {
     pub byte_offset: usize,
 }
 
+/// A wiki separator cuts through a link or image. Keep the resolved
+/// reference and any image path for validation, without an editable label.
+pub(crate) struct ClippedLabel<'a> {
+    pub line: usize,
+    pub start_col: usize,
+    pub span: Range<usize>,
+    pub image_url: Option<Cow<'a, str>>,
+    pub reference_id: Option<String>,
+}
+
 /// Parsed image information
 #[derive(Debug, Clone)]
 pub struct ParsedImage<'a> {
