@@ -2176,6 +2176,137 @@ fn stdin_check_moves_findings_to_stderr_on_request() {
     );
 }
 
+fn obsidian_fmt(rules: &str) -> assert_cmd::Command {
+    let mut cmd = cargo_bin_cmd!("rumdl");
+    cmd.args([
+        "fmt",
+        "--isolated",
+        "--no-cache",
+        "--flavor",
+        "obsidian",
+        "--enable",
+        rules,
+    ]);
+    cmd
+}
+
+#[test]
+fn obsidian_directives_apply_only_outside_comments() {
+    let args = [
+        "--isolated",
+        "--no-cache",
+        "--flavor",
+        "obsidian",
+        "--enable",
+        "MD040,MD087,MD098",
+        "-",
+    ];
+    let hidden = "%%\n<!-- rumdl-disable MD998 -->\n<!-- rumdl-disable-file -->\n%%";
+    let source = format!("{hidden}\n\n~~~\ncode\n~~~\n");
+    let result = cargo_bin_cmd!("rumdl")
+        .arg("check")
+        .args(args)
+        .write_stdin(source)
+        .assert()
+        .code(1);
+    let output = result.get_output();
+    let report = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(report.contains("MD040"), "{report}");
+    for inactive in ["MD998", "MD098", "MD087"] {
+        assert!(!report.contains(inactive), "{report}");
+    }
+
+    for prefix in [
+        hidden,
+        "x %% <!-- rumdl-disable MD040 --> %% y",
+        "%%\n<!-- rumdl-disable\nMD040 -->\n%%",
+        "%% <!-- rumdl-configure-file {\"MD040\":false} --> %%",
+    ] {
+        cargo_bin_cmd!("rumdl")
+            .arg("fmt")
+            .args(args)
+            .write_stdin(format!("{prefix}\n\n~~~\ncode\n~~~\n"))
+            .assert()
+            .success()
+            .stdout(format!("{prefix}\n\n~~~text\ncode\n~~~\n"));
+    }
+    let visible = "%% <!-- rumdl-disable MD040 --> %% <!-- rumdl-disable MD040 -->\n\n~~~\ncode\n~~~\n";
+    cargo_bin_cmd!("rumdl")
+        .arg("fmt")
+        .args(args)
+        .write_stdin(visible)
+        .assert()
+        .success()
+        .stdout(visible);
+}
+
+#[test]
+fn fmt_preserves_hidden_obsidian_links_and_images() {
+    obsidian_fmt("MD062")
+        .arg("-")
+        .write_stdin("%% [hidden]( a ) ![hidden]( b ) %% [real %%note%%]( c )\n")
+        .assert()
+        .success()
+        .stdout("%% [hidden]( a ) ![hidden]( b ) %% [real %%note%%](c)\n");
+
+    let hidden = "%%\n[hidden](hidden.md)\n%%\n\n";
+    obsidian_fmt("MD054")
+        .args(["--config", "MD054.inline = false"])
+        .arg("-")
+        .write_stdin(format!("{hidden}[real %%note%%](real.md)\n"))
+        .assert()
+        .success()
+        .stdout(format!("{hidden}[real %%note%%][real-note]\n\n[real-note]: real.md\n"));
+}
+
+#[test]
+fn fmt_preserves_hidden_obsidian_tables() {
+    obsidian_fmt("MD060")
+        .arg("-")
+        .write_stdin("%% note %% A | B\n---|---\na|b\n")
+        .assert()
+        .success()
+        .stdout("| %% note %% A | B   |\n| ------------ | --- |\n| a            | b   |\n");
+
+    for comment in [
+        "%%\nA | B\n---|---\na|b\n%%",
+        "> %%\n> A | B\n> ---|---\n> a|b\n> %%",
+        "%%\n| A | B |\n| --- | --- |\n| a |\n%%",
+    ] {
+        obsidian_fmt("MD055,MD056,MD058,MD060")
+            .arg("-")
+            .write_stdin(format!("{comment}\n\nReal\nA | B\n---|---\na|b\n"))
+            .assert()
+            .success()
+            .stdout(format!(
+                "{comment}\n\nReal\n\n| A   | B   |\n| --- | --- |\n| a   | b   |\n"
+            ));
+    }
+}
+
+#[test]
+fn fmt_keeps_hidden_obsidian_lists_out_of_visible_list_formatting() {
+    for comment in [
+        "%%\n-   hidden item\n%%",
+        "%%\n1. one\n7. seven\n%%",
+        "%%\n+ outer\n   * inner\n%%",
+        "%%\n-   hidden %% visible",
+        "> %%\n> -   hidden\n> %%",
+    ] {
+        let prefix = format!("# Page\n\n{comment}\n\nText.\n");
+        cargo_bin_cmd!("rumdl")
+            .args(["fmt", "--isolated", "--no-cache", "--flavor", "obsidian", "-"])
+            .write_stdin(format!("{prefix}-   real item\n"))
+            .assert()
+            .success()
+            .stdout(format!("{prefix}\n- real item\n"));
+    }
+}
+
 #[test]
 fn fmt_keeps_obsidian_comment_fences_separate_from_body_code() {
     for comment in [
@@ -3135,6 +3266,32 @@ mod inline_configure_file_fix_reporting {
         let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
         let fixed = fs::read_to_string(dir.path().join("test.md")).unwrap();
         (stdout, fixed)
+    }
+
+    #[test]
+    fn obsidian_per_file_flavor_keeps_hidden_fix_opt_in_inactive() {
+        let hidden = format!("%%\n{OPT_IN}%%\n\n{BODY}");
+        for mode in ["check", "fmt"] {
+            let args = [
+                mode,
+                "--no-cache",
+                "--isolated",
+                "--enable",
+                "MD033",
+                "--config",
+                "per-file-flavor.\"test.md\" = \"obsidian\"",
+            ];
+            let (report, content) = run(&args, &hidden);
+            assert!(report.contains("[MD033]"), "{report}");
+            assert!(!report.contains("[*]") && !report.contains("[fixed]"), "{report}");
+            assert_eq!(content, hidden);
+
+            let (report, _) = run(&args, &format!("{OPT_IN}{BODY}"));
+            assert!(
+                report.contains(if mode == "check" { "[*]" } else { "[fixed]" }),
+                "{report}"
+            );
+        }
     }
 
     #[test]

@@ -606,10 +606,11 @@ pub fn process_stdin_batch(ctx: &CheckRunContext<'_>, output_format: OutputForma
             .any(|warning| warning.severity == Severity::Error);
 
         let group = &resolved.groups[analyzed_document.group_index];
-        let document_rules = crate::file_processor::rules_reconfigured_by_document(
+        let document_rules = rumdl_lib::rules::rules_reconfigured_by_document_at_path(
             &group.rule_sets.document,
             &group.config,
             rumdl_lib::utils::bom::strip_bom(&document.content),
+            Some(&analyzed_document.config_path),
         );
         // Doc-comment findings carry no fix of their own (the fix pass rewrites
         // the comments), so a Rust file counts what its rules can fix.

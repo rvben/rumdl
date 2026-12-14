@@ -908,7 +908,7 @@ fn check_document_context(
         let embedded = crate::embedded_lint::check_embedded_markdown_blocks_raw(
             content,
             &embedded_rules,
-            config,
+            &crate::embedded_lint::embedded_config(config, lint_ctx.flavor),
             paths.embedded_depth,
         );
         let record = (!suppression_observers.is_empty()).then_some(&mut suppressed);

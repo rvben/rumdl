@@ -699,14 +699,17 @@ pub(super) fn skip_non_prose(ctx: &LintContext, line: usize, span: Range<usize>,
     ctx.line_info(line)
         .is_some_and(|info| info.in_front_matter || info.in_code_block || info.is_myst_structural_line())
         || ctx.overlaps_template_code(span.start, span.end)
-        || syntax_in_code(ctx, span, text)
+        || syntax_in_literal(ctx, span, text)
 }
 
 /// A reader without math can see a code span across the link syntax.
-/// Only a complete span inside the unchanged display text is safe.
-fn syntax_in_code(ctx: &LintContext, span: Range<usize>, text: &str) -> bool {
+/// Code spans and Obsidian comments are safe inside unchanged display text.
+fn syntax_in_literal(ctx: &LintContext, span: Range<usize>, text: &str) -> bool {
     let source = ctx.native_list_source();
-    if !source.overlaps_code_span(&span) {
+    let protected = |range: &Range<usize>| {
+        source.overlaps_code_span(range) || ctx.overlaps_obsidian_comment(range.start, range.end)
+    };
+    if !protected(&span) {
         return false;
     }
 
@@ -720,7 +723,7 @@ fn syntax_in_code(ctx: &LintContext, span: Range<usize>, text: &str) -> bool {
         return true;
     }
     let start = span.end - body.len();
-    source.overlaps_code_span(&(span.start..start)) || source.overlaps_code_span(&(start + text.len()..span.end))
+    protected(&(span.start..start)) || protected(&(start + text.len()..span.end))
 }
 
 /// The planner runs before framework warning filtering, so it must honor

@@ -131,13 +131,17 @@ fn next_crossing(source: &str, offsets: &[usize], previous: &Crossing) -> Option
 }
 
 impl<'a> ParsedDocument<'a> {
-    pub(in crate::lint_context) fn resolve_obsidian_fences(self, source: &'a str, offsets: &[usize]) -> Self {
+    pub(in crate::lint_context) fn resolve_obsidian_fences(
+        self,
+        source: &'a str,
+        offsets: &[usize],
+    ) -> (Self, Option<String>) {
         let body = MarkdownBody::new(source, offsets, self.front_matter_end);
         if !body.text().contains("%%") {
-            return self;
+            return (self, None);
         }
         let Some(mut crossing) = first_crossing(source, body.start, &self.structure) else {
-            return self;
+            return (self, None);
         };
         let mut masked = source.as_bytes().to_vec();
         let mut literal = Vec::new();
@@ -189,7 +193,7 @@ impl<'a> ParsedDocument<'a> {
         // Only link events borrow the temporary input. Keep their values
         // owned and read all source slices at the original offsets.
         let links = parsed.pending_links;
-        Self {
+        let document = Self {
             pending_links: PendingLinks {
                 content: source,
                 events: links
@@ -200,6 +204,7 @@ impl<'a> ParsedDocument<'a> {
                 ..links
             },
             ..parsed
-        }
+        };
+        (document, Some(masked))
     }
 }

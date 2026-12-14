@@ -716,10 +716,11 @@ impl RumdlLanguageServer {
                     // count when configuration lets it fix (`unfixable`, `fixable`) and
                     // the rule, as this document configures it, is not Unfixable. The
                     // quick fixes above stay available for every warning.
-                    let document_rules = rules::rules_reconfigured_by_document(
+                    let document_rules = rules::rules_reconfigured_by_document_at_path(
                         &filtered_rules,
                         &rumdl_config,
                         crate::utils::bom::strip_bom(text),
+                        file_path.as_deref(),
                     );
                     let fixable_warnings: Vec<_> = warnings
                         .iter()

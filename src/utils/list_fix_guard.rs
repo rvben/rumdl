@@ -28,12 +28,12 @@ pub(crate) enum Allowed {
     ListStart,
 }
 
-/// Whether a marker or diagnostic position belongs to template/MDX source code.
+/// Whether a marker or diagnostic position belongs to literal or hidden text.
 pub(crate) fn is_inside_literal_code(ctx: &LintContext, position: usize) -> bool {
-    ctx.is_inside_template_code(position) || ctx.is_inside_mdx_code(position)
+    ctx.is_inside_template_code(position) || ctx.is_inside_mdx_code(position) || ctx.is_in_obsidian_comment(position)
 }
 
-/// Ignore list formatting inside template/MDX code and protect literal values.
+/// Ignore hidden markers and protect literal values from overlapping edits.
 /// Template-owned continuation edits invalidate the whole atomic fix. Native
 /// MDX deindents list-owned prefixes while reading expressions, so those safe
 /// container moves remain eligible; its primary marker edits are protected.
@@ -46,6 +46,7 @@ pub(crate) fn protect_literal_code(ctx: &LintContext, warnings: &mut Vec<LintWar
         if warning.fix.as_ref().is_some_and(|fix| {
             std::iter::once(fix).chain(&fix.additional_edits).any(|edit| {
                 ctx.overlaps_template_code(edit.range.start, edit.range.end)
+                    || ctx.overlaps_obsidian_comment(edit.range.start, edit.range.end)
                     || (edit.range.is_empty() && ctx.is_inside_template_code(edit.range.start))
             }) || ctx.overlaps_mdx_code(fix.range.start, fix.range.end)
                 || (fix.range.is_empty() && ctx.is_inside_mdx_code(fix.range.start))

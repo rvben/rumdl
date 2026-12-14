@@ -62,7 +62,9 @@ Custom callout types are also supported.
 
 ### Comments
 
-Rules skip Obsidian comment syntax to avoid false positives inside comments:
+List and table formatting, link style conversions, and link destination
+spacing skip examples inside Obsidian comments. A hidden rumdl directive
+doesn't change the rules for the rest of the note.
 
 ```markdown
 This is visible %%this is hidden%% and visible again.
@@ -86,6 +88,7 @@ alone and checks the paragraph after the comment as prose.
 This paragraph is visible.
 ```
 
+Configured code block tools skip examples in comments and front matter.
 In a real code block or inline code span, `%%` is literal text.
 
 Rules affected include MD011, MD012, MD031, MD034, MD037, MD040, MD044, MD046,

@@ -105,6 +105,9 @@ impl MD062LinkDestinationWhitespace {
         close: usize,
         target: (&str, Option<&str>),
     ) -> Option<(WhitespaceIssue, Fix)> {
+        if ctx.is_in_obsidian_comment(span.start) {
+            return None;
+        }
         // MDX records the last label child's end. A continuation prefix
         // can precede the closing bracket on an otherwise empty line.
         let suffix = ctx.content.get(close..span.end)?;
@@ -126,6 +129,7 @@ impl MD062LinkDestinationWhitespace {
         // Trimming after an odd backslash would escape the closing parenthesis.
         if fixed == dest
             || is_backslash_escaped(&fixed, fixed.len())
+            || ctx.overlaps_obsidian_comment(range.start, range.end)
             || ctx.native_list_source().overlaps_code_span(&range)
         {
             return None;

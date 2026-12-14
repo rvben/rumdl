@@ -476,6 +476,49 @@ pub fn code_ranges(content: &str, flavor: MarkdownFlavor) -> CodeRanges {
     LintContext::new(content, flavor, None).into_code_ranges()
 }
 
+// Check each directive's opening byte. A visible directive can share a
+// line with a hidden one, so a comment acts like a span, not a block.
+fn directive_spans<'s>(
+    spans: &'s [(usize, usize)],
+    comments: &'s [(usize, usize)],
+) -> std::borrow::Cow<'s, [(usize, usize)]> {
+    if comments.is_empty() {
+        std::borrow::Cow::Borrowed(spans)
+    } else if spans.is_empty() {
+        std::borrow::Cow::Borrowed(comments)
+    } else {
+        std::borrow::Cow::Owned([spans, comments].concat())
+    }
+}
+
+pub(crate) fn directive_ranges(content: &str, flavor: MarkdownFlavor) -> CodeRanges {
+    let (mut structure, _) = LintContext::prepare_native_structure(content, flavor, None, None, None);
+    structure.inline_code_ranges.extend(structure.obsidian.comments);
+    CodeRanges {
+        blocks: structure.code_blocks,
+        spans: structure.inline_code_ranges,
+    }
+}
+
+/// Code block tools need the parser's exact input to recover container
+/// prefixes and the resolved comments to skip complete hidden examples.
+#[derive(Default)]
+pub(crate) struct ObsidianFenceInput {
+    pub masked: Option<String>,
+    comments: Vec<(usize, usize)>,
+}
+
+impl ObsidianFenceInput {
+    pub(crate) fn new(content: &str) -> Self {
+        let (structure, _) = LintContext::prepare_native_structure(content, MarkdownFlavor::Obsidian, None, None, None);
+        structure.obsidian
+    }
+
+    pub(crate) fn hidden(&self, start: usize) -> bool {
+        LintContext::binary_search_ranges(&self.comments, start)
+    }
+}
+
 /// The byte ranges of parsed code spans, as the plain pairs inline config works in.
 pub fn code_span_byte_ranges(code_spans: &[CodeSpan]) -> Vec<(usize, usize)> {
     code_spans
@@ -674,18 +717,21 @@ impl<'a> LintContext<'a> {
 
         // Code structure, links and compatible line facts share one parse.
         // Links are resolved against line classifications later in construction.
-        let document_parser::ParsedDocument {
-            front_matter_end,
-            structure: parse_result,
+        let (
+            document_parser::ParsedDocument {
+                front_matter_end,
+                structure: parse_result,
 
-            has_math: parser_has_math,
+                has_math: parser_has_math,
 
-            parser_blocks,
-            pending_links,
-            pending_lines,
-            text_start_lines,
-            definitions: parser_definitions,
-        } = profile_section!("Shared Markdown parse", profile, {
+                parser_blocks,
+                pending_links,
+                pending_lines,
+                text_start_lines,
+                definitions: parser_definitions,
+            },
+            obsidian_fence_input,
+        ) = profile_section!("Shared Markdown parse", profile, {
             let parsed = proof_parsed.unwrap_or_else(|| {
                 handoff.map_or_else(
                     || document_parser::ParsedDocument::parse(content, &line_offsets),
@@ -695,16 +741,16 @@ impl<'a> LintContext<'a> {
             if flavor == MarkdownFlavor::Obsidian {
                 parsed.resolve_obsidian_fences(content, &line_offsets)
             } else {
-                parsed
+                (parsed, None)
             }
         });
         let body_start = line_offsets.get(front_matter_end).copied().unwrap_or(content.len());
         let mut code_blocks = parse_result.code_blocks;
         let parser_code_blocks = code_blocks.clone();
-        let table_ranges = parse_result.table_ranges;
+        let mut table_ranges = parse_result.table_ranges;
         let top_level_blocks = parse_result.top_level_blocks;
         let rejected_definition_ranges = parse_result.rejected_definition_ranges;
-        let list_items = parse_result.list_items;
+        let mut list_items = parse_result.list_items;
         let mut code_span_ranges = parse_result.code_spans;
         let mut mdx_context = if flavor == MarkdownFlavor::MDX {
             mdx::MdxContext::parse(content, body_start)
@@ -1342,10 +1388,26 @@ impl<'a> LintContext<'a> {
             unterminated_obsidian_comment = obsidian_rescan.unterminated;
         }
 
-        // Keep literal examples protected from prose rules, but do not
-        // expose their markers as editable fences.
+        // Keep literal examples protected from prose rules without
+        // exposing their markers as editable Markdown.
         if !obsidian_comment_ranges.is_empty() {
             code_block_details.retain(|block| !Self::binary_search_ranges(&obsidian_comment_ranges, block.start));
+            // A visible header may begin with an inline comment in its first cell.
+            table_ranges.retain(|&(start, _)| {
+                let header = line_offsets.partition_point(|&offset| offset <= start) - 1;
+                !lines[header].in_obsidian_comment
+            });
+
+            // A marker can be hidden even when the comment ends mid-line.
+            // Remove it before grouping lists or choosing a marker style.
+            list_items.retain(|&(start, _, _)| !Self::binary_search_ranges(&obsidian_comment_ranges, start));
+            for line in &mut lines {
+                if let Some(item) = &line.list_item
+                    && Self::binary_search_ranges(&obsidian_comment_ranges, line.byte_offset + item.marker_column)
+                {
+                    line.list_item = None;
+                }
+            }
         }
 
         // Detect MyST role syntax ({role}`content`)
@@ -1534,7 +1596,11 @@ impl<'a> LintContext<'a> {
                     .is_some_and(|line| line.in_kramdown_extension_block)
             })
             .collect();
-        let inline_config = InlineConfig::from_content_with_code_blocks(content, &code_blocks, &inline_code_ranges);
+        let inline_config = InlineConfig::from_content_with_code_blocks(
+            content,
+            &code_blocks,
+            &directive_spans(&inline_code_ranges, &obsidian_comment_ranges),
+        );
         let code_spans_without_math_cache = OnceLock::new();
         let structure = NativePreparedStructure {
             content,
@@ -1548,6 +1614,10 @@ impl<'a> LintContext<'a> {
             inline_code_ranges,
             code_span_ranges,
             inline_config,
+            obsidian: ObsidianFenceInput {
+                masked: obsidian_fence_input,
+                comments: obsidian_comment_ranges,
+            },
             front_matter_end,
             code_spans_without_math_cache,
 
@@ -1569,6 +1639,11 @@ impl<'a> LintContext<'a> {
                 inline_code_ranges,
                 code_span_ranges,
                 inline_config,
+                obsidian:
+                    ObsidianFenceInput {
+                        comments: obsidian_comment_ranges,
+                        ..
+                    },
                 front_matter_end,
                 code_spans_without_math_cache,
 
@@ -1742,6 +1817,9 @@ impl<'a> LintContext<'a> {
             let table_blocks: Vec<_> = table_blocks
                 .into_iter()
                 .filter(|block| flavor == MarkdownFlavor::MDX || !lines[block.header_line].in_markdown_span)
+                .filter(|block| {
+                    !lines[block.header_line].in_obsidian_comment && !lines[block.delimiter_line].in_obsidian_comment
+                })
                 .collect();
             let table_blocks = table_confirm::confirm_table_blocks(
                 table_blocks,
@@ -2191,6 +2269,10 @@ impl<'a> LintContext<'a> {
         &self.inline_config
     }
 
+    pub(crate) fn directive_spans(&self) -> std::borrow::Cow<'_, [(usize, usize)]> {
+        directive_spans(self.inline_code_ranges(), &self.obsidian_comment_ranges)
+    }
+
     /// Azure DevOps colon code fences (`:::lang … :::`), each with its byte range
     /// and the opener's info string. These are detected outside the CommonMark
     /// parse, so they never appear in `code_block_details`. Empty for all other
@@ -2345,6 +2427,12 @@ impl<'a> LintContext<'a> {
     /// Returns false for non-Obsidian flavors.
     pub fn is_in_obsidian_comment(&self, byte_pos: usize) -> bool {
         Self::binary_search_ranges(&self.obsidian_comment_ranges, byte_pos)
+    }
+
+    /// An insertion at a delimiter boundary can still edit visible Markdown.
+    pub(crate) fn overlaps_obsidian_comment(&self, start: usize, end: usize) -> bool {
+        let idx = self.obsidian_comment_ranges.partition_point(|&(open, _)| open < end);
+        idx > 0 && self.obsidian_comment_ranges[idx - 1].1 > start
     }
 
     /// Check if a line/column position is inside an Obsidian comment
