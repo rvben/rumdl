@@ -2191,6 +2191,97 @@ fn obsidian_fmt(rules: &str) -> assert_cmd::Command {
 }
 
 #[test]
+fn obsidian_hidden_examples_do_not_control_visible_formatting() {
+    for (rules, config, hidden, visible, expected) in [
+        (
+            "MD011",
+            None,
+            "%% (name)[target] %% ",
+            "(label)[url]\n",
+            "[url](label)\n",
+        ),
+        (
+            "MD044",
+            Some("MD044.names = [\"Python\"]"),
+            "%% python %% ",
+            "python\n",
+            "Python\n",
+        ),
+        ("MD064", None, "%% a   b %% ", "a   b\n", "a b\n"),
+        ("MD089", None, "%% 中文abc中文 %% ", "中文abc中文\n", "中文 abc 中文\n"),
+        (
+            "MD009,MD010",
+            None,
+            "%%\n  \na\tb   \n\t \n%%\n\nx %% h\t  \ntext %%",
+            " v\tv   \n",
+            " v    v\n",
+        ),
+        ("MD018", None, "%%\n##Heading\n%%\n\n", "##Title\n", "## Title\n"),
+        (
+            "MD020",
+            None,
+            "> %% [example\n> #title#\n> ](url) %%\n\n> %%\n> #hidden#\n> %%\n\n",
+            "> #visible#\n",
+            "> # visible #\n",
+        ),
+        ("MD027", None, "%%\n>   hidden\n%%\n\n", ">   visible\n", "> visible\n"),
+        (
+            "MD028",
+            Some("MD028.fix = true"),
+            "%%\n> one\n\n> two\n%%\n\n",
+            "> a\n\n> b\n",
+            "> a\n>\n> b\n",
+        ),
+        ("MD035", None, "%%\n***\n\n---\n%%\n\n", "___\n\n***\n", "___\n\n___\n"),
+        (
+            "MD039",
+            None,
+            "%% [ test ](x) ![ image ](v) %% ",
+            "[ ok ](c)\n",
+            "[ok](c)\n",
+        ),
+        (
+            "MD050",
+            None,
+            "%% __hidden__ **test** %% ",
+            "**visible** __next__\n",
+            "**visible** **next**\n",
+        ),
+        (
+            "MD033",
+            Some("MD033.fix = true"),
+            "%% <b>bold</b> %% ",
+            "See <b>visible</b>.\n",
+            "See **visible**.\n",
+        ),
+        (
+            "MD038",
+            None,
+            "%% keep ` spaced` %% ",
+            "keep ` code` here.\n",
+            "keep `code` here.\n",
+        ),
+        (
+            "MD088",
+            None,
+            "%% \u{201c}hidden\u{201d} %% ",
+            "\u{201c}visible\u{201d}\n",
+            "\"visible\"\n",
+        ),
+    ] {
+        let mut cmd = obsidian_fmt(rules);
+        if let Some(config) = config {
+            cmd.args(["--config", config]);
+        }
+        cmd.arg("-")
+            .write_stdin(format!("{hidden}{visible}"))
+            .assert()
+            .success()
+            .stdout(format!("{hidden}{expected}"));
+    }
+}
+
+#[test]
 fn md014_shell_prompts_follow_the_fence_and_flavor() {
     for (flavor, input) in [
         ("standard", "~~~console\n$ echo real\n~~~\n"),
@@ -2242,6 +2333,106 @@ fn md014_shell_prompts_follow_the_fence_and_flavor() {
 }
 
 #[test]
+fn obsidian_hidden_links_are_not_diagnostic_targets() {
+    let dir = tempdir().unwrap();
+    let example = "[empty]() ![](missing.png) [click here](x) [ref][nope] ![alt][missing]";
+    let hidden = format!("%% {example} %%\n\n%%\n{example}\n\n[unused]: page.md\n\n%%\n");
+    let check = |text: &str| {
+        fs::write(dir.path().join("a.md"), text).unwrap();
+        cargo_bin_cmd!("rumdl")
+            .current_dir(dir.path())
+            .args([
+                "check",
+                "--isolated",
+                "--no-cache",
+                "--flavor",
+                "obsidian",
+                "--enable",
+                "MD042,MD045,MD052,MD053,MD057,MD059",
+                "a.md",
+            ])
+            .assert()
+    };
+    check(&hidden).success();
+    let result = check(&format!("{hidden}\n{example}\n\n[unused]: page.md\n")).code(1);
+    let report = String::from_utf8_lossy(&result.get_output().stdout);
+    for rule in ["MD042", "MD045", "MD052", "MD053", "MD057", "MD059"] {
+        assert!(report.contains(rule), "{rule} missing from {report}");
+    }
+    let visible_line = hidden.lines().count() + 2;
+    assert!(report.contains(&format!("a.md:{visible_line}:44: [MD052]")), "{report}");
+    assert!(
+        report.contains(&format!("a.md:{}:1: [MD053]", visible_line + 2)),
+        "{report}"
+    );
+}
+
+#[test]
+fn obsidian_hidden_closing_tags_cannot_end_a_visible_html_fix() {
+    let input = "See <b>visible %% hidden</b> %% end</b>.\n";
+    obsidian_fmt("MD033")
+        .args(["--config", "MD033.fix = true", "-"])
+        .write_stdin(input)
+        .assert()
+        .success()
+        .stdout(input);
+}
+
+#[test]
+fn obsidian_hidden_footnotes_do_not_escape_or_affect_order() {
+    cargo_bin_cmd!("rumdl")
+        .args([
+            "check",
+            "--isolated",
+            "--no-cache",
+            "--flavor",
+            "obsidian",
+            "--enable",
+            "MD067",
+            "-",
+        ])
+        .write_stdin("ref [^hidden] [^a]\n\n%%\n[^hidden]: hidden\n%%\n\n[^a]: alpha\n")
+        .assert()
+        .success();
+    for hidden in [
+        "%%\nref [^2] and [^1]\n\n[^1]: first\n[^2]: next\n%%\n\n",
+        "%% [^a] %% ",
+    ] {
+        obsidian_fmt("MD067")
+            .arg("-")
+            .write_stdin(format!("{hidden}ref [^b] [^a]\n\n[^a]: alpha\n[^b]: beta\n"))
+            .assert()
+            .success()
+            .stdout(format!("{hidden}ref [^b] [^a]\n\n[^b]: beta\n[^a]: alpha\n"));
+    }
+    let continuation = "ref [^b] [^a]\n\n[^a]: alpha\n[^b]: beta\n%%\nsecret\n%%\n";
+    obsidian_fmt("MD067")
+        .arg("-")
+        .write_stdin(continuation)
+        .assert()
+        .success()
+        .stdout(continuation);
+}
+
+#[test]
+fn obsidian_hidden_footnotes_are_excluded_from_validation() {
+    cargo_bin_cmd!("rumdl")
+        .args([
+            "check",
+            "--isolated",
+            "--no-cache",
+            "--flavor",
+            "obsidian",
+            "--enable",
+            "MD066,MD068",
+            "-",
+        ])
+        .write_stdin("Text %% [^z] %% end.\n\n%%\nmissing [^z]\n\n[^a]: unused\n[^b]:\n%%\n")
+        .assert()
+        .success();
+}
+
+#[test]
 fn obsidian_hidden_command_examples_keep_their_prompts() {
     for hidden in [
         "%%\n```console\n$ echo hidden\n```\n%%\n\n",
@@ -2254,6 +2445,27 @@ fn obsidian_hidden_command_examples_keep_their_prompts() {
             .assert()
             .success()
             .stdout(format!("{hidden}```console\necho visible\n```\n"));
+    }
+}
+
+#[test]
+fn obsidian_hidden_text_is_a_reflow_boundary() {
+    for hidden in [
+        "%%\none two three four five six seven eight\n%%",
+        "Start %% one two three four five six seven eight %% end.",
+    ] {
+        obsidian_fmt("MD013")
+            .args([
+                "--config",
+                "MD013.reflow = true",
+                "--config",
+                "MD013.line-length = 20",
+                "-",
+            ])
+            .write_stdin(format!("{hidden}\n\nHere are several words for a long sentence.\n"))
+            .assert()
+            .success()
+            .stdout(format!("{hidden}\n\nHere are several\nwords for a long\nsentence.\n"));
     }
 }
 

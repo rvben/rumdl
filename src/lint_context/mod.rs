@@ -505,7 +505,7 @@ pub(crate) fn directive_ranges(content: &str, flavor: MarkdownFlavor) -> CodeRan
 #[derive(Default)]
 pub(crate) struct ObsidianFenceInput {
     pub masked: Option<String>,
-    comments: Vec<(usize, usize)>,
+    pub comments: Vec<(usize, usize)>,
 }
 
 impl ObsidianFenceInput {
@@ -1635,15 +1635,7 @@ impl<'a> LintContext<'a> {
                 parser_has_math,
             } = structure;
             // Finalize links and images: filter by code_spans and run regex fallbacks
-            let link_parser::FinalizedLinks {
-                clipped_labels,
-                links,
-                images,
-                unresolved_links,
-                unresolved_images,
-                broken_links,
-                footnote_refs,
-            } = profile_section!(
+            let mut parsed = profile_section!(
                 "Links & images finalize",
                 profile,
                 link_parser::finalize_links_and_images(
@@ -1661,13 +1653,37 @@ impl<'a> LintContext<'a> {
                 )
             );
 
-            let reference_defs = profile_section!("Reference defs", profile, {
+            let mut reference_defs = profile_section!("Reference defs", profile, {
                 if let Some(mdx) = &mdx_context {
                     mdx.reference_defs(content)
                 } else {
                     link_parser::parse_reference_defs(content, &lines, flavor, &parser_definitions)
                 }
             });
+
+            // Both the parser and the fallback scanners can see examples in
+            // comments. Filter by opener so a comment in a visible label
+            // does not hide the link itself.
+            if !obsidian_comment_ranges.is_empty() {
+                let visible = |pos| !Self::binary_search_ranges(&obsidian_comment_ranges, pos);
+                parsed.links.retain(|link| visible(link.byte_offset));
+                parsed.images.retain(|image| visible(image.byte_offset));
+                parsed.unresolved_links.retain(|link| visible(link.byte_offset));
+                parsed.unresolved_images.retain(|image| visible(image.byte_offset));
+                parsed.clipped_labels.retain(|label| visible(label.span.start));
+                parsed.broken_links.retain(|link| visible(link.span.start));
+                parsed.footnote_refs.retain(|reference| visible(reference.byte_offset));
+                reference_defs.retain(|def| visible(def.byte_offset));
+            }
+            let link_parser::FinalizedLinks {
+                clipped_labels,
+                links,
+                images,
+                unresolved_links,
+                unresolved_images,
+                broken_links,
+                footnote_refs,
+            } = parsed;
 
             // A row indented four or more columns past its container's edge, under a
             // running paragraph, is text and not a table row. Only a line with a pipe
@@ -2424,6 +2440,14 @@ impl<'a> LintContext<'a> {
     /// Returns false for non-Obsidian flavors.
     pub fn is_in_obsidian_comment(&self, byte_pos: usize) -> bool {
         Self::binary_search_ranges(&self.obsidian_comment_ranges, byte_pos)
+    }
+
+    pub(crate) fn obsidian_comment_ranges(&self) -> &[(usize, usize)] {
+        &self.obsidian_comment_ranges
+    }
+
+    pub(crate) fn line_overlaps_obsidian_comment(&self, line: &LineInfo) -> bool {
+        self.overlaps_obsidian_comment(line.byte_offset, line.byte_offset + line.byte_len)
     }
 
     /// An insertion at a delimiter boundary can still edit visible Markdown.

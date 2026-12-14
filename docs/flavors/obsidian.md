@@ -62,9 +62,14 @@ Custom callout types are also supported.
 
 ### Comments
 
-List and table formatting, link style conversions, and link destination
-spacing skip examples inside Obsidian comments. A hidden rumdl directive
-doesn't change the rules for the rest of the note.
+Inside Obsidian comments, rumdl preserves spaces, tabs, links, lists, tables,
+and shell examples. Hidden footnotes don't count toward reference order.
+A hidden rumdl directive doesn't change the rules for the rest of the note.
+
+Visible text beside an inline comment can still be fixed. Paragraph reflow
+leaves lines containing comments alone, even when MD013 reports a long line.
+If moving a footnote definition could move a comment delimiter, MD067
+reports the ordering problem without offering a fix.
 
 ```markdown
 This is visible %%this is hidden%% and visible again.

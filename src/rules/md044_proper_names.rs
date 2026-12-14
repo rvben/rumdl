@@ -408,7 +408,9 @@ impl MD044ProperNames {
 
                 // Skip matches inside HTML tag attributes (handles multi-line tags)
                 let byte_pos = line_info.byte_offset + start_pos;
-                if crate::inline_config::offset_in_ranges(&directive_comments, byte_pos) {
+                if ctx.overlaps_obsidian_comment(byte_pos, line_info.byte_offset + end_pos)
+                    || crate::inline_config::offset_in_ranges(&directive_comments, byte_pos)
+                {
                     continue;
                 }
                 if ctx.is_in_html_tag(byte_pos) {

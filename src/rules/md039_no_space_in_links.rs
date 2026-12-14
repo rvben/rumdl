@@ -88,7 +88,9 @@ impl MD039NoSpaceInLinks {
         if trimmed.len() == text.len() {
             return None;
         }
-        if ctx.is_code_span_text_byte(open)
+        if ctx.is_in_obsidian_comment(open)
+            || ctx.is_in_obsidian_comment(close)
+            || ctx.is_code_span_text_byte(open)
             || ctx.is_code_span_text_byte(close)
             || ctx.content.as_bytes().get(close..close + 2) != Some(b"](")
         {

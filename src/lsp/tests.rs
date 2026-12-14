@@ -14304,7 +14304,7 @@ async fn ignore_line_keeps_myst_note_prose_editable_after_metadata() {
 }
 
 #[tokio::test]
-async fn manual_reflow_respects_kramdown_comment_boundaries() {
+async fn manual_reflow_respects_flavor_comment_boundaries() {
     use crate::config::MarkdownFlavor;
 
     let uri = Url::parse("untitled:comment.md").unwrap();
@@ -14312,7 +14312,10 @@ async fn manual_reflow_respects_kramdown_comment_boundaries() {
     let example = "~~~\n{::comment}\n~~~\n\n";
     let words = "word ".repeat(24);
     let after_yaml = format!("---\nexample: |\n  ~~~\n---\n\n{comment}~~~\n{words}end\n~~~\n\n");
+    let inline = format!("start %% {words}end %% visible\n\n");
     for (flavor, prefix, should_reflow) in [
+        (MarkdownFlavor::Obsidian, "%%\n~~~\n%%\n\n", true),
+        (MarkdownFlavor::Obsidian, inline.as_str(), true),
         (MarkdownFlavor::Kramdown, comment, true),
         (MarkdownFlavor::Kramdown, example, true),
         (MarkdownFlavor::Kramdown, after_yaml.as_str(), true),

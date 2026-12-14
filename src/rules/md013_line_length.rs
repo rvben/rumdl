@@ -724,7 +724,7 @@ impl Rule for MD013LineLength {
         if !skip_length_checks && !prefilter_skip {
             for (line_idx, line_info) in ctx.lines.iter().enumerate() {
                 // Front matter is only measured when opted in, and only YAML or TOML
-                if line_info.in_front_matter && !check_front_matter {
+                if line_info.in_obsidian_comment || (line_info.in_front_matter && !check_front_matter) {
                     continue;
                 }
 
@@ -1092,6 +1092,15 @@ impl Rule for MD013LineLength {
             let table_lines = gfm_table_lines(ctx);
             // Merge paragraph warnings with line warnings, removing duplicates
             for mut pw in paragraph_warnings {
+                // A list or quote can span a comment even when its first
+                // line is visible. Keep the line warning without this edit.
+                if pw
+                    .fix
+                    .as_ref()
+                    .is_some_and(|fix| ctx.overlaps_obsidian_comment(fix.range.start, fix.range.end))
+                {
+                    continue;
+                }
                 if ctx.flavor == crate::config::MarkdownFlavor::MDG
                     && (pw.line..=pw.end_line).any(|line_number| is_potential_mdg_step(ctx, line_number))
                 {
@@ -1385,6 +1394,7 @@ impl MD013LineLength {
                 || info.in_front_matter
                 || info.in_html_block
                 || info.in_html_comment
+                || ctx.line_overlaps_obsidian_comment(info)
                 || info.in_esm_block
                 || info.in_jsx_expression
                 || info.in_jsx_block
@@ -2241,6 +2251,7 @@ impl MD013LineLength {
                     || info.in_front_matter
                     || info.in_html_block
                     || info.in_html_comment
+                    || ctx.line_overlaps_obsidian_comment(info)
                     || info.in_esm_block
                     || info.in_jsx_expression
                     || info.in_jsx_block
@@ -4734,7 +4745,7 @@ impl MD013LineLength {
                     || ctx.line_info(next_line_num).is_some_and(|info| info.in_code_block)
                     || ctx.line_info(next_line_num).is_some_and(|info| info.in_front_matter)
                     || ctx.line_info(next_line_num).is_some_and(|info| info.in_html_block)
-                    || ctx.line_info(next_line_num).is_some_and(|info| info.in_html_comment)
+                    || ctx.line_info(next_line_num).is_some_and(|info| info.in_html_comment || ctx.line_overlaps_obsidian_comment(info))
                     || ctx
                         .line_info(next_line_num)
                         .is_some_and(crate::lint_context::types::LineInfo::is_myst_structural_line)

@@ -6882,7 +6882,20 @@ impl<'a> ReflowSource<'a> {
         let body_start = starts.get(front_matter_end).copied().unwrap_or(text.len());
         let mut context = vec![ReflowLine::Prose; lines.len()];
         let body = &text[body_start..];
+        let obsidian = (flavor == crate::config::MarkdownFlavor::Obsidian && body.contains("%%"))
+            .then(|| crate::lint_context::ObsidianFenceInput::new(text));
         let mut input = std::borrow::Cow::Borrowed(body);
+        if let Some(obsidian) = &obsidian {
+            if let Some(masked) = &obsidian.masked {
+                input = std::borrow::Cow::Borrowed(&masked[body_start..]);
+            }
+            // Reflow replaces whole lines, including any inline comments.
+            for &(start, end) in &obsidian.comments {
+                let first = starts[1..].partition_point(|&offset| offset <= start);
+                let last = starts[1..].partition_point(|&offset| offset < end);
+                context[first..=last].fill(ReflowLine::Protected);
+            }
+        }
         if flavor.supports_kramdown_syntax() && body.contains("{::") {
             let (masked, extensions) = crate::lint_context::LintContext::kramdown_reflow_input(body);
             for (line, inside) in context[front_matter_end..].iter_mut().zip(extensions) {

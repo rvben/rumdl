@@ -215,6 +215,7 @@ impl MD033NoInlineHtml {
                 || info.in_front_matter
                 || info.in_math_block
         }) || ctx.is_in_html_comment(html_tag.byte_offset)
+            || ctx.is_in_obsidian_comment(html_tag.byte_offset)
             || ctx.is_in_mdx_comment(html_tag.byte_offset)
             || ctx.is_in_link_title(html_tag.byte_offset)
             || ctx.is_byte_offset_in_code_span(html_tag.byte_offset)
@@ -1088,6 +1089,10 @@ impl MD033NoInlineHtml {
         tag_byte_start: usize,
     ) -> Option<(std::ops::Range<usize>, String)> {
         let fix = self.calculate_fix_candidate(ctx, closing_tags, opening_tag, tag_byte_start)?;
+        // The raw closing-tag index also sees tags inside comments.
+        if ctx.is_in_obsidian_comment(fix.0.end.saturating_sub(1)) {
+            return None;
+        }
         if Self::is_html_block_in_markdown_container(ctx, tag_byte_start) {
             let (start, end) = ctx.html_block_range_at(tag_byte_start)?;
             // A single-line image or wrapper can retain its existing prefix.
