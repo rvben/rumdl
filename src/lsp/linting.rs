@@ -699,7 +699,7 @@ impl RumdlLanguageServer {
                             start <= range.end.line && end >= range.start.line
                         })
                         .collect();
-                    actions = quick_fix_actions(&selected, uri, text, Some(&md013_config));
+                    actions = quick_fix_actions(&selected, uri, text, Some((&md013_config, run.flavor())));
                     document.restore_actions(uri, &mut actions);
                 }
 

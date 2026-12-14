@@ -622,6 +622,19 @@ impl<'a> LintContext<'a> {
         finish(structure)
     }
 
+    /// Mask Kramdown extensions for paragraph selection. Use the resolved
+    /// line flags so example tags in code and HTML comments stay literal.
+    pub(crate) fn kramdown_reflow_input(content: &'a str) -> (String, Vec<bool>) {
+        let (structure, _) = Self::prepare_native_structure(content, MarkdownFlavor::Kramdown, None, None, None);
+        let extensions: Vec<_> = structure
+            .lines
+            .iter()
+            .map(|line| line.in_kramdown_extension_block)
+            .collect();
+        let masked = line_computation::mask_kramdown_extension_lines(content, &structure.line_offsets, &extensions);
+        (masked, extensions)
+    }
+
     pub(crate) fn prepare_native_structure(
         content: &'a str,
         flavor: MarkdownFlavor,

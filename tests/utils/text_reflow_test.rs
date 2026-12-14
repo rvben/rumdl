@@ -4933,6 +4933,86 @@ fn test_reflow_paragraph_at_line_uses_visual_width() {
 }
 
 #[test]
+fn manual_reflow_skips_front_matter_before_parsing_markdown() {
+    let prose = "One two three four five six.";
+    for metadata in [
+        "---\nexample: |\n  ~~~\n---",
+        "---\nexample: |\n  <!--\n---",
+        "+++\nexample = '''\n~~~\n'''\n+++",
+    ] {
+        let prefix = format!("\u{feff}{}\r\n\r\n", metadata.replace('\n', "\r\n"));
+        let text = format!("{prefix}{prose}\r\n~~~\r\n{prose}\r\n~~~");
+        let line = prefix.lines().count() + 1;
+        let result = reflow_paragraph_at_line(&text, line, 16).unwrap();
+        assert_eq!(result.start_byte, prefix.len());
+        assert_eq!(result.end_byte, prefix.len() + prose.len() + 2);
+        assert!(reflow_paragraph_at_line(&text, line + 2, 16).is_none());
+    }
+}
+
+#[test]
+fn manual_reflow_cannot_edit_or_include_metadata() {
+    let text = "+++\ndescription = \"A long description of this page.\"\n+++\nOne two three four five six.";
+    assert!(reflow_paragraph_at_line(text, 2, 16).is_none());
+    assert!(reflow_paragraph_at_line(text, 4, 16).is_none());
+}
+
+#[test]
+fn manual_reflow_preserves_a_leading_byte_order_mark() {
+    let text = "\u{feff}One two three four five six.\r\n~~~text\r\ncode\r\n~~~";
+    let result = reflow_paragraph_at_line(text, 1, 16).unwrap();
+    assert_eq!(result.start_byte, '\u{feff}'.len_utf8());
+    assert_eq!(result.end_byte, text.find("~~~").unwrap());
+    assert_eq!(result.reflowed_text, "One two three\nfour five six.\n");
+}
+
+#[test]
+fn manual_reflow_stops_at_both_sides_of_protected_blocks() {
+    let prose = "One two three four five six.";
+    for ending in ["\n", "\r\n"] {
+        for block in [
+            "Heading on\ntwo lines\n===",
+            "Heading on\ntwo lines\n---",
+            "<pre>\nkeep    spacing\n</pre>",
+            "```text\nprose inside a fence\n```",
+        ] {
+            let before = if block.starts_with("Heading") {
+                // A setext heading includes every preceding paragraph line.
+                format!("{prose}{ending}{ending}")
+            } else {
+                format!("{prose}{ending}")
+            };
+            let prefix = format!("{before}{}{ending}", block.replace('\n', ending));
+            let content = format!("{prefix}{prose}");
+            for line in before.lines().count() + 1..=prefix.lines().count() {
+                assert!(
+                    reflow_paragraph_at_line(&content, line, 16).is_none(),
+                    "{content:?} at {line}"
+                );
+            }
+            let first = reflow_paragraph_at_line(&content, 1, 16).unwrap();
+            assert_eq!(&content[first.start_byte..first.end_byte], format!("{prose}{ending}"));
+            let last = reflow_paragraph_at_line(&content, prefix.lines().count() + 1, 16).unwrap();
+            assert_eq!(&content[last.start_byte..last.end_byte], prose, "{content:?}");
+            assert_eq!(last.reflowed_text, "One two three\nfour five six.");
+        }
+    }
+}
+
+#[test]
+fn manual_reflow_skips_unclosed_and_nested_fences() {
+    for open in ["```rust", "~~~", "  ~~~~text", "- ```", "\u{feff}```text"] {
+        let content = format!("{open}\n  one two three four five six\n  another line");
+        for line in 2..=3 {
+            assert!(
+                reflow_paragraph_at_line(&content, line, 12).is_none(),
+                "{open:?} at {line}"
+            );
+        }
+    }
+}
+
+#[test]
 fn quoted_code_span_whitespace_does_not_split_manual_reflow() {
     for ending in ["   ", "\\", " "] {
         let before = "> Previous segment.  \r\n";

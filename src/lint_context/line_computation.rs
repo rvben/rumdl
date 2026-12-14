@@ -238,7 +238,11 @@ fn compute_kramdown_extension_line_map(content_lines: &[&str]) -> Vec<bool> {
 ///
 /// This preserves byte length and line offsets while preventing pulldown-cmark from
 /// interpreting extension-block contents as real Markdown.
-fn mask_kramdown_extension_lines(content: &str, line_offsets: &[usize], extension_line_map: &[bool]) -> String {
+pub(super) fn mask_kramdown_extension_lines(
+    content: &str,
+    line_offsets: &[usize],
+    extension_line_map: &[bool],
+) -> String {
     let mut masked = content.as_bytes().to_vec();
 
     for (line_idx, in_extension) in extension_line_map.iter().enumerate() {

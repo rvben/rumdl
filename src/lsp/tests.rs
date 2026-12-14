@@ -14139,6 +14139,82 @@ async fn reflow_preserves_editor_boundaries_across_a_lone_cr() {
 }
 
 #[tokio::test]
+async fn manual_reflow_respects_kramdown_comment_boundaries() {
+    use crate::config::MarkdownFlavor;
+
+    let uri = Url::parse("untitled:comment.md").unwrap();
+    let comment = "{::comment}\n~~~\n{:/comment}\n\n";
+    let example = "~~~\n{::comment}\n~~~\n\n";
+    let words = "word ".repeat(24);
+    let after_yaml = format!("---\nexample: |\n  ~~~\n---\n\n{comment}~~~\n{words}end\n~~~\n\n");
+    for (flavor, prefix, should_reflow) in [
+        (MarkdownFlavor::Kramdown, comment, true),
+        (MarkdownFlavor::Kramdown, example, true),
+        (MarkdownFlavor::Kramdown, after_yaml.as_str(), true),
+        (MarkdownFlavor::Standard, comment, false),
+        (MarkdownFlavor::Standard, example, true),
+    ] {
+        let text = format!("{prefix}{words}end");
+        let server = create_test_server();
+        {
+            let mut config = server.rumdl_config.write().await;
+            config.global.enable = vec!["MD013".into()];
+            config.global.flavor = flavor;
+        }
+        let all = Range::new(Position::default(), server.get_end_position(&text));
+        let actions = server.get_code_actions(&uri, &text, all).await.unwrap();
+        let mut reflows = actions.iter().filter(|a| a.title == "Reflow paragraph");
+        if should_reflow {
+            let applied = apply_code_action(reflows.next().unwrap(), &uri, &text);
+            assert_ne!(applied, text);
+            assert_eq!(
+                applied.strip_prefix(prefix).unwrap().replace('\n', " "),
+                &text[prefix.len()..]
+            );
+        }
+        assert!(reflows.next().is_none(), "{flavor}: {text:?}");
+    }
+}
+
+#[tokio::test]
+async fn manual_reflow_skips_fenced_code_and_wraps_only_the_adjacent_prose() {
+    let server = create_test_server();
+    server.rumdl_config.write().await.global.enable = vec!["MD013".into()];
+    let uri = Url::parse("untitled:fence.md").unwrap();
+    let words = "one two three four five six seven eight nine ten ".repeat(3);
+    let line = words.trim_end();
+    let fence = format!("~~~python\r\nx = 1\r\nprint(\"{line}\")\r\n~~~");
+    let text = format!("{line}\r\n{fence}\r\n{line}");
+    let all = Range::new(Position::default(), server.get_end_position(&text));
+    let actions = server.get_code_actions(&uri, &text, all).await.unwrap();
+    let reflows: Vec<_> = actions.iter().filter(|a| a.title == "Reflow paragraph").collect();
+    let starts: Vec<_> = reflows
+        .iter()
+        .map(|a| {
+            a.edit.as_ref().unwrap().changes.as_ref().unwrap()[&uri][0]
+                .range
+                .start
+                .line
+        })
+        .collect();
+    assert_eq!(starts, [0, 5]);
+    for action in reflows {
+        let applied = apply_code_action(action, &uri, &text);
+        assert!(applied.contains(&format!("\r\n{fence}\r\n")));
+        assert_ne!(applied, text);
+    }
+
+    let cursor = Position::new(3, 90);
+    let inside = server
+        .get_code_actions(&uri, &text, Range::new(cursor, cursor))
+        .await
+        .unwrap();
+    assert!(inside.iter().all(|a| a.title != "Reflow paragraph"));
+    let diagnostics = server.lint_document(&uri, &text, true).await.unwrap();
+    assert!(diagnostics.iter().any(|d| d.range.start.line == 3));
+}
+
+#[tokio::test]
 async fn reflow_targets_the_quoted_lines_after_a_hard_break() {
     let server = create_test_server();
     server.rumdl_config.write().await.global.enable = vec!["MD013".into()];
@@ -14227,6 +14303,7 @@ async fn paragraph_reflow_code_actions_linear_complexity() {
         SingleParagraph,
         AfterToml,
         QuotedCode,
+        FencedCode,
         IndentedSpan,
         Metadata,
     }
@@ -14245,6 +14322,7 @@ async fn paragraph_reflow_code_actions_linear_complexity() {
             // delimiter. Reject the entire span once, even for many warnings.
             Document::AfterToml => format!("+++\r\nx = 1\r\n+++\r\n{}", long.repeat(count as usize)),
             Document::QuotedCode => format!("> ~~~text\r\n{}> ~~~\r\n", format!("> {long}").repeat(count as usize)),
+            Document::FencedCode => format!("~~~text\r\n{}~~~\r\n", long.repeat(count as usize)),
             Document::IndentedSpan => format!(
                 "{}> Code `a\r\n>   b` here.",
                 format!("> {long}").repeat(count as usize)
@@ -14287,7 +14365,11 @@ async fn paragraph_reflow_code_actions_linear_complexity() {
             let (paragraphs, lines_per_paragraph) = match document {
                 Document::Crlf | Document::Mixed => (count, 1),
                 Document::SingleParagraph => (1, count),
-                Document::Metadata | Document::AfterToml | Document::QuotedCode | Document::IndentedSpan => (0, 0),
+                Document::Metadata
+                | Document::AfterToml
+                | Document::QuotedCode
+                | Document::FencedCode
+                | Document::IndentedSpan => (0, 0),
             };
             assert_eq!(actions.len(), (count + paragraphs) as usize);
             let mut seen = 0;
@@ -14319,6 +14401,7 @@ async fn paragraph_reflow_code_actions_linear_complexity() {
         (64, Document::SingleParagraph),
         (64, Document::AfterToml),
         (128, Document::QuotedCode),
+        (128, Document::FencedCode),
         (128, Document::IndentedSpan),
     ] {
         let short = elapsed(count, document).await;

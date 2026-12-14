@@ -4,6 +4,7 @@
 //! following the Language Server Protocol specification.
 
 use super::position::{byte_ranges_to_lsp_ranges, char_column_to_utf16, utf16_len};
+use crate::config::MarkdownFlavor;
 use crate::rules::md013_line_length::MD013Config;
 use serde::{Deserialize, Serialize};
 use std::cell::LazyCell;
@@ -292,7 +293,7 @@ pub(super) fn quick_fix_actions(
     warnings: &[&crate::rule::LintWarning],
     uri: &Url,
     document_text: &str,
-    md013_config: Option<&MD013Config>,
+    md013_config: Option<(&MD013Config, MarkdownFlavor)>,
 ) -> Vec<CodeAction> {
     let mut actions = Vec::new();
     if warnings.is_empty() {
@@ -378,12 +379,11 @@ struct ReflowEdits<'a> {
     starts: Vec<usize>,
     endings: crate::utils::NormalizedLineEndingMap,
     mark_units: u32,
-    front_matter: Option<usize>,
     options: Option<crate::utils::text_reflow::ReflowOptions>,
 }
 
 impl<'a> ReflowEdits<'a> {
-    fn new(original: &'a str, lines: &'a [&'a str], config: Option<&MD013Config>) -> Self {
+    fn new(original: &str, lines: &'a [&'a str], config: Option<(&MD013Config, MarkdownFlavor)>) -> Self {
         // The shared lines omit CRLF and LF alike. Count one byte per break
         // and keep the mark to address the normalized line ending map.
         let starts = lines
@@ -394,15 +394,13 @@ impl<'a> ReflowEdits<'a> {
                 Some(start)
             })
             .collect();
+        let flavor = config.map_or(MarkdownFlavor::Standard, |(_, flavor)| flavor);
         Self {
-            source: crate::utils::text_reflow::ReflowSource::new(crate::utils::bom::strip_bom(original), lines),
+            source: crate::utils::text_reflow::ReflowSource::new(crate::utils::bom::strip_bom(original), lines, flavor),
             starts,
             endings: crate::utils::NormalizedLineEndingMap::new(original),
             mark_units: crate::utils::bom::utf16_len(original),
-            // Check the slice used for reflow too, so a second leading mark
-            // cannot expose front matter as an editable paragraph.
-            front_matter: front_matter_end(crate::utils::bom::strip_bom(original)),
-            options: config.map(MD013Config::to_reflow_options),
+            options: config.map(|(config, _)| config.to_reflow_options()),
         }
     }
 
@@ -448,9 +446,6 @@ impl<'a> ReflowEdits<'a> {
     }
 
     fn paragraph(&self, line: usize, width: usize) -> Option<crate::utils::text_reflow::ReflowPlan> {
-        if self.front_matter.is_some_and(|end| line <= end) {
-            return None;
-        }
         let fallback;
         let options = if let Some(options) = &self.options {
             options
@@ -468,11 +463,6 @@ impl<'a> ReflowEdits<'a> {
     fn edit(&self, paragraph: crate::utils::text_reflow::ReflowPlan) -> Option<TextEdit> {
         let text = paragraph.text?;
         let span = paragraph.lines;
-        // With no blank line after TOML or JSON, a paragraph can extend
-        // back into metadata even when the warning itself is in prose.
-        if self.front_matter.is_some_and(|end| span.start < end) {
-            return None;
-        }
         let start = Position::new(span.start as u32, if span.start == 0 { self.mark_units } else { 0 });
         let end = if !self.source.has_newline_after(&span) {
             let last = span.end - 1;
