@@ -4905,6 +4905,25 @@ fn test_image_link_not_broken_at_alt_text_spaces() {
 }
 
 #[test]
+fn paragraph_reflow_byte_range_covers_the_original_lines() {
+    for ending in ["\n", "\r\n"] {
+        for prefix in ["", "> "] {
+            for trailing in ["", ending] {
+                let intro = format!("# 🎉{ending}{ending}");
+                let paragraph =
+                    format!("{prefix}One two three four five{ending}{prefix}six seven eight nine.{trailing}");
+                let suffix = if trailing.is_empty() { "" } else { "\nNext paragraph" };
+                let content = format!("{intro}{paragraph}{suffix}");
+                let result = reflow_paragraph_at_line(&content, 4, 18).unwrap();
+                assert_eq!(result.start_byte, intro.len());
+                assert_eq!(result.end_byte, intro.len() + paragraph.len());
+                assert_eq!(result.reflowed_text.ends_with('\n'), !trailing.is_empty());
+            }
+        }
+    }
+}
+
+#[test]
 fn test_reflow_paragraph_at_line_uses_visual_width() {
     let content = "Hello 你好世界测试文本在这里显示出来 world.\n";
     let result = reflow_paragraph_at_line(content, 1, 30);

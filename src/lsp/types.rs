@@ -3,7 +3,7 @@
 //! This module contains LSP-specific types and utilities for rumdl,
 //! following the Language Server Protocol specification.
 
-use super::position::{analysis_range_to_lsp_range, byte_ranges_to_lsp_ranges, char_column_to_utf16, utf16_len};
+use super::position::{byte_ranges_to_lsp_ranges, char_column_to_utf16, utf16_len};
 use crate::rules::md013_line_length::MD013Config;
 use serde::{Deserialize, Serialize};
 use std::cell::LazyCell;
@@ -302,6 +302,7 @@ pub(super) fn quick_fix_actions(
     let in_front_matter = |line: usize| front_matter.is_some_and(|end| line > 0 && line <= end);
     let positions = edit_ranges(warnings, document_text);
     let line_table = LazyCell::new(|| analysis_lines(document_text));
+    let reflow = LazyCell::new(|| ReflowEdits::new(document_text, &line_table.0, md013_config));
     for warning in warnings {
         // A warning without an applicable action needs neither a diagnostic
         // nor a scan of the document to find its lines.
@@ -350,7 +351,7 @@ pub(super) fn quick_fix_actions(
         };
         if rule_id == "MD013"
             && warning.fix.is_none()
-            && let Some(edit) = reflow_edit(warning, document_text, md013_config)
+            && let Some(edit) = reflow.edit(warning)
         {
             push("Reflow paragraph".to_string(), vec![edit], false);
         }
@@ -366,66 +367,85 @@ fn front_matter_end(text: &str) -> Option<usize> {
         .map(|(_, end)| end)
 }
 
-/// Create a manual reflow edit for MD013 line length warnings
-/// This allows users to manually reflow paragraphs even when reflow is disabled in config
-fn reflow_edit(
-    warning: &crate::rule::LintWarning,
-    document_text: &str,
-    md013_config: Option<&MD013Config>,
-) -> Option<TextEdit> {
-    // Build reflow options from config when available, falling back to extracting
-    // the line length from the warning message and using defaults for other fields.
-    let options = if let Some(config) = md013_config {
-        config.to_reflow_options()
-    } else {
-        let line_length = extract_line_length_from_message(&warning.message).unwrap_or(80);
-        crate::utils::text_reflow::ReflowOptions {
-            line_length,
-            ..Default::default()
+/// Document data shared by manual MD013 edits in one code action request.
+struct ReflowEdits<'a> {
+    lines: &'a [&'a str],
+    starts: Vec<usize>,
+    endings: crate::utils::NormalizedLineEndingMap,
+    final_newline: bool,
+    mark_units: u32,
+    front_matter: Option<usize>,
+    options: Option<crate::utils::text_reflow::ReflowOptions>,
+}
+
+impl<'a> ReflowEdits<'a> {
+    fn new(original: &str, lines: &'a [&'a str], config: Option<&MD013Config>) -> Self {
+        // The shared lines omit CRLF and LF alike. Count one byte per break
+        // and keep the mark to address the normalized line ending map.
+        let starts = lines
+            .iter()
+            .scan(crate::utils::bom::bom_len(original), |offset, line| {
+                let start = *offset;
+                *offset += line.len() + 1;
+                Some(start)
+            })
+            .collect();
+        Self {
+            lines,
+            starts,
+            endings: crate::utils::NormalizedLineEndingMap::new(original),
+            final_newline: original.ends_with('\n'),
+            mark_units: crate::utils::bom::utf16_len(original),
+            // Check the slice used for reflow too, so a second leading mark
+            // cannot expose front matter as an editable paragraph.
+            front_matter: front_matter_end(crate::utils::bom::strip_bom(original)),
+            options: config.map(MD013Config::to_reflow_options),
         }
-    };
-
-    // The reflow helper measures the paragraph on LF text (one byte per line
-    // ending) and joins the reflowed lines with `\n`, so give it the document
-    // normalised to LF. LSP positions are lines and columns, which the two
-    // spellings of the same document share, and the reflowed text is handed
-    // back with the ending of the line it replaces, as every other fix is.
-    let line_ending_map = crate::utils::NormalizedLineEndingMap::new(document_text);
-    let normalized = crate::utils::normalize_line_ending(document_text, crate::utils::LineEnding::Lf);
-    // The paragraph is found in the text after the byte order mark, where the
-    // warning's line numbers count; its byte offsets then address that text.
-    let content = crate::utils::bom::strip_bom(&normalized);
-    // Reflow works on this slice. Check its own leading mark too, so a
-    // second mark cannot expose metadata as a paragraph.
-    if front_matter_end(content).is_some_and(|end| warning.line > 0 && warning.line <= end) {
-        return None;
-    }
-    let reflow_result =
-        crate::utils::text_reflow::reflow_paragraph_at_line_with_options(content, warning.line, &options)?;
-    // With no blank line after TOML/JSON front matter, paragraph discovery may
-    // scan backward into the data even when the warning itself is in prose.
-    // Both offsets address the normalized text after its byte order mark.
-    if crate::rules::front_matter_utils::FrontMatterUtils::front_matter_boundary(content).is_some_and(|(_, end)| {
-        let front_matter_end_byte: usize = content.split_inclusive('\n').take(end).map(str::len).sum();
-        reflow_result.start_byte < front_matter_end_byte
-    }) {
-        return None;
     }
 
-    // Convert byte offsets to LSP range
-    let range = analysis_range_to_lsp_range(&normalized, reflow_result.start_byte..reflow_result.end_byte)?;
-
-    let edit = TextEdit {
-        range,
-        new_text: line_ending_map
-            .original_text_at(
-                &reflow_result.reflowed_text,
-                reflow_result.start_byte + crate::utils::bom::bom_len(&normalized),
-            )
-            .into_owned(),
-    };
-
-    Some(edit)
+    fn edit(&self, warning: &crate::rule::LintWarning) -> Option<TextEdit> {
+        if self.front_matter.is_some_and(|end| warning.line <= end) {
+            return None;
+        }
+        let fallback;
+        let options = if let Some(options) = &self.options {
+            options
+        } else {
+            // Single-warning callers may have no document configuration.
+            fallback = crate::utils::text_reflow::ReflowOptions {
+                line_length: extract_line_length_from_message(&warning.message).unwrap_or(80),
+                ..Default::default()
+            };
+            &fallback
+        };
+        let paragraph = crate::utils::text_reflow::reflow_paragraph_in_lines(
+            self.lines,
+            warning.line,
+            self.final_newline,
+            options,
+        )?;
+        let span = paragraph.lines;
+        // With no blank line after TOML or JSON, a paragraph can extend
+        // back into metadata even when the warning itself is in prose.
+        if self.front_matter.is_some_and(|end| span.start < end) {
+            return None;
+        }
+        let start = Position::new(span.start as u32, if span.start == 0 { self.mark_units } else { 0 });
+        let end = if span.end == self.lines.len() && !self.final_newline {
+            let last = span.end - 1;
+            let mark = if last == 0 { self.mark_units } else { 0 };
+            Position::new(last as u32, utf16_len(self.lines[last]) + mark)
+        } else {
+            Position::new(span.end as u32, 0)
+        };
+        Some(TextEdit {
+            range: Range::new(start, end),
+            new_text: self
+                .endings
+                .original_text_at(&paragraph.text, self.starts[span.start])
+                .into_owned(),
+        })
+    }
 }
 
 /// Extract line length limit from MD013 warning message
@@ -891,6 +911,26 @@ mod tests {
     }
 
     #[test]
+    fn reflow_ends_at_the_utf16_column_of_an_unterminated_last_line() {
+        let uri = Url::parse("untitled:marked.md").unwrap();
+        let warning = LintWarning {
+            line: 1,
+            column: 41,
+            end_line: 1,
+            end_column: 52,
+            rule_name: Some("MD013".into()),
+            message: "Line length 51 exceeds 40 characters".into(),
+            severity: Severity::Warning,
+            fix: None,
+        };
+        let text = format!("\u{feff}{}🎉", "word ".repeat(10));
+        let action = reflow_action(&warning, &uri, &text).unwrap();
+        let edit = &action.edit.as_ref().unwrap().changes.as_ref().unwrap()[&uri][0];
+        assert_eq!(edit.range, Range::new(Position::new(0, 1), Position::new(0, 53)));
+        assert!(edit.new_text.contains('\n') && edit.new_text.ends_with('🎉'));
+    }
+
+    #[test]
     fn reflow_does_not_rewrite_front_matter_after_a_second_byte_order_mark() {
         let uri = Url::parse("untitled:marked.md").unwrap();
         let text = format!("\u{feff}\u{feff}---\nkey: {}\n---\n", "word ".repeat(22));
@@ -1019,7 +1059,7 @@ mod tests {
             ("{", "\"description\": \"This is a description.\"", "}"),
         ] {
             for ending in ["\n", "\r\n"] {
-                for bom in ["", "\u{feff}"] {
+                for bom in ["", "\u{feff}", "\u{feff}\u{feff}"] {
                     let content = format!("{bom}{opening}{ending}{field}{ending}{closing}{ending}{paragraph}{ending}");
                     let warning = LintWarning {
                         line: 4,

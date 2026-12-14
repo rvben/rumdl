@@ -13774,6 +13774,81 @@ async fn test_reflow_action_on_crlf_document_matches_the_lf_action() {
     );
 }
 
+#[tokio::test]
+async fn paragraph_reflow_code_actions_linear_complexity() {
+    async fn elapsed(count: u32, metadata: bool) -> std::time::Duration {
+        let server = create_test_server();
+        server.rumdl_config.write().await.global.enable = vec!["MD013".into()];
+        let uri = Url::parse("untitled:reflow.md").unwrap();
+        let long = format!("{}end\r\n", "word ".repeat(24));
+        let content = if metadata {
+            // These warnings must be rejected before attempting to reflow
+            // the entire metadata block for each field.
+            let mut text = String::from("\u{feff}\u{feff}---\r\n");
+            for i in 0..count {
+                text.push_str(&format!("key{i}: {long}"));
+            }
+            text.push_str("---\r\n");
+            text
+        } else {
+            format!("{long}\r\n").repeat(count as usize)
+        };
+        let end = content.lines().count() as u32;
+        server.documents.write().await.insert(
+            uri.clone(),
+            DocumentEntry {
+                content,
+                version: Some(1),
+                from_disk: false,
+            },
+        );
+        let params = CodeActionParams {
+            text_document: TextDocumentIdentifier { uri: uri.clone() },
+            range: Range::new(Position::default(), Position::new(end, 0)),
+            context: CodeActionContext {
+                only: Some(vec![CodeActionKind::QUICKFIX]),
+                ..Default::default()
+            },
+            work_done_progress_params: WorkDoneProgressParams::default(),
+            partial_result_params: PartialResultParams::default(),
+        };
+        let mut fastest = std::time::Duration::MAX;
+        for _ in 0..3 {
+            let start = std::time::Instant::now();
+            let actions = server.code_action(params.clone()).await.unwrap().unwrap();
+            fastest = fastest.min(start.elapsed());
+            assert_eq!(actions.len(), count as usize * if metadata { 1 } else { 2 });
+            let mut line = 0;
+            for action in actions {
+                let CodeActionOrCommand::CodeAction(action) = action else {
+                    panic!("expected an edit")
+                };
+                if action.title == "Reflow paragraph" {
+                    let edit = &action.edit.as_ref().unwrap().changes.as_ref().unwrap()[&uri][0];
+                    assert_eq!(
+                        edit.range,
+                        Range::new(Position::new(line, 0), Position::new(line + 1, 0))
+                    );
+                    assert!(edit.new_text.contains("\r\nword ") && edit.new_text.ends_with("end\r\n"));
+                    line += 2;
+                }
+            }
+            assert_eq!(line, if metadata { 0 } else { count * 2 });
+        }
+        fastest
+    }
+
+    for (count, metadata) in [(100, false), (25, true)] {
+        let short = elapsed(count, metadata).await;
+        let long = elapsed(count * 4, metadata).await;
+        println!("Reflow scaling: {short:?} to {long:?} (metadata: {metadata})");
+        assert!(
+            long < short * 8,
+            "Reflow took {short:?} and {long:?} (metadata: {metadata})"
+        );
+    }
+}
+
 /// An inline `rumdl-configure-file` comment sets the MD013 options the manual
 /// "Reflow paragraph" action uses, exactly like the same keys in a config file.
 #[tokio::test]

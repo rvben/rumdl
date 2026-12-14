@@ -6824,12 +6824,33 @@ fn split_into_segments_strs<'a>(lines: &[&'a str], ends_in_code_span: &[bool]) -
     segments
 }
 
+/// A paragraph spans whole lines. Editors can use these zero-based line
+/// bounds directly, while byte-oriented callers can measure the same span.
+pub(crate) struct ReflowedLines {
+    pub lines: std::ops::Range<usize>,
+    pub text: String,
+}
+
+impl ReflowedLines {
+    fn new(lines: std::ops::Range<usize>, mut text: String, trailing_newline: bool) -> Self {
+        // Keep the following line separate without adding a newline at EOF.
+        if trailing_newline {
+            if !text.ends_with('\n') {
+                text.push('\n');
+            }
+        } else {
+            text.truncate(text.trim_end_matches('\n').len());
+        }
+        Self { lines, text }
+    }
+}
+
 fn reflow_blockquote_paragraph_at_line(
-    content: &str,
     lines: &[&str],
     target_idx: usize,
+    final_newline: bool,
     options: &ReflowOptions,
-) -> Option<ParagraphReflow> {
+) -> Option<ReflowedLines> {
     let mut anchor_idx = target_idx;
     let mut target_level = if let Some(parsed) = crate::utils::blockquote::parse_blockquote_prefix(lines[target_idx]) {
         parsed.nesting_level
@@ -6974,40 +6995,11 @@ fn reflow_blockquote_paragraph_at_line(
         return None;
     }
 
-    // Calculate byte offsets.
-    let mut start_byte = 0;
-    for line in lines.iter().take(para_start) {
-        start_byte += line.len() + 1;
-    }
-
-    let mut end_byte = start_byte;
-    for line in lines.iter().take(para_end + 1).skip(para_start) {
-        end_byte += line.len() + 1;
-    }
-
-    let includes_trailing_newline = para_end != lines.len() - 1 || content.ends_with('\n');
-    if !includes_trailing_newline {
-        end_byte -= 1;
-    }
-
-    let reflowed_joined = styled_lines.join("\n");
-    let reflowed_text = if includes_trailing_newline {
-        if reflowed_joined.ends_with('\n') {
-            reflowed_joined
-        } else {
-            format!("{reflowed_joined}\n")
-        }
-    } else if reflowed_joined.ends_with('\n') {
-        reflowed_joined.trim_end_matches('\n').to_string()
-    } else {
-        reflowed_joined
-    };
-
-    Some(ParagraphReflow {
-        start_byte,
-        end_byte,
-        reflowed_text,
-    })
+    Some(ReflowedLines::new(
+        para_start..para_end + 1,
+        styled_lines.join("\n"),
+        para_end + 1 < lines.len() || final_newline,
+    ))
 }
 
 /// Reflow a single paragraph at the specified line number
@@ -7064,21 +7056,35 @@ pub fn reflow_paragraph_at_line_with_options(
     if line_number == 0 {
         return None;
     }
+    let lines: Vec<_> = content.lines().collect();
+    let result = reflow_paragraph_in_lines(&lines, line_number, content.ends_with('\n'), options)?;
+    // Measure the original spellings of the line endings, including both
+    // bytes of CRLF and any unterminated last line.
+    let mut source = content.split_inclusive('\n');
+    let start_byte: usize = source.by_ref().take(result.lines.start).map(str::len).sum();
+    let end_byte = start_byte + source.take(result.lines.len()).map(str::len).sum::<usize>();
+    Some(ParagraphReflow {
+        start_byte,
+        end_byte,
+        reflowed_text: result.text,
+    })
+}
 
-    let lines: Vec<&str> = content.lines().collect();
-
-    // Check if line number is valid (1-based)
-    if line_number > lines.len() {
-        return None;
-    }
-
-    let target_idx = line_number - 1; // Convert to 0-based
-    let target_line = lines[target_idx];
+/// Reflow a 1-based line in a document already split with `str::lines`.
+/// The final newline is supplied separately because the split omits it.
+pub(crate) fn reflow_paragraph_in_lines(
+    lines: &[&str],
+    line_number: usize,
+    final_newline: bool,
+    options: &ReflowOptions,
+) -> Option<ReflowedLines> {
+    let target_idx = line_number.checked_sub(1)?;
+    let target_line = *lines.get(target_idx)?;
     let trimmed = target_line.trim();
 
     // Handle blockquote paragraphs (including lazy continuation lines) with
     // style-preserving output.
-    if let Some(blockquote_reflow) = reflow_blockquote_paragraph_at_line(content, &lines, target_idx, options) {
+    if let Some(blockquote_reflow) = reflow_blockquote_paragraph_at_line(lines, target_idx, final_newline, options) {
         return Some(blockquote_reflow);
     }
 
@@ -7117,60 +7123,14 @@ pub fn reflow_paragraph_at_line_with_options(
         para_end = next_idx;
     }
 
-    // Extract paragraph lines
-    let paragraph_lines = &lines[para_start..=para_end];
-
-    // Calculate byte offsets
-    let mut start_byte = 0;
-    for line in lines.iter().take(para_start) {
-        start_byte += line.len() + 1; // +1 for newline
-    }
-
-    let mut end_byte = start_byte;
-    for line in paragraph_lines {
-        end_byte += line.len() + 1; // +1 for newline
-    }
-
-    // Track whether the byte range includes a trailing newline
-    // (it doesn't if this is the last line and the file doesn't end with newline)
-    let includes_trailing_newline = para_end != lines.len() - 1 || content.ends_with('\n');
-
-    // Adjust end_byte if the last line doesn't have a newline
-    if !includes_trailing_newline {
-        end_byte -= 1;
-    }
-
-    // Join paragraph lines and reflow
-    let paragraph_text = paragraph_lines.join("\n");
-
-    // Reflow the paragraph using reflow_markdown to handle it properly
-    let reflowed = reflow_markdown(&paragraph_text, options);
-
-    // Ensure reflowed text matches whether the byte range includes a trailing newline
-    // This is critical: if the range includes a newline, the replacement must too,
-    // otherwise the next line will get appended to the reflowed paragraph
-    let reflowed_text = if includes_trailing_newline {
-        // Range includes newline - ensure reflowed text has one
-        if reflowed.ends_with('\n') {
-            reflowed
-        } else {
-            format!("{reflowed}\n")
-        }
-    } else {
-        // Range doesn't include newline - ensure reflowed text doesn't have one
-        if reflowed.ends_with('\n') {
-            reflowed.trim_end_matches('\n').to_string()
-        } else {
-            reflowed
-        }
-    };
-
-    Some(ParagraphReflow {
-        start_byte,
-        end_byte,
-        reflowed_text,
-    })
+    let paragraph = lines[para_start..=para_end].join("\n");
+    Some(ReflowedLines::new(
+        para_start..para_end + 1,
+        reflow_markdown(&paragraph, options),
+        para_end + 1 < lines.len() || final_newline,
+    ))
 }
+
 /// Decomposes a raw inline code span string into its inner content and backtick marker.
 ///
 /// For example, `decompose_code_span("`code`")` returns `Some(("code", "`"))`.
