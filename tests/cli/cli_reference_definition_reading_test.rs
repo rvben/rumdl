@@ -330,6 +330,46 @@ fn md054_keeps_code_examples_without_reserving_their_labels() {
 }
 
 #[test]
+fn md054_mkdocs_preserves_literal_images_and_converts_prose() {
+    for (before, after) in [
+        ("<div markdown=\"1\">\n`![a](u)` and ", "\n</div>"),
+        ("!!! note\n\n    [x]( u 'see ![a](u)') and ", ""),
+        ("=== \"Tab\"\n\n    [x]( u 'see ![a](u)') and ", ""),
+    ] {
+        let input = format!("{before}![a](v){after}\n");
+        let expected = format!("{before}![a][a]{after}\n\n[a]: v\n");
+        for args in [
+            &["fmt", "--flavor", "mkdocs", "--enable", "MD054"][..],
+            &["check", "--fix", "--flavor", "mkdocs", "--enable", "MD054"][..],
+        ] {
+            let mut source = input.clone();
+            for _ in 0..2 {
+                let (_, fixed, status) = run(args, &source, Some("[MD054]\ninline = false\n"));
+                assert_eq!(status, Some(0), "{args:?} {fixed}");
+                assert_eq!(fixed, expected, "{args:?}");
+                source = fixed;
+            }
+        }
+    }
+}
+
+#[test]
+fn md054_mkdocs_keeps_nested_parentheses_in_the_destination() {
+    for (input, expected) in [
+        ("[x](foo![other](u))", "[x][x]\n\n[x]: foo![other](u)"),
+        ("![x](a(b))", "![x][x]\n\n[x]: a(b)"),
+    ] {
+        let (_, fixed, status) = run(
+            &["fmt", "--flavor", "mkdocs", "--enable", "MD054"],
+            &format!("!!! note\n\n    {input}\n"),
+            Some("[MD054]\ninline = false\n"),
+        );
+        assert_eq!(status, Some(0));
+        assert_eq!(fixed, format!("!!! note\n\n    {expected}\n"));
+    }
+}
+
+#[test]
 fn md054_fix_keeps_every_link_destination_and_title() {
     let cases = [
         // A multi-line titled definition must not attach its title to an untitled link.

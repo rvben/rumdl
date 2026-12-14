@@ -2289,6 +2289,113 @@ fn test_ref_def_paren_title_with_escaped_parens() {
 }
 
 #[test]
+fn mkdocs_html_keeps_code_spans_and_real_image_offsets() {
+    for (open, close) in [
+        ("<div markdown=\"1\">\r\n", "\r\n</div>"),
+        ("<p markdown=\"1\">", "</p>"),
+        ("<p markdown=\"1\">    ", "</p>"),
+        ("<div markdown=\"1\"><div markdown=\"1\">", "</div></div>"),
+        ("<details markdown=\"1\">\n<summary>More</summary>\n", "\n</details>"),
+        ("<div title=\"a>b\" markdown=\"span\">\n", "\n</div>"),
+    ] {
+        let input = format!("{open}é `` ` ![a](u) [x](v) `` and ![real](w){close}\n");
+        let ctx = LintContext::new(&input, MarkdownFlavor::MkDocs, None);
+        let spans = ctx.code_spans();
+        assert_eq!(spans.len(), 1, "{input}");
+        assert_eq!(
+            &input[spans[0].byte_offset..spans[0].byte_end],
+            "`` ` ![a](u) [x](v) ``"
+        );
+        assert!(ctx.links().is_empty(), "{input}");
+        assert_eq!(ctx.images().len(), 1, "{input}");
+        let image = &ctx.images()[0];
+        assert_eq!(&input[image.byte_offset..image.byte_end], "![real](w)");
+    }
+}
+
+#[test]
+fn mkdocs_multiline_code_stays_within_one_html_element() {
+    let input =
+        "!!! note\n\n    <div markdown=\"1\">\n\n    `start\n    <span>\n    ![a](u)` and ![b](v)\n\n    </div>\n";
+    for markup in [
+        input.to_owned(),
+        input.replace("span", "picture"),
+        "<div markdown=\"1\">\n<span>\n`![a](u)` and ![b](v)\n</span>\n</div>\n".to_owned(),
+    ] {
+        let ctx = LintContext::new(&markup, MarkdownFlavor::MkDocs, None);
+        assert_eq!(ctx.images().len(), 1, "{markup}");
+        assert_eq!(ctx.images()[0].alt_text, "b");
+    }
+
+    for adjacent in [
+        "<p markdown=\"1\">one `</p>\n<p markdown=\"1\">![real](v) `</p>\n",
+        "<p markdown=\"1\">one `</p><p markdown=\"1\">![real](v) `</p>\n",
+        "<div markdown=\"1\">\n<p>one `</p>\n![real](v) `\n</div>\n",
+    ] {
+        let ctx = LintContext::new(adjacent, MarkdownFlavor::MkDocs, None);
+        assert!(ctx.code_spans().is_empty(), "{adjacent}");
+        assert_eq!(ctx.images()[0].alt_text, "real");
+    }
+}
+
+#[test]
+fn mkdocs_table_pipe_inside_code_does_not_expose_an_image() {
+    let input = "!!! note\n\n    | A | B |\n    |---|---|\n    | `x|![a](u)` | ![real](v) |\n";
+    let ctx = LintContext::new(input, MarkdownFlavor::MkDocs, None);
+    assert_eq!(ctx.images().len(), 1);
+    assert_eq!(ctx.images()[0].alt_text, "real");
+    let excess = "!!! note\n\n    | A | B |\n    |---|---|\n    | x | y | `![a](u)` |\n";
+    let ctx = LintContext::new(excess, MarkdownFlavor::MkDocs, None);
+    assert!(ctx.images().is_empty());
+}
+
+#[test]
+fn mkdocs_fallback_keeps_the_complete_parenthesized_destination() {
+    let input = "!!! note\n\n    ![](diagram_(v2).png) and [ Rust ](wiki/Rust_(language) \"title\")\n";
+    let ctx = LintContext::new(input, MarkdownFlavor::MkDocs, None);
+    let image = &ctx.images()[0];
+    assert_eq!(image.url, "diagram_(v2).png");
+    assert_eq!(&input[image.byte_offset..image.byte_end], "![](diagram_(v2).png)");
+    let link = &ctx.links()[0];
+    assert_eq!(link.url, "wiki/Rust_(language)");
+    assert_eq!(link.title.as_deref(), Some("title"));
+    assert_eq!(
+        &input[link.byte_offset..link.byte_end],
+        "[ Rust ](wiki/Rust_(language) \"title\")"
+    );
+}
+
+#[test]
+fn mkdocs_link_targets_cannot_supply_fallback_links_or_images() {
+    for (open, close) in [
+        ("!!! note\n\n    ", ""),
+        ("=== \"Tab\"\n\n    ", ""),
+        ("<div markdown=\"1\">\n", "\n</div>"),
+    ] {
+        for sample in [
+            "[x]( u 'see ![a](u)')",
+            "[x](<foo![a](u)>)",
+            "[x ![nested](v)]( u 'see ![a](u)')",
+            "[]( u \"see ![a](u)\")",
+            "![x]( u 'see [a](u)')",
+            "[x]( u 'see ![a][missing]')",
+            "[x]( u 'see [a][missing]')",
+        ] {
+            let input = format!("{open}{sample} and ![real](w){close}\n");
+            let ctx = LintContext::new(&input, MarkdownFlavor::MkDocs, None);
+            if sample.contains("nested") {
+                assert!(ctx.images().iter().any(|i| i.alt_text == "nested"), "{input}");
+            }
+            assert!(ctx.links().iter().all(|l| l.text != "a"), "{input}");
+            assert!(ctx.unresolved_links().is_empty(), "{input}");
+            assert!(ctx.unresolved_images().is_empty(), "{input}");
+            assert!(ctx.images().iter().all(|i| i.alt_text != "a"), "{input}");
+            assert!(ctx.images().iter().any(|i| i.alt_text == "real"), "{input}");
+        }
+    }
+}
+
+#[test]
 fn test_mkdocs_admonition_link_with_paren_title() {
     // pulldown-cmark treats indented MkDocs admonition content as a code block,
     // so the inline link is recovered by the regex fallback in

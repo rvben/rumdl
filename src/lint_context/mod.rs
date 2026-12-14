@@ -1541,33 +1541,18 @@ impl<'a> LintContext<'a> {
         // are only materialized if a caller requests the public CodeSpan view.
         let mut inline_code_ranges = code_span_ranges.clone();
 
-        // Supplement code spans for MkDocs container content that pulldown-cmark missed.
-        // pulldown-cmark treats 4-space-indented MkDocs content as indented code blocks,
-        // so backtick code spans within admonitions/tabs/markdown HTML are invisible to it.
-        if flavor == MarkdownFlavor::MkDocs {
+        // The document parser sees indented MkDocs bodies as code blocks
+        // and Markdown-enabled HTML or JSX components as raw HTML.
+        let mut container_targets = Vec::new();
+        if flavor == MarkdownFlavor::MkDocs || (flavor == MarkdownFlavor::MDX && mdx_context.is_none()) {
             let extra = profile_section!(
-                "MkDocs code spans",
+                "Container inline syntax",
                 profile,
-                element_parsers::container_code_spans(flavor, content, &lines, &code_span_ranges)
+                element_parsers::container_inlines(flavor, content, &lines, &code_span_ranges)
             );
-            if !extra.is_empty() {
-                inline_code_ranges.extend(extra);
-                inline_code_ranges.sort_by_key(|span| span.0);
-            }
-        }
-
-        // Supplement code spans for MDX JSX component body content that pulldown-cmark missed.
-        // pulldown-cmark treats JSX component opening tags (e.g. `<ParamField>`) as HTML block
-        // starters, so backtick code spans within component bodies are invisible to the initial
-        // parse.
-        if flavor == MarkdownFlavor::MDX && mdx_context.is_none() {
-            let extra = profile_section!(
-                "MDX JSX code spans",
-                profile,
-                element_parsers::container_code_spans(flavor, content, &lines, &code_span_ranges)
-            );
-            if !extra.is_empty() {
-                inline_code_ranges.extend(extra);
+            container_targets = extra.link_targets;
+            if !extra.code_spans.is_empty() {
+                inline_code_ranges.extend(extra.code_spans);
                 inline_code_ranges.sort_by_key(|span| span.0);
             }
         }
@@ -1668,6 +1653,7 @@ impl<'a> LintContext<'a> {
                     &link_parser::LinkExclusions {
                         code_blocks: &code_blocks,
                         code_spans: &inline_code_ranges,
+                        container_targets: &container_targets,
                         html_comment_ranges: &html_comment_ranges,
                         mdx: mdx_context.as_ref(),
                     },
