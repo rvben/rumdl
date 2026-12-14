@@ -101,7 +101,7 @@ pub fn format_junit_report(
 
         // A clean file's testcase has no <failure> children, so it passes.
         for warning in warnings {
-            let rule_name = warning.rule_name.as_deref().unwrap_or("unknown");
+            let rule_name = xml_escape(warning.rule_name.as_deref().unwrap_or("unknown"));
             let message = xml_escape(&warning.message);
 
             xml.push_str(&format!(
@@ -346,6 +346,14 @@ mod tests {
 
         assert!(output.contains("message=\"Warning with &lt; &gt; &amp; &quot; &apos; special chars\""));
         assert!(output.contains(">Warning with &lt; &gt; &amp; &quot; &apos; special chars at line"));
+    }
+
+    #[test]
+    fn test_special_characters_in_rule_name() {
+        let warnings = vec![warning(1, 1, "a&b\"c", "Test")];
+        let output = JunitFormatter::new().format_warnings(&warnings, "test.md");
+
+        assert!(output.contains(r#"<failure type="a&amp;b&quot;c""#));
     }
 
     #[test]

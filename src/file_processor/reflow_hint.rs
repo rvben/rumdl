@@ -38,7 +38,7 @@ impl ReflowHint {
         if self.0.load(Ordering::Relaxed)
             || !warnings.iter().any(is_md013)
             || config_path.is_some_and(rumdl_lib::doc_comment_lint::is_rust_source)
-            || !super::is_rule_actually_fixable(config, "MD013")
+            || !rumdl_lib::fix_coordinator::config_allows_fix(config, "MD013")
         {
             return;
         }

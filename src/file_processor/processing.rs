@@ -121,25 +121,6 @@ pub struct FileProcessResult {
     pub config_warning: bool,
 }
 
-pub fn is_rule_actually_fixable(config: &rumdl_config::Config, rule_name: &str) -> bool {
-    // Check unfixable list
-    if config
-        .global
-        .unfixable
-        .iter()
-        .any(|r| r.eq_ignore_ascii_case(rule_name))
-    {
-        return false;
-    }
-
-    // Check fixable list if specified
-    if !config.global.fixable.is_empty() {
-        return config.global.fixable.iter().any(|r| r.eq_ignore_ascii_case(rule_name));
-    }
-
-    true
-}
-
 /// Check if a rule is fixable via CLI (considers both config AND rule's fix_capability)
 ///
 /// A rule is CLI-fixable if:
@@ -164,7 +145,7 @@ pub fn is_rule_cli_fixable_in(
     rule_name: &str,
 ) -> bool {
     // First check config-based fixability
-    if !is_rule_actually_fixable(config, rule_name) {
+    if !rumdl_lib::fix_coordinator::config_allows_fix(config, rule_name) {
         return false;
     }
 
@@ -1335,7 +1316,7 @@ fn formatting_has_filesystem_fixes(rules: &[Box<dyn Rule>], config: &rumdl_confi
             .unwrap_or(rule);
         effective.as_any().is::<rumdl_lib::rules::MD057ExistingRelativeLinks>()
             && effective.fix_capability() != FixCapability::Unfixable
-            && is_rule_actually_fixable(config, effective.name())
+            && rumdl_lib::fix_coordinator::config_allows_fix(config, effective.name())
     })
 }
 

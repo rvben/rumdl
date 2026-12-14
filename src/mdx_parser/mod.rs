@@ -78,6 +78,8 @@ mod pending_regressions;
 pub(crate) struct ParsedMdx {
     pub root: mdast::Node,
     pub attribute_ranges: alloc::vec::Vec<(usize, usize)>,
+    /// Source ranges including the opening ![ and closing ], in source order.
+    pub image_labels: alloc::vec::Vec<(usize, usize)>,
     /// Fenced code opener offsets paired with whether a closer was tokenized.
     pub fences: alloc::vec::Vec<(usize, bool)>,
 }
@@ -94,12 +96,24 @@ pub(crate) fn parse_with_source_facts(
     let (events, parse_state) = parser::parse(value, options, document_labels)?;
     let root = to_mdast::compile(&events, parse_state.bytes)?;
     let mut attribute_ranges = alloc::vec::Vec::new();
+    let mut label_starts = alloc::vec::Vec::new();
+    let mut image_labels = alloc::vec::Vec::new();
     let mut fences = alloc::vec::Vec::new();
     let mut attribute_start = 0;
     let mut fence_start = 0;
     let mut fence_count = 0;
     for event in &events {
         match (&event.kind, &event.name) {
+            // Image nodes flatten nested labels and decode their text. Pair
+            // the label tokens while their original boundaries are available.
+            (Kind::Enter, Name::Label) => label_starts.push(event.point.index),
+            (Kind::Exit, Name::Label) => {
+                if let Some(start) = label_starts.pop()
+                    && value[start..].starts_with("![")
+                {
+                    image_labels.push((start, event.point.index));
+                }
+            }
             // Attribute-expression bodies are opaque JavaScript, so these tokens
             // never nest even when the JavaScript itself contains JSX.
             (Kind::Enter, Name::MdxJsxTagAttributeExpression | Name::MdxJsxTagAttributeValueExpression) => {
@@ -117,9 +131,12 @@ pub(crate) fn parse_with_source_facts(
             _ => {}
         }
     }
+    // Nested image labels close before their parents.
+    image_labels.sort_unstable();
     Ok(ParsedMdx {
         root,
         attribute_ranges,
+        image_labels,
         fences,
     })
 }
