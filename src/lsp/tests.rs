@@ -14139,6 +14139,38 @@ async fn reflow_preserves_editor_boundaries_across_a_lone_cr() {
 }
 
 #[tokio::test]
+async fn reflow_targets_the_quoted_lines_after_a_hard_break() {
+    let server = create_test_server();
+    server.rumdl_config.write().await.global.enable = vec!["MD013".into()];
+    let uri = Url::parse("untitled:quote.md").unwrap();
+    let prose = "one two three four five six seven eight nine ten ".repeat(3);
+    for marker in ["  ", "\\"] {
+        let before = format!("> > Keep this line{marker}\r\n");
+        let after = "> > Next segment.";
+        let text = format!("{before}> > {}{marker}\r\n{after}", prose.trim_end());
+        let cursor = Position::new(1, 90);
+        let actions = server
+            .get_code_actions(&uri, &text, Range::new(cursor, cursor))
+            .await
+            .unwrap();
+        let reflow = actions
+            .iter()
+            .find(|a| a.title == "Reflow paragraph")
+            .expect("the quoted line after a hard break can be reflowed");
+        let edit = &reflow.edit.as_ref().unwrap().changes.as_ref().unwrap()[&uri][0];
+        assert_eq!(edit.range, Range::new(Position::new(1, 0), Position::new(2, 0)));
+        let applied = apply_code_action(reflow, &uri, &text);
+        let wrapped = applied
+            .strip_prefix(&before)
+            .unwrap()
+            .strip_suffix(&format!("{marker}\r\n{after}"))
+            .unwrap();
+        assert!(wrapped.contains("\r\n> > "));
+        assert_eq!(wrapped.replace("\r\n> > ", " "), format!("> > {}", prose.trim_end()));
+    }
+}
+
+#[tokio::test]
 async fn reflow_groups_selected_diagnostics_by_paragraph_and_keeps_line_actions() {
     let server = create_test_server();
     server.rumdl_config.write().await.global.enable = vec!["MD013".into()];
@@ -14194,6 +14226,8 @@ async fn paragraph_reflow_code_actions_linear_complexity() {
         Mixed,
         SingleParagraph,
         AfterToml,
+        QuotedCode,
+        IndentedSpan,
         Metadata,
     }
 
@@ -14210,6 +14244,11 @@ async fn paragraph_reflow_code_actions_linear_complexity() {
             // Without a blank line, the proposed edit would include the closing
             // delimiter. Reject the entire span once, even for many warnings.
             Document::AfterToml => format!("+++\r\nx = 1\r\n+++\r\n{}", long.repeat(count as usize)),
+            Document::QuotedCode => format!("> ~~~text\r\n{}> ~~~\r\n", format!("> {long}").repeat(count as usize)),
+            Document::IndentedSpan => format!(
+                "{}> Code `a\r\n>   b` here.",
+                format!("> {long}").repeat(count as usize)
+            ),
             Document::Metadata => {
                 // These warnings must be rejected before attempting to reflow
                 // the entire metadata block for each field.
@@ -14248,7 +14287,7 @@ async fn paragraph_reflow_code_actions_linear_complexity() {
             let (paragraphs, lines_per_paragraph) = match document {
                 Document::Crlf | Document::Mixed => (count, 1),
                 Document::SingleParagraph => (1, count),
-                Document::Metadata | Document::AfterToml => (0, 0),
+                Document::Metadata | Document::AfterToml | Document::QuotedCode | Document::IndentedSpan => (0, 0),
             };
             assert_eq!(actions.len(), (count + paragraphs) as usize);
             let mut seen = 0;
@@ -14279,6 +14318,8 @@ async fn paragraph_reflow_code_actions_linear_complexity() {
         (300, Document::Mixed),
         (64, Document::SingleParagraph),
         (64, Document::AfterToml),
+        (128, Document::QuotedCode),
+        (128, Document::IndentedSpan),
     ] {
         let short = elapsed(count, document).await;
         let long = elapsed(count * 4, document).await;

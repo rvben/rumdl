@@ -4933,6 +4933,61 @@ fn test_reflow_paragraph_at_line_uses_visual_width() {
 }
 
 #[test]
+fn quoted_code_span_whitespace_does_not_split_manual_reflow() {
+    for ending in ["   ", "\\", " "] {
+        let before = "> Previous segment.  \r\n";
+        let quote = format!("> Code `a{ending}\r\n> b` here.\r\n");
+        let text = format!("{before}{quote}\r\nAfter");
+        for line in [2, 3] {
+            let result = reflow_paragraph_at_line(&text, line, 40).expect("one quoted segment");
+            assert_eq!(result.start_byte, before.len());
+            assert_eq!(result.end_byte, before.len() + quote.len());
+            assert_eq!(result.reflowed_text, format!("> Code `a{ending} b` here.\n"));
+        }
+    }
+}
+
+#[test]
+fn manual_quote_reflow_leaves_code_spans_crossing_into_indentation_alone() {
+    for next in [">   b` here.", "  b` here."] {
+        let text = format!("> Code `a   \n{next}\n");
+        for line in [1, 2] {
+            assert!(
+                reflow_paragraph_at_line(&text, line, 40).is_none(),
+                "{text:?} at {line}"
+            );
+        }
+    }
+}
+
+#[test]
+fn manual_quote_reflow_never_starts_partway_through_code() {
+    let fence = "> ~~~python\n> x = 1  \n> print(\"one two three four five six\")\n> ~~~\n";
+    let lazy = "> First.  \nLazy `a\n> b \n> c` ends here.\n";
+    for text in [fence, lazy] {
+        assert!(reflow_paragraph_at_line(text, 3, 20).is_none(), "{text:?}");
+    }
+}
+
+#[test]
+fn manual_quote_reflow_preserves_setext_headings() {
+    let heading = "> Intro  \n> Heading\n> ===\n> Body\n";
+    assert!(reflow_paragraph_at_line(heading, 2, 80).is_none());
+    let literal = "> Intro  \n>     ===\n";
+    assert!(reflow_paragraph_at_line(literal, 2, 80).is_none());
+}
+
+#[test]
+fn manual_quote_reflow_keeps_nonbreaking_spaces_on_lazy_lines() {
+    let text = "> Code `a  \n\u{a0}b` here.\n";
+    let result = reflow_paragraph_at_line(text, 1, 40).expect("a lazy continuation inside code");
+    assert_eq!(result.reflowed_text, "> Code `a   \u{a0}b` here.\n");
+    let text = "> First  \n> Next\n\u{a0}word\n";
+    let result = reflow_paragraph_at_line(text, 2, 40).expect("a lazy continuation after a hard break");
+    assert_eq!(result.reflowed_text, "> Next \u{a0}word\n");
+}
+
+#[test]
 fn test_reflow_paragraph_at_line_blockquote_explicit_target() {
     let content = "> This is a long quoted line that should be wrapped by manual paragraph reflow for blockquotes.\n";
     let result = reflow_paragraph_at_line(content, 1, 40).expect("Expected blockquote reflow");

@@ -6783,6 +6783,8 @@ fn is_blockquote_content_boundary(content: &str) -> bool {
     let trimmed = content.trim();
     trimmed.is_empty()
         || is_block_boundary(trimmed)
+        // Removing indentation could expose an underline under the previous line.
+        || is_setext_or_thematic(trimmed)
         || crate::utils::table_utils::TableUtils::is_potential_table_row(content)
         || trimmed.starts_with(":::")
         || crate::utils::is_template_directive_only(content)
@@ -6826,12 +6828,14 @@ fn split_into_segments_strs<'a>(lines: &[&'a str], ends_in_code_span: &[bool]) -
 
 /// A paragraph spans whole lines. Editors can use these zero-based line
 /// bounds directly, while byte-oriented callers can measure the same span.
-pub(crate) struct ReflowedLines {
+pub(crate) struct ReflowPlan {
     pub lines: std::ops::Range<usize>,
-    pub text: String,
+    /// Keep the bounds of a protected paragraph so the editor can skip
+    /// every warning in it without walking the paragraph again.
+    pub text: Option<String>,
 }
 
-impl ReflowedLines {
+impl ReflowPlan {
     fn new(lines: std::ops::Range<usize>, mut text: String, trailing_newline: bool) -> Self {
         // Keep the following line separate without adding a newline at EOF.
         if trailing_newline {
@@ -6841,85 +6845,140 @@ impl ReflowedLines {
         } else {
             text.truncate(text.trim_end_matches('\n').len());
         }
-        Self { lines, text }
+        Self {
+            lines,
+            text: Some(text),
+        }
     }
 }
 
-fn reflow_blockquote_paragraph_at_line(
-    lines: &[&str],
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum QuoteLine {
+    Prose,
+    Protected,
+    EndsInCodeSpan,
+}
+
+/// Source lines shared by all manual paragraph edits in one document.
+pub(crate) struct ReflowSource<'a> {
+    text: &'a str,
+    pub lines: &'a [&'a str],
+    quote_lines: std::cell::OnceCell<Vec<QuoteLine>>,
+}
+
+impl<'a> ReflowSource<'a> {
+    pub(crate) fn new(text: &'a str, lines: &'a [&'a str]) -> Self {
+        Self {
+            text,
+            lines,
+            quote_lines: std::cell::OnceCell::new(),
+        }
+    }
+
+    pub(crate) fn has_newline_after(&self, lines: &std::ops::Range<usize>) -> bool {
+        lines.end < self.lines.len() || self.text.ends_with('\n')
+    }
+
+    // Both sides of a candidate break need the same reading of the whole
+    // quote. A backtick on an earlier lazy line can open a span across it.
+    fn quote_lines(&self) -> &[QuoteLine] {
+        self.quote_lines.get_or_init(|| {
+            let text = self.text;
+            let breaks: Vec<_> = memchr::memchr_iter(b'\n', text.as_bytes()).collect();
+            let line_at = |byte| breaks.partition_point(|&offset| offset < byte);
+            let mut lines = vec![QuoteLine::Prose; self.lines.len()];
+            let mut options = crate::utils::parser_options::rumdl_parser_options_for(text);
+            // Read backticks even where math delimiters could hide them.
+            options.remove(Options::ENABLE_MATH);
+            for (event, range) in Parser::new_ext(text, options).into_offset_iter() {
+                match event {
+                    Event::Start(Tag::CodeBlock(_) | Tag::Heading { .. } | Tag::HtmlBlock) => {
+                        lines[line_at(range.start)..=line_at(range.end.saturating_sub(1))].fill(QuoteLine::Protected);
+                    }
+                    Event::Code(_) => {
+                        for line in &mut lines[line_at(range.start)..line_at(range.end)] {
+                            if *line == QuoteLine::Prose {
+                                *line = QuoteLine::EndsInCodeSpan;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            lines
+        })
+    }
+
+    fn quote_break(&self, idx: usize) -> bool {
+        has_hard_break(self.lines[idx]) && self.quote_lines()[idx] == QuoteLine::Prose
+    }
+
+    fn can_reflow_quote(&self, span: &std::ops::Range<usize>) -> bool {
+        let context = self.quote_lines();
+        if span.start > 0 && context[span.start - 1] == QuoteLine::EndsInCodeSpan {
+            return false;
+        }
+        for i in span.clone() {
+            match context[i] {
+                QuoteLine::Protected => return false,
+                QuoteLine::EndsInCodeSpan => {
+                    // A partial span cannot be reflowed. Readers also disagree
+                    // about indentation after the optional quote marker space.
+                    if i + 1 == span.end {
+                        return false;
+                    }
+                    let next = self.lines[i + 1];
+                    let content = crate::utils::blockquote::parse_blockquote_prefix(next).map_or(next, |q| q.content);
+                    if content.starts_with([' ', '\t']) {
+                        return false;
+                    }
+                }
+                QuoteLine::Prose => {}
+            }
+        }
+        true
+    }
+}
+
+fn blockquote_paragraph_at_line(
+    source: &ReflowSource<'_>,
     target_idx: usize,
-    final_newline: bool,
-    options: &ReflowOptions,
-) -> Option<ReflowedLines> {
-    let mut anchor_idx = target_idx;
-    let mut target_level = if let Some(parsed) = crate::utils::blockquote::parse_blockquote_prefix(lines[target_idx]) {
-        parsed.nesting_level
-    } else {
-        let mut found = None;
-        let mut idx = target_idx;
-        loop {
-            if lines[idx].trim().is_empty() {
-                break;
-            }
-            if let Some(parsed) = crate::utils::blockquote::parse_blockquote_prefix(lines[idx]) {
-                found = Some((idx, parsed.nesting_level));
-                break;
-            }
-            if idx == 0 {
-                break;
-            }
-            idx -= 1;
-        }
-        let (idx, level) = found?;
-        anchor_idx = idx;
-        level
-    };
-
-    // Expand backward to capture prior quote content at the same nesting level.
-    let mut para_start = anchor_idx;
-    while para_start > 0 {
-        let prev_idx = para_start - 1;
-        let prev_line = lines[prev_idx];
-
-        if prev_line.trim().is_empty() {
-            break;
-        }
-
-        if let Some(parsed) = crate::utils::blockquote::parse_blockquote_prefix(prev_line) {
-            if parsed.nesting_level != target_level || is_blockquote_content_boundary(parsed.content) {
-                break;
-            }
-            para_start = prev_idx;
-            continue;
-        }
-
-        let prev_lazy = prev_line.trim_start();
-        if is_blockquote_content_boundary(prev_lazy) {
-            break;
-        }
-        para_start = prev_idx;
-    }
-
-    // Lazy continuation cannot precede the first explicit marker.
-    while para_start < lines.len() {
-        let Some(parsed) = crate::utils::blockquote::parse_blockquote_prefix(lines[para_start]) else {
-            para_start += 1;
-            continue;
-        };
-        target_level = parsed.nesting_level;
-        break;
-    }
-
-    if para_start >= lines.len() || para_start > target_idx {
+) -> Option<(std::ops::Range<usize>, Vec<BlockquoteLineData>)> {
+    let lines = source.lines;
+    let (anchor, level) = (0..=target_idx)
+        .rev()
+        .take_while(|&i| !lines[i].trim().is_empty())
+        .find_map(|i| crate::utils::blockquote::parse_blockquote_prefix(lines[i]).map(|q| (i, q.nesting_level)))?;
+    // A quoted fence can have a warning on every line. Reject it before
+    // walking the surrounding lines for each warning.
+    let context = source.quote_lines();
+    if context[target_idx] == QuoteLine::Protected {
         return None;
     }
 
-    // Collect explicit lines at target level and lazy continuation lines.
-    // Each entry is (original_line_idx, BlockquoteLineData).
-    let mut collected: Vec<(usize, BlockquoteLineData)> = Vec::new();
+    // Only explicit markers can start the edit. Cross lazy continuations
+    // while looking for an earlier marker at the same nesting level.
+    let mut para_start = anchor;
+    for i in (0..anchor).rev() {
+        if context[i] == QuoteLine::Protected || source.quote_break(i) {
+            break;
+        }
+        if let Some(parsed) = crate::utils::blockquote::parse_blockquote_prefix(lines[i]) {
+            if parsed.nesting_level != level || is_blockquote_content_boundary(parsed.content) {
+                break;
+            }
+            para_start = i;
+        } else if is_blockquote_content_boundary(lines[i].trim_start()) {
+            break;
+        }
+    }
+
+    // Preserve trailing whitespace until the reflower distinguishes hard
+    // breaks from literal whitespace inside a multiline code span.
+    let mut line_data = Vec::new();
     let mut idx = para_start;
     while idx < lines.len() {
-        if !collected.is_empty() && has_hard_break(&collected[collected.len() - 1].1.content) {
+        if context[idx] == QuoteLine::Protected || (idx > para_start && source.quote_break(idx - 1)) {
             break;
         }
 
@@ -6929,43 +6988,32 @@ fn reflow_blockquote_paragraph_at_line(
         }
 
         if let Some(parsed) = crate::utils::blockquote::parse_blockquote_prefix(line) {
-            if parsed.nesting_level != target_level || is_blockquote_content_boundary(parsed.content) {
+            if parsed.nesting_level != level || is_blockquote_content_boundary(parsed.content) {
                 break;
             }
-            collected.push((
-                idx,
-                BlockquoteLineData::explicit(trim_preserving_hard_break(parsed.content), parsed.prefix.to_string()),
+            line_data.push(BlockquoteLineData::explicit(
+                parsed.content.to_string(),
+                parsed.prefix.to_string(),
             ));
             idx += 1;
             continue;
         }
 
-        let lazy_content = line.trim_start();
+        let lazy_content = line.trim_start_matches(is_breakable_whitespace);
         if is_blockquote_content_boundary(lazy_content) {
             break;
         }
 
-        collected.push((idx, BlockquoteLineData::lazy(trim_preserving_hard_break(lazy_content))));
+        line_data.push(BlockquoteLineData::lazy(lazy_content.to_string()));
         idx += 1;
     }
 
-    if collected.is_empty() {
-        return None;
-    }
+    (target_idx < idx).then_some((para_start..idx, line_data))
+}
 
-    let para_end = collected[collected.len() - 1].0;
-    if target_idx < para_start || target_idx > para_end {
-        return None;
-    }
-
-    let line_data: Vec<BlockquoteLineData> = collected.iter().map(|(_, d)| d.clone()).collect();
-
-    let fallback_prefix = line_data
-        .iter()
-        .find_map(|d| d.prefix.clone())
-        .unwrap_or_else(|| "> ".to_string());
-    let explicit_prefix = dominant_blockquote_prefix(&line_data, &fallback_prefix);
-    let continuation_style = blockquote_continuation_style(&line_data);
+fn reflow_quoted_lines(line_data: &[BlockquoteLineData], options: &ReflowOptions) -> Vec<String> {
+    let explicit_prefix = dominant_blockquote_prefix(line_data, "> ");
+    let continuation_style = blockquote_continuation_style(line_data);
 
     let adjusted_line_length = options
         .line_length
@@ -6989,17 +7037,7 @@ fn reflow_blockquote_paragraph_at_line(
         }
     };
 
-    let styled_lines = reflow_blockquote_content(&line_data, &explicit_prefix, continuation_style, &adjusted_options);
-
-    if styled_lines.is_empty() {
-        return None;
-    }
-
-    Some(ReflowedLines::new(
-        para_start..para_end + 1,
-        styled_lines.join("\n"),
-        para_end + 1 < lines.len() || final_newline,
-    ))
+    reflow_blockquote_content(line_data, &explicit_prefix, continuation_style, &adjusted_options)
 }
 
 /// Reflow a single paragraph at the specified line number
@@ -7057,7 +7095,8 @@ pub fn reflow_paragraph_at_line_with_options(
         return None;
     }
     let lines: Vec<_> = content.lines().collect();
-    let result = reflow_paragraph_in_lines(&lines, line_number, content.ends_with('\n'), options)?;
+    let source = ReflowSource::new(content, &lines);
+    let result = reflow_paragraph_in_lines(&source, line_number, options)?;
     // Measure the original spellings of the line endings, including both
     // bytes of CRLF and any unterminated last line.
     let mut source = content.split_inclusive('\n');
@@ -7066,26 +7105,33 @@ pub fn reflow_paragraph_at_line_with_options(
     Some(ParagraphReflow {
         start_byte,
         end_byte,
-        reflowed_text: result.text,
+        reflowed_text: result.text?,
     })
 }
 
 /// Reflow a 1-based line in a document already split with `str::lines`.
-/// The final newline is supplied separately because the split omits it.
 pub(crate) fn reflow_paragraph_in_lines(
-    lines: &[&str],
+    source: &ReflowSource<'_>,
     line_number: usize,
-    final_newline: bool,
     options: &ReflowOptions,
-) -> Option<ReflowedLines> {
+) -> Option<ReflowPlan> {
+    let lines = source.lines;
     let target_idx = line_number.checked_sub(1)?;
     let target_line = *lines.get(target_idx)?;
     let trimmed = target_line.trim();
 
     // Handle blockquote paragraphs (including lazy continuation lines) with
     // style-preserving output.
-    if let Some(blockquote_reflow) = reflow_blockquote_paragraph_at_line(lines, target_idx, final_newline, options) {
-        return Some(blockquote_reflow);
+    if let Some((span, data)) = blockquote_paragraph_at_line(source, target_idx) {
+        if !source.can_reflow_quote(&span) {
+            return Some(ReflowPlan {
+                lines: span,
+                text: None,
+            });
+        }
+        let styled = reflow_quoted_lines(&data, options);
+        let trailing_newline = source.has_newline_after(&span);
+        return (!styled.is_empty()).then(|| ReflowPlan::new(span, styled.join("\n"), trailing_newline));
     }
 
     // Don't reflow special blocks
@@ -7123,11 +7169,13 @@ pub(crate) fn reflow_paragraph_in_lines(
         para_end = next_idx;
     }
 
-    let paragraph = lines[para_start..=para_end].join("\n");
-    Some(ReflowedLines::new(
-        para_start..para_end + 1,
+    let span = para_start..para_end + 1;
+    let paragraph = lines[span.clone()].join("\n");
+    let trailing_newline = source.has_newline_after(&span);
+    Some(ReflowPlan::new(
+        span,
         reflow_markdown(&paragraph, options),
-        para_end + 1 < lines.len() || final_newline,
+        trailing_newline,
     ))
 }
 

@@ -374,17 +374,16 @@ fn front_matter_end(text: &str) -> Option<usize> {
 
 /// Document data shared by manual MD013 edits in one code action request.
 struct ReflowEdits<'a> {
-    lines: &'a [&'a str],
+    source: crate::utils::text_reflow::ReflowSource<'a>,
     starts: Vec<usize>,
     endings: crate::utils::NormalizedLineEndingMap,
-    final_newline: bool,
     mark_units: u32,
     front_matter: Option<usize>,
     options: Option<crate::utils::text_reflow::ReflowOptions>,
 }
 
 impl<'a> ReflowEdits<'a> {
-    fn new(original: &str, lines: &'a [&'a str], config: Option<&MD013Config>) -> Self {
+    fn new(original: &'a str, lines: &'a [&'a str], config: Option<&MD013Config>) -> Self {
         // The shared lines omit CRLF and LF alike. Count one byte per break
         // and keep the mark to address the normalized line ending map.
         let starts = lines
@@ -396,10 +395,9 @@ impl<'a> ReflowEdits<'a> {
             })
             .collect();
         Self {
-            lines,
+            source: crate::utils::text_reflow::ReflowSource::new(crate::utils::bom::strip_bom(original), lines),
             starts,
             endings: crate::utils::NormalizedLineEndingMap::new(original),
-            final_newline: original.ends_with('\n'),
             mark_units: crate::utils::bom::utf16_len(original),
             // Check the slice used for reflow too, so a second leading mark
             // cannot expose front matter as an editable paragraph.
@@ -449,7 +447,7 @@ impl<'a> ReflowEdits<'a> {
         groups
     }
 
-    fn paragraph(&self, line: usize, width: usize) -> Option<crate::utils::text_reflow::ReflowedLines> {
+    fn paragraph(&self, line: usize, width: usize) -> Option<crate::utils::text_reflow::ReflowPlan> {
         if self.front_matter.is_some_and(|end| line <= end) {
             return None;
         }
@@ -464,10 +462,11 @@ impl<'a> ReflowEdits<'a> {
             };
             &fallback
         };
-        crate::utils::text_reflow::reflow_paragraph_in_lines(self.lines, line, self.final_newline, options)
+        crate::utils::text_reflow::reflow_paragraph_in_lines(&self.source, line, options)
     }
 
-    fn edit(&self, paragraph: crate::utils::text_reflow::ReflowedLines) -> Option<TextEdit> {
+    fn edit(&self, paragraph: crate::utils::text_reflow::ReflowPlan) -> Option<TextEdit> {
+        let text = paragraph.text?;
         let span = paragraph.lines;
         // With no blank line after TOML or JSON, a paragraph can extend
         // back into metadata even when the warning itself is in prose.
@@ -475,10 +474,10 @@ impl<'a> ReflowEdits<'a> {
             return None;
         }
         let start = Position::new(span.start as u32, if span.start == 0 { self.mark_units } else { 0 });
-        let end = if span.end == self.lines.len() && !self.final_newline {
+        let end = if !self.source.has_newline_after(&span) {
             let last = span.end - 1;
             let mark = if last == 0 { self.mark_units } else { 0 };
-            Position::new(last as u32, utf16_len(self.lines[last]) + mark)
+            Position::new(last as u32, utf16_len(self.source.lines[last]) + mark)
         } else {
             Position::new(span.end as u32, 0)
         };
@@ -486,7 +485,7 @@ impl<'a> ReflowEdits<'a> {
             range: Range::new(start, end),
             new_text: self
                 .endings
-                .original_text_at(&paragraph.text, self.starts[span.start])
+                .original_text_at(&text, self.starts[span.start])
                 .into_owned(),
         })
     }
