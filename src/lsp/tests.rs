@@ -2441,77 +2441,6 @@ fn test_apply_formatting_options_keep_crlf_line_endings() {
     assert_eq!(result, "hello\r\nworld\r\n");
 }
 
-#[test]
-fn test_code_action_kind_filtering() {
-    // Test the hierarchical code action kind matching used in code_action handler
-    // LSP spec: source.fixAll.rumdl should match requests for source.fixAll
-
-    let matches = |action_kind: &str, requested: &str| -> bool { action_kind.starts_with(requested) };
-
-    // source.fixAll.rumdl matches source.fixAll (parent kind)
-    assert!(matches("source.fixAll.rumdl", "source.fixAll"));
-
-    // source.fixAll.rumdl matches source.fixAll.rumdl (exact match)
-    assert!(matches("source.fixAll.rumdl", "source.fixAll.rumdl"));
-
-    // source.fixAll.rumdl matches source (grandparent kind)
-    assert!(matches("source.fixAll.rumdl", "source"));
-
-    // quickfix matches quickfix (exact match)
-    assert!(matches("quickfix", "quickfix"));
-
-    // source.fixAll.rumdl does NOT match quickfix
-    assert!(!matches("source.fixAll.rumdl", "quickfix"));
-
-    // quickfix does NOT match source.fixAll
-    assert!(!matches("quickfix", "source.fixAll"));
-
-    // source.fixAll does NOT match source.fixAll.rumdl (child is more specific)
-    assert!(!matches("source.fixAll", "source.fixAll.rumdl"));
-}
-
-#[test]
-fn test_code_action_kind_filter_with_empty_array() {
-    // LSP spec: "If provided with no kinds, all supported kinds are returned"
-    // An empty array should be treated the same as None (return all actions)
-
-    let filter_actions = |kinds: Option<Vec<&str>>| -> bool {
-        // Simulates our filtering logic
-        if let Some(ref k) = kinds
-            && !k.is_empty()
-        {
-            // Would filter
-            false
-        } else {
-            // Return all
-            true
-        }
-    };
-
-    // None returns all actions
-    assert!(filter_actions(None));
-
-    // Empty array returns all actions (per LSP spec)
-    assert!(filter_actions(Some(vec![])));
-
-    // Non-empty array triggers filtering
-    assert!(!filter_actions(Some(vec!["source.fixAll"])));
-}
-
-#[test]
-fn test_code_action_kind_constants() {
-    // Verify our custom code action kind string matches LSP conventions
-    let fix_all_rumdl = CodeActionKind::new("source.fixAll.rumdl");
-    assert_eq!(fix_all_rumdl.as_str(), "source.fixAll.rumdl");
-
-    // Verify it's a sub-kind of SOURCE_FIX_ALL
-    assert!(
-        fix_all_rumdl
-            .as_str()
-            .starts_with(CodeActionKind::SOURCE_FIX_ALL.as_str())
-    );
-}
-
 // ==================== Completion Tests ====================
 
 #[test]
@@ -14647,11 +14576,74 @@ async fn test_file_completion_inserts_a_destination_that_links_to_the_file() {
     );
 }
 
+/// Exercise a whole-document request. Each paragraph has one fixable
+/// warning, so four times the input also produces four times the edits.
+async fn code_action_time(count: u32, only: Option<CodeActionKind>) -> std::time::Duration {
+    let server = create_test_server();
+    server.rumdl_config.write().await.global.enable = vec!["MD009".into()];
+    let uri = Url::parse("untitled:actions.md").unwrap();
+    server.documents.write().await.insert(
+        uri.clone(),
+        DocumentEntry {
+            content: "abc def ghi 🎉 \n\n".repeat(count as usize),
+            version: Some(1),
+            from_disk: false,
+        },
+    );
+    let expected = if only.is_some() { 1 } else { count as usize * 2 + 1 };
+    let params = CodeActionParams {
+        text_document: TextDocumentIdentifier { uri: uri.clone() },
+        range: Range::new(Position::default(), Position::new(count * 2, 0)),
+        context: CodeActionContext {
+            only: only.map(|kind| vec![kind]),
+            ..Default::default()
+        },
+        work_done_progress_params: WorkDoneProgressParams::default(),
+        partial_result_params: PartialResultParams::default(),
+    };
+    let mut fastest = std::time::Duration::MAX;
+    for _ in 0..3 {
+        let start = std::time::Instant::now();
+        let actions = server.code_action(params.clone()).await.unwrap().unwrap();
+        fastest = fastest.min(start.elapsed());
+        assert_eq!(actions.len(), expected);
+        let CodeActionOrCommand::CodeAction(fix_all) = &actions[0] else {
+            panic!("expected Fix All")
+        };
+        let edit = &fix_all.edit.as_ref().unwrap().changes.as_ref().unwrap()[&uri][0];
+        assert_eq!(edit.new_text, "abc def ghi 🎉\n\n".repeat(count as usize));
+    }
+    fastest
+}
+
+#[tokio::test]
+async fn all_code_actions_linear_complexity() {
+    let short = code_action_time(250, None).await;
+    let long = code_action_time(1000, None).await;
+    println!("All actions scaling: {short:?} to {long:?}");
+    assert!(
+        long < short * 8,
+        "All actions took {short:?} for 250 warnings and {long:?} for 1000"
+    );
+}
+
+#[tokio::test]
+async fn fix_all_code_actions_linear_complexity() {
+    let short = code_action_time(250, Some(CodeActionKind::SOURCE_FIX_ALL)).await;
+    let long = code_action_time(1000, Some(CodeActionKind::SOURCE_FIX_ALL)).await;
+    println!("Fix All scaling: {short:?} to {long:?}");
+    assert!(
+        long < short * 8,
+        "Fix All took {short:?} for 250 warnings and {long:?} for 1000"
+    );
+}
+
 /// `only` names kinds hierarchically: a kind matches itself and the kinds
 /// beneath it after a `.`, never a longer or shorter spelling of a segment.
 #[tokio::test]
 async fn test_code_action_only_matches_whole_kind_segments() {
     let server = create_test_server();
+    server.rumdl_config.write().await.global.enable = vec!["MD019".into()];
     let uri = Url::from_file_path(test_temp_path("rumdl-code-action-only/doc.md")).unwrap();
     server.documents.write().await.insert(
         uri.clone(),
@@ -14662,10 +14654,15 @@ async fn test_code_action_only_matches_whole_kind_segments() {
         },
     );
 
-    let kinds_for = |only: &[&str]| {
+    let kinds_for = |only: Option<&[&str]>| {
         let server = server.clone();
         let uri = uri.clone();
-        let only = only.iter().map(|kind| CodeActionKind::from(kind.to_string())).collect();
+        let only = only.map(|kinds| {
+            kinds
+                .iter()
+                .map(|kind| CodeActionKind::from(kind.to_string()))
+                .collect()
+        });
         async move {
             let params = CodeActionParams {
                 text_document: TextDocumentIdentifier { uri },
@@ -14675,7 +14672,7 @@ async fn test_code_action_only_matches_whole_kind_segments() {
                 },
                 context: CodeActionContext {
                     diagnostics: vec![],
-                    only: Some(only),
+                    only,
                     trigger_kind: None,
                 },
                 work_done_progress_params: WorkDoneProgressParams::default(),
@@ -14685,7 +14682,7 @@ async fn test_code_action_only_matches_whole_kind_segments() {
                 .code_action(params)
                 .await
                 .unwrap()
-                .unwrap_or_default()
+                .expect("known document")
                 .into_iter()
                 .filter_map(|action| match action {
                     CodeActionOrCommand::CodeAction(action) => action.kind.map(|kind| kind.as_str().to_string()),
@@ -14693,17 +14690,19 @@ async fn test_code_action_only_matches_whole_kind_segments() {
                 })
                 .collect();
             kinds.sort();
-            kinds.dedup();
             kinds
         }
     };
 
-    // Positive controls: the exact kinds, their parents and the empty root kind.
-    assert_eq!(kinds_for(&[""]).await, ["quickfix", "source.fixAll.rumdl"]);
-    assert_eq!(kinds_for(&["quickfix"]).await, ["quickfix"]);
-    assert_eq!(kinds_for(&["source"]).await, ["source.fixAll.rumdl"]);
-    assert_eq!(kinds_for(&["source.fixAll"]).await, ["source.fixAll.rumdl"]);
-    assert_eq!(kinds_for(&["source.fixAll.rumdl"]).await, ["source.fixAll.rumdl"]);
+    let all = ["quickfix", "quickfix", "source.fixAll.rumdl"];
+    assert_eq!(kinds_for(None).await, all);
+    assert_eq!(kinds_for(Some(&[])).await, all);
+    assert_eq!(kinds_for(Some(&[""])).await, all);
+    assert_eq!(kinds_for(Some(&["quickfix", "source", "source.fixAll"])).await, all);
+    assert_eq!(kinds_for(Some(&["quickfix"])).await, ["quickfix", "quickfix"]);
+    for kind in ["source", "source.fixAll", "source.fixAll.rumdl"] {
+        assert_eq!(kinds_for(Some(&[kind])).await, ["source.fixAll.rumdl"]);
+    }
 
     // A kind is not a string prefix.
     for only in [
@@ -14713,7 +14712,7 @@ async fn test_code_action_only_matches_whole_kind_segments() {
         "quickfixes",
         "source.fixAll.rumdl.more",
     ] {
-        assert!(kinds_for(&[only]).await.is_empty(), "{only}");
+        assert!(kinds_for(Some(&[only])).await.is_empty(), "{only}");
     }
 }
 

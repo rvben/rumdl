@@ -3,11 +3,10 @@
 //! This module contains LSP-specific types and utilities for rumdl,
 //! following the Language Server Protocol specification.
 
-use super::position::{
-    analysis_range_to_lsp_range, byte_range_to_lsp_range, byte_ranges_to_lsp_ranges, char_column_to_utf16, utf16_len,
-};
+use super::position::{analysis_range_to_lsp_range, byte_ranges_to_lsp_ranges, char_column_to_utf16, utf16_len};
 use crate::rules::md013_line_length::MD013Config;
 use serde::{Deserialize, Serialize};
+use std::cell::LazyCell;
 use std::path::PathBuf;
 use tower_lsp::lsp_types::*;
 
@@ -192,9 +191,12 @@ pub fn warning_to_diagnostic(warning: &crate::rule::LintWarning, document_text: 
 /// count from, and the width of that mark in UTF-16 code units. The client counts
 /// the mark as a character of the first line.
 fn analysis_lines(document_text: &str) -> (Vec<&str>, u32) {
-    let analysis = crate::utils::bom::strip_bom(document_text);
     let mark_units = crate::utils::bom::utf16_len(document_text);
-    (analysis.lines().collect(), mark_units)
+    let mut lines: Vec<_> = document_text.lines().collect();
+    if let Some(first) = lines.first_mut() {
+        *first = crate::utils::bom::strip_bom(first);
+    }
+    (lines, mark_units)
 }
 
 fn diagnostic_in(warning: &crate::rule::LintWarning, lines: &[&str], mark_units: u32) -> Diagnostic {
@@ -251,103 +253,126 @@ fn diagnostic_in(warning: &crate::rule::LintWarning, lines: &[&str], mark_units:
     }
 }
 
-/// Create code actions from a rumdl warning
-/// Returns a vector of available actions: fix action (if available) and ignore actions
+/// Create quick fixes for one warning using the same conversion as a request.
 pub fn warning_to_code_actions(warning: &crate::rule::LintWarning, uri: &Url, document_text: &str) -> Vec<CodeAction> {
-    warning_to_code_actions_with_md013_config(warning, uri, document_text, None)
+    quick_fix_actions(&[warning], uri, document_text, None)
 }
 
-/// Like [`warning_to_code_actions`] but uses the provided MD013 configuration when
-/// generating the "Reflow paragraph" action, so the LSP action respects user-configured
-/// reflow mode, abbreviations, and length mode rather than using defaults.
-pub(crate) fn warning_to_code_actions_with_md013_config(
-    warning: &crate::rule::LintWarning,
+/// Resolve all edit positions in one pass over the document. An invalid range
+/// suppresses only the fix that contains it, including its other edits.
+fn edit_ranges(
+    warnings: &[&crate::rule::LintWarning],
+    text: &str,
+) -> std::collections::HashMap<std::ops::Range<usize>, Range> {
+    let offsets: Vec<_> = warnings
+        .iter()
+        .filter_map(|warning| warning.fix.as_ref())
+        .flat_map(|fix| std::iter::once(fix).chain(&fix.additional_edits))
+        .map(|edit| edit.range.clone())
+        .filter(|range| {
+            if range.start > range.end || range.end > text.len() {
+                log::warn!(
+                    "Failed to convert byte range {range:?} to LSP range for text of length {}",
+                    text.len()
+                );
+                return false;
+            }
+            true
+        })
+        .collect();
+    let Some(positions) = byte_ranges_to_lsp_ranges(text, &offsets) else {
+        return std::collections::HashMap::new();
+    };
+    offsets.into_iter().zip(positions).collect()
+}
+
+/// Build the quick fixes in warning order, sharing the document's line table
+/// and edit positions across all diagnostics in the requested range.
+pub(super) fn quick_fix_actions(
+    warnings: &[&crate::rule::LintWarning],
     uri: &Url,
     document_text: &str,
     md013_config: Option<&MD013Config>,
 ) -> Vec<CodeAction> {
     let mut actions = Vec::new();
-
-    // Add fix action if available (marked as preferred)
-    if let Some(fix_action) = create_fix_action(warning, uri, document_text) {
-        actions.push(fix_action);
+    if warnings.is_empty() {
+        return actions;
     }
+    let front_matter = front_matter_end(document_text);
+    let in_front_matter = |line: usize| front_matter.is_some_and(|end| line > 0 && line <= end);
+    let positions = edit_ranges(warnings, document_text);
+    let line_table = LazyCell::new(|| analysis_lines(document_text));
+    for warning in warnings {
+        // A warning without an applicable action needs neither a diagnostic
+        // nor a scan of the document to find its lines.
+        let diagnostic = LazyCell::new(|| diagnostic_in(warning, &line_table.0, line_table.1));
+        let mut push = |title, edits, preferred| {
+            actions.push(CodeAction {
+                title,
+                kind: Some(CodeActionKind::QUICKFIX),
+                diagnostics: Some(vec![diagnostic.clone()]),
+                edit: Some(WorkspaceEdit {
+                    changes: Some([(uri.clone(), edits)].into()),
+                    ..Default::default()
+                }),
+                is_preferred: Some(preferred),
+                ..Default::default()
+            });
+        };
 
-    // Add manual reflow action for MD013 when no fix is available
-    // This allows users to manually reflow paragraphs without enabling reflow globally
-    if warning.rule_name.as_deref() == Some("MD013")
-        && warning.fix.is_none()
-        && let Some(reflow_action) = create_reflow_action(warning, uri, document_text, md013_config)
-    {
-        actions.push(reflow_action);
+        if let Some(fix) = &warning.fix {
+            let edits: Option<Vec<_>> = std::iter::once(fix)
+                .chain(&fix.additional_edits)
+                .map(|edit| {
+                    Some(TextEdit {
+                        range: *positions.get(&edit.range)?,
+                        new_text: edit.replacement.clone(),
+                    })
+                })
+                .collect();
+            if let Some(edits) = edits {
+                push(format!("Fix: {}", warning.message), edits, true);
+            }
+            if warning.rule_name.as_deref() == Some("MD034")
+                && let Some(&range) = positions.get(&fix.range)
+                && let Some(edit) = convert_to_link_edit(&fix.replacement, range)
+            {
+                push("Convert to markdown link".to_string(), vec![edit], false);
+            }
+        }
+
+        // Reflow and HTML suppression comments can change front matter data.
+        if in_front_matter(warning.line) {
+            continue;
+        }
+        let Some(rule_id) = warning.rule_name.as_deref() else {
+            continue;
+        };
+        if rule_id == "MD013"
+            && warning.fix.is_none()
+            && let Some(edit) = reflow_edit(warning, document_text, md013_config)
+        {
+            push("Reflow paragraph".to_string(), vec![edit], false);
+        }
+        if let Some((title, edit)) = ignore_line_edit(rule_id, warning.line, &line_table.0, line_table.1) {
+            push(title, vec![edit], false);
+        }
     }
-
-    // Add convert-to-markdown-link action for MD034 (bare URLs)
-    // This provides an alternative to the default angle bracket fix
-    if warning.rule_name.as_deref() == Some("MD034")
-        && let Some(convert_action) = create_convert_to_link_action(warning, uri, document_text)
-    {
-        actions.push(convert_action);
-    }
-
-    // Add ignore-line action
-    if let Some(ignore_line_action) = create_ignore_line_action(warning, uri, document_text) {
-        actions.push(ignore_line_action);
-    }
-
     actions
 }
 
-/// Create a fix code action from a rumdl warning with fix
-fn create_fix_action(warning: &crate::rule::LintWarning, uri: &Url, document_text: &str) -> Option<CodeAction> {
-    if let Some(fix) = &warning.fix {
-        // The primary edit plus any additional edits this fix carries, as one
-        // atomic action: when any range has no LSP form, no action is offered.
-        // The ranges are converted together so the document is read once
-        // however many edits the fix holds.
-        let carried: Vec<&crate::rule::Fix> = std::iter::once(fix).chain(&fix.additional_edits).collect();
-        let byte_ranges: Vec<_> = carried.iter().map(|edit| edit.range.clone()).collect();
-        let edits: Vec<TextEdit> = byte_ranges_to_lsp_ranges(document_text, &byte_ranges)?
-            .into_iter()
-            .zip(&carried)
-            .map(|(range, edit)| TextEdit {
-                range,
-                new_text: edit.replacement.clone(),
-            })
-            .collect();
-
-        let mut changes = std::collections::HashMap::new();
-        changes.insert(uri.clone(), edits);
-
-        let workspace_edit = WorkspaceEdit {
-            changes: Some(changes),
-            document_changes: None,
-            change_annotations: None,
-        };
-
-        Some(CodeAction {
-            title: format!("Fix: {}", warning.message),
-            kind: Some(CodeActionKind::QUICKFIX),
-            diagnostics: Some(vec![warning_to_diagnostic(warning, document_text)]),
-            edit: Some(workspace_edit),
-            command: None,
-            is_preferred: Some(true),
-            disabled: None,
-            data: None,
-        })
-    } else {
-        None
-    }
+fn front_matter_end(text: &str) -> Option<usize> {
+    crate::rules::front_matter_utils::FrontMatterUtils::front_matter_boundary(crate::utils::bom::strip_bom(text))
+        .map(|(_, end)| end)
 }
 
-/// Create a manual reflow code action for MD013 line length warnings
+/// Create a manual reflow edit for MD013 line length warnings
 /// This allows users to manually reflow paragraphs even when reflow is disabled in config
-fn create_reflow_action(
+fn reflow_edit(
     warning: &crate::rule::LintWarning,
-    uri: &Url,
     document_text: &str,
     md013_config: Option<&MD013Config>,
-) -> Option<CodeAction> {
+) -> Option<TextEdit> {
     // Build reflow options from config when available, falling back to extracting
     // the line length from the warning message and using defaults for other fields.
     let options = if let Some(config) = md013_config {
@@ -370,9 +395,9 @@ fn create_reflow_action(
     // The paragraph is found in the text after the byte order mark, where the
     // warning's line numbers count; its byte offsets then address that text.
     let content = crate::utils::bom::strip_bom(&normalized);
-    // Front matter is data. Markdown paragraph reflow can join separate fields
-    // or change their values; only MD013's syntax-aware fixes may rewrite it.
-    if warning_is_in_frontmatter(warning, content) {
+    // Reflow works on this slice. Check its own leading mark too, so a
+    // second mark cannot expose metadata as a paragraph.
+    if front_matter_end(content).is_some_and(|end| warning.line > 0 && warning.line <= end) {
         return None;
     }
     let reflow_result =
@@ -400,25 +425,7 @@ fn create_reflow_action(
             .into_owned(),
     };
 
-    let mut changes = std::collections::HashMap::new();
-    changes.insert(uri.clone(), vec![edit]);
-
-    let workspace_edit = WorkspaceEdit {
-        changes: Some(changes),
-        document_changes: None,
-        change_annotations: None,
-    };
-
-    Some(CodeAction {
-        title: "Reflow paragraph".to_string(),
-        kind: Some(CodeActionKind::QUICKFIX),
-        diagnostics: Some(vec![warning_to_diagnostic(warning, document_text)]),
-        edit: Some(workspace_edit),
-        command: None,
-        is_preferred: Some(false), // Not preferred - manual action only
-        disabled: None,
-        data: None,
-    })
+    Some(edit)
 }
 
 /// Extract line length limit from MD013 warning message
@@ -437,20 +444,8 @@ fn extract_line_length_from_message(message: &str) -> Option<usize> {
 /// Create a "convert to markdown link" action for MD034 bare URL warnings
 /// This provides an alternative to the default angle bracket fix, allowing users
 /// to create proper markdown links with descriptive text
-fn create_convert_to_link_action(
-    warning: &crate::rule::LintWarning,
-    uri: &Url,
-    document_text: &str,
-) -> Option<CodeAction> {
-    // Get the fix from the warning
-    let fix = warning.fix.as_ref()?;
-
-    // Extract the URL from the fix replacement (format: "<https://example.com>" or "<user@example.com>")
-    // The MD034 fix wraps URLs in angle brackets
-    let url = extract_url_from_fix_replacement(&fix.replacement)?;
-
-    // Convert byte offsets to LSP range
-    let range = byte_range_to_lsp_range(document_text, fix.range.clone())?;
+fn convert_to_link_edit(replacement: &str, range: Range) -> Option<TextEdit> {
+    let url = extract_url_from_fix_replacement(replacement)?;
 
     // Create markdown link with the domain as link text
     // The user can then edit the link text manually
@@ -460,27 +455,7 @@ fn create_convert_to_link_action(
     let destination = link_destination(url);
     let new_text = format!("[{link_text}]({destination})");
 
-    let edit = TextEdit { range, new_text };
-
-    let mut changes = std::collections::HashMap::new();
-    changes.insert(uri.clone(), vec![edit]);
-
-    let workspace_edit = WorkspaceEdit {
-        changes: Some(changes),
-        document_changes: None,
-        change_annotations: None,
-    };
-
-    Some(CodeAction {
-        title: "Convert to markdown link".to_string(),
-        kind: Some(CodeActionKind::QUICKFIX),
-        diagnostics: Some(vec![warning_to_diagnostic(warning, document_text)]),
-        edit: Some(workspace_edit),
-        command: None,
-        is_preferred: Some(false), // Not preferred - user explicitly chooses this
-        disabled: None,
-        data: None,
-    })
+    Some(TextEdit { range, new_text })
 }
 
 /// Extract URL/email from MD034 fix replacement
@@ -536,26 +511,9 @@ fn extract_domain_for_placeholder(url: &str) -> &str {
     url.split("://").nth(1).and_then(|s| s.split('/').next()).unwrap_or(url)
 }
 
-/// Whether the warning belongs to front matter rather than Markdown prose.
-fn warning_is_in_frontmatter(warning: &crate::rule::LintWarning, document_text: &str) -> bool {
-    crate::rules::front_matter_utils::FrontMatterUtils::front_matter_boundary(crate::utils::bom::strip_bom(
-        document_text,
-    ))
-    .is_some_and(|(_, end)| warning.line > 0 && warning.line <= end)
-}
-
-/// Create an ignore-line code action that adds a rumdl-disable-line comment
-fn create_ignore_line_action(warning: &crate::rule::LintWarning, uri: &Url, document_text: &str) -> Option<CodeAction> {
-    // An HTML comment is Markdown syntax: inside front matter it can change a
-    // scalar value or invalidate the data instead of suppressing the warning.
-    if warning_is_in_frontmatter(warning, document_text) {
-        return None;
-    }
-    let rule_id = warning.rule_name.as_ref()?;
-    let warning_line = warning.line.saturating_sub(1);
-
-    // Find the end of the line where the warning occurs
-    let lines: Vec<&str> = document_text.lines().collect();
+/// Append a disable comment at the end of the editor line.
+fn ignore_line_edit(rule_id: &str, line: usize, lines: &[&str], mark_units: u32) -> Option<(String, TextEdit)> {
+    let warning_line = line.saturating_sub(1);
     let line_content = lines.get(warning_line)?;
 
     // Check if this line already has a rumdl-disable-line comment
@@ -567,13 +525,13 @@ fn create_ignore_line_action(warning: &crate::rule::LintWarning, uri: &Url, docu
     // Calculate position at end of line
     let line_end = Position {
         line: warning_line as u32,
-        character: utf16_len(line_content),
+        character: utf16_len(line_content) + if warning_line == 0 { mark_units } else { 0 },
     };
 
     // A readable name says what the rule checks, so the comment left behind
     // explains itself without a lookup. Both spellings are accepted wherever a
     // rule is named, and the ID stands in for a rule the registry has no name for.
-    let rule_label = crate::config::primary_alias(rule_id).unwrap_or(rule_id.as_str());
+    let rule_label = crate::config::primary_alias(rule_id).unwrap_or(rule_id);
     let comment = format!(" <!-- rumdl-disable-line {rule_label} -->");
 
     let edit = TextEdit {
@@ -584,35 +542,31 @@ fn create_ignore_line_action(warning: &crate::rule::LintWarning, uri: &Url, docu
         new_text: comment,
     };
 
-    let mut changes = std::collections::HashMap::new();
-    changes.insert(uri.clone(), vec![edit]);
-
     let title = if rule_label == rule_id {
         format!("Ignore {rule_id} for this line")
     } else {
         format!("Ignore {rule_label} ({rule_id}) for this line")
     };
 
-    Some(CodeAction {
-        title,
-        kind: Some(CodeActionKind::QUICKFIX),
-        diagnostics: Some(vec![warning_to_diagnostic(warning, document_text)]),
-        edit: Some(WorkspaceEdit {
-            changes: Some(changes),
-            document_changes: None,
-            change_annotations: None,
-        }),
-        command: None,
-        is_preferred: Some(false), // Fix action is preferred
-        disabled: None,
-        data: None,
-    })
+    Some((title, edit))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::rule::{Fix, LintWarning, Severity};
+
+    fn ignore_action(warning: &LintWarning, uri: &Url, text: &str) -> Option<CodeAction> {
+        warning_to_code_actions(warning, uri, text)
+            .into_iter()
+            .find(|action| action.title.starts_with("Ignore "))
+    }
+
+    fn reflow_action(warning: &LintWarning, uri: &Url, text: &str) -> Option<CodeAction> {
+        warning_to_code_actions(warning, uri, text)
+            .into_iter()
+            .find(|action| action.title == "Reflow paragraph")
+    }
 
     #[test]
     fn test_rumdl_lsp_config_default() {
@@ -919,7 +873,7 @@ mod tests {
             );
             let marked = format!("\u{feff}{plain}");
             let edit = |text: &str| {
-                let action = create_reflow_action(&warning, &uri, text, None).expect("reflow action");
+                let action = reflow_action(&warning, &uri, text).expect("reflow action");
                 action.edit.unwrap().changes.unwrap().remove(&uri).unwrap().remove(0)
             };
             let (plain_edit, marked_edit) = (edit(&plain), edit(&marked));
@@ -933,6 +887,67 @@ mod tests {
             if ending == "\r\n" {
                 assert!(!marked_edit.new_text.replace("\r\n", "").contains('\n'));
             }
+        }
+    }
+
+    #[test]
+    fn reflow_does_not_rewrite_front_matter_after_a_second_byte_order_mark() {
+        let uri = Url::parse("untitled:marked.md").unwrap();
+        let text = format!("\u{feff}\u{feff}---\nkey: {}\n---\n", "word ".repeat(22));
+        let warning = LintWarning {
+            line: 2,
+            column: 81,
+            end_line: 2,
+            end_column: 116,
+            rule_name: Some("MD013".into()),
+            message: "Line length 115 exceeds 80 characters".into(),
+            severity: Severity::Warning,
+            fix: None,
+        };
+        assert!(reflow_action(&warning, &uri, &text).is_none());
+    }
+
+    #[test]
+    fn empty_action_performance_is_independent_of_body_size() {
+        let uri = Url::parse("untitled:metadata.md").unwrap();
+        let warning = LintWarning {
+            line: 1,
+            column: 1,
+            end_line: 1,
+            end_column: 4,
+            rule_name: Some("MD072".into()),
+            message: "Missing required key".into(),
+            severity: Severity::Warning,
+            fix: None,
+        };
+        let time = |warning: &LintWarning, prefix: &str, count| {
+            let text = format!("{prefix}{}", "body\n".repeat(count));
+            let mut fastest = std::time::Duration::MAX;
+            for _ in 0..5 {
+                let start = std::time::Instant::now();
+                for _ in 0..10 {
+                    assert!(warning_to_code_actions(warning, &uri, &text).is_empty());
+                }
+                fastest = fastest.min(start.elapsed());
+            }
+            fastest
+        };
+        let metadata = "---\ndate: 2026-01-01\n---\n";
+        let invalid = LintWarning {
+            fix: Some(Fix::new(900_000..900_001, String::new())),
+            ..warning.clone()
+        };
+        let unnamed = LintWarning {
+            rule_name: None,
+            ..warning.clone()
+        };
+        for (warning, prefix) in [(&warning, metadata), (&unnamed, "Hello\n"), (&invalid, metadata)] {
+            let short = time(warning, prefix, 1000);
+            let long = time(warning, prefix, 100_000);
+            assert!(
+                long < short * 8,
+                "Empty actions for {warning:?} took {short:?} and {long:?}"
+            );
         }
     }
 
@@ -972,8 +987,8 @@ mod tests {
                         end_line: 5,
                         ..warning
                     };
-                    assert!(create_reflow_action(&prose_warning, &uri, &content, None).is_some());
-                    assert!(create_ignore_line_action(&prose_warning, &uri, &content).is_some());
+                    assert!(reflow_action(&prose_warning, &uri, &content).is_some());
+                    assert!(ignore_action(&prose_warning, &uri, &content).is_some());
                     let fix_warning = LintWarning {
                         fix: Some(crate::rule::Fix {
                             range: content.find(field).unwrap()..content.find(field).unwrap() + field.len(),
@@ -1016,7 +1031,7 @@ mod tests {
                         severity: Severity::Warning,
                         fix: None,
                     };
-                    assert!(create_reflow_action(&warning, &uri, &content, None).is_none());
+                    assert!(reflow_action(&warning, &uri, &content).is_none());
                     let actions = warning_to_code_actions(&warning, &uri, &content);
                     assert_eq!(actions.len(), 1, "unexpected actions: {actions:?}");
                     assert!(actions[0].title.starts_with("Ignore "));
@@ -1089,6 +1104,42 @@ mod tests {
         assert_eq!(edits[0].new_text, "Fixed\nContent");
         assert_eq!(edits[0].range.start.line, 1);
         assert_eq!(edits[0].range.start.character, 0);
+    }
+
+    #[test]
+    fn batched_quick_fixes_keep_ranges_and_fail_independently() {
+        let text = "\u{feff}🎉a \r\nb \r\n";
+        let uri = Url::parse("untitled:batch.md").unwrap();
+        let warning = |line, column, fix| LintWarning {
+            line,
+            column,
+            end_line: line,
+            end_column: column + 1,
+            rule_name: Some("MD009".into()),
+            message: "Trailing space".into(),
+            severity: Severity::Warning,
+            fix: Some(fix),
+        };
+        let last = warning(2, 2, Fix::new(12..13, String::new()));
+        let invalid = warning(
+            1,
+            3,
+            Fix::with_additional_edits(8..9, String::new(), vec![Fix::new(15..16, String::new())]),
+        );
+        let first = warning(1, 3, Fix::new(8..9, String::new()));
+        let actions = quick_fix_actions(&[&last, &invalid, &first], &uri, text, None);
+        let edit = |action: &CodeAction| action.edit.as_ref().unwrap().changes.as_ref().unwrap()[&uri][0].clone();
+        // The middle warning still offers Ignore, with no partial fix.
+        assert_eq!(actions.len(), 5);
+        assert_eq!(
+            edit(&actions[0]).range,
+            Range::new(Position::new(1, 1), Position::new(1, 2))
+        );
+        assert!(actions[2].title.starts_with("Ignore "));
+        let range = Range::new(Position::new(0, 4), Position::new(0, 5));
+        assert_eq!(edit(&actions[3]).range, range);
+        assert_eq!(actions[3].diagnostics.as_ref().unwrap()[0].range, range);
+        assert_eq!(edit(&actions[4]).range.start, range.end);
     }
 
     #[test]
@@ -1329,7 +1380,7 @@ mod tests {
         let document = "Line 1\nLine 2\nLine 3\nLine 4\nThis is a very long line that exceeds the limit\nLine 6";
         let uri = Url::parse("file:///test.md").unwrap();
 
-        let action = create_ignore_line_action(&warning, &uri, document).unwrap();
+        let action = ignore_action(&warning, &uri, document).unwrap();
 
         assert_eq!(action.title, "Ignore line-length (MD013) for this line");
         assert_eq!(action.is_preferred, Some(false));
@@ -1389,7 +1440,7 @@ mod tests {
             .find(|w| w.rule_name.as_deref() == Some("MD013"))
             .expect("control: the long line must be reported before the comment is added");
 
-        let action = create_ignore_line_action(warning, &uri, &document).unwrap();
+        let action = ignore_action(warning, &uri, &document).unwrap();
         let disabled = apply_ignore_line_edit(&action, &uri, &document);
         assert!(
             disabled.contains("<!-- rumdl-disable-line line-length -->"),
@@ -1425,7 +1476,7 @@ mod tests {
         };
         let uri = Url::parse("file:///test.md").unwrap();
 
-        let action = create_ignore_line_action(&warning, &uri, "text").unwrap();
+        let action = ignore_action(&warning, &uri, "text").unwrap();
         assert_eq!(action.title, "Ignore MD999 for this line");
         let edit = action.edit.unwrap();
         let file_edits = edit.changes.unwrap();
@@ -1452,7 +1503,7 @@ mod tests {
         let document = "This is a line <!-- rumdl-disable-line MD013 -->";
         let uri = Url::parse("file:///test.md").unwrap();
 
-        let action = create_ignore_line_action(&warning, &uri, document);
+        let action = ignore_action(&warning, &uri, document);
 
         // Should not offer the action if comment already exists
         assert!(action.is_none());
@@ -1475,7 +1526,7 @@ mod tests {
         let document = "This is a line <!-- markdownlint-disable-line MD013 -->";
         let uri = Url::parse("file:///test.md").unwrap();
 
-        let action = create_ignore_line_action(&warning, &uri, document);
+        let action = ignore_action(&warning, &uri, document);
 
         // Should not offer the action if markdownlint comment exists
         assert!(action.is_none());

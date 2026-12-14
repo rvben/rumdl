@@ -14,7 +14,7 @@ use crate::rule::FixCapability;
 use crate::rules;
 
 use super::server::RumdlLanguageServer;
-use super::types::{IndexState, warning_to_code_actions_with_md013_config, warnings_to_diagnostics};
+use super::types::{IndexState, quick_fix_actions, warnings_to_diagnostics};
 use crate::rules::md013_line_length::MD013Config;
 
 /// `config` with the document's own `rumdl-configure-file` overrides applied.
@@ -586,8 +586,37 @@ impl RumdlLanguageServer {
             .into_owned()
     }
 
-    /// Get code actions for diagnostics at a position
+    #[cfg(test)]
     pub(super) async fn get_code_actions(&self, uri: &Url, text: &str, range: Range) -> Result<Vec<CodeAction>> {
+        self.requested_code_actions(uri, text, range, &[]).await
+    }
+
+    pub(super) async fn requested_code_actions(
+        &self,
+        uri: &Url,
+        text: &str,
+        range: Range,
+        only: &[CodeActionKind],
+    ) -> Result<Vec<CodeAction>> {
+        // Match whole kind segments before building any edits. An empty
+        // list and the root kind both request every supported action.
+        let requested = |kind: &CodeActionKind| {
+            only.is_empty()
+                || only.iter().any(|parent| {
+                    let parent = parent.as_str();
+                    parent.is_empty()
+                        || kind
+                            .as_str()
+                            .strip_prefix(parent)
+                            .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+                })
+        };
+        let quick_fixes = requested(&CodeActionKind::QUICKFIX);
+        let fix_all_kind = CodeActionKind::new("source.fixAll.rumdl");
+        let fix_all = requested(&fix_all_kind);
+        if !quick_fixes && !fix_all {
+            return Ok(Vec::new());
+        }
         if !super::reads_as_markdown(uri) || self.should_exclude_uri(uri).await {
             return Ok(Vec::new());
         }
@@ -627,11 +656,6 @@ impl RumdlLanguageServer {
             }
         }
 
-        // Extract MD013 config once so the "Reflow paragraph" action respects user settings,
-        // including the document's own `rumdl-configure-file` overrides.
-        let md013_config =
-            MD013Config::from_document_config(&with_inline_overrides(rumdl_config.clone(), text, file_path.as_deref()));
-
         let run = crate::document_run::DocumentRun::new(text, &filtered_rules, &rumdl_config);
         let run = match file_path.as_deref() {
             Some(path) => run.file_path(path),
@@ -641,27 +665,30 @@ impl RumdlLanguageServer {
             Ok(warnings) => {
                 let mut actions = Vec::new();
 
-                for warning in &warnings {
-                    // Offer a warning's quick fixes whenever the requested range overlaps the
-                    // warning's full span, not just its anchor line. A diagnostic can cover
-                    // several lines (e.g. a reflowed paragraph), and editors request code
-                    // actions for the cursor's line; matching only the anchor line left the
-                    // light-bulb popup empty when the cursor sat on a later line of the span.
-                    let warning_start = warning.line.saturating_sub(1) as u32;
-                    let warning_end = warning.end_line.saturating_sub(1).max(warning.line.saturating_sub(1)) as u32;
-                    if warning_start <= range.end.line && warning_end >= range.start.line {
-                        // Get all code actions for this warning (fix + ignore actions)
-                        let mut warning_actions =
-                            warning_to_code_actions_with_md013_config(warning, uri, text, Some(&md013_config));
-                        actions.append(&mut warning_actions);
-                    }
+                if quick_fixes {
+                    // Extract MD013 config once so the "Reflow paragraph" action respects user settings,
+                    // including the document's own `rumdl-configure-file` overrides.
+                    let md013_config = MD013Config::from_document_config(&with_inline_overrides(
+                        rumdl_config.clone(),
+                        text,
+                        file_path.as_deref(),
+                    ));
+
+                    // A warning may span several lines. Include it even when
+                    // the cursor is on a later line of the affected paragraph.
+                    let selected: Vec<_> = warnings
+                        .iter()
+                        .filter(|warning| {
+                            let start = warning.line.saturating_sub(1) as u32;
+                            let end = warning.end_line.saturating_sub(1).max(warning.line.saturating_sub(1)) as u32;
+                            start <= range.end.line && end >= range.start.line
+                        })
+                        .collect();
+                    actions = quick_fix_actions(&selected, uri, text, Some(&md013_config));
                 }
 
-                // Count fixable warnings across the entire document for the fixAll gate.
-                // source.fixAll.rumdl applies to the whole file, not just the requested range.
-                let fixable_count = warnings.iter().filter(|w| w.fix.is_some()).count();
-
-                if fixable_count > 0 {
+                // Fix All always covers the document, even for a cursor request.
+                if fix_all && warnings.iter().any(|warning| warning.fix.is_some()) {
                     // "Fix all" applies the fixes `rumdl fmt` applies: a rule's fixes
                     // count when configuration lets it fix (`unfixable`, `fixable`) and
                     // the rule, as this document configures it, is not Unfixable. The
@@ -697,7 +724,7 @@ impl RumdlLanguageServer {
 
                         let fix_all_action = CodeAction {
                             title: format!("Fix all rumdl issues ({total_fixable} fixable)"),
-                            kind: Some(CodeActionKind::new("source.fixAll.rumdl")),
+                            kind: Some(fix_all_kind),
                             diagnostics: Some(Vec::new()),
                             edit: Some(WorkspaceEdit {
                                 changes: Some(
