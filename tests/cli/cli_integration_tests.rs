@@ -2177,6 +2177,31 @@ fn stdin_check_moves_findings_to_stderr_on_request() {
 }
 
 #[test]
+fn fmt_keeps_obsidian_comment_fences_separate_from_body_code() {
+    for comment in [
+        "%%\n~~~\n%%",
+        "%%\n```\n-   literal\n```\n%%",
+        "> %%\n> ~~~\n> %%",
+        "Text %% hidden\n~~~\n%% visible.",
+        "%%\n~~~\n<!-- rumdl-disable MD040 -->\n%%",
+    ] {
+        let prefix = format!("# Page\n\n{comment}\n\n");
+        for (input, expected) in [
+            ("Body.\n", "Body.\n"),
+            ("~~~\nreal\n~~~\n", "~~~text\nreal\n~~~\n"),
+            ("~~~text\nreal\n~~~\n", "~~~text\nreal\n~~~\n"),
+        ] {
+            cargo_bin_cmd!("rumdl")
+                .args(["fmt", "--isolated", "--no-cache", "--flavor", "obsidian", "-"])
+                .write_stdin(format!("{prefix}{input}"))
+                .assert()
+                .success()
+                .stdout(format!("{prefix}{expected}"));
+        }
+    }
+}
+
+#[test]
 fn fmt_keeps_yaml_document_separators_in_code_after_a_thematic_break() {
     for (intro, fence) in [
         ("# Example", "~~~"),

@@ -686,12 +686,17 @@ impl<'a> LintContext<'a> {
             text_start_lines,
             definitions: parser_definitions,
         } = profile_section!("Shared Markdown parse", profile, {
-            proof_parsed.unwrap_or_else(|| {
+            let parsed = proof_parsed.unwrap_or_else(|| {
                 handoff.map_or_else(
                     || document_parser::ParsedDocument::parse(content, &line_offsets),
                     |document| document.into_document(content),
                 )
-            })
+            });
+            if flavor == MarkdownFlavor::Obsidian {
+                parsed.resolve_obsidian_fences(content, &line_offsets)
+            } else {
+                parsed
+            }
         });
         let body_start = line_offsets.get(front_matter_end).copied().unwrap_or(content.len());
         let mut code_blocks = parse_result.code_blocks;
@@ -709,7 +714,7 @@ impl<'a> LintContext<'a> {
         // Native MDX sees fenced code in JSX children where CommonMark sees
         // raw HTML. Establish code ownership before classifying comments and
         // containers, so all of the byte ranges and per-fence metadata agree.
-        let code_block_details = if let Some(mdx) = &mut mdx_context {
+        let mut code_block_details = if let Some(mdx) = &mut mdx_context {
             code_blocks.clone_from(&mdx.code_blocks);
             code_span_ranges.clone_from(&mdx.code_spans);
             mdx.take_code_block_details(content, parse_result.code_block_details)
@@ -841,6 +846,13 @@ impl<'a> LintContext<'a> {
             })
             .chain(mdx_context.iter().flat_map(mdx::MdxContext::javascript_ranges))
             .collect();
+        // Literal examples in Obsidian comments can contain HTML delimiters
+        // even when the comment cuts a fence short.
+        let comment_code_block_ranges = if flavor == MarkdownFlavor::Obsidian {
+            parser_code_blocks.as_slice()
+        } else {
+            comment_code_block_ranges.as_slice()
+        };
         // Start after front matter so a comment-shaped YAML value cannot pair
         // with a delimiter in the Markdown body.
         let html_comment_scan = profile_section!(
@@ -849,7 +861,7 @@ impl<'a> LintContext<'a> {
             crate::utils::skip_context::scan_html_comments(
                 content,
                 &code_span_ranges,
-                &comment_code_block_ranges,
+                comment_code_block_ranges,
                 body_start
             )
         );
@@ -1267,7 +1279,7 @@ impl<'a> LintContext<'a> {
             &obsidian_comment_ranges,
             content,
             &code_span_ranges,
-            &comment_code_block_ranges,
+            comment_code_block_ranges,
             body_start,
         );
 
@@ -1328,6 +1340,12 @@ impl<'a> LintContext<'a> {
             );
             obsidian_comment_ranges = obsidian_rescan.ranges;
             unterminated_obsidian_comment = obsidian_rescan.unterminated;
+        }
+
+        // Keep literal examples protected from prose rules, but do not
+        // expose their markers as editable fences.
+        if !obsidian_comment_ranges.is_empty() {
+            code_block_details.retain(|block| !Self::binary_search_ranges(&obsidian_comment_ranges, block.start));
         }
 
         // Detect MyST role syntax ({role}`content`)

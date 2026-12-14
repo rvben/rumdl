@@ -4549,6 +4549,94 @@ fn test_unterminated_html_comment_range_stops_at_its_container() {
 }
 
 #[test]
+fn obsidian_hidden_fences_preserve_visible_code_and_link_offsets() {
+    let content = concat!(
+        "---\r\ntitle: '%%'\r\n---\r\n",
+        "~~~text\r\n%%\r\n~~~\r\n\r\n",
+        "É %% hidden\r\n~~~\r\n%% visible\r\n\r\n",
+        "```rust\r\n%%\r\n```\r\n\r\n",
+        "%%\r\n```\r\n%%\r\n\r\n",
+        "[Visible](page.md) and `code`.\r\n",
+    );
+    let ctx = LintContext::new(content, MarkdownFlavor::Obsidian, None);
+    assert_eq!(ctx.unterminated_obsidian_comment(), None);
+    assert_eq!(ctx.code_block_details.len(), 2);
+    for (block, marker) in ctx.code_block_details.iter().zip(["~~~text", "```rust"]) {
+        assert_eq!(block.start, content.find(marker).unwrap());
+        assert!(block.closed);
+        assert!(!ctx.is_in_obsidian_comment(block.start));
+    }
+    assert!(ctx.is_in_obsidian_comment(content.find("~~~\r\n%%").unwrap()));
+    assert!(ctx.is_in_obsidian_comment(content.find("```\r\n%%").unwrap()));
+    assert!(!ctx.is_in_obsidian_comment(content.find("visible").unwrap()));
+    let link = ctx.link_starting_at(content.find("[Visible]").unwrap()).unwrap();
+    assert_eq!(link.url, "page.md");
+    assert!(ctx.is_in_code_span_byte(content.find("code").unwrap()));
+}
+
+#[test]
+fn obsidian_closer_after_hidden_code_stays_outside_indented_code() {
+    for comment in [
+        "%%\n~~~\nhidden words %%",
+        "%%\n~~~\n    %%",
+        "%%\n~~~\n\t%%",
+        "%%\n-   ~~~\n    %%",
+        "> %%\n> ~~~\n> hidden %%",
+        "%%\n~~~mermaid\n%% note\ngraph TD\n~~~\n%%",
+        "%%\n~~~mermaid\n%% note\ngraph TD\n~~~\nHidden caption.\n%%",
+        "%%\n~~~mermaid\n%% a\n~~~\n\n~~~mermaid\n%% b\n~~~\n%%",
+    ] {
+        let content = format!("{comment}\n\nVisible prose.\n\n~~~\nreal\n~~~\n");
+        let ctx = LintContext::new(&content, MarkdownFlavor::Obsidian, None);
+        assert_eq!(ctx.unterminated_obsidian_comment(), None, "{comment}");
+        assert!(
+            !ctx.is_in_obsidian_comment(content.find("Visible").unwrap()),
+            "{comment}"
+        );
+        assert_eq!(ctx.code_block_details.len(), 1, "{comment}");
+        assert_eq!(ctx.code_block_details[0].start, content.find("~~~\nreal").unwrap());
+    }
+}
+
+#[test]
+fn obsidian_repeated_hidden_fences_keep_the_enclosing_list() {
+    let content =
+        "- a\n  - %%\n    ~~~\n    %%\n\n    %%\n    ~~~\n    %%\n\n    ```js\n    code\n    ```\n\nVisible prose.\n";
+    let ctx = LintContext::new(content, MarkdownFlavor::Obsidian, None);
+    assert_eq!(ctx.unterminated_obsidian_comment(), None);
+    assert_eq!(ctx.code_block_details.len(), 1);
+    let block = &ctx.code_block_details[0];
+    assert_eq!(block.start, content.find("```js").unwrap());
+    assert!(block.is_fenced && block.closed);
+    assert_eq!(block.enclosing.len(), 2);
+    assert!(!ctx.is_in_obsidian_comment(content.find("Visible").unwrap()));
+}
+
+#[test]
+fn obsidian_balanced_examples_keep_inline_and_html_boundaries() {
+    for (before, after) in [("stray `", ""), ("", "Use `%%` here.\n")] {
+        let content =
+            format!("%% {before}\n~~~html\n<!--\n~~~\n{after}%% visible `code`\n\nVisible prose.\n\n<!-- done -->\n");
+        let ctx = LintContext::new(&content, MarkdownFlavor::Obsidian, None);
+        assert_eq!(ctx.unterminated_obsidian_comment(), None);
+        assert!(ctx.code_block_details.is_empty());
+        assert!(!ctx.is_in_obsidian_comment(content.find("visible").unwrap()));
+        assert!(ctx.is_in_code_span_byte(content.find("code").unwrap()));
+        assert!(!ctx.is_in_html_comment(content.find("Visible").unwrap()));
+    }
+}
+
+#[test]
+fn obsidian_comment_ignores_a_delimiter_in_inline_code_before_a_visible_fence() {
+    let content = "%% Use `%%` here %%\n\n~~~\nbody\n~~~\n";
+    let ctx = LintContext::new(content, MarkdownFlavor::Obsidian, None);
+    assert!(ctx.is_in_obsidian_comment(content.find("here").unwrap()));
+    assert_eq!(ctx.unterminated_obsidian_comment(), None);
+    assert_eq!(ctx.code_block_details.len(), 1);
+    assert_eq!(ctx.code_block_details[0].start, content.find("~~~").unwrap());
+}
+
+#[test]
 fn test_html_opener_a_closed_obsidian_pair_hides_gets_no_range() {
     use crate::config::MarkdownFlavor;
     // The `<!--` sits between a pair of `%%`, so Obsidian removes it before

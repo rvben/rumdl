@@ -74,7 +74,22 @@ also supported
 %%
 ```
 
-Rules affected: MD011, MD012, MD034, MD037, MD044, MD049, MD061, MD064, MD069
+A fence inside a comment is literal text, even when it has no matching fence
+before the closing `%%`. For example, `rumdl fmt` leaves the three tildes below
+alone and checks the paragraph after the comment as prose.
+
+```markdown
+%%
+~~~
+%%
+
+This paragraph is visible.
+```
+
+In a real code block or inline code span, `%%` is literal text.
+
+Rules affected include MD011, MD012, MD031, MD034, MD037, MD040, MD044, MD046,
+MD048, MD049, MD061, MD064, MD069 and MD086.
 
 ### Highlights
 

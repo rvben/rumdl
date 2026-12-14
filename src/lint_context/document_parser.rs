@@ -19,6 +19,7 @@ pub(crate) mod blocks;
 
 pub(crate) mod handoff;
 mod native;
+mod obsidian;
 
 pub(crate) struct ParsedDocument<'a> {
     pub(super) front_matter_end: usize,
