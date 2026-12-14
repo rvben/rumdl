@@ -14139,11 +14139,61 @@ async fn reflow_preserves_editor_boundaries_across_a_lone_cr() {
 }
 
 #[tokio::test]
+async fn reflow_groups_selected_diagnostics_by_paragraph_and_keeps_line_actions() {
+    let server = create_test_server();
+    server.rumdl_config.write().await.global.enable = vec!["MD013".into()];
+    let uri = Url::parse("untitled:paragraphs.md").unwrap();
+    let long = "one two three four five six seven eight nine ten ".repeat(3);
+    let line = long.trim_end();
+    let text = format!("\u{feff}{line}\r\n{line}\r\n\r\n{line}\r\n{line}");
+    let all = Range::new(Position::default(), server.get_end_position(&text));
+    let actions = server.get_code_actions(&uri, &text, all).await.unwrap();
+    let reflows: Vec<_> = actions.iter().filter(|a| a.title == "Reflow paragraph").collect();
+    assert_eq!(reflows.len(), 2, "one reflow per paragraph");
+    let lines = |action: &CodeAction| {
+        action
+            .diagnostics
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|d| d.range.start.line)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(lines(reflows[0]), [0, 1]);
+    assert_eq!(lines(reflows[1]), [3, 4]);
+    let ignored: Vec<_> = actions
+        .iter()
+        .filter(|a| a.title.starts_with("Ignore "))
+        .map(lines)
+        .collect();
+    assert_eq!(ignored, [[0], [1], [3], [4]]);
+
+    // Both paragraphs have identical prose. Only the selected one may change.
+    let applied = apply_code_action(reflows[0], &uri, &text);
+    let first = applied
+        .strip_prefix('\u{feff}')
+        .unwrap()
+        .strip_suffix(&format!("\r\n\r\n{line}\r\n{line}"))
+        .unwrap();
+    assert_eq!(first.replace("\r\n", " "), format!("{line} {line}"));
+    let cursor = Position::new(4, 90);
+    let selected = server
+        .get_code_actions(&uri, &text, Range::new(cursor, cursor))
+        .await
+        .unwrap();
+    let single = selected.iter().find(|a| a.title == "Reflow paragraph").unwrap();
+    assert_eq!(lines(single), [4]);
+    assert_eq!(single.edit, reflows[1].edit);
+}
+
+#[tokio::test]
 async fn paragraph_reflow_code_actions_linear_complexity() {
     #[derive(Debug, Clone, Copy)]
     enum Document {
         Crlf,
         Mixed,
+        SingleParagraph,
+        AfterToml,
         Metadata,
     }
 
@@ -14152,11 +14202,14 @@ async fn paragraph_reflow_code_actions_linear_complexity() {
         server.rumdl_config.write().await.global.enable = vec!["MD013".into()];
         let uri = Url::parse("untitled:reflow.md").unwrap();
         let long = format!("{}end\r\n", "word ".repeat(24));
-        let metadata = matches!(document, Document::Metadata);
         let content = match document {
             Document::Crlf => format!("{long}\r\n").repeat(count as usize),
             // LF blank lines put every CRLF paragraph through ending restoration.
             Document::Mixed => format!("{long}\n").repeat(count as usize),
+            Document::SingleParagraph => long.repeat(count as usize),
+            // Without a blank line, the proposed edit would include the closing
+            // delimiter. Reject the entire span once, even for many warnings.
+            Document::AfterToml => format!("+++\r\nx = 1\r\n+++\r\n{}", long.repeat(count as usize)),
             Document::Metadata => {
                 // These warnings must be rejected before attempting to reflow
                 // the entire metadata block for each field.
@@ -14192,28 +14245,41 @@ async fn paragraph_reflow_code_actions_linear_complexity() {
             let start = std::time::Instant::now();
             let actions = server.code_action(params.clone()).await.unwrap().unwrap();
             fastest = fastest.min(start.elapsed());
-            assert_eq!(actions.len(), count as usize * if metadata { 1 } else { 2 });
-            let mut line = 0;
+            let (paragraphs, lines_per_paragraph) = match document {
+                Document::Crlf | Document::Mixed => (count, 1),
+                Document::SingleParagraph => (1, count),
+                Document::Metadata | Document::AfterToml => (0, 0),
+            };
+            assert_eq!(actions.len(), (count + paragraphs) as usize);
+            let mut seen = 0;
             for action in actions {
                 let CodeActionOrCommand::CodeAction(action) = action else {
                     panic!("expected an edit")
                 };
                 if action.title == "Reflow paragraph" {
+                    let line = seen * 2;
+                    assert_eq!(action.diagnostics.as_ref().unwrap().len(), lines_per_paragraph as usize);
                     let edit = &action.edit.as_ref().unwrap().changes.as_ref().unwrap()[&uri][0];
                     assert_eq!(
                         edit.range,
-                        Range::new(Position::new(line, 0), Position::new(line + 1, 0))
+                        Range::new(Position::new(line, 0), Position::new(line + lines_per_paragraph, 0))
                     );
                     assert!(edit.new_text.contains("\r\nword ") && edit.new_text.ends_with("end\r\n"));
-                    line += 2;
+                    seen += 1;
                 }
             }
-            assert_eq!(line, if metadata { 0 } else { count * 2 });
+            assert_eq!(seen, paragraphs);
         }
         fastest
     }
 
-    for (count, document) in [(100, Document::Crlf), (25, Document::Metadata), (300, Document::Mixed)] {
+    for (count, document) in [
+        (100, Document::Crlf),
+        (25, Document::Metadata),
+        (300, Document::Mixed),
+        (64, Document::SingleParagraph),
+        (64, Document::AfterToml),
+    ] {
         let short = elapsed(count, document).await;
         let long = elapsed(count * 4, document).await;
         println!("Reflow scaling: {short:?} to {long:?} ({document:?})");

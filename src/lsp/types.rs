@@ -302,23 +302,21 @@ pub(super) fn quick_fix_actions(
     let in_front_matter = |line: usize| front_matter.is_some_and(|end| line > 0 && line <= end);
     let positions = edit_ranges(warnings, document_text);
     let line_table = LazyCell::new(|| analysis_lines(document_text));
-    let reflow = LazyCell::new(|| ReflowEdits::new(document_text, &line_table.0, md013_config));
-    for warning in warnings {
+    let mut reflows = None;
+    for (index, warning) in warnings.iter().enumerate() {
         // A warning without an applicable action needs neither a diagnostic
         // nor a scan of the document to find its lines.
         let diagnostic = LazyCell::new(|| diagnostic_in(warning, &line_table.0, line_table.1));
-        let mut push = |title, edits, preferred| {
-            actions.push(CodeAction {
-                title,
-                kind: Some(CodeActionKind::QUICKFIX),
-                diagnostics: Some(vec![diagnostic.clone()]),
-                edit: Some(WorkspaceEdit {
-                    changes: Some([(uri.clone(), edits)].into()),
-                    ..Default::default()
-                }),
-                is_preferred: Some(preferred),
+        let action = |title, edits, preferred| CodeAction {
+            title,
+            kind: Some(CodeActionKind::QUICKFIX),
+            diagnostics: Some(vec![diagnostic.clone()]),
+            edit: Some(WorkspaceEdit {
+                changes: Some([(uri.clone(), edits)].into()),
                 ..Default::default()
-            });
+            }),
+            is_preferred: Some(preferred),
+            ..Default::default()
         };
 
         if let Some(fix) = &warning.fix {
@@ -332,13 +330,13 @@ pub(super) fn quick_fix_actions(
                 })
                 .collect();
             if let Some(edits) = edits {
-                push(format!("Fix: {}", warning.message), edits, true);
+                actions.push(action(format!("Fix: {}", warning.message), edits, true));
             }
             if warning.rule_name.as_deref() == Some("MD034")
                 && let Some(&range) = positions.get(&fix.range)
                 && let Some(edit) = convert_to_link_edit(&fix.replacement, range)
             {
-                push("Convert to markdown link".to_string(), vec![edit], false);
+                actions.push(action("Convert to markdown link".to_string(), vec![edit], false));
             }
         }
 
@@ -349,14 +347,21 @@ pub(super) fn quick_fix_actions(
         let Some(rule_id) = warning.rule_name.as_deref() else {
             continue;
         };
-        if rule_id == "MD013"
-            && warning.fix.is_none()
-            && let Some(edit) = reflow.edit(warning)
-        {
-            push("Reflow paragraph".to_string(), vec![edit], false);
+        if rule_id == "MD013" && warning.fix.is_none() {
+            let groups = reflows
+                .get_or_insert_with(|| ReflowEdits::new(document_text, &line_table.0, md013_config).grouped(warnings));
+            if let Some((edit, others)) = groups.remove(&index) {
+                let mut reflow = action("Reflow paragraph".to_string(), vec![edit], false);
+                reflow.diagnostics.get_or_insert_default().extend(
+                    others
+                        .into_iter()
+                        .map(|i| diagnostic_in(warnings[i], &line_table.0, line_table.1)),
+                );
+                actions.push(reflow);
+            }
         }
         if let Some((title, edit)) = ignore_line_edit(rule_id, warning.line, &line_table.0, line_table.1) {
-            push(title, vec![edit], false);
+            actions.push(action(title, vec![edit], false));
         }
     }
     actions
@@ -403,8 +408,49 @@ impl<'a> ReflowEdits<'a> {
         }
     }
 
-    fn edit(&self, warning: &crate::rule::LintWarning) -> Option<TextEdit> {
-        if self.front_matter.is_some_and(|end| warning.line <= end) {
+    /// Plan in source order but emit at each group's first requested warning.
+    /// Only group forward: after a hard break, a lazy quote continuation
+    /// can select a different paragraph overlapping the preceding quote.
+    fn grouped(
+        &self,
+        warnings: &[&crate::rule::LintWarning],
+    ) -> std::collections::HashMap<usize, (TextEdit, Vec<usize>)> {
+        let mut candidates: Vec<_> = warnings
+            .iter()
+            .enumerate()
+            .filter(|(_, w)| w.rule_name.as_deref() == Some("MD013") && w.fix.is_none())
+            .map(|(i, w)| {
+                let width = self.options.as_ref().map_or_else(
+                    || extract_line_length_from_message(&w.message).unwrap_or(80),
+                    |options| options.line_length,
+                );
+                (width, w.line, i)
+            })
+            .collect();
+        candidates.sort_unstable();
+        let mut groups = std::collections::HashMap::new();
+        let mut pending = candidates.into_iter().peekable();
+        while let Some((width, line, index)) = pending.next() {
+            let Some(paragraph) = self.paragraph(line, width) else {
+                continue;
+            };
+            let last_line = paragraph.lines.end;
+            let mut selected = vec![index];
+            while let Some((_, _, i)) = pending.next_if(|&(limit, line, _)| limit == width && line <= last_line) {
+                selected.push(i);
+            }
+            let Some(edit) = self.edit(paragraph) else {
+                continue;
+            };
+            selected.sort_unstable();
+            let first = selected.remove(0);
+            groups.insert(first, (edit, selected));
+        }
+        groups
+    }
+
+    fn paragraph(&self, line: usize, width: usize) -> Option<crate::utils::text_reflow::ReflowedLines> {
+        if self.front_matter.is_some_and(|end| line <= end) {
             return None;
         }
         let fallback;
@@ -413,17 +459,15 @@ impl<'a> ReflowEdits<'a> {
         } else {
             // Single-warning callers may have no document configuration.
             fallback = crate::utils::text_reflow::ReflowOptions {
-                line_length: extract_line_length_from_message(&warning.message).unwrap_or(80),
+                line_length: width,
                 ..Default::default()
             };
             &fallback
         };
-        let paragraph = crate::utils::text_reflow::reflow_paragraph_in_lines(
-            self.lines,
-            warning.line,
-            self.final_newline,
-            options,
-        )?;
+        crate::utils::text_reflow::reflow_paragraph_in_lines(self.lines, line, self.final_newline, options)
+    }
+
+    fn edit(&self, paragraph: crate::utils::text_reflow::ReflowedLines) -> Option<TextEdit> {
         let span = paragraph.lines;
         // With no blank line after TOML or JSON, a paragraph can extend
         // back into metadata even when the warning itself is in prose.
@@ -872,6 +916,38 @@ mod tests {
         let actions = warning_to_code_actions(&warning, &uri, document_text);
         // Should have ignore actions but no fix action (fix actions have is_preferred = true)
         assert!(actions.iter().all(|a| a.is_preferred != Some(true)));
+    }
+
+    #[test]
+    fn reflow_keeps_overlapping_quote_edits_and_distinct_widths_separate() {
+        let uri = Url::parse("untitled:lazy-quote.md").unwrap();
+        let text = "> The first line is long enough to wrap.\nA lazy continuation with a hard break.  \nLast line of prose that also needs wrapping.\n";
+        let warning = |line, width: usize| LintWarning {
+            line,
+            column: width + 1,
+            end_line: line,
+            end_column: 38,
+            rule_name: Some("MD013".into()),
+            message: format!("Line length 37 exceeds {width} characters"),
+            severity: Severity::Warning,
+            fix: None,
+        };
+        let first = warning(1, 25);
+        let lazy = warning(2, 25);
+        let last = warning(3, 25);
+        let narrow = warning(1, 15);
+        // The last line selects lines 2-3, but line 2 belongs with the quote.
+        let actions = quick_fix_actions(&[&last, &lazy, &narrow, &first], &uri, text, None);
+        let reflows: Vec<_> = actions.iter().filter(|a| a.title == "Reflow paragraph").collect();
+        assert_eq!(reflows.len(), 3);
+        for (action, warning) in reflows.iter().zip([&last, &lazy, &narrow]) {
+            assert_eq!(action.edit, reflow_action(warning, &uri, text).unwrap().edit);
+        }
+        assert_ne!(reflows[1].edit, reflows[2].edit);
+        assert_eq!(
+            reflows[1].diagnostics.as_deref().unwrap(),
+            [warning_to_diagnostic(&lazy, text), warning_to_diagnostic(&first, text)]
+        );
     }
 
     #[test]
