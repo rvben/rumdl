@@ -871,13 +871,13 @@ impl MD057ExistingRelativeLinks {
     fn check_image(
         &self,
         ctx: &crate::lint_context::LintContext,
-        image: &crate::lint_context::ParsedImage<'_>,
+        image: link_candidates::ImageLocation,
+        url: &str,
         anchor: &LazyAnchor<'_>,
         project_root: &Path,
         warnings: &mut Vec<LintWarning>,
     ) {
         let content = ctx.content;
-        let url = image.url.as_ref();
 
         // Handle absolute paths based on config
         if Self::is_absolute_path(url) {
@@ -898,12 +898,10 @@ impl MD057ExistingRelativeLinks {
 
         // Check for unnecessary path traversal (compact-paths)
         if let Some(suggestion) = self.compact_path_suggestion(url, &anchor.base_path) {
-            // Find the URL position within the image syntax using document byte offsets.
-            // Search from image.byte_offset (the `!` character) to locate the URL string.
-            let fix = content[image.byte_offset..image.byte_end].find(url).map(|url_offset| {
-                let fix_byte_start = image.byte_offset + url_offset;
+            let fix = image.editable_span.and_then(|span| {
+                let fix_byte_start = span.start + content[span].find(url)?;
                 let fix_byte_end = fix_byte_start + url.len();
-                Fix::new(fix_byte_start..fix_byte_end, suggestion.clone())
+                Some(Fix::new(fix_byte_start..fix_byte_end, suggestion.clone()))
             });
 
             let image_line = ctx.raw_lines().get(image.line - 1).copied().unwrap_or("");
@@ -1793,7 +1791,7 @@ impl Rule for MD057ExistingRelativeLinks {
                     self.check_body_link(ctx, &destination, &anchor, &project_root, &mut position, &mut warnings);
                 }
                 CandidateKind::Image(image) => {
-                    self.check_image(ctx, image, &anchor, &project_root, &mut warnings);
+                    self.check_image(ctx, image, candidate.url, &anchor, &project_root, &mut warnings);
                 }
                 CandidateKind::Reference(definition) => {
                     self.check_reference(ctx, &definition, &anchor, &project_root, &mut position, &mut warnings);
@@ -5515,6 +5513,36 @@ mod destination_boundary_tests {
         assert_eq!(result.len(), 1, "Expected one warning. Got: {result:?}");
         assert_eq!(result[0].message, "Relative link 'missing.png' does not exist");
         assert_eq!(result[0].column, 1);
+    }
+
+    #[test]
+    fn path_compaction_requires_a_complete_image_span() {
+        let root = tempdir().unwrap();
+        let dir = root.path().join("sub");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("present.png"), "x").unwrap();
+        let content = "[[a ![x|y](../sub/present.png)]]\n\n![ok](../sub/present.png)\n";
+        let config = MD057Config {
+            compact_paths: true,
+            ..Default::default()
+        };
+        let warnings = check_as_file(&dir, "test.md", content, config);
+        assert_eq!(warnings.len(), 2);
+        let clipped = warnings.iter().find(|w| w.line == 1).unwrap();
+        let complete = warnings.iter().find(|w| w.line == 3).unwrap();
+        assert!(clipped.fix.is_none());
+        assert_eq!(complete.fix.as_ref().unwrap().replacement, "present.png");
+    }
+
+    #[test]
+    fn wiki_separator_in_an_image_preserves_the_destination_check() {
+        let temp_dir = tempdir().unwrap();
+        std::fs::write(temp_dir.path().join("exists.png"), "x").unwrap();
+        let content = "[[a ![x|y](missing.png)]]\n\n[[b ![x|y](exists.png)]]\n";
+        let warnings = check_as_file(temp_dir.path(), "test.md", content, MD057Config::default());
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0].line, 1);
+        assert_eq!(warnings[0].message, "Relative link 'missing.png' does not exist");
     }
 
     /// The third control. An image used as a link's text leaves the link

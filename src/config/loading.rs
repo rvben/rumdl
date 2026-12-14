@@ -1639,37 +1639,53 @@ impl SourcedConfig<ConfigLoaded> {
             }
         }
 
-        // Apply CLI overrides (highest precedence)
+        // Apply only the CLI overrides the caller actually set. A `Default`-sourced
+        // field carries the built-in empty/false value and must not replace a value
+        // loaded from a config file, since `Cli` wins every precedence check.
         if let Some(cli) = cli_overrides {
-            sourced_config
-                .global
-                .enable
-                .merge_override(cli.enable.value.clone(), ConfigSource::Cli, None);
-            sourced_config
-                .global
-                .disable
-                .merge_override(cli.disable.value.clone(), ConfigSource::Cli, None);
-            sourced_config
-                .global
-                .exclude
-                .merge_override(cli.exclude.value.clone(), ConfigSource::Cli, None);
-            sourced_config
-                .global
-                .include
-                .merge_override(cli.include.value.clone(), ConfigSource::Cli, None);
-            sourced_config.global.respect_gitignore.merge_override(
-                cli.respect_gitignore.value,
-                ConfigSource::Cli,
-                None,
-            );
-            sourced_config
-                .global
-                .fixable
-                .merge_override(cli.fixable.value.clone(), ConfigSource::Cli, None);
-            sourced_config
-                .global
-                .unfixable
-                .merge_override(cli.unfixable.value.clone(), ConfigSource::Cli, None);
+            if cli.enable.source != ConfigSource::Default {
+                sourced_config
+                    .global
+                    .enable
+                    .merge_override(cli.enable.value.clone(), ConfigSource::Cli, None);
+            }
+            if cli.disable.source != ConfigSource::Default {
+                sourced_config
+                    .global
+                    .disable
+                    .merge_override(cli.disable.value.clone(), ConfigSource::Cli, None);
+            }
+            if cli.exclude.source != ConfigSource::Default {
+                sourced_config
+                    .global
+                    .exclude
+                    .merge_override(cli.exclude.value.clone(), ConfigSource::Cli, None);
+            }
+            if cli.include.source != ConfigSource::Default {
+                sourced_config
+                    .global
+                    .include
+                    .merge_override(cli.include.value.clone(), ConfigSource::Cli, None);
+            }
+            if cli.respect_gitignore.source != ConfigSource::Default {
+                sourced_config.global.respect_gitignore.merge_override(
+                    cli.respect_gitignore.value,
+                    ConfigSource::Cli,
+                    None,
+                );
+            }
+            if cli.fixable.source != ConfigSource::Default {
+                sourced_config
+                    .global
+                    .fixable
+                    .merge_override(cli.fixable.value.clone(), ConfigSource::Cli, None);
+            }
+            if cli.unfixable.source != ConfigSource::Default {
+                sourced_config
+                    .global
+                    .unfixable
+                    .merge_override(cli.unfixable.value.clone(), ConfigSource::Cli, None);
+            }
             // No rule-specific CLI overrides implemented yet
         }
 

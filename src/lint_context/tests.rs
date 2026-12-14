@@ -2441,6 +2441,104 @@ fn first_link_text(content: &str) -> String {
 }
 
 #[test]
+fn image_descriptions_follow_the_parsed_label_boundary() {
+    for label in [
+        "`[`",
+        "a ``]`` b",
+        r#"<i title="[">x</i>"#,
+        "a `]( other` b",
+        "a $[$ b",
+        r"a \[ b \] c",
+        "a [link](u]v)",
+        "a ![inner](u]v)",
+        "前 [r][]",
+        "前 ![r][]",
+        r"前 [r]\[]",
+        r"前 ![r]\[]",
+        "a `]`\r\n   ",
+        "plain",
+        "",
+    ] {
+        for (suffix, destination) in [("(u]v)", "u]v"), ("[r]", "/target")] {
+            let source = format!("![{label}]{suffix}\n\n[r]: /target\n");
+            let ctx = LintContext::new(&source, MarkdownFlavor::Standard, None);
+            let outer = ctx.images().iter().find(|image| image.byte_offset == 0).unwrap();
+            assert_eq!(outer.alt_text, label, "{source:?}");
+            assert_eq!(outer.url, destination, "{source:?}");
+            assert_eq!(outer.byte_end, 3 + label.len() + suffix.len(), "{source:?}");
+        }
+    }
+}
+
+#[test]
+fn wiki_display_text_requires_a_complete_image_before_reporting_its_source() {
+    for tail in ["", "中", "![]"] {
+        let content = format!("[[a ![x](u|{tail})]]");
+        let ctx = LintContext::new(&content, MarkdownFlavor::Obsidian, None);
+        assert_eq!(ctx.links()[0].text, "x");
+        assert!(ctx.images().is_empty(), "{content}");
+    }
+    for content in ["[[a ![](u|![](v))]]", "[[a ![](u|![foo](v))]]"] {
+        let ctx = LintContext::new(content, MarkdownFlavor::Obsidian, None);
+        assert!(ctx.images().is_empty(), "{content}");
+    }
+    let ctx = LintContext::new("[[a ![x|![y](u)](v)]]", MarkdownFlavor::Obsidian, None);
+    assert_eq!(ctx.images().len(), 1);
+    assert_eq!(ctx.images()[0].url, "u");
+    assert_eq!(ctx.images()[0].alt_text, "y");
+    let ctx = LintContext::new("[[a|![](url)]]", MarkdownFlavor::Obsidian, None);
+    assert_eq!(ctx.images()[0].alt_text, "");
+    let ctx = LintContext::new("[[a|![x](url)]]", MarkdownFlavor::Obsidian, None);
+    assert_eq!(ctx.links()[0].text, "x");
+    assert_eq!(ctx.images()[0].alt_text, "x");
+    assert_eq!(ctx.images()[0].byte_offset, 4);
+}
+
+#[test]
+fn clipped_wiki_images_protect_only_the_reported_span() {
+    for (source, clipped) in [
+        ("[[a ![x|y](path)]] [[a|![z](url)]]", "y](path)"),
+        ("[[a ![](u|![](v))]] [[a|![z](url)]]", "![](v))"),
+    ] {
+        let ctx = LintContext::new(source, MarkdownFlavor::Obsidian, None);
+        let start = source.find(clipped).unwrap();
+        for pos in 0..=source.len() {
+            assert_eq!(
+                ctx.clipped_label_containing(pos).is_some(),
+                (start..start + clipped.len()).contains(&pos),
+                "{source} at {pos}"
+            );
+        }
+        assert_eq!(ctx.images().len(), 1);
+        assert_eq!(ctx.images()[0].url, "url");
+    }
+}
+
+#[test]
+fn rejected_wiki_image_ranges_do_not_become_reference_images() {
+    let input = "[[a ![x]( u|![fake][missing])]]\n\n![other][unknown]\n";
+    let ctx = LintContext::new(input, MarkdownFlavor::Obsidian, None);
+    assert!(ctx.images().is_empty());
+    assert_eq!(ctx.unresolved_images().len(), 1);
+    assert_eq!(ctx.unresolved_images()[0].alt_text, "other");
+}
+
+#[test]
+fn empty_images_in_wiki_displays_keep_their_container_context() {
+    for (source, url) in [
+        ("> [[a|![](\n> url)]]", "url"),
+        ("> [[a ![](u)|![](\n> url|v)]]", "url|v"),
+        ("[[a|![](url&#124;)]]", "url|"),
+        ("[[a|![](url&vert;)]]", "url|"),
+    ] {
+        let ctx = LintContext::new(source, MarkdownFlavor::Obsidian, None);
+        assert_eq!(ctx.images().len(), 1, "{source}");
+        assert_eq!(ctx.images()[0].alt_text, "");
+        assert_eq!(ctx.images()[0].url, url);
+    }
+}
+
+#[test]
 fn test_label_holding_an_unmatched_backtick_reads_to_its_bracket() {
     // One backtick opens nothing, because no second run closes it. A scan that
     // toggles a code-span flag per backtick reads the rest of the link as code
@@ -2544,6 +2642,14 @@ fn test_a_label_wrapping_inside_a_blockquote_keeps_the_marker() {
     // and no event covers it.
     let content = "> [a\n>   ](url)\n";
     assert_eq!(first_link_text(content), "a\n>   ");
+}
+
+#[test]
+fn explicitly_empty_wikilink_display_is_not_the_target() {
+    let input = "[[here|]] [[here|details]] [[here]]";
+    let ctx = LintContext::new(input, MarkdownFlavor::Obsidian, None);
+    let displays: Vec<_> = ctx.links().iter().map(|link| link.text.as_ref()).collect();
+    assert_eq!(displays, ["", "details", "here"]);
 }
 
 #[test]

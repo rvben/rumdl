@@ -128,7 +128,7 @@ impl PendingInlineLinks {
             let range = link.start..link.end;
             [
                 Some((Event::Start(tag), range.clone())),
-                (!link.image && label_start < link.label_end).then(|| {
+                (label_start < link.label_end).then(|| {
                     (
                         Event::Text(CowStr::Borrowed(&content[label_start..link.label_end])),
                         label_start..link.label_end,
@@ -232,7 +232,7 @@ fn return_line_buffer(mut events: Vec<LineEvent>) {
 }
 
 /// Only link-related events survive the shared parse. In particular, ordinary
-/// prose and code-block text are not retained or copied. Link-label events are
+/// prose and code-block text are not retained or copied. Link and image events are
 /// kept because their exact extents determine where the source label closes.
 pub(super) struct PendingLinks<'a> {
     content: &'a str,
@@ -337,7 +337,7 @@ impl<'a> ParsedDocument<'a> {
 
         let mut parser_blocks = blocks::BlockFacts::default();
         let mut broken_links = Vec::new();
-        let mut link_depth = 0usize;
+        let mut label_depth = 0usize;
         let mut pending_lines = PendingLineEvents::shared();
         let mut definition_list = false;
 
@@ -391,21 +391,14 @@ impl<'a> ParsedDocument<'a> {
             if let Some(event) = LineEvent::from_event(event, range) {
                 pending_lines.push(event);
             }
-            let opens_link = matches!(event, Event::Start(Tag::Link { .. }));
-            let closes_link = matches!(event, Event::End(TagEnd::Link));
-            if opens_link {
-                link_depth += 1;
+            if matches!(event, Event::Start(Tag::Link { .. } | Tag::Image { .. })) {
+                label_depth += 1;
             }
-            if link_depth > 0
-                || matches!(
-                    event,
-                    Event::Start(Tag::Image { .. }) | Event::End(TagEnd::Image) | Event::FootnoteReference(_)
-                )
-            {
+            if label_depth > 0 || matches!(event, Event::FootnoteReference(_)) {
                 events.push((event.clone(), range.clone()));
             }
-            if closes_link {
-                link_depth = link_depth.saturating_sub(1);
+            if matches!(event, Event::End(TagEnd::Link | TagEnd::Image)) {
+                label_depth = label_depth.saturating_sub(1);
             }
         });
         let structure = CodeBlockUtils::collect_code_blocks_and_spans(content, line_offsets, options, parser.by_ref());
@@ -476,6 +469,7 @@ impl<'a> PendingLinks<'a> {
         let (links, images) = mdx.links_and_images(self.content, lines);
         ParsedLinks {
             link_byte_ranges: links.iter().map(|link| (link.byte_offset, link.byte_end)).collect(),
+            clipped_labels: Vec::new(),
             link_found_positions: links.iter().map(|link| link.byte_offset).collect(),
             image_found_positions: images.iter().map(|image| image.byte_offset).collect(),
             links,
@@ -713,6 +707,7 @@ mod tests {
     fn shared_parse_preserves_independent_link_facts() {
         let cases = [
             "",
+            "![`[`](image.png) ![`]`][pic]\n\n[pic]: photo.png\n",
             "普通の文 [café](https://example.com \"\") and ![é](image.png '')\r\n",
             "[**bold** and `](` and <i title=\"[\">x</i>](url)\n",
             "[![image][pic][] and *label*](url)\n\n[pic]: image.png \"title\"\n",

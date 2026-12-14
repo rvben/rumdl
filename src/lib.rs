@@ -215,7 +215,7 @@ impl ContentCharacteristics {
             if !chars.has_tables && line.contains('|') {
                 chars.has_tables = true;
             }
-            if !chars.has_blockquotes && line.starts_with('>') {
+            if !chars.has_blockquotes && line.trim_start_matches([' ', '\t']).starts_with('>') {
                 chars.has_blockquotes = true;
             }
         }
@@ -1344,6 +1344,33 @@ mod tests {
         for count in stats.values() {
             assert!(*count > 0);
         }
+    }
+
+    #[test]
+    fn indented_blockquote_reaches_blockquote_rules() {
+        let content = "# Title\n\n  >  Indented quote\n";
+        assert!(
+            ContentCharacteristics::analyze(content).has_blockquotes,
+            "an indented blockquote must not be filtered out by category"
+        );
+
+        let config = crate::config::Config::default();
+        let rules = crate::rules::all_rules(&config);
+        let warnings = lint(
+            content,
+            &rules,
+            false,
+            crate::config::MarkdownFlavor::Standard,
+            None,
+            Some(&config),
+        )
+        .unwrap();
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.rule_name.as_deref() == Some("MD027") && w.line == 3),
+            "MD027 must report the indented blockquote, got {warnings:?}"
+        );
     }
 
     #[test]

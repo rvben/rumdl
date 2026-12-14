@@ -188,7 +188,12 @@ impl Rule for MD099LiteralUnicode {
     }
 
     fn fix(&self, ctx: &LintContext) -> Result<String, LintError> {
-        crate::utils::fix_utils::apply_warning_fixes(ctx.content, &self.check(ctx)?).map_err(LintError::FixFailed)
+        let warnings = crate::utils::fix_utils::filter_warnings_by_inline_config(
+            self.check(ctx)?,
+            ctx.inline_config(),
+            self.name(),
+        );
+        crate::utils::fix_utils::apply_warning_fixes(ctx.content, &warnings).map_err(LintError::FixFailed)
     }
 
     fn as_any(&self) -> &dyn std::any::Any {
@@ -206,6 +211,17 @@ mod tests {
         let rule = MD099LiteralUnicode::default();
         let ctx = LintContext::new(content, MarkdownFlavor::Standard, None);
         (rule.check(&ctx).unwrap(), rule.fix(&ctx).unwrap())
+    }
+
+    #[test]
+    fn fix_honors_inline_disable_on_an_individual_entity() {
+        let content = "Keep &copy; as written. <!-- rumdl-disable-line MD099 -->\n\nAlso &uarr; here.\n";
+        let (warnings, fixed) = check(content);
+        assert_eq!(warnings.len(), 2);
+        assert_eq!(
+            fixed,
+            "Keep &copy; as written. <!-- rumdl-disable-line MD099 -->\n\nAlso ↑ here.\n"
+        );
     }
 
     #[test]
