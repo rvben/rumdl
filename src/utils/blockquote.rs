@@ -145,25 +145,57 @@ pub fn effective_indent_in_blockquote(line_content: &str, expected_bq_level: usi
         return fallback_indent;
     }
 
-    // Strip blockquote markers and compute indent within the blockquote context
+    // Strip blockquote markers and compute visual indent within the blockquote context.
+    // Per CommonMark, a tab after `>` advances to the next 4-column tab stop; the
+    // marker consumes one optional space column, and any remaining columns of that
+    // tab (plus any following spaces or tabs) count toward content indentation.
     let mut pos = 0;
+    let mut column = 0;
+    let mut indent = 0;
     let mut found_markers = 0;
     for c in line_content.chars() {
         pos += c.len_utf8();
+        match c {
+            '\t' => column += 4 - column % 4,
+            _ => column += 1,
+        }
         if c == '>' {
             found_markers += 1;
             if found_markers == line_bq_level {
-                // Skip the optional space or tab after the final >.
-                if matches!(line_content.get(pos..pos + 1), Some(" " | "\t")) {
-                    pos += 1;
+                match line_content.get(pos..pos + 1) {
+                    Some(" ") => {
+                        pos += 1;
+                        column += 1;
+                    }
+                    Some("\t") => {
+                        let tab_width = 4 - column % 4;
+                        pos += 1;
+                        column += tab_width;
+                        indent = tab_width - 1;
+                    }
+                    _ => {}
                 }
                 break;
             }
         }
     }
 
-    let after_bq = &line_content[pos..];
-    after_bq.len() - after_bq.trim_start().len()
+    for c in line_content[pos..].chars() {
+        match c {
+            ' ' => {
+                column += 1;
+                indent += 1;
+            }
+            '\t' => {
+                let tab_width = 4 - column % 4;
+                column += tab_width;
+                indent += tab_width;
+            }
+            _ => break,
+        }
+    }
+
+    indent
 }
 
 /// Count the number of blockquote markers (`>`) at the start of a line.
@@ -730,6 +762,12 @@ mod tests {
         let parsed = parse_blockquote_prefix(line).expect("tab after marker is valid");
         assert_eq!(parsed.content, "text");
         assert_eq!(content_after_blockquote(line, 1), "text");
-        assert_eq!(effective_indent_in_blockquote(line, 1, 99), 0);
+        // `>` sits at column 0..1; `\t` advances to column 4 (3 columns), so 1 column
+        // is consumed as the marker's optional space and 2 columns remain as indent.
+        assert_eq!(effective_indent_in_blockquote(line, 1, 99), 2);
+        assert_eq!(effective_indent_in_blockquote(">\t text", 1, 99), 3);
+        assert_eq!(effective_indent_in_blockquote(" >\ttext", 1, 99), 1);
+        assert_eq!(effective_indent_in_blockquote("  >\ttext", 1, 99), 0);
+        assert_eq!(effective_indent_in_blockquote("   >\ttext", 1, 99), 3);
     }
 }
