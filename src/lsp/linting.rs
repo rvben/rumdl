@@ -16,7 +16,6 @@ use crate::rules;
 use super::line_endings::EditorText;
 use super::server::RumdlLanguageServer;
 use super::types::{IndexState, QuickFixContext, quick_fix_actions, warnings_to_diagnostics};
-use crate::rules::md013_line_length::MD013Config;
 
 /// `config` with the document's own `rumdl-configure-file` overrides applied.
 ///
@@ -683,13 +682,8 @@ impl RumdlLanguageServer {
                 let mut actions = Vec::new();
 
                 if quick_fixes {
-                    // Extract MD013 config once so the "Reflow paragraph" action respects user settings,
-                    // including the document's own `rumdl-configure-file` overrides.
-                    let md013_config = MD013Config::from_document_config(&with_inline_overrides(
-                        rumdl_config.clone(),
-                        text,
-                        file_path.as_deref(),
-                    ));
+                    // Manual reflow also reads the list spacing settings.
+                    let action_config = with_inline_overrides(rumdl_config.clone(), text, file_path.as_deref());
 
                     // A warning may span several lines. Include it even when
                     // the cursor is on a later line of the affected paragraph.
@@ -702,7 +696,7 @@ impl RumdlLanguageServer {
                         })
                         .collect();
                     let context = QuickFixContext {
-                        md013: &md013_config,
+                        config: &action_config,
                         flavor: run.flavor(),
                         code: &code,
                     };

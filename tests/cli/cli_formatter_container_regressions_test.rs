@@ -34,6 +34,119 @@ fn md013_does_not_reflow_list_continuations_across_jsx() {
 }
 
 #[test]
+fn blank_lines_before_a_list_keep_the_column_before_a_tab() {
+    for flavor in ["pandoc", "quarto", "mkdocs"] {
+        let option = format!("global.flavor='{flavor}'");
+        for eol in ["\n", "\r\n"] {
+            let input = format!("# Title{eol}- One\t{eol}  next.{eol}");
+            let expected = format!("# Title{eol}{eol}- One\t{eol}  next.{eol}");
+            assert_eq!(format("md", "MD032", &[&option], &input), expected);
+        }
+    }
+}
+
+#[test]
+fn list_fixes_keep_tabs_in_multiline_code_spans() {
+    for (rule, input) in [
+        ("MD007", "- a\n   - `x\n     c\td\n     y`\n"),
+        ("MD030", "-   `x\n    c\td\n    y`\n"),
+    ] {
+        for flavor in ["pandoc", "quarto", "mkdocs"] {
+            let option = format!("global.flavor='{flavor}'");
+            assert_eq!(format("md", rule, &[&option], input), input);
+        }
+    }
+    assert_eq!(
+        format("md", "MD030", &["global.flavor='pandoc'"], "-   `x\n    c d\n    y`\n"),
+        "- `x\n  c d\n  y`\n"
+    );
+}
+
+#[test]
+fn list_fixes_keep_tabs_inside_code_spans() {
+    for (rule, prefix) in [
+        ("MD005", "- First\n - "),
+        ("MD007", "- First\n    - "),
+        ("MD027", ">   "),
+        ("MD029", "1. First\n10. "),
+        ("MD030", "-   "),
+    ] {
+        let input = format!("{prefix}One `a\tb` then more words follow.\n");
+        for flavor in ["pandoc", "quarto", "mkdocs"] {
+            let option = format!("global.flavor='{flavor}'");
+            assert_eq!(format("md", rule, &[&option], &input), input, "{rule} {flavor}");
+        }
+    }
+}
+
+#[test]
+fn list_fixes_keep_the_column_before_a_trailing_tab() {
+    for (rule, input) in [
+        ("MD005", "- First\n - a\t\n   next.\n"),
+        ("MD007", "- First\n    - a\t\n      next.\n"),
+        ("MD029", "1. First\n10. abc\t\n    next.\n"),
+        ("MD030", "-   One\t\n    next.\n"),
+        ("MD030", "-   First.\n\n    One\t\n    next.\n"),
+    ] {
+        for flavor in ["pandoc", "quarto", "mkdocs"] {
+            let option = format!("global.flavor='{flavor}'");
+            assert_eq!(format("md", rule, &[&option], input), input, "{rule} {flavor}");
+        }
+    }
+}
+
+#[test]
+fn list_fixes_isolate_tab_sensitive_items() {
+    for flavor in ["pandoc", "quarto", "mkdocs"] {
+        let option = format!("global.flavor='{flavor}'");
+        for (input, expected) in [
+            (
+                "-   First.\n-   One\t\n    next.\n-   Last.\n",
+                "- First.\n-   One\t\n    next.\n- Last.\n",
+            ),
+            (
+                "-   Parent\n    - One\t\n      next.\n-   Last.\n",
+                "-   Parent\n    - One\t\n      next.\n- Last.\n",
+            ),
+        ] {
+            for source in [input, expected] {
+                assert_eq!(format("md", "MD030", &[&option], source), expected, "{flavor}");
+            }
+        }
+    }
+}
+
+#[test]
+fn list_fixes_leave_independent_edits_and_reflow_available() {
+    let options = ["global.flavor='pandoc'", "MD013.reflow=true", "MD013.line-length=20"];
+    let input = "-   One\t\n    next.\n\n    This is another paragraph that needs wrapping.\n\n# Else\n\n-   Plain\n";
+    let expected =
+        "-   One\t\n    next.\n\n    This is another\n    paragraph that\n    needs wrapping.\n\n# Else\n\n- Plain\n";
+    for source in [input, expected] {
+        assert_eq!(format("md", "MD013,MD030", &options, source), expected);
+    }
+    for (input, expected) in [
+        ("-   One\t\n\nNext.\n", "- One\t\n\nNext.\n"),
+        ("-   One\t\n", "- One\t\n"),
+        (
+            "-   Intro.\n\n    ~~~\n    code\t\n    ~~~\n",
+            "- Intro.\n\n  ~~~\n  code\t\n  ~~~\n",
+        ),
+        ("1. First\n6. abc\t\n   next.\n", "1. First\n2. abc\t\n   next.\n"),
+        (
+            "1. First\n10000. abc\t\n       next.\n",
+            "1. First\n2. abc\t\n   next.\n",
+        ),
+    ] {
+        assert_eq!(format("md", "MD029,MD030", &options, input), expected);
+    }
+    assert_eq!(
+        format("md", "MD030", &[], "-   One\t\n    next.\n"),
+        "- One\t\n  next.\n"
+    );
+}
+
+#[test]
 fn md030_moves_the_jsx_closer_back_with_its_owner() {
     let input = "*   First item\n\n    <Tip>\n    Some tip text:\n\n    - Nested item\n    </Tip>\n";
     let expected = "* First item\n\n  <Tip>\n  Some tip text:\n\n  - Nested item\n  </Tip>\n";

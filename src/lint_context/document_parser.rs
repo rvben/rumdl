@@ -254,6 +254,31 @@ fn starts_content(event: &Event<'_>) -> bool {
 }
 
 impl<'a> ParsedDocument<'a> {
+    /// Parse a byte-aligned view of the body while keeping edits on the source.
+    pub(super) fn parse_masked(source: &'a str, masked: &str, offsets: &[usize], front_matter_end: usize) -> Self {
+        debug_assert_eq!(source.len(), masked.len());
+        let body = MarkdownBody::new(masked, offsets, front_matter_end);
+        ParsedDocument::parse_pulldown_observing_refs(body, offsets, |_, _| {}, None).on_source(source)
+    }
+
+    fn on_source<'s>(self, source: &'s str) -> ParsedDocument<'s> {
+        // Only link events borrow the temporary input. Keep their values
+        // owned and read all source slices at the original offsets.
+        let links = self.pending_links;
+        ParsedDocument {
+            pending_links: PendingLinks {
+                content: source,
+                events: links
+                    .events
+                    .into_iter()
+                    .map(|(event, range)| (event.into_static(), range))
+                    .collect(),
+                ..links
+            },
+            ..self
+        }
+    }
+
     pub(super) fn matches_source(&self, source: &str) -> bool {
         self.pending_links.content == source
     }

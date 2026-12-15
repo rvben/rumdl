@@ -31,16 +31,6 @@ pub(crate) fn is_unwrappable_line(line: &str) -> bool {
     line[rest_start..].chars().all(|c| !c.is_whitespace())
 }
 
-/// Check if a line ends with a hard break (either two spaces or backslash)
-///
-/// CommonMark supports two formats for hard line breaks:
-/// 1. Two or more trailing spaces
-/// 2. A backslash at the end of the line
-pub(crate) fn has_hard_break(line: &str) -> bool {
-    let line = line.strip_suffix('\r').unwrap_or(line);
-    line.ends_with("  ") || line.ends_with('\\')
-}
-
 /// Whether `line` may be a link reference definition (`[ref]: URL`), as
 /// opposed to a footnote definition (`[^id]: prose`). Deliberately loose:
 /// reflow keeps a line it accepts as written, which never changes what the

@@ -84,6 +84,8 @@ pub(super) enum Block {
         header: String,
         /// Original indent of the header line.
         header_indent: usize,
+        /// One-based source line of the header.
+        header_line: usize,
         /// `(text, original_indent)` pairs for body lines.
         content_lines: Vec<(String, usize)>,
     },
@@ -249,7 +251,7 @@ pub(super) struct BlockBuilder {
     in_table: bool,
     in_admonition_block: bool,
 
-    admonition_header: Option<(String, usize)>,
+    admonition_header: Option<(String, usize, usize)>,
     admonition_content: Vec<(String, usize)>,
 
     had_preceding_blank: bool,
@@ -394,7 +396,7 @@ impl BlockBuilder {
     pub(super) fn feed_admonition_header(&mut self, header_text: &str, indent: usize) {
         self.flush_for_new_block();
         self.in_admonition_block = true;
-        self.admonition_header = Some((header_text.to_string(), indent));
+        self.admonition_header = Some((header_text.to_string(), indent, self.current_line));
         self.admonition_content.clear();
         self.had_preceding_blank = false;
         self.current_line += 1;
@@ -460,10 +462,11 @@ impl BlockBuilder {
 
     fn flush_admonition(&mut self) {
         if self.in_admonition_block {
-            if let Some((h, hi)) = self.admonition_header.take() {
+            if let Some((header, header_indent, header_line)) = self.admonition_header.take() {
                 self.blocks.push(Block::Admonition {
-                    header: h,
-                    header_indent: hi,
+                    header,
+                    header_indent,
+                    header_line,
                     content_lines: std::mem::take(&mut self.admonition_content),
                 });
             }
@@ -647,10 +650,11 @@ mod tests {
         }
     }
 
-    fn admonition(header: &str, header_indent: usize, content_lines: &[(&str, usize)]) -> Block {
+    fn admonition(header: &str, header_indent: usize, header_line: usize, content_lines: &[(&str, usize)]) -> Block {
         Block::Admonition {
             header: header.to_string(),
             header_indent,
+            header_line,
             content_lines: content_lines.iter().map(|(c, i)| (c.to_string(), *i)).collect(),
         }
     }
@@ -726,6 +730,7 @@ mod tests {
             vec![admonition(
                 "!!! note",
                 0,
+                1,
                 &[("first body line", 4), ("", 0), ("second body line", 4)]
             )]
         );
@@ -762,7 +767,7 @@ mod tests {
         b.feed_content("after", 0);
         let blocks = finalize_test(b);
         assert_eq!(blocks.len(), 3);
-        assert_eq!(blocks[0], admonition("!!! warn", 0, &[("body", 4)]));
+        assert_eq!(blocks[0], admonition("!!! warn", 0, 1, &[("body", 4)]));
         assert_eq!(blocks[1], semantic("NOTE:", false, false));
         assert_eq!(blocks[2], paragraph(&["after"], false));
     }
@@ -967,8 +972,8 @@ mod tests {
         b.feed_admonition_header("!!! warning", 0);
         let blocks = finalize_test(b);
         assert_eq!(blocks.len(), 2);
-        assert_eq!(blocks[0], admonition("!!! note", 0, &[("body", 4)]));
-        assert_eq!(blocks[1], admonition("!!! warning", 0, &[]));
+        assert_eq!(blocks[0], admonition("!!! note", 0, 1, &[("body", 4)]));
+        assert_eq!(blocks[1], admonition("!!! warning", 0, 3, &[]));
     }
 
     #[test]
@@ -1055,7 +1060,7 @@ mod tests {
         b.feed_table_line("|---|", 0);
         let blocks = finalize_test(b);
         assert_eq!(blocks.len(), 2);
-        assert_eq!(blocks[0], admonition("!!! note", 0, &[("body", 4)]));
+        assert_eq!(blocks[0], admonition("!!! note", 0, 1, &[("body", 4)]));
         assert_eq!(blocks[1], table(&[("| a |", 0), ("|---|", 0)], false));
     }
 
@@ -1217,7 +1222,13 @@ mod tests {
             let mut prefixed: Vec<FeedAction> = vec![FeedAction::Blank; n_blanks];
             prefixed.extend(actions.iter().cloned());
 
-            let baseline = run(&actions).into_iter().map(strip_preceding_blank_flag).collect::<Vec<_>>();
+            let mut baseline = run(&actions).into_iter().map(strip_preceding_blank_flag).collect::<Vec<_>>();
+            // Leading blanks shift every header by exactly the prefix length.
+            for block in &mut baseline {
+                if let Block::Admonition { header_line, .. } = block {
+                    *header_line += n_blanks;
+                }
+            }
             let with_prefix = run(&prefixed).into_iter().map(strip_preceding_blank_flag).collect::<Vec<_>>();
 
             prop_assert_eq!(baseline, with_prefix);

@@ -385,6 +385,8 @@ pub struct LintContext<'a> {
     unresolved_images: Vec<ParsedImage<'a>>,            // Image reference candidates with no definition (literal text)
     broken_links: Vec<BrokenLinkInfo>,                  // Broken/undefined references
     footnote_definition_labels: Vec<String>,
+    /// Disjoint outer definitions, in zero-based line coordinates.
+    pub(crate) footnote_lines: Vec<std::ops::Range<usize>>,
     resolved_footnote_labels: OnceLock<HashSet<String>>,
     footnote_refs: Vec<FootnoteRef>,   // Pre-parsed footnote references
     reference_defs: Vec<ReferenceDef>, // Reference definitions
@@ -674,6 +676,38 @@ impl<'a> LintContext<'a> {
         finish(structure)
     }
 
+    /// A fence in an extension can hide the next opener, making its
+    /// closer look like an opener through EOF. Resolve the whole body
+    /// together so code ranges, inline spans and line flags agree.
+    pub(crate) fn kramdown_reflow_context(&self) -> Option<Self> {
+        if !self.flavor.supports_kramdown_syntax() || !self.lines.iter().any(|line| line.in_kramdown_extension_block) {
+            return None;
+        }
+        let extensions: Vec<_> = self.lines.iter().map(|line| line.in_kramdown_extension_block).collect();
+        let masked = line_computation::mask_kramdown_extension_lines(self.content, &self.line_offsets, &extensions);
+        Some(self.masked_reflow_context(&masked))
+    }
+
+    /// The block parser and the footnote pass must agree about which
+    /// delimiters are active. All line slices still refer to the source.
+    pub(crate) fn masked_reflow_context(&self, masked: &str) -> Self {
+        let parsed = document_parser::ParsedDocument::parse_masked(
+            self.content,
+            masked,
+            &self.line_offsets,
+            self.front_matter_end,
+        );
+        let (structure, finish) = Self::prepare_with_footnotes(
+            self.content,
+            self.flavor,
+            self.source_file.clone(),
+            None,
+            Some(parsed),
+            masked,
+        );
+        finish(structure)
+    }
+
     /// Mask Kramdown extensions for paragraph selection. Use the resolved
     /// line flags so example tags in code and HTML comments stay literal.
     pub(crate) fn kramdown_reflow_input(content: &'a str) -> (String, Vec<bool>) {
@@ -693,6 +727,20 @@ impl<'a> LintContext<'a> {
         source_file: Option<PathBuf>,
         handoff: Option<document_parser::handoff::OwnedParsedDocument>,
         proof_parsed: Option<document_parser::ParsedDocument<'a>>,
+    ) -> (
+        NativePreparedStructure<'a>,
+        impl FnOnce(NativePreparedStructure<'a>) -> Self,
+    ) {
+        Self::prepare_with_footnotes(content, flavor, source_file, handoff, proof_parsed, content)
+    }
+
+    fn prepare_with_footnotes(
+        content: &'a str,
+        flavor: MarkdownFlavor,
+        source_file: Option<PathBuf>,
+        handoff: Option<document_parser::handoff::OwnedParsedDocument>,
+        proof_parsed: Option<document_parser::ParsedDocument<'a>>,
+        footnote_input: &str,
     ) -> (
         NativePreparedStructure<'a>,
         impl FnOnce(NativePreparedStructure<'a>) -> Self,
@@ -1070,10 +1118,17 @@ impl<'a> LintContext<'a> {
         // footnote continuation lines as indented code blocks.
 
         let mut footnote_definition_labels = Vec::new();
+        let mut footnote_lines = Vec::new();
         let footnote_code_blocks = profile_section!(
             "Footnote definitions",
             profile,
-            detect_footnote_definitions(content, &mut lines, &line_offsets, &mut footnote_definition_labels)
+            detect_footnote_definitions(
+                footnote_input,
+                &mut lines,
+                &line_offsets,
+                &mut footnote_definition_labels,
+                &mut footnote_lines
+            )
         );
 
         // Filter code_blocks to remove false positives from footnote continuation content.
@@ -2106,6 +2161,7 @@ impl<'a> LintContext<'a> {
                 footnote_refs,
                 reference_defs,
                 footnote_definition_labels,
+                footnote_lines,
                 resolved_footnote_labels: OnceLock::new(),
                 reference_defs_map: OnceLock::new(),
                 definition_candidates,
@@ -3291,6 +3347,11 @@ impl<'a> LintContext<'a> {
         idx > 0 && byte_pos < tags[idx - 1].byte_end
     }
 
+    /// Complete template expressions and statements in source order.
+    pub(crate) fn jinja_ranges(&self) -> &[(usize, usize)] {
+        &self.jinja_ranges
+    }
+
     /// Check if a byte position is within a Jinja template ({{ }} or {% %}). O(log n).
     pub fn is_in_jinja_range(&self, byte_pos: usize) -> bool {
         Self::binary_search_ranges(&self.jinja_ranges, byte_pos)
@@ -3994,6 +4055,7 @@ fn detect_footnote_definitions(
     lines: &mut [types::LineInfo],
     line_offsets: &[usize],
     labels: &mut Vec<String>,
+    definitions: &mut Vec<std::ops::Range<usize>>,
 ) -> Vec<(usize, usize)> {
     use pulldown_cmark::{CodeBlockKind, Event, Parser, Tag, TagEnd};
 
@@ -4042,6 +4104,16 @@ fn detect_footnote_definitions(
         let start_line = byte_to_line(start);
         let end_line = line_offsets.partition_point(|&offset| offset < end).min(lines.len());
 
+        // The end of a parsed definition can include the indentation
+        // before the next marker. Keep both parts of a shared line in
+        // one scan, leaving definitions on distinct lines independent.
+        if let Some(outer) = definitions.last_mut()
+            && start_line < outer.end
+        {
+            outer.end = outer.end.max(end_line);
+        } else if start_line < end_line {
+            definitions.push(start_line..end_line);
+        }
         for line in &mut lines[start_line..end_line] {
             line.in_footnote_definition = true;
             line.in_code_block = false;

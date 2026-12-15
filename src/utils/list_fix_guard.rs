@@ -94,6 +94,62 @@ fn drop_commonmark_structure_changing_fixes(ctx: &LintContext, warnings: &mut [L
         Some(list_at(start).unwrap_or(lists.len() + start))
     };
 
+    // CommonMark does not see the hard break a trailing tab can create
+    // in other flavors. Check each edit independently, including shifts
+    // of continuation lines, since an editor may apply just one fix.
+    if content.contains('\t') {
+        for warning in warnings.iter_mut() {
+            let Some(fix) = &warning.fix else {
+                continue;
+            };
+            let mut shifts_tab = false;
+            for edit in std::iter::once(fix).chain(&fix.additional_edits) {
+                let idx = before.line_of(edit.range.start);
+                let Some(info) = ctx.lines.get(idx) else { continue };
+                let line = ctx.raw_lines()[idx];
+                let body = info.blockquote.as_ref().map_or(line, |quote| quote.content.as_str());
+                let body = info
+                    .list_item
+                    .as_ref()
+                    .and_then(|item| body.trim_start().strip_prefix(&item.marker))
+                    .unwrap_or(body);
+                // A plain-looking continuation can be the middle of a code
+                // span. Its opening and closing delimiters are on other lines.
+                let continuation_tab = info.list_item.is_none()
+                    && (ctx.flavor.is_pandoc_compatible() || ctx.flavor == crate::config::MarkdownFlavor::MkDocs)
+                    && body.trim_matches([' ', '\t', '\r']).contains('\t');
+                if info.in_code_block
+                    || !(crate::utils::text_reflow::tab_sensitive_break(ctx, idx)
+                        || continuation_tab
+                        || crate::utils::text_reflow::has_literal_tab(ctx, std::iter::once(body)))
+                {
+                    continue;
+                }
+                // Pandoc and Python-Markdown default to four-column tab stops.
+                let start = crate::lint_context::column_at(line, edit.range.start - info.byte_offset);
+                // Inserting a blank line leaves the following marker at column zero.
+                let end = |text: &str| {
+                    text.chars().fold(start, |column, ch| {
+                        if ch == '\n' {
+                            0
+                        } else {
+                            crate::lint_context::column_after(column, ch)
+                        }
+                    })
+                };
+                if end(&content[edit.range.clone()]) % 4 != end(&edit.replacement) % 4 {
+                    shifts_tab = true;
+                    break;
+                }
+            }
+            // Keep dependent edits atomic. The structure check below
+            // sees the exact set of remaining fixes, including siblings.
+            if shifts_tab {
+                warning.fix = None;
+            }
+        }
+    }
+
     let mut groups: Vec<usize> = warnings.iter().filter_map(group_of).collect();
     groups.sort_unstable();
     groups.dedup();
