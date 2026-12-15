@@ -9,7 +9,8 @@ use std::sync::LazyLock;
 // Regex patterns
 // CommonMark separates ATX markers from the heading text with spaces and tabs only;
 // any other Unicode space (U+00A0, U+2003, ...) is part of the text.
-const CLOSED_ATX_MULTIPLE_SPACE_PATTERN_STR: &str = r"^([ \t]*)(#+)([ \t]+)(.*?)([ \t]+)(#+)[ \t]*$";
+const CLOSED_ATX_MULTIPLE_SPACE_PATTERN_STR: &str =
+    r"^([ \t]*)(#+)([ \t]+)(.*?)([ \t]+)(#+)([ \t]*(?:\{#[^}]+\})?[ \t]*)$";
 static CLOSED_ATX_MULTIPLE_SPACE_PATTERN: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(CLOSED_ATX_MULTIPLE_SPACE_PATTERN_STR).unwrap());
 
@@ -43,12 +44,14 @@ impl MD021NoMultipleSpaceClosedAtx {
             let opening_hashes = &captures[2];
             let content = &captures[4];
             let closing_hashes = &captures[6];
+            let trailing = &captures[7];
             format!(
-                "{}{} {} {}",
+                "{}{} {} {}{}",
                 indentation,
                 opening_hashes,
                 content.trim_matches([' ', '\t']),
-                closing_hashes
+                closing_hashes,
+                trailing
             )
         } else {
             line.to_string()
@@ -243,5 +246,13 @@ mod tests {
         let ctx = LintContext::new("#  \u{a0}Title  #\n", crate::config::MarkdownFlavor::Standard, None);
         assert_eq!(rule.check(&ctx).unwrap().len(), 1);
         assert_eq!(rule.fix(&ctx).unwrap(), "# \u{a0}Title #\n");
+    }
+
+    #[test]
+    fn test_custom_id_closed_atx_heading_is_checked() {
+        let rule = MD021NoMultipleSpaceClosedAtx;
+        let ctx = LintContext::new("#  Title  # {#id}\n", crate::config::MarkdownFlavor::Standard, None);
+        assert_eq!(rule.check(&ctx).unwrap().len(), 1);
+        assert_eq!(rule.fix(&ctx).unwrap(), "# Title # {#id}\n");
     }
 }

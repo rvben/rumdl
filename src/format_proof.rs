@@ -930,7 +930,12 @@ impl<'a> FormatProof<'a> {
                         facts.reject(&[23]);
                     }
                     let tail = body.trim_end();
-                    if tail.ends_with('#') {
+                    // A custom id can follow a closing ATX sequence.
+                    let without_id = tail
+                        .strip_suffix('}')
+                        .and_then(|t| t.rfind("{#").map(|i| t[..i].trim_end()))
+                        .unwrap_or(tail);
+                    if without_id.ends_with('#') {
                         // Closing ATX syntax is uncommon and has independent
                         // source-spacing rules. Let those rules settle it.
                         facts.reject(&[3, 20, 21, 26]);
