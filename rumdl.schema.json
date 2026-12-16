@@ -3596,12 +3596,12 @@
       "type": "object",
       "properties": {
         "anchor-style": {
-          "description": "Anchor generation style to match the target platform One of `github`, `kramdown-gfm`, `kramdown`, `python-markdown`.",
+          "description": "Anchor generation style to match the target platform One of `github`, `forgejo`, `kramdown-gfm`, `kramdown`, `python-markdown`.",
           "default": "github",
           "type": "string"
         },
         "anchor_style": {
-          "description": "Anchor generation style to match the target platform One of `github`, `kramdown-gfm`, `kramdown`, `python-markdown`.",
+          "description": "Anchor generation style to match the target platform One of `github`, `forgejo`, `kramdown-gfm`, `kramdown`, `python-markdown`.",
           "default": "github",
           "type": "string"
         },
@@ -4632,12 +4632,12 @@
       "type": "object",
       "properties": {
         "anchor-style": {
-          "description": "Anchor generation style to match the target platform. One of `github`, `kramdown-gfm`, `kramdown`, `python-markdown`.",
+          "description": "Anchor generation style to match the target platform. One of `github`, `forgejo`, `kramdown-gfm`, `kramdown`, `python-markdown`.",
           "default": "github",
           "type": "string"
         },
         "anchor_style": {
-          "description": "Anchor generation style to match the target platform. One of `github`, `kramdown-gfm`, `kramdown`, `python-markdown`.",
+          "description": "Anchor generation style to match the target platform. One of `github`, `forgejo`, `kramdown-gfm`, `kramdown`, `python-markdown`.",
           "default": "github",
           "type": "string"
         },

@@ -99,6 +99,7 @@ MD051 supports multiple anchor generation styles to match your Markdown processo
 | Style                        | Use with              |
 | ---------------------------- | --------------------- |
 | `github` (default)           | GitHub, GitLab        |
+| `forgejo`                    | Forgejo, Codeberg     |
 | `python-markdown` / `mkdocs` | MkDocs                |
 | `kramdown`                   | Jekyll (kramdown)     |
 | `kramdown-gfm` / `jekyll`    | Jekyll with GFM input |

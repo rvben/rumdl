@@ -23,7 +23,7 @@ pub(crate) struct DocumentAnchors {
     /// Material setting anchors are indexed, but are not local HTML targets.
     pub settings: Vec<Range<usize>>,
     heading_lines: Vec<usize>,
-    styles: [OnceLock<Vec<HeadingAnchor>>; 4],
+    styles: [OnceLock<Vec<HeadingAnchor>>; 5],
 }
 
 pub(crate) struct HeadingAnchor {
@@ -95,6 +95,7 @@ impl DocumentAnchors {
             AnchorStyle::KramdownGfm => 1,
             AnchorStyle::Kramdown => 2,
             AnchorStyle::PythonMarkdown => 3,
+            AnchorStyle::Forgejo => 4,
         };
         self.styles[slot].get_or_init(|| {
             let python = style == AnchorStyle::PythonMarkdown;
@@ -362,6 +363,7 @@ mod tests {
         for style in [
             AnchorStyle::PythonMarkdown,
             AnchorStyle::GitHub,
+            AnchorStyle::Forgejo,
             AnchorStyle::Kramdown,
             AnchorStyle::KramdownGfm,
             AnchorStyle::PythonMarkdown,
@@ -381,6 +383,29 @@ mod tests {
                 assert!(!index.has_anchor_with_case("_1", false));
             }
         }
+    }
+
+    #[test]
+    fn forgejo_headings_share_github_duplicate_and_empty_slug_rules() {
+        let content = "# Repeat\n\n# Repeat\n\n# Repeat\n\n# !!!\n\n# 日本語\n\n# 日本語\n";
+        let ctx = LintContext::new(content, MarkdownFlavor::Standard, None);
+        let anchors = DocumentAnchors::new(&ctx);
+        let headings: Vec<_> = anchors
+            .headings(&ctx, AnchorStyle::Forgejo)
+            .iter()
+            .map(|anchor| (anchor.line, anchor.primary.as_deref(), anchor.alias.as_deref()))
+            .collect();
+        assert_eq!(
+            headings,
+            [
+                (1, Some("repeat"), None),
+                (3, Some("repeat-1"), None),
+                (5, Some("repeat-2"), None),
+                (7, None, None),
+                (9, Some("日本語"), None),
+                (11, Some("日本語-1"), None),
+            ]
+        );
     }
 
     #[test]
