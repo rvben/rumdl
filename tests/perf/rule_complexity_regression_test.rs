@@ -345,6 +345,8 @@ fn test_md033_tags_beside_emphasis_linear_complexity() {
         ("*a*<p>q</p>*b*\n\n", 1),
         // One paragraph that never ends.
         ("*a*<strong>q</strong> **b**<em>b</em> *a*<p>q</p>*b* ", 3),
+        ("*a*<br>b <code>c</code> ", 2),
+        ("b<br>c <em>[d]</em>\n| a |\n| - |\n| b<br>c |\n\n", 2),
     ] {
         let times: Vec<_> = [1024, 2048, 4096]
             .into_iter()

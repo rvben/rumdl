@@ -4012,7 +4012,7 @@ pub(crate) fn is_table_delimiter_row(text: &str) -> bool {
 /// changing the document's structure (a `- ` clause becomes a nested list
 /// item, a `# ` becomes a heading, a `[ref]: url` turns a dangling reference
 /// elsewhere in the document into a live link, and so on).
-fn starts_block_construct(text: &str) -> bool {
+pub(crate) fn starts_block_construct(text: &str) -> bool {
     let text = text.trim_start();
     let bytes = text.as_bytes();
     let Some(&first) = bytes.first() else {
