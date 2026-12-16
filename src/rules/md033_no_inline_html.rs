@@ -4,6 +4,7 @@
 //! See [docs/md033.md](../../docs/md033.md) for full documentation, configuration, and examples.
 
 use crate::config::MarkdownFlavor;
+use crate::lint_context::types::SourceEmphasisSpan;
 use crate::lint_context::{HtmlTag, LintContext};
 use crate::rule::{Fix, LintError, LintResult, LintWarning, Rule, RuleCategory, Severity};
 use crate::utils::regex_cache::*;
@@ -638,6 +639,12 @@ impl MD033NoInlineHtml {
             "em" | "i" => Some(format!("*{inner_content}*")),
             "strong" | "b" => Some(format!("**{inner_content}**")),
             "code" => {
+                // A code span would turn a hard line break into a space.
+                let mut lines = inner_content.lines().rev();
+                lines.next();
+                if lines.any(|line| line.ends_with("  ") || line.ends_with('\\')) {
+                    return None;
+                }
                 // Handle backticks in content by using double backticks with padding
                 if inner_content.contains('`') {
                     Some(format!("`` {inner_content} ``"))
@@ -961,6 +968,17 @@ impl MD033NoInlineHtml {
     /// Check if a tag appears to be nested inside another HTML element
     /// by looking at the surrounding context (e.g., `<code><em>text</em></code>`)
     fn is_nested_in_html(content: &str, tag_byte_start: usize, tag_byte_end: usize) -> bool {
+        Self::is_nested_in_html_except(content, tag_byte_start, tag_byte_end, |_| false)
+    }
+
+    /// [`Self::is_nested_in_html`], not counting parents whose lowercase tag name
+    /// `ignored` accepts.
+    fn is_nested_in_html_except(
+        content: &str,
+        tag_byte_start: usize,
+        tag_byte_end: usize,
+        ignored: impl Fn(&str) -> bool,
+    ) -> bool {
         // Check if there's a `>` immediately before this tag (indicating inside another element)
         if tag_byte_start > 0 {
             let before = &content[..tag_byte_start];
@@ -970,7 +988,10 @@ impl MD033NoInlineHtml {
                 if let Some(last_lt) = before_trimmed.rfind('<') {
                     let potential_tag = &before_trimmed[last_lt..];
                     // Skip if it's a closing tag (</...>) or comment (<!--)
-                    if !potential_tag.starts_with("</") && !potential_tag.starts_with("<!--") {
+                    if !potential_tag.starts_with("</")
+                        && !potential_tag.starts_with("<!--")
+                        && !ignored(&Self::tag_name_at(potential_tag))
+                    {
                         return true;
                     }
                 }
@@ -980,11 +1001,220 @@ impl MD033NoInlineHtml {
         if tag_byte_end < content.len() {
             let after = &content[tag_byte_end..];
             let after_trimmed = after.trim_start();
-            if after_trimmed.starts_with("</") {
+            if after_trimmed.starts_with("</") && !ignored(&Self::tag_name_at(after_trimmed)) {
                 return true;
             }
         }
         false
+    }
+
+    /// The lowercase name of the opening or closing tag `text` starts with.
+    fn tag_name_at(text: &str) -> String {
+        text.trim_start_matches(['<', '/'])
+            .split(|c: char| c.is_whitespace() || c == '>' || c == '/')
+            .next()
+            .unwrap_or_default()
+            .to_lowercase()
+    }
+
+    /// The text that replaces a wrapper element once its tags are stripped.
+    ///
+    /// A wrapper such as `<p>` separates its content from the text it touches, so
+    /// a side where words would run together gets one space instead.
+    fn stripped_wrapper_text(&self, ctx: &LintContext, start: usize, end: usize, inner: &str) -> String {
+        let text = inner.trim();
+        let before = Self::needs_space_before_wrapper(ctx, start);
+        let after = self.needs_space_after_wrapper(ctx, end);
+        if text.is_empty() {
+            return if before && after {
+                " ".to_string()
+            } else {
+                String::new()
+            };
+        }
+        format!(
+            "{}{text}{}",
+            if before { " " } else { "" },
+            if after { " " } else { "" }
+        )
+    }
+
+    /// Whether the text before a wrapper at `start..end` would run into its content.
+    fn needs_space_before_wrapper(ctx: &LintContext, start: usize) -> bool {
+        let before = &ctx.content[..start];
+        let Some(previous) = before.chars().next_back() else {
+            return false;
+        };
+        // After a marker alone on its line, a space would start a heading or a list.
+        let line = before.rsplit('\n').next().unwrap_or(before);
+        if line.split([' ', '\t', '>']).all(Self::is_block_marker) {
+            return false;
+        }
+        match previous {
+            '|' | '(' | '[' | '{' | '"' | '\'' | '\u{201c}' | '\u{2018}' | '\u{ab}' => false,
+            // Delimiters that open here stay tight against what they enclose.
+            '*' | '_' => {
+                let run = before.trim_end_matches(['*', '_']).len();
+                ctx.emphasis_starting_in(run..start).is_empty()
+            }
+            '~' | '=' => before
+                .trim_end_matches(previous)
+                .chars()
+                .next_back()
+                .is_some_and(char::is_alphanumeric),
+            _ => !previous.is_whitespace(),
+        }
+    }
+
+    /// Whether the text after a wrapper at `start..end` would run into its content.
+    fn needs_space_after_wrapper(&self, ctx: &LintContext, end: usize) -> bool {
+        let after = &ctx.content[end..];
+        let Some(next) = after.chars().next() else {
+            return false;
+        };
+        match next {
+            // Another wrapper still separates, and adds its own space once stripped.
+            '<' => {
+                let name = Self::tag_name_at(after);
+                name != "br" && !self.is_strippable_wrapper(&name)
+            }
+            '!' => after.starts_with("!["),
+            '|' | '.' | ',' | ';' | ':' | '?' | ')' | ']' | '}' | '"' | '\'' | '\u{201d}' | '\u{2019}' | '\u{bb}' => {
+                false
+            }
+            // Delimiters that close here stay tight against what they enclose.
+            '*' | '_' => {
+                let run = ctx.content.len() - after.trim_start_matches(['*', '_']).len();
+                ctx.emphasis_ending_in(end + 1..run + 1).next().is_none()
+            }
+            '~' | '=' => after
+                .trim_start_matches(next)
+                .chars()
+                .next()
+                .is_some_and(char::is_alphanumeric),
+            // A backslash ending the line is a hard break.
+            '\\' => !after[1..].starts_with(['\n', '\r']),
+            _ => !next.is_whitespace(),
+        }
+    }
+
+    /// Whether `token` is empty or a marker that starts a block when a space
+    /// follows it: a heading, a list item or a definition.
+    fn is_block_marker(token: &str) -> bool {
+        match token {
+            "" | "-" | "+" | "*" | ":" | "~" => true,
+            _ if token.bytes().all(|b| b == b'#') => token.len() <= 6,
+            _ => token.strip_suffix(['.', ')']).is_some_and(|number| {
+                number.len() <= 9 && !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit())
+            }),
+        }
+    }
+
+    /// Where the closing tag that ends `text` starts, if one does.
+    fn closing_tag_at_end(text: &str) -> Option<usize> {
+        let body = text.strip_suffix('>')?;
+        let tag = body.rfind(['<', '>'])?;
+        body[tag..].starts_with("</").then_some(tag)
+    }
+
+    /// The character before `text`'s end that `*` delimiters placed there would
+    /// follow. A run of `*` and the closing tag of an emphasis element, which
+    /// becomes one, merge with those delimiters.
+    fn char_before_delimiters(text: &str) -> Option<char> {
+        let text = match Self::closing_tag_at_end(text) {
+            Some(tag) if Self::is_emphasis_tag(&Self::tag_name_at(&text[tag..])) => &text[..tag],
+            _ => text,
+        };
+        text.trim_end_matches('*').chars().next_back()
+    }
+
+    /// The counterpart of `char_before_delimiters` for the text that follows.
+    fn char_after_delimiters(text: &str) -> Option<char> {
+        let opens_emphasis = text.starts_with('<') && Self::is_emphasis_tag(&Self::tag_name_at(text));
+        let text = if opens_emphasis {
+            text.find('>').map_or(text, |close| &text[close + 1..])
+        } else {
+            text
+        };
+        text.trim_start_matches('*').chars().next()
+    }
+
+    fn is_punctuation(c: char) -> bool {
+        !c.is_alphanumeric() && !c.is_whitespace()
+    }
+
+    fn is_emphasis_tag(tag_name: &str) -> bool {
+        matches!(tag_name, "em" | "i" | "strong" | "b")
+    }
+
+    /// Whether `*` delimiters around `inner`, replacing `start..end`, would open
+    /// and close emphasis there. Delimiters between punctuation and a word
+    /// character, or next to whitespace on the inside, are literal text.
+    fn emphasis_delimiters_flank(content: &str, start: usize, end: usize, inner: &str) -> bool {
+        let side = |outside: Option<char>, inside: Option<char>| {
+            inside.is_some_and(|inside| {
+                !inside.is_whitespace()
+                    && (!Self::is_punctuation(inside)
+                        || outside.is_none_or(|c| c.is_whitespace() || Self::is_punctuation(c)))
+            })
+        };
+        side(Self::char_before_delimiters(&content[..start]), inner.chars().next())
+            && side(Self::char_after_delimiters(&content[end..]), inner.chars().next_back())
+    }
+
+    /// Whether the delimiters that replace the `tag_name` tags around `inner`
+    /// would merge with those of an element they touch, so that one of the two is
+    /// lost. Before `start` an HTML tag counts too, since one pass may convert
+    /// both; after `end`, the next element stays HTML.
+    fn merges_with_neighbour(ctx: &LintContext, tag_name: &str, start: usize, end: usize, inner: Range<usize>) -> bool {
+        let (before, after) = (&ctx.content[..start], &ctx.content[end..]);
+        let same_kind: &[&str] = match tag_name {
+            "em" | "i" => &["em", "i"],
+            "strong" | "b" => &["strong", "b"],
+            "code" => &["code"],
+            _ => return false,
+        };
+        if Self::closing_tag_at_end(before)
+            .is_some_and(|tag| same_kind.contains(&Self::tag_name_at(&before[tag..]).as_str()))
+        {
+            return true;
+        }
+        if tag_name == "code" {
+            return before.ends_with('`') || after.starts_with('`');
+        }
+
+        let is_strong = same_kind.contains(&"strong");
+        let is_same_kind = |span: &SourceEmphasisSpan| span.marker == '*' && span.is_strong == is_strong;
+        let run_start = before.trim_end_matches('*').len();
+        let run_end = ctx.content.len() - after.trim_start_matches('*').len();
+
+        // Directly inside this element, or directly around it.
+        if ctx
+            .emphasis_starting_in(inner.start..inner.start + 1)
+            .iter()
+            .any(is_same_kind)
+            || ctx.emphasis_ending_in(inner.end..inner.end + 1).any(is_same_kind)
+            || ctx
+                .emphasis_starting_in(run_start..start)
+                .iter()
+                .any(|span| is_same_kind(span) && (end..=run_end).contains(&span.byte_end))
+        {
+            return true;
+        }
+
+        // Emphasis that closes just before or opens just after shares a run with
+        // this element. One of another kind survives when the characters on both
+        // sides of the run are alike, as the run then both opens and closes.
+        let inner = &ctx.content[inner];
+        let differ = |a: Option<char>, b: Option<char>| a.map(Self::is_punctuation) != b.map(Self::is_punctuation);
+        let differ_before = differ(Self::char_before_delimiters(before), inner.chars().next());
+        let differ_after = differ(Self::char_after_delimiters(after), inner.chars().next_back());
+        ctx.emphasis_ending_in(run_start + 1..start + 1)
+            .any(|span| is_same_kind(span) || (span.marker == '*' && differ_before))
+            || ctx
+                .emphasis_starting_in(end..run_end)
+                .iter()
+                .any(|span| is_same_kind(span) || (span.marker == '*' && differ_after))
     }
 
     /// A conversion may replace a complete raw HTML block, but must not leave
@@ -1174,7 +1404,8 @@ impl MD033NoInlineHtml {
                 if inner_content.contains('<') {
                     return None;
                 }
-                return Some((tag_byte_start..closing_byte_end, inner_content.trim().to_string()));
+                let replacement = self.stripped_wrapper_text(ctx, tag_byte_start, closing_byte_end, inner_content);
+                return Some((tag_byte_start..closing_byte_end, replacement));
             }
 
             // Skip auto-fix if inside an HTML block (like <pre>, <div>, etc.)
@@ -1195,8 +1426,13 @@ impl MD033NoInlineHtml {
             };
 
             // Skip auto-fix if this tag is nested inside another HTML element
-            // e.g., <code><em>text</em></code> - don't convert the inner <em>
-            if Self::is_nested_in_html(content, tag_byte_start, closing_byte_end) {
+            // e.g., <code><em>text</em></code> - don't convert the inner <em>.
+            // A strippable wrapper is not such a parent: it is stripped only once
+            // its content holds no tags, so waiting for it would block both. Raw
+            // HTML blocks, where Markdown is literal text, are ruled out above.
+            if Self::is_nested_in_html_except(content, tag_byte_start, closing_byte_end, |parent| {
+                self.is_strippable_wrapper(parent)
+            }) {
                 return None;
             }
 
@@ -1218,6 +1454,19 @@ impl MD033NoInlineHtml {
                 if Self::has_significant_attributes(opening_tag) {
                     // Don't provide a fix for tags with attributes
                     // User may want to keep the attributes, so leave as-is
+                    return None;
+                }
+                if Self::is_emphasis_tag(&tag_name)
+                    && !Self::emphasis_delimiters_flank(content, tag_byte_start, closing_byte_end, markdown_inner)
+                {
+                    return None;
+                }
+                let inner_start = closing_byte_end
+                    - content[tag_byte_start + opening_tag.len()..closing_byte_end]
+                        .trim_start()
+                        .len();
+                let inner_range = inner_start..inner_start + markdown_inner.trim_start().len();
+                if Self::merges_with_neighbour(ctx, &tag_name, tag_byte_start, closing_byte_end, inner_range) {
                     return None;
                 }
                 if let Some(markdown) = Self::convert_to_markdown(&tag_name, markdown_inner) {
@@ -2534,6 +2783,216 @@ Regular text with <div>content</div> HTML tag.
         let ctx = LintContext::new(content, crate::config::MarkdownFlavor::Standard, None);
         let fixed = rule.fix(&ctx).unwrap();
         assert_eq!(fixed, "Just some text");
+    }
+
+    /// Applies the relaxed fix until it changes nothing, as `rumdl fmt` does.
+    fn relaxed_fix_to_fixpoint(content: &str) -> String {
+        let rule = relaxed_fix_rule();
+        let mut current = content.to_string();
+        for _ in 0..10 {
+            let ctx = LintContext::new(&current, crate::config::MarkdownFlavor::Standard, None);
+            let fixed = rule.fix(&ctx).unwrap();
+            if fixed == current {
+                return current;
+            }
+            current = fixed;
+        }
+        panic!("the fix of {content:?} does not settle: {current:?}");
+    }
+
+    #[test]
+    fn test_md033_fix_relaxed_converts_tags_touching_an_inline_wrapper() {
+        for (content, expected) in [
+            ("text <p><strong>Note:</strong> after</p>", "text **Note:** after"),
+            ("text <p>before <strong>end</strong></p>", "text before **end**"),
+            ("text <p><em>all</em></p>", "text *all*"),
+            ("text <p> <code>x</code> </p>", "text `x`"),
+            (
+                "text <p><a href=\"https://example.com\">link</a></p>",
+                "text [link](https://example.com)",
+            ),
+            (
+                "| a | b |\n| - | - |\n| x | y <p><strong>Note:</strong> z</p> |\n",
+                "| a | b |\n| - | - |\n| x | y **Note:** z |\n",
+            ),
+        ] {
+            assert_eq!(relaxed_fix_to_fixpoint(content), expected, "{content:?}");
+        }
+    }
+
+    #[test]
+    fn test_md033_fix_relaxed_keeps_tags_touching_other_elements() {
+        for content in [
+            // The parent on either side is not a strippable wrapper.
+            "text <span><strong>x</strong></span>",
+            "text <span><strong>x</strong> y</span>",
+            "text <span>y <strong>x</strong></span>",
+            "text <span><strong>x</strong></p>",
+            "text <p><strong>x</strong></span>",
+            // Markdown inside a raw HTML block would be literal text.
+            "<p><strong>x</strong> y</p>",
+            "<div><p><strong>x</strong></p></div>",
+        ] {
+            assert_eq!(relaxed_fix_to_fixpoint(content), content, "{content:?}");
+        }
+        // Conservative mode never strips the wrapper, so its content stays HTML.
+        let rule = MD033NoInlineHtml::from_config_struct(MD033Config {
+            fix: true,
+            ..MD033Config::default()
+        });
+        let content = "text <p><strong>x</strong> y</p>";
+        let ctx = LintContext::new(content, crate::config::MarkdownFlavor::Standard, None);
+        assert_eq!(rule.fix(&ctx).unwrap(), content);
+    }
+
+    #[test]
+    fn test_md033_fix_relaxed_stripped_wrapper_keeps_words_apart() {
+        for (content, expected) in [
+            ("word<p>one</p><p>two</p>", "word one two"),
+            ("word <p>one</p><p>two</p> end", "word one two end"),
+            ("word<p>one</p>end", "word one end"),
+            ("word<p>one</p> <p>two</p>", "word one two"),
+            ("word<p><strong>one</strong></p><p>two</p>", "word **one** two"),
+            ("word <em>a</em><p>b</p><em>c</em>", "word *a* b *c*"),
+            ("word<p>one</p>![i](u)", "word one ![i](u)"),
+            ("<p>one</p><p>two</p>", "one two"),
+            // The line break separates already; another space would stay behind.
+            ("a <p>x</p><br>y", "a x  \ny"),
+            ("a <p>x</p>\\\ny", "a x\\\ny"),
+            ("a <p>x</p>\\*y", "a x \\*y"),
+            // An empty wrapper still separates its neighbours, once.
+            ("word<p></p>end", "word end"),
+            ("word<p></p><p>end</p>", "word end"),
+            ("word <p></p>end", "word end"),
+            (
+                "| a | b |\n| - | - |\n|<p>x</p>|y<p>z</p>|\n",
+                "| a | b |\n| - | - |\n|x|y z|\n",
+            ),
+        ] {
+            assert_eq!(relaxed_fix_to_fixpoint(content), expected, "{content:?}");
+        }
+    }
+
+    #[test]
+    fn test_md033_fix_relaxed_stripped_wrapper_adds_no_space_where_it_changes_markdown() {
+        for (content, expected) in [
+            // Delimiters that enclose the wrapper stay tight around its text.
+            ("a **<p>x</p>** b", "a **x** b"),
+            ("a ***<p>x</p>*** b", "a ***x*** b"),
+            ("a _<p>x</p>_ b", "a _x_ b"),
+            ("a ~~<p>x</p>~~ b", "a ~~x~~ b"),
+            ("a **<p>x</p> y** b", "a **x y** b"),
+            ("a **<p>x** y</p> b", "a **x** y b"),
+            ("a <p>x **y</p>** b", "a x **y** b"),
+            ("a ~~<p>x</p> y~~ b", "a ~~x y~~ b"),
+            ("a [<p>x</p>](u) b", "a [x](u) b"),
+            // Delimiters that end or start beside the wrapper are text there.
+            ("a **b**<p>x</p>**c**", "a **b** x **c**"),
+            ("a ~~b~~<p>x</p>~~c~~", "a ~~b~~ x ~~c~~"),
+            // Punctuation that belongs to the text on one side.
+            ("see (<p>x</p>), or <p>y</p>.", "see (x), or y."),
+            // A space would turn a paragraph into a heading or a list.
+            ("#<p>x</p>", "#x"),
+            ("-<p>x</p>", "-x"),
+            ("1.<p>x</p>", "1.x"),
+            // Text ending in a marker elsewhere is not one.
+            ("item 1.<p>x</p>", "item 1. x"),
+        ] {
+            assert_eq!(relaxed_fix_to_fixpoint(content), expected, "{content:?}");
+        }
+    }
+
+    #[test]
+    fn test_md033_fix_keeps_adjacent_elements_of_one_kind_apart() {
+        for (content, expected) in [
+            // Touching delimiters of one kind would merge two elements into one.
+            ("a <strong>x</strong><strong>y</strong>", "a **x**<strong>y</strong>"),
+            ("a <em>x</em><i>y</i>", "a *x*<i>y</i>"),
+            ("a <code>x</code><code>y</code>", "a `x`<code>y</code>"),
+            ("a <strong>x</strong>**y**", "a <strong>x</strong>**y**"),
+            ("a <code>x</code>`y`", "a <code>x</code>`y`"),
+            (
+                "a <p><strong>x</strong><strong>y</strong></p>",
+                "a <p>**x**<strong>y</strong></p>",
+            ),
+            // The same holds for Markdown emphasis inside or around the element.
+            ("a <i>*x*</i> b", "a <i>*x*</i> b"),
+            ("a <b>**x** y</b> b", "a <b>**x** y</b> b"),
+            ("a <b>y**x**</b> b", "a <b>y**x**</b> b"),
+            ("a *<em>x</em>* b", "a *<em>x</em>* b"),
+            ("a ***<em>x</em>*** b", "a ***<em>x</em>*** b"),
+            ("a *b **c***<strong>d</strong> e", "a *b **c***<strong>d</strong> e"),
+            ("a <strong>d</strong>***c** b* e", "a <strong>d</strong>***c** b* e"),
+            ("a **b *x*<em>y</em> c** d", "a **b *x*<em>y</em> c** d"),
+            // Controls: different kinds, nesting and a gap all parse as intended.
+            ("a <strong>*x*</strong> b", "a ***x*** b"),
+            ("a *<em>x</em> y* b", "a **x* y* b"),
+            ("a <strong>x</strong><em>y</em>", "a **x***y*"),
+            ("a <strong>x</strong>*y*", "a **x***y*"),
+            ("a *x*<strong>y</strong>", "a *x***y**"),
+            ("a **<em>x</em>** b", "a ***x*** b"),
+            ("a <em>x</em> <em>y</em>", "a *x* *y*"),
+        ] {
+            assert_eq!(relaxed_fix_to_fixpoint(content), expected, "{content:?}");
+        }
+    }
+
+    #[test]
+    fn test_md033_fix_keeps_code_with_a_line_break() {
+        // A code span turns a line break into a space.
+        for br_style in [md033_config::BrStyle::TrailingSpaces, md033_config::BrStyle::Backslash] {
+            let rule = MD033NoInlineHtml::from_config_struct(MD033Config {
+                fix: true,
+                fix_mode: MD033FixMode::Relaxed,
+                br_style,
+                ..MD033Config::default()
+            });
+            for content in ["a <p><code>x<br>y</code></p> b", "a <code>x<br>y</code> b"] {
+                let mut fixed = content.to_string();
+                for _ in 0..4 {
+                    let ctx = LintContext::new(&fixed, crate::config::MarkdownFlavor::Standard, None);
+                    fixed = rule.fix(&ctx).unwrap();
+                }
+                assert!(fixed.contains("\ny</code>"), "{content:?} became {fixed:?}");
+            }
+        }
+        assert_eq!(relaxed_fix_to_fixpoint("a <code>x\ny</code> b"), "a `x\ny` b");
+        assert_eq!(relaxed_fix_to_fixpoint("a <code>C:\\</code> b"), "a `C:\\` b");
+    }
+
+    #[test]
+    fn test_md033_fix_skips_emphasis_that_would_not_parse() {
+        let rule = relaxed_fix_rule();
+        for (content, expected) in [
+            // Delimiters between punctuation and a letter do not open or close.
+            ("a <strong>Note:</strong>b", "a <strong>Note:</strong>b"),
+            ("a<em>(x)</em> b", "a<em>(x)</em> b"),
+            // Adjacent emphasis forms one run, so its far side decides.
+            (
+                "x <em>a</em><strong>\"q\"</strong> text",
+                "x *a*<strong>\"q\"</strong> text",
+            ),
+            ("x <EM>\"q\"</EM><b>b</b> text", "x <EM>\"q\"</EM>**b** text"),
+            ("x *a*<strong>(q)</strong> text", "x *a*<strong>(q)</strong> text"),
+            ("x <em>(q)</em>**b** text", "x <em>(q)</em>**b** text"),
+            // The neighbour's delimiters must keep working as well.
+            ("a <b>Price</b>*, note*", "a <b>Price</b>*, note*"),
+            ("*note:*<b>Price</b> a", "*note:*<b>Price</b> a"),
+            (
+                "x <p><strong>Note</strong><em>(o)</em></p> text",
+                "x <p>**Note**<em>(o)</em></p> text",
+            ),
+            ("a <p><strong>Note:</strong>b</p>", "a <p><strong>Note:</strong>b</p>"),
+            // Controls: each side alone is fine.
+            ("a <strong>Note:</strong> b", "a **Note:** b"),
+            ("a <strong>Note:</strong>, b", "a **Note:**, b"),
+            ("a<strong>x</strong>b", "a**x**b"),
+            ("<strong>(a)</strong><em>(b)</em> c", "**(a)***(b)* c"),
+            ("a **<em>(x)</em>** b", "a ***(x)*** b"),
+        ] {
+            let ctx = LintContext::new(content, crate::config::MarkdownFlavor::Standard, None);
+            assert_eq!(rule.fix(&ctx).unwrap(), expected, "{content:?}");
+        }
     }
 
     #[test]

@@ -25,7 +25,7 @@
 //! make test-complexity
 //! ```
 
-use rumdl_lib::config::MarkdownFlavor;
+use rumdl_lib::config::{Config, MarkdownFlavor};
 use rumdl_lib::lint_context::LintContext;
 use rumdl_lib::rule::{Fix, LintWarning, Rule, Severity};
 use rumdl_lib::rules::CodeBlockStyle;
@@ -331,6 +331,32 @@ fn test_md037_warning_filter_linear_complexity() {
             })
             .collect();
         assert_linear_complexity(&format!("MD037 filter {unit:?}"), &times, 3.0);
+    }
+}
+
+/// Each tag must look only at the emphasis next to it, not at all of the file's.
+#[test]
+fn test_md033_tags_beside_emphasis_linear_complexity() {
+    let config: Config = toml::from_str("[MD033]\nfix = true\nfix-mode = \"relaxed\"\n").unwrap();
+    let rule = MD033NoInlineHtml::from_config(&config);
+    for (line, expected) in [
+        ("*a* **b** <em>b</em> <strong>q</strong>\n\n", 2),
+        ("*a*<strong>q</strong> **b**<em>b</em>\n\n", 2),
+        ("*a*<p>q</p>*b*\n\n", 1),
+        // One paragraph that never ends.
+        ("*a*<strong>q</strong> **b**<em>b</em> *a*<p>q</p>*b* ", 3),
+    ] {
+        let times: Vec<_> = [1024, 2048, 4096]
+            .into_iter()
+            .map(|count| {
+                let content = line.repeat(count);
+                let ctx = LintContext::new(&content, MarkdownFlavor::Standard, None);
+                let warnings = rule.check(&ctx).unwrap();
+                assert_eq!(warnings.iter().filter(|w| w.fix.is_some()).count(), count * expected);
+                measure_rule_time(rule.as_ref(), &content, 5)
+            })
+            .collect();
+        assert_linear_complexity(&format!("MD033 {line:?}"), &times, 3.0);
     }
 }
 

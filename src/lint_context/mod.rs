@@ -408,6 +408,7 @@ pub struct LintContext<'a> {
     source_emphasis: Vec<SourceEmphasisSpan>,
     mdx_sentence_delimiters: Option<Vec<(usize, usize, usize)>>,
     emphasis_spans_cache: OnceLock<Arc<Vec<EmphasisSpan>>>, // Lazy-loaded emphasis spans
+    emphasis_by_end_cache: OnceLock<Vec<usize>>,            // Lazy-loaded indices of source_emphasis, by end offset
     bare_urls_cache: OnceLock<Arc<Vec<BareUrl>>>,           // Lazy-loaded bare URLs
     has_mixed_list_nesting_cache: OnceLock<bool>, // Cached result for mixed ordered/unordered list nesting detection
     html_comment_ranges: Vec<crate::utils::skip_context::ByteRange>, // Pre-computed HTML comment ranges
@@ -2132,6 +2133,7 @@ impl<'a> LintContext<'a> {
                     .as_mut()
                     .map(|mdx| std::mem::take(&mut mdx.sentence_delimiters)),
                 emphasis_spans_cache: OnceLock::new(),
+                emphasis_by_end_cache: OnceLock::new(),
                 bare_urls_cache: OnceLock::new(),
                 has_mixed_list_nesting_cache: OnceLock::new(),
                 html_comment_ranges,
@@ -2574,6 +2576,34 @@ impl<'a> LintContext<'a> {
 
     pub(crate) fn source_emphasis_spans(&self) -> &[SourceEmphasisSpan] {
         &self.source_emphasis
+    }
+
+    /// Emphasis whose opening delimiter starts at an offset in `offsets`.
+    pub(crate) fn emphasis_starting_in(&self, offsets: std::ops::Range<usize>) -> &[SourceEmphasisSpan] {
+        // The parser reports emphasis in the order it opens.
+        let first = self
+            .source_emphasis
+            .partition_point(|span| span.byte_offset < offsets.start);
+        let rest = &self.source_emphasis[first..];
+        &rest[..rest.partition_point(|span| span.byte_offset < offsets.end)]
+    }
+
+    /// Emphasis whose closing delimiter ends at an offset in `offsets`.
+    pub(crate) fn emphasis_ending_in(
+        &self,
+        offsets: std::ops::Range<usize>,
+    ) -> impl Iterator<Item = &SourceEmphasisSpan> {
+        let spans = &self.source_emphasis;
+        let by_end = self.emphasis_by_end_cache.get_or_init(|| {
+            let mut indices: Vec<usize> = (0..spans.len()).collect();
+            indices.sort_by_key(|&index| spans[index].byte_end);
+            indices
+        });
+        let first = by_end.partition_point(|&index| spans[index].byte_end < offsets.start);
+        by_end[first..]
+            .iter()
+            .map(|&index| &spans[index])
+            .take_while(move |span| span.byte_end < offsets.end)
     }
 
     /// Materialize owned emphasis spans from the shared source records on first access.
