@@ -225,7 +225,64 @@ impl FrontMatterUtils {
         } else {
             return None;
         };
+        let mut scalar_indent = None;
+        let mut container_indent = None;
+        let mut after_blank = false;
         for (index, line) in lines.enumerate() {
+            // A leading thematic break can precede a fenced YAML example.
+            // Its document separator belongs to the example. An indented
+            // fence inside a YAML field or block scalar is literal data.
+            if kind == FrontMatterType::Yaml {
+                let text = line.trim_start_matches(' ');
+                if text.trim_end().is_empty() {
+                    after_blank = true;
+                    continue;
+                }
+                let indent = line.len() - text.len();
+                // YAML sequence items may align with their mapping key.
+                // Their indented continuations still belong to that value.
+                if scalar_indent.is_some_and(|parent| {
+                    indent > parent
+                        || (indent == parent && (text.starts_with("- ") || text == "-" || text.starts_with('#')))
+                }) {
+                    continue;
+                }
+                // A quote or admonition alone is ambiguous. A fence inside
+                // one belongs to the body, even when the container indents it.
+                if container_indent.is_some_and(|parent| indent < parent + 4) {
+                    container_indent = None;
+                }
+                let fence = crate::utils::blockquote::strip_blockquote_prefix(text).trim_start_matches(' ');
+                if (indent <= 3 || container_indent.is_some()) && (fence.starts_with("```") || fence.starts_with("~~~"))
+                {
+                    return None;
+                }
+                if crate::utils::mkdocs_admonitions::is_admonition_start(text)
+                    || crate::utils::mkdocs_tabs::is_tab_marker(text)
+                {
+                    container_indent = Some(indent);
+                    scalar_indent = None;
+                    continue;
+                }
+                let field = text.strip_prefix("- ").unwrap_or(text).trim_start();
+                // A paragraph ending in a colon can introduce a code sample.
+                // Keep indented values under a mapping, even across blank lines.
+                let key = field.contains(": ")
+                    || field.contains(":\t")
+                    || (field.ends_with(':') && (!after_blank || !field.contains(char::is_whitespace)));
+                // A folded scalar may have a chomping or indentation indicator
+                // and a comment. Prose following the marker belongs to a quote.
+                let folded = field.strip_prefix('>').is_some_and(|rest| {
+                    let tail = rest
+                        .trim_start_matches(|c| matches!(c, '+' | '-' | '1'..='9'))
+                        .trim_start();
+                    tail.is_empty() || tail.starts_with('#')
+                });
+                scalar_indent = (!text.starts_with('#')
+                    && (key || folded || field.starts_with(['|', '"', '\'', '&', '!'])))
+                .then_some(indent);
+                after_blank = false;
+            }
             let closes = match kind {
                 FrontMatterType::Yaml => Self::is_delimiter(line, "---"),
                 FrontMatterType::Toml => Self::is_delimiter(line, "+++"),
@@ -519,6 +576,20 @@ mod tests {
 
         // Too short
         assert_eq!(FrontMatterUtils::get_front_matter_end_line("--"), 0);
+    }
+
+    #[test]
+    fn yaml_sequence_scalars_keep_markdown_examples_in_metadata() {
+        for marker in ["Intro", "&sample |", "!!str |", ">- # description"] {
+            let content = format!(
+                "---\ntitle: Guide\nexamples:\n- {marker}\n  > Example\n  > ~~~python\n  > x=1\n  > ~~~\n---\nBody\n"
+            );
+            assert_eq!(
+                FrontMatterUtils::front_matter_boundary(&content),
+                Some((FrontMatterType::Yaml, 9)),
+                "{content}"
+            );
+        }
     }
 
     #[test]

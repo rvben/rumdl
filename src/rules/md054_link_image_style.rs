@@ -208,11 +208,9 @@ impl Rule for MD054LinkImageStyle {
                 _ => continue,
             };
 
-            if transform::skip_non_prose(ctx, link.line, link.byte_offset, link.byte_end) {
-                continue;
-            }
-
-            if !self.is_style_allowed(style) {
+            if !self.is_style_allowed(style)
+                && !transform::skip_non_prose(ctx, link.line, link.byte_offset..link.byte_end, &link.text)
+            {
                 warnings.push(LintWarning {
                     rule_name: Some(self.name().to_string()),
                     line: link.line,
@@ -254,11 +252,9 @@ impl Rule for MD054LinkImageStyle {
                 _ => continue,
             };
 
-            if transform::skip_non_prose(ctx, image.line, image.byte_offset, image.byte_end) {
-                continue;
-            }
-
-            if !self.is_style_allowed(style) {
+            if !self.is_style_allowed(style)
+                && !transform::skip_non_prose(ctx, image.line, image.byte_offset..image.byte_end, &image.alt_text)
+            {
                 warnings.push(LintWarning {
                     rule_name: Some(self.name().to_string()),
                     line: image.line,
@@ -1057,6 +1053,17 @@ mod fix_tests {
     }
 
     #[test]
+    fn fix_inline_to_full_keeps_unresolved_links_and_images_literal() {
+        let rule = rule_inline_disallowed();
+        let input = "[other][Docs] and [docs](guide.md) and ![missing][DOCS-2].\n";
+        let fixed = assert_round_trip_clean(&rule, input);
+        assert_eq!(
+            fixed,
+            "[other][Docs] and [docs][docs-3] and ![missing][DOCS-2].\n\n[docs-3]: guide.md\n"
+        );
+    }
+
+    #[test]
     fn fix_inline_to_full_preserves_title() {
         let rule = rule_inline_disallowed();
         let content = "See [link](https://example.com \"My Title\").\n";
@@ -1219,6 +1226,44 @@ mod fix_tests {
             fixed.contains(r#"[docs](https://example.com "Site Title")"#),
             "title not preserved, got:\n{fixed}"
         );
+    }
+
+    #[test]
+    fn code_examples_do_not_claim_reference_labels_or_get_quick_fixes() {
+        let rule = MD054LinkImageStyle::new(false, false, true, false, false, false);
+        for example in [
+            "$x`b$ [a](u)`",
+            "$x`b$ ![a](u)`",
+            "$x`b$ <https://example.com>`",
+            "[a $x`b$](u`)",
+            "![a $x`b$](u`)",
+        ] {
+            let input = format!("{example} and [a](v)\n");
+            let ctx = LintContext::new(&input, MarkdownFlavor::Standard, None);
+            let warnings = rule.check(&ctx).unwrap();
+            assert_eq!(warnings.len(), 1, "{input}");
+            let fix = warnings[0].fix.as_ref().unwrap();
+            assert_eq!(&input[fix.range.clone()], "[a](v)");
+            assert_eq!(fix.replacement, "[a][a]");
+            assert_eq!(fix.additional_edits.len(), 1);
+            assert_eq!(fix.additional_edits[0].replacement, "\n[a]: v\n");
+            assert_eq!(rule.fix(&ctx).unwrap(), format!("{example} and [a][a]\n\n[a]: v\n"));
+        }
+    }
+
+    #[test]
+    fn reference_conversion_preserves_code_across_the_closing_bracket() {
+        let rule = rule_only_inline();
+        for prefix in ["", "!"] {
+            let example = format!("{prefix}[a $x`b$][ref] tail`");
+            let input = format!("{example}\n\n{prefix}[`code`][ref]\n\n[ref]: u\n");
+            let ctx = LintContext::new(&input, MarkdownFlavor::Standard, None);
+            let warnings = rule.check(&ctx).unwrap();
+            assert_eq!(warnings.len(), 1, "{input}");
+            assert_eq!(warnings[0].line, 3);
+            let expected = format!("{example}\n\n{prefix}[`code`](u)\n\n[ref]: u\n");
+            assert_eq!(rule.fix(&ctx).unwrap(), expected);
+        }
     }
 
     #[test]
@@ -1401,6 +1446,137 @@ mod fix_tests {
         let fixed = assert_round_trip_clean(&rule, content);
         assert!(fixed.contains("[anchor][]"), "got:\n{fixed}");
         assert!(fixed.contains("[anchor]: https://example.com"), "got:\n{fixed}");
+    }
+
+    #[test]
+    fn fix_collapsed_ignores_brackets_in_titles_and_destinations() {
+        let rule = MD054LinkImageStyle::from_config_struct(md054_config::MD054Config {
+            inline: false,
+            preferred_style: PreferredStyles::single(PreferredStyle::Collapsed),
+            ..Default::default()
+        });
+        for destination in [r#"guide.md "![icon][docs]""#, "example/![icon][docs]"] {
+            let input = format!("[docs]({destination})\n");
+            let fixed = assert_round_trip_clean(&rule, &input);
+            assert_eq!(fixed, format!("[docs][]\n\n[docs]: {destination}\n"));
+        }
+    }
+
+    #[test]
+    fn fix_full_reserves_references_inside_mkdocs_containers() {
+        let rule = rule_inline_disallowed();
+        for prefix in [
+            "!!! note\n\n    [other][docs]\n",
+            "<div markdown=\"1\">\n![icon][docs]\n</div>\n",
+        ] {
+            let input = format!("{prefix}\n[docs](guide.md)\n");
+            let ctx = LintContext::new(&input, MarkdownFlavor::MkDocs, None);
+            assert_eq!(
+                rule.fix(&ctx).unwrap(),
+                format!("{prefix}\n[docs][docs-2]\n\n[docs-2]: guide.md\n")
+            );
+        }
+    }
+
+    #[test]
+    fn fix_falls_back_to_full_when_an_exact_label_would_capture_an_image() {
+        for style in [PreferredStyle::Shortcut, PreferredStyle::Collapsed] {
+            let rule = MD054LinkImageStyle::from_config_struct(md054_config::MD054Config {
+                inline: false,
+                preferred_style: PreferredStyles::from_iter([style, PreferredStyle::Full]),
+                ..Default::default()
+            });
+            let input = "![note][STRASSE] and [Straße](guide.md).\n";
+            let fixed = assert_round_trip_clean(&rule, input);
+            assert_eq!(
+                fixed,
+                "![note][STRASSE] and [Straße][straße-2].\n\n[straße-2]: guide.md\n"
+            );
+        }
+    }
+
+    #[test]
+    fn fix_full_reserves_mdx_child_text_but_ignores_expressions() {
+        let rule = rule_inline_disallowed();
+        let input = "<div>\n[docs-2]\n</div>\n\nText {'[docs]'} and [docs](guide.md)\n";
+        let ctx = LintContext::new(input, MarkdownFlavor::MDX, None);
+        assert_eq!(ctx.links().len(), 1);
+        let fixed = rule.fix(&ctx).unwrap();
+        let after = LintContext::new(&fixed, MarkdownFlavor::MDX, None);
+        assert_eq!(after.links().len(), 1, "{fixed}");
+        assert!(fixed.contains("[docs][docs]"), "{fixed}");
+
+        for child in ["[docs]", "\n    [docs]\n"] {
+            let prefix = format!("<div>\n{child}\n</div>\n\n");
+            let input = format!("{prefix}[docs](guide.md)\n");
+            let ctx = LintContext::new(&input, MarkdownFlavor::MDX, None);
+            let fixed = rule.fix(&ctx).unwrap();
+            assert_eq!(fixed, format!("{prefix}[docs][docs-2]\n\n[docs-2]: guide.md\n"));
+            assert_eq!(LintContext::new(&fixed, MarkdownFlavor::MDX, None).links().len(), 1);
+        }
+    }
+
+    #[test]
+    fn fix_full_ignores_fence_markers_in_mdx_modules() {
+        let rule = rule_inline_disallowed();
+        let input = "export const note = `\n~~~\n`;\n\n[other][docs] and [docs](guide.md)\n";
+        let ctx = LintContext::new(input, MarkdownFlavor::MDX, None);
+        let fixed = rule.fix(&ctx).unwrap();
+        assert!(fixed.contains("[other][docs] and [docs][docs-2]"), "{fixed}");
+        assert_eq!(LintContext::new(&fixed, MarkdownFlavor::MDX, None).links().len(), 1);
+    }
+
+    #[test]
+    fn fix_full_respects_the_byte_limit_for_unicode_labels() {
+        let rule = rule_inline_disallowed();
+        let label = "é".repeat(499);
+        let input = format!("[{label}a](u)\n");
+        let fixed = assert_round_trip_clean(&rule, &input);
+        assert_eq!(fixed, format!("[{label}a][{label}a]\n\n[{label}a]: u\n"));
+
+        let input = format!("[{label}é](u)\n");
+        let ctx = LintContext::new(&input, MarkdownFlavor::Standard, None);
+        assert_eq!(rule.fix(&ctx).unwrap(), input);
+        assert!(rule.check(&ctx).unwrap()[0].fix.is_none());
+    }
+
+    #[test]
+    fn fix_full_keeps_suffixed_labels_readable_in_mdx() {
+        let rule = rule_inline_disallowed();
+        let label = "a".repeat(998);
+        let input = format!("[x][{label}] and [{label}](u)\n");
+        let ctx = LintContext::new(&input, MarkdownFlavor::MDX, None);
+        assert_eq!(ctx.links().len(), 1);
+        let fixed = rule.fix(&ctx).unwrap();
+        let after = LintContext::new(&fixed, MarkdownFlavor::MDX, None);
+        assert_eq!(after.links().len(), 1);
+        assert_eq!(after.links()[0].url, "u");
+        assert_eq!(fixed, input);
+        assert!(rule.check(&ctx).unwrap()[0].fix.is_none());
+    }
+
+    #[test]
+    fn fix_shortcut_reserves_labels_in_the_body_only() {
+        let rule = MD054LinkImageStyle::from_config_struct(md054_config::MD054Config {
+            inline: false,
+            preferred_style: PreferredStyles::single(PreferredStyle::Shortcut),
+            ..Default::default()
+        });
+        for metadata in ["---\ntags: [docs]\n---\n", "+++\n[docs]\n+++\n"] {
+            let input = format!("{metadata}\nSee [docs](guide.md).\n");
+            let ctx = LintContext::new(&input, MarkdownFlavor::Standard, None);
+            assert_eq!(
+                rule.fix(&ctx).unwrap(),
+                format!("{metadata}\nSee [docs].\n\n[docs]: guide.md\n")
+            );
+
+            let input = format!("{metadata}\n[other][DOCS] and [docs](guide.md).\n");
+            let ctx = LintContext::new(&input, MarkdownFlavor::Standard, None);
+            let warnings = rule.check(&ctx).unwrap();
+            assert_eq!(warnings.len(), 1);
+            assert!(warnings[0].fix.is_none());
+            assert_eq!(rule.fix(&ctx).unwrap(), input);
+        }
     }
 
     #[test]
@@ -2489,6 +2665,8 @@ mod fix_tests {
             "[a]: /one&amp;amp;two\n\n!!! note\n\n    See [text](/one&amp;two).\n",
             "[a]: /url \"A&amp;amp;B\"\n\n!!! note\n\n    See [text](/url \"A&amp;B\").\n",
             "!!! note\n\n    See [text](/one&amp;two).\n",
+            "!!! note\n\n    [x](/a&#128;b(v2))\n",
+            "!!! note\n\n    ![x](/a(v2) \"a&#128;\")\n",
             "!!! note\n\n    See [text](/url \"A&#38;B\").\n",
             "!!! note\n\n    See ![alt](/one&amp;two.png) and ![alt](/i.png \"A&amp;B\").\n",
         ] {
@@ -3058,6 +3236,43 @@ mod fix_tests {
             fixed("# T\n\n[a](/url \"a b\")\n", MarkdownFlavor::Kramdown),
             "# T\n\n[a][a]\n\n[a]: /url \"a b\"\n"
         );
+    }
+
+    #[test]
+    fn mkdocs_keeps_inline_markup_in_destinations_and_titles_in_place() {
+        let to_full = rule_inline_disallowed();
+        let to_inline = rule_only_inline();
+        for (prefix, target) in [
+            ("", "u \"see `code`\""),
+            ("!", "u \"see [a](v)\""),
+            ("!", "u \"see [a [b]](v)\""),
+            ("", "u \"see [a [b]][r]\""),
+            ("", "u \"see [a] [r]\""),
+            ("", "u \"see [a]\u{a0}[r]\""),
+            ("!", "u \"a\tb\""),
+            ("!", "u \"see [r][]\""),
+            ("", "`path`"),
+            ("!", "[a](v)"),
+            ("", "[a][r]"),
+        ] {
+            let inline = format!("{prefix}[x]({target})\n\n[r]: v\n");
+            let reference = format!("{prefix}[x][x]\n\n[x]: {target}\n[r]: v\n");
+            for (rule, input) in [(&to_full, inline), (&to_inline, reference)] {
+                let ctx = LintContext::new(&input, MarkdownFlavor::MkDocs, None);
+                assert_eq!(rule.fix(&ctx).unwrap(), input);
+            }
+        }
+
+        for input in [
+            "[x](u \"see [a](v)\")\n",
+            "![x](u \"see [a]\")\n",
+            "[products](https://example.com/?filter[price][gte]=10)\n",
+            "[x](u \"see \\[a\\]\\[r\\]\")\n\n[r]: v\n",
+            "[x](u\t\"see \\[a\\]\")\n",
+        ] {
+            let ctx = LintContext::new(input, MarkdownFlavor::MkDocs, None);
+            assert_ne!(to_full.fix(&ctx).unwrap(), input);
+        }
     }
 
     #[test]

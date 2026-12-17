@@ -4,6 +4,7 @@
 //! See [docs/md033.md](../../docs/md033.md) for full documentation, configuration, and examples.
 
 use crate::config::MarkdownFlavor;
+use crate::lint_context::types::{LineInfo, SourceEmphasisSpan};
 use crate::lint_context::{HtmlTag, LintContext};
 use crate::rule::{Fix, LintError, LintResult, LintWarning, Rule, RuleCategory, Severity};
 use crate::utils::regex_cache::*;
@@ -11,7 +12,9 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 mod md033_config;
+use crate::utils::hard_break::br_produces_useful_break;
 use crate::utils::html_elements::is_void_element;
+use crate::utils::text_reflow::starts_block_construct;
 use md033_config::{MD033Config, MD033FixMode, is_permitted_without_markdown_equivalent};
 
 /// Byte offsets of every literal closing tag (`</name>`) in a document, by
@@ -53,6 +56,52 @@ impl ClosingTagIndex {
         let positions = self.positions.get(tag_name)?;
         positions.get(positions.partition_point(|&p| p < offset)).copied()
     }
+}
+
+/// Start offsets of the backtick runs in a document that are outside code spans, by
+/// run length. Such a run would pair with the first later run of its length.
+#[derive(Default)]
+struct LiteralBacktickIndex {
+    positions: HashMap<usize, Vec<usize>>,
+}
+
+impl LiteralBacktickIndex {
+    fn new(ctx: &LintContext) -> Self {
+        let bytes = ctx.content.as_bytes();
+        let mut positions: HashMap<usize, Vec<usize>> = HashMap::new();
+        let mut from = 0;
+        while let Some(offset) = ctx.content[from..].find('`') {
+            let run_start = from + offset;
+            let len = bytes[run_start..].iter().take_while(|&&b| b == b'`').count();
+            let backslashes = bytes[from..run_start].iter().rev().take_while(|&&b| b == b'\\').count();
+            from = run_start + len;
+            let escaped = backslashes % 2;
+            if len > escaped && !ctx.is_in_code_span_byte(run_start) {
+                positions.entry(len - escaped).or_default().push(run_start + escaped);
+            }
+        }
+        Self { positions }
+    }
+
+    /// Whether a run of `len` backticks at `offset` would close a code span that an
+    /// earlier run in the same paragraph opens.
+    fn opens_before(&self, content: &str, len: usize, offset: usize) -> bool {
+        self.positions.get(&len).is_some_and(|positions| {
+            let before = positions.partition_point(|&p| p < offset);
+            let Some(&run) = positions[..before].last() else {
+                return false;
+            };
+            let between = &content[run..offset];
+            !between.contains("\n\n") && !between.contains("\n\r\n")
+        })
+    }
+}
+
+/// What the fixes look up elsewhere in the document.
+#[derive(Default)]
+struct FixIndex {
+    closing_tags: ClosingTagIndex,
+    literal_backticks: LiteralBacktickIndex,
 }
 
 #[derive(Clone)]
@@ -215,6 +264,7 @@ impl MD033NoInlineHtml {
                 || info.in_front_matter
                 || info.in_math_block
         }) || ctx.is_in_html_comment(html_tag.byte_offset)
+            || ctx.is_in_obsidian_comment(html_tag.byte_offset)
             || ctx.is_in_mdx_comment(html_tag.byte_offset)
             || ctx.is_in_link_title(html_tag.byte_offset)
             || ctx.is_byte_offset_in_code_span(html_tag.byte_offset)
@@ -637,9 +687,15 @@ impl MD033NoInlineHtml {
             "em" | "i" => Some(format!("*{inner_content}*")),
             "strong" | "b" => Some(format!("**{inner_content}**")),
             "code" => {
-                // Handle backticks in content by using double backticks with padding
-                if inner_content.contains('`') {
-                    Some(format!("`` {inner_content} ``"))
+                // A code span cannot be empty.
+                if inner_content.trim().is_empty() {
+                    return None;
+                }
+                // A fence longer than any run of backticks in the content, with padding.
+                let longest_run = inner_content.split(|c| c != '`').map(str::len).max().unwrap_or(0);
+                if longest_run > 0 {
+                    let fence = "`".repeat(longest_run + 1);
+                    Some(format!("{fence} {inner_content} {fence}"))
                 } else {
                     Some(format!("`{inner_content}`"))
                 }
@@ -648,17 +704,253 @@ impl MD033NoInlineHtml {
         }
     }
 
-    /// Convert self-closing HTML tags to their Markdown equivalents.
-    fn convert_self_closing_to_markdown(&self, tag_name: &str, opening_tag: &str) -> Option<String> {
-        match tag_name {
-            "br" => match self.config.br_style {
-                md033_config::BrStyle::TrailingSpaces => Some("  \n".to_string()),
-                md033_config::BrStyle::Backslash => Some("\\\n".to_string()),
-            },
-            "hr" => Some("\n---\n".to_string()),
-            "img" => self.convert_img_to_markdown(opening_tag),
-            _ => None,
+    /// Replace the `<br>` at `start..end` with a hard line break, where one can stand.
+    ///
+    /// The break ends the line, so the text after the tag starts a line of its own.
+    /// That line gets the prefix that keeps it inside the tag's containers, and must
+    /// not read as the start of another block there.
+    fn convert_br(&self, ctx: &LintContext, start: usize, end: usize) -> Option<(Range<usize>, String)> {
+        let line_num = ctx.line_number_at_offset(start);
+        let line = ctx.line_info(line_num)?;
+        // A table row cannot continue on another line.
+        if ctx.is_in_table_block(line_num) {
+            return None;
         }
+        let line_end = line.byte_offset + line.byte_len;
+        if end > line_end {
+            return None;
+        }
+        let (prefix, content_start) = Self::continuation_prefix(&ctx.content[line.byte_offset..line_end]);
+        // Indented four spaces or more, a `>` may be text that continues a paragraph
+        // rather than a quote marker, and repeating it would add that text.
+        let raw = &ctx.content[line.byte_offset..line_end];
+        let indent: usize = raw
+            .chars()
+            .take_while(|c| matches!(c, ' ' | '\t'))
+            .map(|c| if c == '\t' { 4 } else { 1 })
+            .sum();
+        if indent >= 4 && prefix.contains('>') {
+            return None;
+        }
+
+        // The line before the break needs text to break after, and must be neither a
+        // block that ends with its line, such as a heading or the title of an
+        // admonition or a tab, nor one that the rest of the line kept it from being.
+        let before = &ctx.content[(line.byte_offset + content_start).min(start)..start];
+        let lead = before.trim_end();
+        if lead.is_empty() || lead.starts_with("===") || Self::starts_block(lead) {
+            return None;
+        }
+        // After an opening tag the break would be at the edge of the element, and a
+        // tag alone on its line starts an HTML block.
+        let trailing_spaces = matches!(self.config.br_style, md033_config::BrStyle::TrailingSpaces);
+        if let Some(tag) = lead.rfind('<').filter(|_| lead.ends_with('>')) {
+            let name = Self::tag_name_at(&lead[tag..]);
+            let is_autolink = name.contains([':', '@']);
+            let is_opening = !lead[tag..].starts_with("</") && !is_void_element(&name);
+            if !is_autolink && (tag == 0 || is_opening || (trailing_spaces && name == "br")) {
+                return None;
+            }
+        }
+
+        // Emphasis delimiters beside the tag would no longer open or close.
+        let after = &ctx.content[end..line_end];
+        let run_start = start - (before.len() - before.trim_end_matches(['*', '_']).len());
+        let run_end = end + (after.len() - after.trim_start_matches(['*', '_']).len());
+        if before.ends_with(['~', '='])
+            || after.starts_with(['~', '='])
+            || !ctx.emphasis_starting_in(run_start..start).is_empty()
+            || ctx.emphasis_ending_in(end + 1..run_end + 1).next().is_some()
+        {
+            return None;
+        }
+
+        let marker = if trailing_spaces { "  " } else { "\\" };
+        let rest = after.trim_start_matches([' ', '\t']);
+        if rest.trim_end().is_empty() {
+            // The line ends here already: mark its break, if it has none of its own
+            // and the paragraph goes on.
+            let next = ctx.line_info(line_num + 1)?;
+            let next_text = ctx.content[next.byte_offset..next.byte_offset + next.byte_len].trim();
+            let depth = |line: &LineInfo| line.blockquote.as_ref().map_or(0, |quote| quote.nesting_level);
+            if after.trim_end_matches('\r').len() > 1
+                || depth(next) > depth(line)
+                || Self::starts_block(next_text.trim_start_matches([' ', '\t', '>']))
+                || !br_produces_useful_break(ctx, line_num - 1)
+            {
+                return None;
+            }
+            let spaces = after.trim_end_matches('\r').len();
+            return Some((start..end + spaces, marker.to_string()));
+        }
+        if Self::starts_block(rest) {
+            return None;
+        }
+        Some((start..line_end - rest.len(), format!("{marker}\n{prefix}")))
+    }
+
+    /// Whether `text` at the start of a line could be read as a block of its own
+    /// rather than as more of the paragraph above it.
+    fn starts_block(text: &str) -> bool {
+        // An emoji shortcode starts with the colon of a definition.
+        let is_shortcode = text
+            .strip_prefix(':')
+            .is_some_and(|name| name.starts_with(char::is_alphanumeric));
+        let first_token = text.split([' ', '\t']).next().unwrap_or(text);
+        (starts_block_construct(text) && !is_shortcode)
+            || (!first_token.is_empty() && Self::is_block_marker(first_token))
+            || ["$$", "{:", "!!!", "???"].iter().any(|marker| text.starts_with(marker))
+    }
+
+    /// The prefix that continues the paragraph `line` starts or belongs to, and the
+    /// byte where the text of `line` itself starts. Blockquote markers repeat on
+    /// every line; list, footnote and definition markers become indentation.
+    fn continuation_prefix(line: &str) -> (String, usize) {
+        let mut prefix = String::new();
+        let mut position = 0;
+        loop {
+            let rest = &line[position..];
+            let indent = rest.len() - rest.trim_start_matches([' ', '\t']).len();
+            prefix.push_str(&rest[..indent]);
+            position += indent;
+            let rest = &line[position..];
+            if rest.starts_with('>') {
+                prefix.push('>');
+                position += 1;
+                continue;
+            }
+            let token = rest.split([' ', '\t']).next().unwrap_or(rest);
+            if token.len() == rest.len() || token.is_empty() {
+                return (prefix, position);
+            }
+            if token.starts_with("[^") && token.ends_with("]:") {
+                prefix.push_str("    ");
+                position += token.len();
+                position += line[position..].len() - line[position..].trim_start_matches([' ', '\t']).len();
+                return (prefix, position);
+            }
+            if !token.starts_with('#') && Self::is_block_marker(token) {
+                prefix.push_str(&" ".repeat(token.len()));
+                position += token.len();
+                continue;
+            }
+            return (prefix, position);
+        }
+    }
+
+    /// The text of `inner` as runs of equal formatting, when Markdown reads it as
+    /// part of one paragraph. `None` when it reads as anything else.
+    fn inline_runs(ctx: &LintContext, inner: &str) -> Option<Vec<(String, Vec<String>)>> {
+        use pulldown_cmark::{CowStr, Event, Options, Parser, Tag, TagEnd};
+        // Punctuation on both sides stands in for the tags around the text.
+        let text = format!(".{inner}.");
+        let options = Options::ENABLE_STRIKETHROUGH | Options::ENABLE_FOOTNOTES | Options::ENABLE_TABLES;
+        let mut resolve = |link: pulldown_cmark::BrokenLink| {
+            ctx.reference_definition(&link.reference)
+                .map(|definition| (CowStr::from(definition.url.clone()), CowStr::from("")))
+        };
+        let mut events = Parser::new_with_broken_link_callback(&text, options, Some(&mut resolve));
+        if events.next() != Some(Event::Start(Tag::Paragraph)) {
+            return None;
+        }
+        let mut open: Vec<String> = Vec::new();
+        let mut runs: Vec<(String, Vec<String>)> = Vec::new();
+        let mut push = |text: &str, open: &[String], extra: Option<&str>| {
+            let mut kinds = open.to_vec();
+            kinds.extend(extra.map(str::to_string));
+            kinds.sort();
+            match runs.last_mut() {
+                Some((run, run_kinds)) if *run_kinds == kinds => run.push_str(text),
+                _ => runs.push((text.to_string(), kinds)),
+            }
+        };
+        for event in events.by_ref() {
+            match event {
+                Event::Text(text) => push(&text, &open, None),
+                Event::Code(text) => push(&text, &open, Some("code")),
+                Event::SoftBreak => push("\n", &open, None),
+                Event::HardBreak => push("\n", &open, Some("br")),
+                Event::FootnoteReference(label) => push(&label, &open, Some("footnote")),
+                Event::Start(Tag::Emphasis) => open.push("em".to_string()),
+                Event::Start(Tag::Strong) => open.push("strong".to_string()),
+                Event::Start(Tag::Strikethrough) => open.push("del".to_string()),
+                Event::Start(Tag::Link { .. }) => open.push("a".to_string()),
+                Event::Start(Tag::Image { dest_url, .. }) => open.push(format!("img {dest_url}")),
+                Event::End(TagEnd::Paragraph) => break,
+                Event::End(_) => {
+                    open.pop();
+                }
+                _ => return None,
+            }
+        }
+        if events.next().is_some() {
+            return None;
+        }
+        runs.first_mut()?.0.remove(0);
+        runs.last_mut()?.0.pop();
+        runs.retain(|(text, _)| !text.is_empty());
+        Some(runs)
+    }
+
+    /// Whether `markdown`, in place of a `tag_name` element around `inner`, keeps
+    /// the text and the formatting Markdown gives `inner` there.
+    fn inline_conversion_preserves_text(
+        ctx: &LintContext,
+        line_num: usize,
+        markdown: &str,
+        tag_name: &str,
+        inner: &str,
+    ) -> bool {
+        // Continuation lines carry the prefix of a blockquote, which is not text.
+        let in_blockquote = ctx.line_info(line_num).is_some_and(|line| line.blockquote.is_some());
+        let without_prefixes = |text: &str| -> String {
+            if in_blockquote {
+                text.split('\n')
+                    .enumerate()
+                    .map(|(i, line)| {
+                        if i == 0 {
+                            line
+                        } else {
+                            line.trim_start_matches([' ', '\t', '>'])
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            } else {
+                text.to_string()
+            }
+        };
+        let mut inner = without_prefixes(inner);
+        if tag_name == "code" {
+            // A code span shows a backslash before its end as it is.
+            inner.truncate(inner.trim_end_matches('\\').len());
+        }
+        let Some(mut expected) = Self::inline_runs(ctx, &inner) else {
+            return false;
+        };
+        let kind = match tag_name {
+            "em" | "i" => "em",
+            "strong" | "b" => "strong",
+            "a" => "a",
+            "code" => {
+                // A code span shows its source, so the element must hold plain text.
+                // In a table cell, `\|` is a pipe in both.
+                let source = if ctx.is_in_table_block(line_num) {
+                    inner.replace("\\|", "|")
+                } else {
+                    inner
+                };
+                return source.is_empty()
+                    || matches!(expected.as_slice(), [(text, kinds)] if kinds.is_empty()
+                    && text.split_whitespace().eq(source.split_whitespace()));
+            }
+            _ => return false,
+        };
+        for (_, kinds) in &mut expected {
+            kinds.push(kind.to_string());
+            kinds.sort();
+        }
+        Self::inline_runs(ctx, &without_prefixes(markdown)).is_some_and(|runs| runs == expected)
     }
 
     /// Parse all attributes from an HTML tag into a list of (name, value) pairs.
@@ -960,6 +1252,17 @@ impl MD033NoInlineHtml {
     /// Check if a tag appears to be nested inside another HTML element
     /// by looking at the surrounding context (e.g., `<code><em>text</em></code>`)
     fn is_nested_in_html(content: &str, tag_byte_start: usize, tag_byte_end: usize) -> bool {
+        Self::is_nested_in_html_except(content, tag_byte_start, tag_byte_end, |_| false)
+    }
+
+    /// [`Self::is_nested_in_html`], not counting parents whose lowercase tag name
+    /// `ignored` accepts.
+    fn is_nested_in_html_except(
+        content: &str,
+        tag_byte_start: usize,
+        tag_byte_end: usize,
+        ignored: impl Fn(&str) -> bool,
+    ) -> bool {
         // Check if there's a `>` immediately before this tag (indicating inside another element)
         if tag_byte_start > 0 {
             let before = &content[..tag_byte_start];
@@ -969,7 +1272,10 @@ impl MD033NoInlineHtml {
                 if let Some(last_lt) = before_trimmed.rfind('<') {
                     let potential_tag = &before_trimmed[last_lt..];
                     // Skip if it's a closing tag (</...>) or comment (<!--)
-                    if !potential_tag.starts_with("</") && !potential_tag.starts_with("<!--") {
+                    if !potential_tag.starts_with("</")
+                        && !potential_tag.starts_with("<!--")
+                        && !ignored(&Self::tag_name_at(potential_tag))
+                    {
                         return true;
                     }
                 }
@@ -979,11 +1285,285 @@ impl MD033NoInlineHtml {
         if tag_byte_end < content.len() {
             let after = &content[tag_byte_end..];
             let after_trimmed = after.trim_start();
-            if after_trimmed.starts_with("</") {
+            if after_trimmed.starts_with("</") && !ignored(&Self::tag_name_at(after_trimmed)) {
                 return true;
             }
         }
         false
+    }
+
+    /// The lowercase name of the opening or closing tag `text` starts with.
+    fn tag_name_at(text: &str) -> String {
+        text.trim_start_matches(['<', '/'])
+            .split(|c: char| c.is_whitespace() || c == '>' || c == '/')
+            .next()
+            .unwrap_or_default()
+            .to_lowercase()
+    }
+
+    /// The text that replaces a wrapper element once its tags are stripped.
+    ///
+    /// A wrapper such as `<p>` separates its content from the text it touches, so
+    /// a side where words would run together gets one space instead. One that
+    /// starts or ends a block of its own gets a blank line there, so that its
+    /// content does not join the paragraph on the next line.
+    ///
+    /// `None` when the content would lose a line break or start another block.
+    fn stripped_wrapper_text(&self, ctx: &LintContext, start: usize, end: usize, inner: &str) -> Option<String> {
+        let text = inner.trim();
+        let is_block = ctx.html_block_range_at(start).is_some();
+        if !text.is_empty() {
+            if is_block {
+                // Up to a blank line, the block holds text that Markdown has not read.
+                let mut lines = text.lines().take_while(|line| !line.trim().is_empty());
+                if lines.any(|line| Self::starts_block(line.trim_start())) {
+                    return None;
+                }
+            } else if Self::has_edge_line_break(inner, text) || Self::has_edge_blockquote_marker(ctx, start, inner) {
+                return None;
+            }
+        }
+        let before = Self::needs_space_before_wrapper(ctx, start);
+        let after = self.needs_space_after_wrapper(ctx, end);
+        if text.is_empty() {
+            return Some(if before && after { " " } else { "" }.to_string());
+        }
+        let separator = |needs_blank_line: bool, needs_space: bool| match (is_block && needs_blank_line, needs_space) {
+            (true, _) => "\n",
+            (false, true) => " ",
+            (false, false) => "",
+        };
+        Some(format!(
+            "{}{text}{}",
+            separator(Self::continues_previous_line(ctx, start), before),
+            separator(self.continues_on_next_line(ctx, end), after)
+        ))
+    }
+
+    /// Whether `inner` starts or ends with a hard line break, which `text`, the
+    /// same content trimmed, no longer has.
+    fn has_edge_line_break(inner: &str, text: &str) -> bool {
+        let start = inner.len() - inner.trim_start().len();
+        let is_break = |space: &str| space.contains("  \n") || space.contains("  \r\n");
+        is_break(&inner[..start])
+            || is_break(&inner[start + text.len()..])
+            || text.starts_with("\\\n")
+            || text.starts_with("\\\r\n")
+            || (text.ends_with('\\') && inner[start + text.len()..].contains('\n'))
+    }
+
+    /// Whether `inner`, inside a blockquote, starts or ends with a line break. The
+    /// `>` of the next line would then be left in the middle of a line.
+    fn has_edge_blockquote_marker(ctx: &LintContext, start: usize, inner: &str) -> bool {
+        let line_num = ctx.line_number_at_offset(start);
+        let marker_only = |line: &str| line.trim_matches([' ', '\t', '\r', '>']).is_empty();
+        ctx.line_info(line_num).is_some_and(|line| line.blockquote.is_some())
+            && (inner.split_once('\n').is_some_and(|(first, _)| marker_only(first))
+                || inner.rsplit_once('\n').is_some_and(|(_, last)| marker_only(last)))
+    }
+
+    /// Whether text at `start` would be read as more of the line above it.
+    fn continues_previous_line(ctx: &LintContext, start: usize) -> bool {
+        let line_num = ctx.line_number_at_offset(start);
+        let is_marker = |text: &str| text.trim_matches([' ', '\t', '\r', '>']).is_empty();
+        let Some(line) = ctx.line_info(line_num) else {
+            return false;
+        };
+        is_marker(&ctx.content[line.byte_offset..start])
+            && line_num > 1
+            && ctx.line_info(line_num - 1).is_some_and(|previous| {
+                !is_marker(&ctx.content[previous.byte_offset..previous.byte_offset + previous.byte_len])
+            })
+    }
+
+    /// Whether the line after the one ending at `end` would be read as more of the
+    /// text there. Another wrapper starts its own paragraph once stripped.
+    fn continues_on_next_line(&self, ctx: &LintContext, end: usize) -> bool {
+        let Some((rest, following)) = ctx.content[end..].split_once('\n') else {
+            return false;
+        };
+        let next = following.split('\n').next().unwrap_or(following);
+        let next = next.trim_matches([' ', '\t', '\r', '>']);
+        let is_underline = !next.is_empty() && (next.bytes().all(|b| b == b'-') || next.bytes().all(|b| b == b'='));
+        rest.trim().is_empty() && !next.is_empty() && (is_underline || !Self::starts_block(next))
+    }
+
+    /// Whether the text before a wrapper at `start..end` would run into its content.
+    fn needs_space_before_wrapper(ctx: &LintContext, start: usize) -> bool {
+        let before = &ctx.content[..start];
+        let Some(previous) = before.chars().next_back() else {
+            return false;
+        };
+        // After a marker alone on its line, a space would start a heading or a list.
+        let line = before.rsplit('\n').next().unwrap_or(before);
+        if line.split([' ', '\t', '>']).all(Self::is_block_marker) {
+            return false;
+        }
+        match previous {
+            '|' | '(' | '[' | '{' | '"' | '\'' | '\u{201c}' | '\u{2018}' | '\u{ab}' => false,
+            // Delimiters that open here stay tight against what they enclose.
+            '*' | '_' => {
+                let run = before.trim_end_matches(['*', '_']).len();
+                ctx.emphasis_starting_in(run..start).is_empty()
+            }
+            '~' | '=' => before
+                .trim_end_matches(previous)
+                .chars()
+                .next_back()
+                .is_some_and(char::is_alphanumeric),
+            _ => !previous.is_whitespace(),
+        }
+    }
+
+    /// Whether the text after a wrapper at `start..end` would run into its content.
+    fn needs_space_after_wrapper(&self, ctx: &LintContext, end: usize) -> bool {
+        let after = &ctx.content[end..];
+        let Some(next) = after.chars().next() else {
+            return false;
+        };
+        match next {
+            // Another wrapper still separates, and adds its own space once stripped.
+            '<' => {
+                let name = Self::tag_name_at(after);
+                name != "br" && !self.is_strippable_wrapper(&name)
+            }
+            '!' => after.starts_with("!["),
+            '|' | '.' | ',' | ';' | ':' | '?' | ')' | ']' | '}' | '"' | '\'' | '\u{201d}' | '\u{2019}' | '\u{bb}' => {
+                false
+            }
+            // Delimiters that close here stay tight against what they enclose.
+            '*' | '_' => {
+                let run = ctx.content.len() - after.trim_start_matches(['*', '_']).len();
+                ctx.emphasis_ending_in(end + 1..run + 1).next().is_none()
+            }
+            '~' | '=' => after
+                .trim_start_matches(next)
+                .chars()
+                .next()
+                .is_some_and(char::is_alphanumeric),
+            // A backslash ending the line is a hard break.
+            '\\' => !after[1..].starts_with(['\n', '\r']),
+            _ => !next.is_whitespace(),
+        }
+    }
+
+    /// Whether `token` is empty or a marker that starts a block when a space
+    /// follows it: a heading, a list item or a definition.
+    fn is_block_marker(token: &str) -> bool {
+        match token {
+            "" | "-" | "+" | "*" | ":" | "~" => true,
+            _ if token.bytes().all(|b| b == b'#') => token.len() <= 6,
+            _ => token.strip_suffix(['.', ')']).is_some_and(|number| {
+                number.len() <= 9 && !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit())
+            }),
+        }
+    }
+
+    /// Where the closing tag that ends `text` starts, if one does.
+    fn closing_tag_at_end(text: &str) -> Option<usize> {
+        let body = text.strip_suffix('>')?;
+        let tag = body.rfind(['<', '>'])?;
+        body[tag..].starts_with("</").then_some(tag)
+    }
+
+    /// The character before `text`'s end that `*` delimiters placed there would
+    /// follow. A run of `*` and the closing tag of an emphasis element, which
+    /// becomes one, merge with those delimiters.
+    fn char_before_delimiters(text: &str) -> Option<char> {
+        let text = match Self::closing_tag_at_end(text) {
+            Some(tag) if Self::is_emphasis_tag(&Self::tag_name_at(&text[tag..])) => &text[..tag],
+            _ => text,
+        };
+        text.trim_end_matches('*').chars().next_back()
+    }
+
+    /// The counterpart of `char_before_delimiters` for the text that follows.
+    fn char_after_delimiters(text: &str) -> Option<char> {
+        let opens_emphasis = text.starts_with('<') && Self::is_emphasis_tag(&Self::tag_name_at(text));
+        let text = if opens_emphasis {
+            text.find('>').map_or(text, |close| &text[close + 1..])
+        } else {
+            text
+        };
+        text.trim_start_matches('*').chars().next()
+    }
+
+    fn is_punctuation(c: char) -> bool {
+        !c.is_alphanumeric() && !c.is_whitespace()
+    }
+
+    fn is_emphasis_tag(tag_name: &str) -> bool {
+        matches!(tag_name, "em" | "i" | "strong" | "b")
+    }
+
+    /// Whether `*` delimiters around `inner`, replacing `start..end`, would open
+    /// and close emphasis there. Delimiters between punctuation and a word
+    /// character, or next to whitespace on the inside, are literal text.
+    fn emphasis_delimiters_flank(content: &str, start: usize, end: usize, inner: &str) -> bool {
+        let side = |outside: Option<char>, inside: Option<char>| {
+            inside.is_some_and(|inside| {
+                !inside.is_whitespace()
+                    && (!Self::is_punctuation(inside)
+                        || outside.is_none_or(|c| c.is_whitespace() || Self::is_punctuation(c)))
+            })
+        };
+        side(Self::char_before_delimiters(&content[..start]), inner.chars().next())
+            && side(Self::char_after_delimiters(&content[end..]), inner.chars().next_back())
+    }
+
+    /// Whether the delimiters that replace the `tag_name` tags around `inner`
+    /// would merge with those of an element they touch, so that one of the two is
+    /// lost. Before `start` an HTML tag counts too, since one pass may convert
+    /// both; after `end`, the next element stays HTML.
+    fn merges_with_neighbour(ctx: &LintContext, tag_name: &str, start: usize, end: usize, inner: Range<usize>) -> bool {
+        let (before, after) = (&ctx.content[..start], &ctx.content[end..]);
+        let same_kind: &[&str] = match tag_name {
+            "em" | "i" => &["em", "i"],
+            "strong" | "b" => &["strong", "b"],
+            "code" => &["code"],
+            _ => return false,
+        };
+        if Self::closing_tag_at_end(before)
+            .is_some_and(|tag| same_kind.contains(&Self::tag_name_at(&before[tag..]).as_str()))
+        {
+            return true;
+        }
+        if tag_name == "code" {
+            return before.ends_with('`') || after.starts_with('`');
+        }
+
+        let is_strong = same_kind.contains(&"strong");
+        let is_same_kind = |span: &SourceEmphasisSpan| span.marker == '*' && span.is_strong == is_strong;
+        let run_start = before.trim_end_matches('*').len();
+        let run_end = ctx.content.len() - after.trim_start_matches('*').len();
+
+        // Directly inside this element, or directly around it.
+        if ctx
+            .emphasis_starting_in(inner.start..inner.start + 1)
+            .iter()
+            .any(is_same_kind)
+            || ctx.emphasis_ending_in(inner.end..inner.end + 1).any(is_same_kind)
+            || ctx
+                .emphasis_starting_in(run_start..start)
+                .iter()
+                .any(|span| is_same_kind(span) && (end..=run_end).contains(&span.byte_end))
+        {
+            return true;
+        }
+
+        // Emphasis that closes just before or opens just after shares a run with
+        // this element. One of another kind survives when the characters on both
+        // sides of the run are alike, as the run then both opens and closes.
+        let inner = &ctx.content[inner];
+        let differ = |a: Option<char>, b: Option<char>| a.map(Self::is_punctuation) != b.map(Self::is_punctuation);
+        let differ_before = differ(Self::char_before_delimiters(before), inner.chars().next());
+        let differ_after = differ(Self::char_after_delimiters(after), inner.chars().next_back());
+        ctx.emphasis_ending_in(run_start + 1..start + 1)
+            .any(|span| is_same_kind(span) || (span.marker == '*' && differ_before))
+            || ctx
+                .emphasis_starting_in(end..run_end)
+                .iter()
+                .any(|span| is_same_kind(span) || (span.marker == '*' && differ_after))
     }
 
     /// A conversion may replace a complete raw HTML block, but must not leave
@@ -1083,11 +1663,15 @@ impl MD033NoInlineHtml {
     fn calculate_fix(
         &self,
         ctx: &LintContext,
-        closing_tags: &ClosingTagIndex,
+        index: &FixIndex,
         opening_tag: &str,
         tag_byte_start: usize,
     ) -> Option<(std::ops::Range<usize>, String)> {
-        let fix = self.calculate_fix_candidate(ctx, closing_tags, opening_tag, tag_byte_start)?;
+        let fix = self.calculate_fix_candidate(ctx, index, opening_tag, tag_byte_start)?;
+        // The raw closing-tag index also sees tags inside comments.
+        if ctx.is_in_obsidian_comment(fix.0.end.saturating_sub(1)) {
+            return None;
+        }
         if Self::is_html_block_in_markdown_container(ctx, tag_byte_start) {
             let (start, end) = ctx.html_block_range_at(tag_byte_start)?;
             // A single-line image or wrapper can retain its existing prefix.
@@ -1107,7 +1691,7 @@ impl MD033NoInlineHtml {
     fn calculate_fix_candidate(
         &self,
         ctx: &LintContext,
-        closing_tags: &ClosingTagIndex,
+        index: &FixIndex,
         opening_tag: &str,
         tag_byte_start: usize,
     ) -> Option<(std::ops::Range<usize>, String)> {
@@ -1134,14 +1718,25 @@ impl MD033NoInlineHtml {
             // are in relaxed mode and the containing block is a strippable
             // wrapper -- this lets the inner element be converted first so the
             // wrapper can be stripped on a subsequent pass.
-            let block_ok = !Self::is_nested_in_html_block(ctx, tag_byte_start, tag_byte_start + opening_tag.len())
-                || (self.is_relaxed_fix_mode() && self.is_inside_strippable_wrapper(content, tag_byte_start));
-            if self.config.fix
-                && MD033Config::is_safe_fixable_tag(&tag_name)
-                && block_ok
-                && let Some(markdown) = self.convert_self_closing_to_markdown(&tag_name, opening_tag)
-            {
-                return Some((tag_byte_start..tag_byte_start + opening_tag.len(), markdown));
+            let tag_byte_end = tag_byte_start + opening_tag.len();
+            let is_nested = Self::is_nested_in_html_block(ctx, tag_byte_start, tag_byte_end);
+            match tag_name.as_str() {
+                "br" if !is_nested => return self.convert_br(ctx, tag_byte_start, tag_byte_end),
+                // Within a line of text, the dashes would end the paragraph or
+                // make a heading of it.
+                "hr" if !is_nested && ctx.html_block_range_at(tag_byte_start).is_some() => {
+                    return Some((tag_byte_start..tag_byte_end, "\n---\n".to_string()));
+                }
+                "img"
+                    if !is_nested
+                        || (self.is_relaxed_fix_mode()
+                            && self.is_inside_strippable_wrapper(content, tag_byte_start)) =>
+                {
+                    return self
+                        .convert_img_to_markdown(opening_tag)
+                        .map(|markdown| (tag_byte_start..tag_byte_end, markdown));
+                }
+                _ => {}
             }
             // Can't convert this self-closing tag to Markdown, don't provide a fix
             // (e.g., <input>, <meta> - these have no Markdown equivalent without the new img support)
@@ -1150,7 +1745,7 @@ impl MD033NoInlineHtml {
 
         // The first closing tag after the opening tag (case-insensitive)
         let search_start = tag_byte_start + opening_tag.len();
-        if let Some(closing_byte_start) = closing_tags.first_at_or_after(&tag_name, search_start) {
+        if let Some(closing_byte_start) = index.closing_tags.first_at_or_after(&tag_name, search_start) {
             let closing_byte_end = closing_byte_start + "</>".len() + tag_name.len();
 
             // Extract the content between tags
@@ -1169,7 +1764,9 @@ impl MD033NoInlineHtml {
                 if inner_content.contains('<') {
                     return None;
                 }
-                return Some((tag_byte_start..closing_byte_end, inner_content.trim().to_string()));
+                return self
+                    .stripped_wrapper_text(ctx, tag_byte_start, closing_byte_end, inner_content)
+                    .map(|replacement| (tag_byte_start..closing_byte_end, replacement));
             }
 
             // Skip auto-fix if inside an HTML block (like <pre>, <div>, etc.)
@@ -1189,9 +1786,23 @@ impl MD033NoInlineHtml {
                 inner_content
             };
 
+            let preserves_text = |markdown: &str| {
+                if owns_block {
+                    Self::block_conversion_preserves_text(markdown, &tag_name, markdown_inner)
+                } else {
+                    let line_num = ctx.line_number_at_offset(tag_byte_start);
+                    Self::inline_conversion_preserves_text(ctx, line_num, markdown, &tag_name, markdown_inner)
+                }
+            };
+
             // Skip auto-fix if this tag is nested inside another HTML element
-            // e.g., <code><em>text</em></code> - don't convert the inner <em>
-            if Self::is_nested_in_html(content, tag_byte_start, closing_byte_end) {
+            // e.g., <code><em>text</em></code> - don't convert the inner <em>.
+            // A strippable wrapper is not such a parent: it is stripped only once
+            // its content holds no tags, so waiting for it would block both. Raw
+            // HTML blocks, where Markdown is literal text, are ruled out above.
+            if Self::is_nested_in_html_except(content, tag_byte_start, closing_byte_end, |parent| {
+                self.is_strippable_wrapper(parent)
+            }) {
                 return None;
             }
 
@@ -1200,7 +1811,7 @@ impl MD033NoInlineHtml {
                 // Handle <a> tags specially - they require attribute extraction
                 if tag_name == "a" {
                     if let Some(markdown) = self.convert_a_to_markdown(opening_tag, markdown_inner) {
-                        if owns_block && !Self::block_conversion_preserves_text(&markdown, &tag_name, markdown_inner) {
+                        if !preserves_text(&markdown) {
                             return None;
                         }
                         return Some((tag_byte_start..closing_byte_end, markdown));
@@ -1215,8 +1826,24 @@ impl MD033NoInlineHtml {
                     // User may want to keep the attributes, so leave as-is
                     return None;
                 }
+                if Self::is_emphasis_tag(&tag_name)
+                    && !Self::emphasis_delimiters_flank(content, tag_byte_start, closing_byte_end, markdown_inner)
+                {
+                    return None;
+                }
+                let inner_start = closing_byte_end
+                    - content[tag_byte_start + opening_tag.len()..closing_byte_end]
+                        .trim_start()
+                        .len();
+                let inner_range = inner_start..inner_start + markdown_inner.trim_start().len();
+                if Self::merges_with_neighbour(ctx, &tag_name, tag_byte_start, closing_byte_end, inner_range) {
+                    return None;
+                }
                 if let Some(markdown) = Self::convert_to_markdown(&tag_name, markdown_inner) {
-                    if owns_block && !Self::block_conversion_preserves_text(&markdown, &tag_name, markdown_inner) {
+                    let fence = markdown.bytes().take_while(|&b| b == b'`').count();
+                    if (tag_name == "code" && index.literal_backticks.opens_before(content, fence, tag_byte_start))
+                        || !preserves_text(&markdown)
+                    {
                         return None;
                     }
                     return Some((tag_byte_start..closing_byte_end, markdown));
@@ -1270,10 +1897,13 @@ impl Rule for MD033NoInlineHtml {
             self.allowed_inside_ranges(ctx)
         });
 
-        let closing_tags = if self.config.fix {
-            ClosingTagIndex::new(content)
+        let index = if self.config.fix {
+            FixIndex {
+                closing_tags: ClosingTagIndex::new(content),
+                literal_backticks: LiteralBacktickIndex::new(ctx),
+            }
         } else {
-            ClosingTagIndex::default()
+            FixIndex::default()
         };
 
         for html_tag in html_tags.iter() {
@@ -1364,7 +1994,7 @@ impl Rule for MD033NoInlineHtml {
 
             // Calculate fix to remove HTML tags but keep content
             let fix = self
-                .calculate_fix(ctx, &closing_tags, tag, tag_byte_start)
+                .calculate_fix(ctx, &index, tag, tag_byte_start)
                 .map(|(range, replacement)| Fix::new(range, replacement));
 
             // Advance from the known start instead of rescanning the line
@@ -2220,12 +2850,20 @@ Regular text with <div>content</div> HTML tag.
 
     #[test]
     fn test_md033_fix_enabled_code_with_backticks() {
-        // <code>text with `backticks`</code> should use double backticks
+        // The fence has to be longer than any run of backticks in the text.
         let rule = MD033NoInlineHtml::with_fix(true);
-        let content = "This has <code>text with `backticks`</code> here.";
-        let ctx = LintContext::new(content, crate::config::MarkdownFlavor::Standard, None);
-        let fixed = rule.fix(&ctx).unwrap();
-        assert_eq!(fixed, "This has `` text with `backticks` `` here.");
+        for (content, expected) in [
+            ("This has <code>a ` b</code> here.", "This has `` a ` b `` here."),
+            ("This has <code>a `` b</code> here.", "This has ``` a `` b ``` here."),
+            // Paired backticks are a code span inside the element, not text.
+            (
+                "This has <code>text with `backticks`</code> here.",
+                "This has <code>text with `backticks`</code> here.",
+            ),
+        ] {
+            let ctx = LintContext::new(content, crate::config::MarkdownFlavor::Standard, None);
+            assert_eq!(rule.fix(&ctx).unwrap(), expected, "{content:?}");
+        }
     }
 
     #[test]
@@ -2267,22 +2905,28 @@ Regular text with <div>content</div> HTML tag.
 
     #[test]
     fn test_md033_fix_enabled_hr() {
-        // <hr> should convert to horizontal rule
+        // Dashes below text would make a heading of it
         let rule = MD033NoInlineHtml::with_fix(true);
         let content = "Above<hr>Below";
         let ctx = LintContext::new(content, crate::config::MarkdownFlavor::Standard, None);
-        let fixed = rule.fix(&ctx).unwrap();
-        assert_eq!(fixed, "Above\n---\nBelow");
+        assert_eq!(rule.fix(&ctx).unwrap(), content);
+
+        let content = "Above\n\n<hr>\n\nBelow";
+        let ctx = LintContext::new(content, crate::config::MarkdownFlavor::Standard, None);
+        assert_eq!(rule.fix(&ctx).unwrap(), "Above\n\n\n---\n\n\nBelow");
     }
 
     #[test]
     fn test_md033_fix_enabled_hr_self_closing() {
-        // <hr/> should also convert
+        // Dashes below text would make a heading of it
         let rule = MD033NoInlineHtml::with_fix(true);
         let content = "Above<hr/>Below";
         let ctx = LintContext::new(content, crate::config::MarkdownFlavor::Standard, None);
-        let fixed = rule.fix(&ctx).unwrap();
-        assert_eq!(fixed, "Above\n---\nBelow");
+        assert_eq!(rule.fix(&ctx).unwrap(), content);
+
+        let content = "Above\n\n<hr/>\n\nBelow";
+        let ctx = LintContext::new(content, crate::config::MarkdownFlavor::Standard, None);
+        assert_eq!(rule.fix(&ctx).unwrap(), "Above\n\n\n---\n\n\nBelow");
     }
 
     #[test]
@@ -2529,6 +3173,487 @@ Regular text with <div>content</div> HTML tag.
         let ctx = LintContext::new(content, crate::config::MarkdownFlavor::Standard, None);
         let fixed = rule.fix(&ctx).unwrap();
         assert_eq!(fixed, "Just some text");
+    }
+
+    /// Applies the relaxed fix until it changes nothing, as `rumdl fmt` does.
+    fn relaxed_fix_to_fixpoint(content: &str) -> String {
+        let rule = relaxed_fix_rule();
+        let mut current = content.to_string();
+        for _ in 0..10 {
+            let ctx = LintContext::new(&current, crate::config::MarkdownFlavor::Standard, None);
+            let fixed = rule.fix(&ctx).unwrap();
+            if fixed == current {
+                return current;
+            }
+            current = fixed;
+        }
+        panic!("the fix of {content:?} does not settle: {current:?}");
+    }
+
+    #[test]
+    fn test_md033_fix_relaxed_converts_tags_touching_an_inline_wrapper() {
+        for (content, expected) in [
+            ("text <p><strong>Note:</strong> after</p>", "text **Note:** after"),
+            ("text <p>before <strong>end</strong></p>", "text before **end**"),
+            ("text <p><em>all</em></p>", "text *all*"),
+            ("text <p> <code>x</code> </p>", "text `x`"),
+            (
+                "text <p><a href=\"https://example.com\">link</a></p>",
+                "text [link](https://example.com)",
+            ),
+            (
+                "| a | b |\n| - | - |\n| x | y <p><strong>Note:</strong> z</p> |\n",
+                "| a | b |\n| - | - |\n| x | y **Note:** z |\n",
+            ),
+        ] {
+            assert_eq!(relaxed_fix_to_fixpoint(content), expected, "{content:?}");
+        }
+    }
+
+    #[test]
+    fn test_md033_fix_relaxed_keeps_tags_touching_other_elements() {
+        for content in [
+            // The parent on either side is not a strippable wrapper.
+            "text <span><strong>x</strong></span>",
+            "text <span><strong>x</strong> y</span>",
+            "text <span>y <strong>x</strong></span>",
+            "text <span><strong>x</strong></p>",
+            "text <p><strong>x</strong></span>",
+            // Markdown inside a raw HTML block would be literal text.
+            "<p><strong>x</strong> y</p>",
+            "<div><p><strong>x</strong></p></div>",
+        ] {
+            assert_eq!(relaxed_fix_to_fixpoint(content), content, "{content:?}");
+        }
+        // Conservative mode never strips the wrapper, so its content stays HTML.
+        let rule = MD033NoInlineHtml::from_config_struct(MD033Config {
+            fix: true,
+            ..MD033Config::default()
+        });
+        let content = "text <p><strong>x</strong> y</p>";
+        let ctx = LintContext::new(content, crate::config::MarkdownFlavor::Standard, None);
+        assert_eq!(rule.fix(&ctx).unwrap(), content);
+    }
+
+    #[test]
+    fn test_md033_fix_relaxed_stripped_wrapper_keeps_words_apart() {
+        for (content, expected) in [
+            ("word<p>one</p><p>two</p>", "word one two"),
+            ("word <p>one</p><p>two</p> end", "word one two end"),
+            ("word<p>one</p>end", "word one end"),
+            ("word<p>one</p> <p>two</p>", "word one two"),
+            ("word<p><strong>one</strong></p><p>two</p>", "word **one** two"),
+            ("word <em>a</em><p>b</p><em>c</em>", "word *a* b *c*"),
+            ("word<p>one</p>![i](u)", "word one ![i](u)"),
+            ("<p>one</p><p>two</p>", "one two"),
+            // The line break separates already; another space would stay behind.
+            ("a <p>x</p><br>y", "a x  \ny"),
+            ("a <p>x</p>\\\ny", "a x\\\ny"),
+            ("a <p>x</p>\\*y", "a x \\*y"),
+            // An empty wrapper still separates its neighbours, once.
+            ("word<p></p>end", "word end"),
+            ("word<p></p><p>end</p>", "word end"),
+            ("word <p></p>end", "word end"),
+            (
+                "| a | b |\n| - | - |\n|<p>x</p>|y<p>z</p>|\n",
+                "| a | b |\n| - | - |\n|x|y z|\n",
+            ),
+        ] {
+            assert_eq!(relaxed_fix_to_fixpoint(content), expected, "{content:?}");
+        }
+    }
+
+    #[test]
+    fn test_md033_fix_relaxed_stripped_wrapper_adds_no_space_where_it_changes_markdown() {
+        for (content, expected) in [
+            // Delimiters that enclose the wrapper stay tight around its text.
+            ("a **<p>x</p>** b", "a **x** b"),
+            ("a ***<p>x</p>*** b", "a ***x*** b"),
+            ("a _<p>x</p>_ b", "a _x_ b"),
+            ("a ~~<p>x</p>~~ b", "a ~~x~~ b"),
+            ("a **<p>x</p> y** b", "a **x y** b"),
+            ("a **<p>x** y</p> b", "a **x** y b"),
+            ("a <p>x **y</p>** b", "a x **y** b"),
+            ("a ~~<p>x</p> y~~ b", "a ~~x y~~ b"),
+            ("a [<p>x</p>](u) b", "a [x](u) b"),
+            // Delimiters that end or start beside the wrapper are text there.
+            ("a **b**<p>x</p>**c**", "a **b** x **c**"),
+            ("a ~~b~~<p>x</p>~~c~~", "a ~~b~~ x ~~c~~"),
+            // Punctuation that belongs to the text on one side.
+            ("see (<p>x</p>), or <p>y</p>.", "see (x), or y."),
+            // A space would turn a paragraph into a heading or a list.
+            ("#<p>x</p>", "#x"),
+            ("-<p>x</p>", "-x"),
+            ("1.<p>x</p>", "1.x"),
+            // Text ending in a marker elsewhere is not one.
+            ("item 1.<p>x</p>", "item 1. x"),
+        ] {
+            assert_eq!(relaxed_fix_to_fixpoint(content), expected, "{content:?}");
+        }
+    }
+
+    #[test]
+    fn test_md033_fix_keeps_adjacent_elements_of_one_kind_apart() {
+        for (content, expected) in [
+            // Touching delimiters of one kind would merge two elements into one.
+            ("a <strong>x</strong><strong>y</strong>", "a **x**<strong>y</strong>"),
+            ("a <em>x</em><i>y</i>", "a *x*<i>y</i>"),
+            ("a <code>x</code><code>y</code>", "a `x`<code>y</code>"),
+            ("a <strong>x</strong>**y**", "a <strong>x</strong>**y**"),
+            ("a <code>x</code>`y`", "a <code>x</code>`y`"),
+            (
+                "a <p><strong>x</strong><strong>y</strong></p>",
+                "a <p>**x**<strong>y</strong></p>",
+            ),
+            // The same holds for Markdown emphasis inside or around the element.
+            ("a <i>*x*</i> b", "a <i>*x*</i> b"),
+            ("a <b>**x** y</b> b", "a <b>**x** y</b> b"),
+            ("a <b>y**x**</b> b", "a <b>y**x**</b> b"),
+            ("a *<em>x</em>* b", "a *<em>x</em>* b"),
+            ("a ***<em>x</em>*** b", "a ***<em>x</em>*** b"),
+            ("a *b **c***<strong>d</strong> e", "a *b **c***<strong>d</strong> e"),
+            ("a <strong>d</strong>***c** b* e", "a <strong>d</strong>***c** b* e"),
+            ("a **b *x*<em>y</em> c** d", "a **b *x*<em>y</em> c** d"),
+            // Controls: different kinds, nesting and a gap all parse as intended.
+            ("a <strong>*x*</strong> b", "a ***x*** b"),
+            ("a *<em>x</em> y* b", "a **x* y* b"),
+            ("a <strong>x</strong><em>y</em>", "a **x***y*"),
+            ("a <strong>x</strong>*y*", "a **x***y*"),
+            ("a *x*<strong>y</strong>", "a *x***y**"),
+            ("a **<em>x</em>** b", "a ***x*** b"),
+            ("a <em>x</em> <em>y</em>", "a *x* *y*"),
+        ] {
+            assert_eq!(relaxed_fix_to_fixpoint(content), expected, "{content:?}");
+        }
+    }
+
+    #[test]
+    fn test_md033_fix_keeps_code_with_a_line_break() {
+        // A code span turns a line break into a space.
+        for br_style in [md033_config::BrStyle::TrailingSpaces, md033_config::BrStyle::Backslash] {
+            let rule = MD033NoInlineHtml::from_config_struct(MD033Config {
+                fix: true,
+                fix_mode: MD033FixMode::Relaxed,
+                br_style,
+                ..MD033Config::default()
+            });
+            for content in ["a <p><code>x<br>y</code></p> b", "a <code>x<br>y</code> b"] {
+                let mut fixed = content.to_string();
+                for _ in 0..4 {
+                    let ctx = LintContext::new(&fixed, crate::config::MarkdownFlavor::Standard, None);
+                    fixed = rule.fix(&ctx).unwrap();
+                }
+                assert!(fixed.contains("\ny</code>"), "{content:?} became {fixed:?}");
+            }
+        }
+        assert_eq!(relaxed_fix_to_fixpoint("a <code>x\ny</code> b"), "a `x\ny` b");
+        assert_eq!(relaxed_fix_to_fixpoint("a <code>C:\\</code> b"), "a `C:\\` b");
+    }
+
+    fn assert_fixpoints(cases: &[(&str, &str)]) {
+        for (content, expected) in cases {
+            assert_eq!(relaxed_fix_to_fixpoint(content), *expected, "{content:?}");
+        }
+    }
+
+    #[test]
+    fn test_md033_fix_keeps_breaks_where_a_line_cannot_end() {
+        for content in [
+            // A table row is one line.
+            "| a | b |\n| - | - |\n| x<br>y | z |\n",
+            "| a | b |\n| - | - |\n| x<hr>y | z |\n",
+            "| a | b |\n| - | - |\n| x | <p>a<br>b</p> |\n",
+            "a | b\n- | -\nx<br>y | z\n",
+            "> | a | b |\n> | - | - |\n> | x<br>y | z |\n",
+            "| x<br>y | z |\n",
+            // So are ATX headings and the titles of admonitions and tabs.
+            "# a<br>b\n",
+            "> > # a<br>b\n",
+            "- > # a<br>b\n",
+            "- ## a<br>b\n",
+            "!!! note \"a<br>b\"\n",
+            "??? note \"a<br>b\"\n",
+            "=== \"a<br>b\"\n",
+        ] {
+            assert_eq!(relaxed_fix_to_fixpoint(content), content);
+        }
+        assert_fixpoints(&[("a<br>b\n===\n", "a  \nb\n===\n")]);
+    }
+
+    #[test]
+    fn test_md033_fix_keeps_breaks_before_text_that_would_start_a_block() {
+        for rest in [
+            "# b",
+            "- b",
+            "* b",
+            "+ b",
+            "1. b",
+            "2. b",
+            "3) b",
+            "> b",
+            "===",
+            "---",
+            "***",
+            "```",
+            "~~~",
+            "| b |",
+            "[b]: u",
+            "[^b]: u",
+            ": b",
+            "$$",
+            "{: .b}",
+            "!!! b",
+            "<div>b</div>",
+            "<!-- b -->",
+        ] {
+            for prefix in ["", "> ", "- ", "1. "] {
+                let content = format!("{prefix}a<br>{rest}\n");
+                assert!(
+                    relaxed_fix_to_fixpoint(&content).starts_with(&format!("{prefix}a<br>")),
+                    "{content:?}"
+                );
+            }
+        }
+        assert_fixpoints(&[
+            ("a<br>**b**", "a  \n**b**"),
+            ("a<br>*b*", "a  \n*b*"),
+            ("a<br>`b`", "a  \n`b`"),
+            ("a<br>-b", "a  \n-b"),
+            ("a<br>10 b", "a  \n10 b"),
+            ("a<br>:tada: b", "a  \n:tada: b"),
+            ("a<br><b>b</b>", "a  \n**b**"),
+        ]);
+    }
+
+    #[test]
+    fn test_md033_fix_keeps_breaks_that_would_disappear() {
+        for content in [
+            // The text before the break would be a block of its own.
+            "---<br>a\n",
+            "a\n---<br>b\n",
+            "a\n+<br>b\n",
+            // So would a tag.
+            "<i><br> a</i>\n",
+            "</i><br>a\n",
+            "a <em><br>b</em>\n",
+            // No text before the break, or none of the paragraph after it.
+            "<br>\n",
+            "a\n\n<br>\n\nb\n",
+            "<br>a\n",
+            "a\n<br>b\n",
+            "- <br>a\n",
+            "a<br>",
+            "a<br>\n",
+            "a<br>\n\nb\n",
+            "a<br>\n- b\n",
+            "a<br>\n# b\n",
+            "a<br>\n> b\n",
+            "> a<br>\n> > b\n",
+            "> a<br>\n>\n> b\n",
+            "> a<br>\n> # b\n",
+            // Indented under a paragraph, `>` is text, not a quote marker.
+            "text\n    > a<br>b\n",
+            "- a<br>\n  # b\n",
+            "a<br>\n<p>b *c</p>\n# d<b></b>\n",
+            // The line already has a break of its own.
+            "a<br>  \nb\n",
+            // At the edge of a wrapper, whose content is trimmed.
+            "x <p><br>a</p> y\n",
+            "x <p>a<br></p> y\n",
+            "<p><br>a</p>\n",
+            "<p>a<br></p>\n",
+            "x <p>  \na</p> y\n",
+            "x <p>\\\na</p> y\n",
+            // Delimiters that would stand beside whitespace.
+            "**a<br>** b\n",
+            "a **<br>b**\n",
+            "_a<br>_ b\n",
+            "~~a<br>~~ b\n",
+            "~~<br>a~~ b\n",
+        ] {
+            let fixed = relaxed_fix_to_fixpoint(content);
+            let count =
+                |text: &str| text.matches("<br>").count() + text.matches("  \n").count() + text.matches("\\\n").count();
+            assert_eq!(count(&fixed), count(content), "{content:?} became {fixed:?}");
+            if !content.contains("<b>") {
+                assert_eq!(fixed, content);
+            }
+        }
+    }
+
+    #[test]
+    fn test_md033_fix_break_continues_its_paragraph() {
+        assert_fixpoints(&[
+            // The line ends after the tag already.
+            ("a<br>\nb\n", "a  \nb\n"),
+            ("a<br> \nb\n", "a  \nb\n"),
+            ("> a<br>\n> b\n", "> a  \n> b\n"),
+            ("- a<br>\n  b\n", "- a  \n  b\n"),
+            // Two breaks need a line each, and a blank one would end the paragraph.
+            ("a<br><br>b\n", "a  \n<br>b\n"),
+            // The next line stays inside the containers of this one.
+            ("> a<br>b\n", "> a  \n> b\n"),
+            ("> > a<br> b\n", "> > a  \n> > b\n"),
+            ("- a<br>b<br>c\n", "- a  \n  b  \n  c\n"),
+            ("- text\n  a<br>b\n", "- text\n  a  \n  b\n"),
+            ("10. a<br>b\n", "10. a  \n    b\n"),
+            ("> - a<br>b\n", "> - a  \n>   b\n"),
+            ("- > a<br>b\n", "- > a  \n  > b\n"),
+            ("[^n]: a<br>b\n\nx[^n]\n", "[^n]: a  \n    b\n\nx[^n]\n"),
+            ("*a<br>b*\n", "*a  \nb*\n"),
+            ("<https://example.com><br>b\n", "<https://example.com>  \nb\n"),
+            ("<b>a</b><br>b\n", "**a**  \nb\n"),
+            ("<img src=\"u\" alt=\"x\"><br>b\n", "![x](u)  \nb\n"),
+        ]);
+        let rule = MD033NoInlineHtml::from_config_struct(MD033Config {
+            fix: true,
+            br_style: md033_config::BrStyle::Backslash,
+            ..MD033Config::default()
+        });
+        for (content, expected) in [
+            ("a<br><br>b\n", "a\\\n\\\nb\n"),
+            ("a<br> \nb\n", "a\\\nb\n"),
+            ("- a<br>b\n", "- a\\\n  b\n"),
+            // A backslash that ends the paragraph would be text.
+            ("a<br>\n", "a<br>\n"),
+        ] {
+            let ctx = LintContext::new(content, MarkdownFlavor::Standard, None);
+            assert_eq!(rule.fix(&ctx).unwrap(), expected, "{content:?}");
+        }
+    }
+
+    #[test]
+    fn test_md033_fix_hr_never_changes_the_text_around_it() {
+        for content in [
+            "a <hr> b",
+            "a<hr>",
+            "a\n<hr>\nb",
+            "> a <hr> b",
+            "- a <hr> b",
+            "# a <hr>",
+            "<p><hr></p>",
+        ] {
+            assert_eq!(relaxed_fix_to_fixpoint(content), content);
+        }
+    }
+
+    #[test]
+    fn test_md033_fix_relaxed_stripped_wrapper_keeps_blocks_apart() {
+        assert_fixpoints(&[
+            ("<p>one</p>\n<p>two</p>\n", "one\n\ntwo\n"),
+            ("<p>one</p>\n<p>two</p>\n<p>three</p>\n", "one\n\ntwo\n\nthree\n"),
+            ("<p>\none\n</p>\n<p>\ntwo\n</p>\n", "one\n\ntwo\n"),
+            ("<p>one</p>\ntext\n", "one\n\ntext\n"),
+            ("text\n<p>one</p>\n", "text\n\none\n"),
+            ("<p>one</p>\n---\n", "one\n\n---\n"),
+            // Already apart.
+            ("<p>one</p>\n\n<p>two</p>\n", "one\n\ntwo\n"),
+            ("text\n<p></p>\ntext\n", "text\n\ntext\n"),
+            ("- <p>one</p>\n- <p>two</p>\n", "- one\n- two\n"),
+            // Within a line of text a wrapper only separates words.
+            ("text <p>one</p>\nmore\n", "text one\nmore\n"),
+        ]);
+        for content in [
+            // A blank line inside a container would need its prefix.
+            "> text\n> <p>one</p>\n",
+            "- text\n  <p>one</p>\n",
+            "- <p>one</p>\ntext\n",
+            // The text would become another block.
+            "<p># one</p>\n",
+            "<p>- one</p>\n",
+            "<p>one\n- two</p>\n",
+            "- <p># one</p>\n",
+            // The inner lines of a blockquote carry markers.
+            "> a <p>\n> x</p> b\n",
+        ] {
+            assert_eq!(relaxed_fix_to_fixpoint(content), content);
+        }
+        assert_fixpoints(&[("> a <p>x\n> y</p> b\n", "> a x\n> y b\n")]);
+    }
+
+    #[test]
+    fn test_md033_fix_keeps_elements_whose_text_markdown_reads_differently() {
+        for content in [
+            // A code span shows markup instead of applying it.
+            "a <code>*a*</code> b",
+            "a <code>[l](u)</code> b",
+            "a <code>[ref]</code> b\n\n[ref]: u",
+            "a <code>x\\*y</code> b",
+            "a <code>~~x~~</code> b",
+            "a <code>__init__</code> b",
+            "a <code>&lt;T&gt;</code> b",
+            // A backtick before it would open the code span.
+            "a ` b <code>c</code> d",
+            "a ` b\nc <code>d</code> e",
+            "a \\`` b <code>c</code> d",
+            // An empty one is two literal backticks.
+            "a <code></code> b",
+            "a <code> </code> b",
+            // Delimiters in the text would close the element early.
+            "a <em>x*y</em> b",
+            "a <strong>x**y</strong> b",
+            "a <b>x*</b> b",
+            "a <b>*</b> b",
+            // An element that spans paragraphs.
+            "a <em>x\n\ny</em> b",
+            // A link whose target or text would not survive.
+            "a <a href=\"a b.md\">x</a> b",
+            "a <a href=\"u\">x\n\ny</a> b",
+        ] {
+            assert_eq!(relaxed_fix_to_fixpoint(content), content);
+        }
+        assert_fixpoints(&[
+            ("a <code>a * b</code> c", "a `a * b` c"),
+            ("a <code>snake_case \"q\" $x$</code> c", "a `snake_case \"q\" $x$` c"),
+            ("a \\` b <code>c</code> d", "a \\` b `c` d"),
+            ("a `` b <code>c</code> d", "a `` b `c` d"),
+            ("a `b` <code>c</code> d", "a `b` `c` d"),
+            ("a ` b\n\nc <code>d</code> e", "a ` b\n\nc `d` e"),
+            ("a ` b\r\n\r\nc <code>d</code> e", "a ` b\r\n\r\nc `d` e"),
+            ("a <code>a[0]</code> c", "a `a[0]` c"),
+            ("a <code>C:\\dir\\</code> c", "a `C:\\dir\\` c"),
+            ("> a <code>x\n> y</code> b", "> a `x\n> y` b"),
+            ("| a |\n| - |\n| <code>x \\| y</code> |", "| a |\n| - |\n| `x \\| y` |"),
+            ("a <em>x * y</em> b", "a *x * y* b"),
+            ("a <em>x\\*y</em> b", "a *x\\*y* b"),
+            ("a <em>x_y [z] `c*`</em> b", "a *x_y [z] `c*`* b"),
+            ("a <a href=\"u\">x *y* z</a> b", "a [x *y* z](u) b"),
+        ]);
+    }
+
+    #[test]
+    fn test_md033_fix_skips_emphasis_that_would_not_parse() {
+        let rule = relaxed_fix_rule();
+        for (content, expected) in [
+            // Delimiters between punctuation and a letter do not open or close.
+            ("a <strong>Note:</strong>b", "a <strong>Note:</strong>b"),
+            ("a<em>(x)</em> b", "a<em>(x)</em> b"),
+            // Adjacent emphasis forms one run, so its far side decides.
+            (
+                "x <em>a</em><strong>\"q\"</strong> text",
+                "x *a*<strong>\"q\"</strong> text",
+            ),
+            ("x <EM>\"q\"</EM><b>b</b> text", "x <EM>\"q\"</EM>**b** text"),
+            ("x *a*<strong>(q)</strong> text", "x *a*<strong>(q)</strong> text"),
+            ("x <em>(q)</em>**b** text", "x <em>(q)</em>**b** text"),
+            // The neighbour's delimiters must keep working as well.
+            ("a <b>Price</b>*, note*", "a <b>Price</b>*, note*"),
+            ("*note:*<b>Price</b> a", "*note:*<b>Price</b> a"),
+            (
+                "x <p><strong>Note</strong><em>(o)</em></p> text",
+                "x <p>**Note**<em>(o)</em></p> text",
+            ),
+            ("a <p><strong>Note:</strong>b</p>", "a <p><strong>Note:</strong>b</p>"),
+            // Controls: each side alone is fine.
+            ("a <strong>Note:</strong> b", "a **Note:** b"),
+            ("a <strong>Note:</strong>, b", "a **Note:**, b"),
+            ("a<strong>x</strong>b", "a**x**b"),
+            ("<strong>(a)</strong><em>(b)</em> c", "**(a)***(b)* c"),
+            ("a **<em>(x)</em>** b", "a ***(x)*** b"),
+        ] {
+            let ctx = LintContext::new(content, crate::config::MarkdownFlavor::Standard, None);
+            assert_eq!(rule.fix(&ctx).unwrap(), expected, "{content:?}");
+        }
     }
 
     #[test]
@@ -3584,19 +4709,12 @@ tR += `# ${file}\n\nCreated: ${date}\nIn: ${folder}`;
     }
 
     #[test]
-    fn test_md033_fix_a_with_image_plus_extra_text_escapes_brackets() {
-        // Mixed content: image followed by bracketed text — brackets must be escaped
-        // The image detection must NOT match partial content
+    fn test_md033_fix_a_with_image_plus_extra_text_keeps_the_image() {
+        // Escaping the brackets of the text would escape those of the image too.
         let rule = MD033NoInlineHtml::with_fix(true);
         let content = r#"<a href="/link">![](img.png) see [docs]</a>"#;
         let ctx = LintContext::new(content, crate::config::MarkdownFlavor::Standard, None);
-        let fixed = rule.fix(&ctx).unwrap();
-
-        // "see [docs]" brackets should be escaped since inner content is mixed
-        assert!(
-            fixed.contains(r"\[docs\]"),
-            "Brackets in mixed image+text content should be escaped: {fixed}"
-        );
+        assert_eq!(rule.fix(&ctx).unwrap(), content);
     }
 
     #[test]

@@ -1253,7 +1253,9 @@ fn trim_directory_slash(pattern: &str) -> &str {
 
 /// Expands directory-style patterns to also match files within them.
 /// Pattern "dir/path" becomes ["dir/path", "dir/path/**"] to match both
-/// the directory itself and all contents recursively. A leading `~` is
+/// the directory itself and all contents recursively. "dir/path/" becomes
+/// ["dir/path/", "dir/path/**"]: as in `.gitignore`, the trailing `/` limits the
+/// first entry to a directory, so a file of that name stays. A leading `~` is
 /// expanded first (see [`expand_home_prefix`]) and `.`/`..` components are
 /// resolved (see [`prepare_pattern`]).
 ///
@@ -1323,7 +1325,9 @@ pub fn expand_include_directory(pattern: &str) -> Vec<String> {
 /// An `exclude` pattern after preparation.
 struct ExpandedExclude {
     /// The directory itself and its contents, in the form `globset` matches
-    /// against a root-relative path.
+    /// against a root-relative path. A trailing `/` on the first entry makes the
+    /// walker match directories only; no file path ends in one, so `globset`
+    /// matches nothing with that entry.
     entries: Vec<String>,
     /// Whether the pattern, as written, matches at any depth (gitignore: no `/`
     /// except a trailing one). Decided before `.` components are removed, which
@@ -1343,8 +1347,14 @@ fn expand_exclude(pattern: &str, windows: bool) -> ExpandedExclude {
     };
     let directory = trim_directory_slash(&prepared);
     let walker_anchor = !floats && !is_absolute_pattern(&prepared) && !directory.is_empty() && !directory.contains('/');
+    let mut entries = directory_entries(&prepared);
+    if prepared.ends_with('/')
+        && let [directory, _contents] = entries.as_mut_slice()
+    {
+        directory.push('/');
+    }
     ExpandedExclude {
-        entries: directory_entries(&prepared),
+        entries,
         floats,
         walker_anchor,
     }
@@ -2527,6 +2537,42 @@ mod tests {
         assert!(matchers.invalid.is_empty());
     }
 
+    /// `.gitignore` reads a trailing `/` as "directories only", and so does the
+    /// walk: a file of that name stays, on every platform and in both consumers.
+    #[test]
+    fn an_exclude_with_a_trailing_slash_matches_directories_only() {
+        for windows in [false, true] {
+            for (pattern, file_kept, contents) in [
+                ("temp/", "temp", "temp/a.md"),
+                ("temp/", "docs/temp", "docs/temp/a.md"),
+                ("temp//", "temp", "temp/a.md"),
+                ("notes.md/", "notes.md", "notes.md/a.md"),
+                ("./temp/", "temp", "temp/a.md"),
+                ("docs/temp/", "docs/temp", "docs/temp/deep/a.md"),
+                ("**/temp/", "docs/temp", "docs/temp/a.md"),
+                ("{temp,tmp}/", "tmp", "tmp/a.md"),
+                ("te?p/", "temp", "temp/a.md"),
+            ] {
+                let matchers = ExcludeMatchers::for_platform(&[pattern.to_string()], windows);
+                assert!(matchers.invalid.is_empty(), "{pattern}: {:?}", matchers.invalid);
+                assert!(!matchers.is_match(file_kept), "{pattern} on the file {file_kept}");
+                assert!(matchers.is_match(contents), "{pattern} on {contents}");
+
+                let mut builder = ignore::overrides::OverrideBuilder::new(Path::new("/root"));
+                for entry in expand_directory_pattern_for(pattern, windows) {
+                    builder.add(&exclude_override_rule(&entry)).unwrap();
+                }
+                let walker = builder.build().unwrap();
+                let named = Path::new("/root").join(file_kept);
+                assert!(!walker.matched(&named, false).is_ignore(), "{pattern}: walked file");
+                assert!(walker.matched(&named, true).is_ignore(), "{pattern}: walked directory");
+            }
+            // Control: without the slash the name covers files and directories.
+            let matchers = ExcludeMatchers::for_platform(&["temp".to_string()], windows);
+            assert!(matchers.is_match("temp") && matchers.is_match("docs/temp/a.md"));
+        }
+    }
+
     #[test]
     fn exclude_matchers_float_a_pattern_without_a_slash_to_any_depth() {
         let matchers =
@@ -3442,7 +3488,7 @@ mod tests {
                 "{dir}"
             );
         }
-        assert_eq!(expand_directory_pattern(pattern), vec!["docs", "docs/**"]);
+        assert_eq!(expand_directory_pattern(pattern), vec!["docs/", "docs/**"]);
         // `ignore` drops one backslash with the slash, leaving a dangling escape it
         // rejects; the matchers reject the same patterns, wildcard or not.
         for dangling in [r"docs\\/", r"docs*\\/", r"docs\"] {
@@ -3740,7 +3786,7 @@ mod tests {
     #[test]
     fn a_dotted_exclude_stays_anchored_in_the_walker_and_the_matchers() {
         assert_eq!(expand_directory_pattern_for("./dir", false), ["/dir", "/dir/**"]);
-        assert_eq!(expand_directory_pattern_for("./dir/", false), ["/dir", "/dir/**"]);
+        assert_eq!(expand_directory_pattern_for("./dir/", false), ["/dir/", "/dir/**"]);
         assert_eq!(expand_directory_pattern_for("./a/b", false), ["a/b", "a/b/**"]);
         assert_eq!(expand_directory_pattern_for("dir/../dir", false), ["/dir", "/dir/**"]);
         assert_eq!(expand_directory_pattern_for("./*.md", false), ["/*.md"]);
@@ -3889,6 +3935,8 @@ mod tests {
             ["docs/sub", "docs/sub/**"]
         );
         assert_eq!(expand_directory_pattern_for(r".\dir", true), ["/dir", "/dir/**"]);
+        assert_eq!(expand_directory_pattern_for(r"docs\", true), ["docs/", "docs/**"]);
+        assert_eq!(expand_directory_pattern_for(r".\dir\", true), ["/dir/", "/dir/**"]);
         assert_eq!(normalize_pattern_for_base_for(r".\docs\*.md", None, true), "docs/*.md");
         assert_eq!(normalize_pattern_for_base_for(r"!.\docs\x", None, true), "!docs/x");
 

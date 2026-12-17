@@ -27,7 +27,14 @@ pub struct ConfigValidated;
 #[serde(rename_all = "lowercase")]
 pub enum MarkdownFlavor {
     /// Standard Markdown without flavor-specific adjustments
-    #[serde(rename = "standard", alias = "none", alias = "")]
+    #[serde(
+        rename = "standard",
+        alias = "none",
+        alias = "",
+        alias = "gfm",
+        alias = "github",
+        alias = "commonmark"
+    )]
     #[default]
     Standard,
     /// MkDocs flavor with auto-reference support
@@ -41,13 +48,13 @@ pub enum MarkdownFlavor {
     #[serde(rename = "pandoc")]
     Pandoc,
     /// Quarto/RMarkdown flavor for scientific publishing (.qmd, .Rmd files)
-    #[serde(rename = "quarto")]
+    #[serde(rename = "quarto", alias = "qmd", alias = "rmd", alias = "rmarkdown")]
     Quarto,
     /// Obsidian flavor with tag syntax support (#tagname as tags, not headings)
     #[serde(rename = "obsidian")]
     Obsidian,
     /// Kramdown flavor for Jekyll sites with IAL, ALD, and extension block support
-    #[serde(rename = "kramdown")]
+    #[serde(rename = "kramdown", alias = "jekyll")]
     Kramdown,
     /// Azure DevOps flavor — treats `:::lang` blocks as opaque code fences
     #[serde(rename = "azure_devops", alias = "azure-devops", alias = "azure", alias = "ado")]
@@ -385,6 +392,22 @@ mod tests {
             MarkdownFlavor::MDG
         );
         assert_eq!(MarkdownFlavor::MDG.name(), "Markdown with Gherkin");
+    }
+
+    #[test]
+    fn documented_flavor_aliases_deserialize() {
+        assert_eq!(
+            MarkdownFlavor::deserialize(toml::Value::String("gfm".to_string())).ok(),
+            Some(MarkdownFlavor::Standard)
+        );
+        assert_eq!(
+            MarkdownFlavor::deserialize(toml::Value::String("qmd".to_string())).ok(),
+            Some(MarkdownFlavor::Quarto)
+        );
+        assert_eq!(
+            MarkdownFlavor::deserialize(toml::Value::String("jekyll".to_string())).ok(),
+            Some(MarkdownFlavor::Kramdown)
+        );
     }
 
     #[test]

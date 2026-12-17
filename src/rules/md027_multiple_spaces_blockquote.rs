@@ -497,6 +497,7 @@ impl Rule for MD027MultipleSpacesBlockquote {
             if line_info.in_code_block
                 || line_info.in_html_block
                 || line_info.in_html_comment
+                || ctx.is_in_obsidian_comment(line_info.byte_offset + line_info.indent)
                 || line_info.in_mdx_comment
                 || line_info.in_front_matter
                 || line_info.in_mkdocstrings

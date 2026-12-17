@@ -4,7 +4,7 @@ use crate::config::MarkdownFlavor;
 use crate::utils::blockquote::parse_blockquote_prefix;
 use crate::utils::calculate_indentation_width_default;
 use crate::utils::code_block_utils::CodeBlockUtils;
-use pulldown_cmark::{Options, Parser};
+use pulldown_cmark::Options;
 
 use super::types::*;
 use super::{ListItemMap, SkipByteRanges};
@@ -238,7 +238,11 @@ fn compute_kramdown_extension_line_map(content_lines: &[&str]) -> Vec<bool> {
 ///
 /// This preserves byte length and line offsets while preventing pulldown-cmark from
 /// interpreting extension-block contents as real Markdown.
-fn mask_kramdown_extension_lines(content: &str, line_offsets: &[usize], extension_line_map: &[bool]) -> String {
+pub(super) fn mask_kramdown_extension_lines(
+    content: &str,
+    line_offsets: &[usize],
+    extension_line_map: &[bool],
+) -> String {
     let mut masked = content.as_bytes().to_vec();
 
     for (line_idx, in_extension) in extension_line_map.iter().enumerate() {
@@ -467,7 +471,8 @@ pub(super) fn detect_list_items_and_emphasis_with_pulldown(
     // Suppress unused variable warning
     let _ = flavor;
 
-    let parser = Parser::new_ext(content, options).into_offset_iter();
+    let body = crate::utils::parser_options::MarkdownBody::new(content, line_offsets, front_matter_end);
+    let parser = body.metadata_events().chain(body.events(options));
     collect_list_items_and_emphasis(
         content,
         line_offsets,

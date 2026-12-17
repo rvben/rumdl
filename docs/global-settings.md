@@ -790,7 +790,8 @@ exclude = [
 
 **Supported Patterns**:
 
-- `directory/` - Exclude every directory with this name, at any depth
+- `name` - Exclude every file and directory with this name, at any depth
+- `directory/` - Exclude every directory with this name, at any depth, but not a file
 - `**/*.ext` - Exclude all files with extension in any subdirectory
 - `*.pattern` - Exclude files matching pattern in any directory
 - `path/**/file` - Exclude specific files in any subdirectory of path

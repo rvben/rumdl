@@ -15,7 +15,7 @@ use rumdl_lib::rule::Rule;
 #[cfg(test)]
 pub use rumdl_lib::embedded_lint::check_embedded_markdown_blocks;
 pub(super) use rumdl_lib::embedded_lint::has_fenced_code_blocks;
-pub(super) use rumdl_lib::embedded_lint::markdown_code_blocks;
+pub(super) use rumdl_lib::embedded_lint::markdown_code_blocks_for_flavor;
 pub(super) use rumdl_lib::embedded_lint::should_format_embedded_markdown;
 pub(super) use rumdl_lib::embedded_lint::should_lint_embedded_markdown;
 
@@ -69,14 +69,16 @@ fn format_embedded_markdown_blocks_recursive(
         return 0;
     }
 
-    let blocks = markdown_code_blocks(content);
+    let flavor = config.markdown_flavor();
+    let extract = |source: &str| markdown_code_blocks_for_flavor(source, flavor);
+    let blocks = extract(content);
 
     if blocks.is_empty() {
         return 0;
     }
 
     // Parse inline config from the parent content to respect disable/enable directives
-    let inline_config = rumdl_lib::inline_config::InlineConfig::from_content(content);
+    let inline_config = rumdl_lib::inline_config::InlineConfig::from_content_with_flavor(content, flavor);
 
     let mut write_backs = Vec::new();
     let mut nested_counts = vec![0; blocks.len()];
@@ -137,7 +139,7 @@ fn format_embedded_markdown_blocks_recursive(
 
     // Write the code back inside each block's containers, unless that would
     // end the block somewhere else.
-    let (result, refused_blocks) = write_back_verified(content, &blocks, &write_backs, markdown_code_blocks);
+    let (result, refused_blocks) = write_back_verified(content, &blocks, &write_backs, extract);
     *content = result;
     for &index in &refused_blocks {
         let line = line_offset + blocks[index].start_line + 1;

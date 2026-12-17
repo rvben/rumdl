@@ -459,7 +459,7 @@ impl DelimiterLookup {
 
 /// Offset just past the `close` byte that balances an `open` consumed before
 /// `from`, honouring backslash escapes; `None` when it never closes.
-fn balanced_end(bytes: &[u8], from: usize, open: u8, close: u8) -> Option<usize> {
+pub(crate) fn balanced_end(bytes: &[u8], from: usize, open: u8, close: u8) -> Option<usize> {
     let mut depth = 1usize;
     let mut pos = from;
     while pos < bytes.len() {

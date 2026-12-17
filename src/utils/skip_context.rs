@@ -848,6 +848,9 @@ impl<'ctx, 'src> EmphasisContext<'ctx, 'src> {
     /// Preserve the existing code, link, markup, math and flavor exclusions.
     pub(crate) fn should_skip(&mut self, span_start: usize, span_end: usize) -> bool {
         let ctx = self.ctx;
+        if ctx.is_in_obsidian_comment(span_start) || ctx.is_in_obsidian_comment(span_end.saturating_sub(1)) {
+            return true;
+        }
         let (line_index, line_num, column) = self.positions.position(span_start);
         if ctx.line_info(line_num).is_some_and(|info| {
             info.in_front_matter || info.in_mkdocstrings || info.in_esm_block || info.is_myst_structural_line()

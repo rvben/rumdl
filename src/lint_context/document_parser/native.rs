@@ -7,18 +7,19 @@
 use super::{InlineLinkRange, LineEvent, ParsedDocument, PendingInlineLinks, PendingLineEvents, PendingLinks};
 use crate::utils::code_block_utils::{CodeBlockDetail, ParseResult, StrongSpanDetail};
 
-pub(super) fn parse(content: &str) -> Option<ParsedDocument<'_>> {
+pub(super) fn parse(body: super::MarkdownBody<'_>) -> Option<ParsedDocument<'_>> {
+    let content = body.source;
     // Table confirmation reads the block and list-item layout, which this parser
     // does not collect. Without a pipe there is no table to confirm.
-    if content.contains('|') {
+    if body.text().contains('|') || body.rich_metadata().is_some() {
         return None;
     }
     let mut structure = ParseResult::default();
     let mut links = PendingInlineLinks::new();
     let mut pending_lines = PendingLineEvents::shared();
     let mut fence: Option<(usize, u8, usize, String)> = None;
-    let mut offset = 0;
-    for raw_line in content.split_inclusive('\n') {
+    let mut offset = body.start;
+    for raw_line in body.text().split_inclusive('\n') {
         let line = raw_line.strip_suffix('\n').unwrap_or(raw_line);
         let line = line.strip_suffix('\r').unwrap_or(line);
         // A lone CR is another CommonMark line ending; the outer source index
@@ -240,6 +241,7 @@ pub(super) fn parse(content: &str) -> Option<ParsedDocument<'_>> {
         });
     }
     Some(ParsedDocument {
+        front_matter_end: body.front_matter_end,
         structure,
 
         has_math: false,
@@ -269,13 +271,13 @@ mod tests {
     use crate::lint_context::LintContext;
 
     fn compare(content: &str, require_native: bool) {
-        let Some(native) = parse(content) else {
-            assert!(!require_native, "native parser rejected {content:?}");
-            return;
-        };
         let line_offsets = std::iter::once(0)
             .chain(content.match_indices('\n').map(|(i, _)| i + 1))
             .collect::<Vec<_>>();
+        let Some(native) = parse(super::super::MarkdownBody::detect(content, &line_offsets)) else {
+            assert!(!require_native, "native parser rejected {content:?}");
+            return;
+        };
         let mut reference = ParsedDocument::parse_pulldown(content, &line_offsets);
         // Only table confirmation reads these, and the native parser takes no
         // document with a pipe.
@@ -291,13 +293,13 @@ mod tests {
             content,
             &line_offsets,
             MarkdownFlavor::Standard,
-            0,
+            native.front_matter_end,
             &reference.structure.code_blocks,
         );
         let actual_lines = native.pending_lines.finish(
             content,
             &line_offsets,
-            0,
+            native.front_matter_end,
             &native.structure.code_blocks,
             MarkdownFlavor::Standard,
             true,

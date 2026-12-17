@@ -218,7 +218,8 @@ fn detect_suppressed(
     if path.is_some_and(|path| config.get_ignored_rules_for_file(path).contains(RULE_NAME)) {
         return None;
     }
-    let inline = crate::inline_config::InlineConfig::from_content(content);
+    let flavor = path.map_or_else(|| config.markdown_flavor(), |path| config.get_flavor_for_file(path));
+    let inline = crate::inline_config::InlineConfig::from_content_with_flavor(content, flavor);
     let mut warning = markers
         .iter()
         .find(|marker| !inline.is_rule_disabled(RULE_NAME, marker.line))?

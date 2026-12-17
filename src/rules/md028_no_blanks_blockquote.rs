@@ -17,6 +17,7 @@ use crate::config::MarkdownFlavor;
 use crate::lint_context::LineInfo;
 use crate::rule::{Fix, LintError, LintResult, LintWarning, Rule, RuleCategory, Severity};
 use crate::rule_config_serde::{RuleConfig, load_rule_config};
+use crate::utils::blockquote::callout_marker_type;
 use crate::utils::range_utils::calculate_line_range;
 use serde::{Deserialize, Serialize};
 
@@ -106,7 +107,12 @@ impl MD028NoBlanksBlockquote {
     #[inline]
     fn is_in_skip_context(line_infos: &[LineInfo], idx: usize) -> bool {
         if let Some(li) = line_infos.get(idx) {
-            li.in_html_comment || li.in_mdx_comment || li.in_code_block || li.in_html_block || li.in_front_matter
+            li.in_html_comment
+                || li.in_mdx_comment
+                || li.in_obsidian_comment
+                || li.in_code_block
+                || li.in_html_block
+                || li.in_front_matter
         } else {
             false
         }
@@ -159,18 +165,8 @@ impl MD028NoBlanksBlockquote {
             .trim_start_matches('>')
             .trim_start();
 
-        // Check for GFM alert pattern: [!TYPE]
-        if !content.starts_with("[!") {
-            return false;
-        }
-
-        // Extract the alert type
-        if let Some(end_bracket) = content.find(']') {
-            let alert_type = &content[2..end_bracket];
-            return GFM_ALERT_TYPES.iter().any(|&t| t.eq_ignore_ascii_case(alert_type));
-        }
-
-        false
+        callout_marker_type(content)
+            .is_some_and(|alert_type| GFM_ALERT_TYPES.iter().any(|&t| t.eq_ignore_ascii_case(alert_type)))
     }
 
     /// Check if a blockquote line is an Obsidian callout
@@ -197,23 +193,7 @@ impl MD028NoBlanksBlockquote {
             .trim_start_matches('>')
             .trim_start();
 
-        // Check for Obsidian callout pattern: [!TYPE] or [!TYPE]+ or [!TYPE]-
-        if !content.starts_with("[!") {
-            return false;
-        }
-
-        // Find the closing bracket - must have at least one char for TYPE
-        if let Some(end_bracket) = content.find(']') {
-            // TYPE must be at least one character
-            if end_bracket > 2 {
-                // Verify the type contains only valid characters (alphanumeric, hyphen, underscore)
-                let alert_type = &content[2..end_bracket];
-                return !alert_type.is_empty()
-                    && alert_type.chars().all(|c| c.is_alphanumeric() || c == '-' || c == '_');
-            }
-        }
-
-        false
+        callout_marker_type(content).is_some()
     }
 
     /// Check if a line is a callout/alert based on the flavor
@@ -399,12 +379,8 @@ impl Rule for MD028NoBlanksBlockquote {
 
         for (line_idx, line) in lines.iter().enumerate() {
             // Skip lines in non-markdown content contexts
-            if line_idx < ctx.lines.len() {
-                let li = &ctx.lines[line_idx];
-                if li.in_code_block || li.in_html_comment || li.in_mdx_comment || li.in_html_block || li.in_front_matter
-                {
-                    continue;
-                }
+            if Self::is_in_skip_context(&ctx.lines, line_idx) {
+                continue;
             }
 
             if line.trim().is_empty() {

@@ -170,6 +170,7 @@ impl Rule for MD020NoMissingSpaceClosedAtx {
             };
             let marker_byte = line_info.byte_offset + marker_offset;
             if ctx.overlaps_template_code(marker_byte, marker_byte + 1)
+                || ctx.is_in_obsidian_comment(marker_byte)
                 || ctx.is_in_html_tag(marker_byte)
                 || ctx.is_in_code_span_byte(marker_byte)
                 || ctx.is_in_parsed_link(marker_byte)

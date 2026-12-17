@@ -1056,6 +1056,9 @@ impl Rule for MD088QuotesDashes {
                 };
 
                 let absolute_byte = line.line_info.byte_offset + byte_idx;
+                if ctx.is_in_obsidian_comment(absolute_byte) {
+                    continue;
+                }
                 let primary_literal = literal_line || ctx.is_byte_offset_in_code_span(absolute_byte);
                 // Keep math notation such as primes out of code diagnostics
                 // even if a reader without math sees backticks inside it.

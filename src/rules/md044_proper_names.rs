@@ -408,7 +408,9 @@ impl MD044ProperNames {
 
                 // Skip matches inside HTML tag attributes (handles multi-line tags)
                 let byte_pos = line_info.byte_offset + start_pos;
-                if crate::inline_config::offset_in_ranges(&directive_comments, byte_pos) {
+                if ctx.overlaps_obsidian_comment(byte_pos, line_info.byte_offset + end_pos)
+                    || crate::inline_config::offset_in_ranges(&directive_comments, byte_pos)
+                {
                     continue;
                 }
                 if ctx.is_in_html_tag(byte_pos) {
@@ -609,7 +611,14 @@ impl MD044ProperNames {
     /// `Some(true)` for the URL or reference portion, `Some(false)` for the alt
     /// text, and `None` when the position is in no image at all.
     fn image_verdict(ctx: &crate::lint_context::LintContext, byte_pos: usize) -> Option<bool> {
-        let image = ctx.image_containing(byte_pos)?;
+        let image = ctx.image_containing(byte_pos);
+        // A complete nested image still has its own editable description.
+        if let Some(clipped) = ctx.clipped_label_containing(byte_pos)
+            && !image.is_some_and(|inner| inner.byte_offset >= clipped.span.start && inner.byte_end <= clipped.span.end)
+        {
+            return Some(true);
+        }
+        let image = image?;
 
         // Image starts with '![' so alt text starts at byte_offset + 2
         let alt_start = image.byte_offset + 2;
@@ -1327,6 +1336,16 @@ mod tests {
             [3, 4, 4]
         );
         assert_eq!(rule.fix(&ctx).unwrap(), "123-abc-def\nfoo_abc_bar\nABC\n(ABC) [ABC]\n");
+    }
+
+    #[test]
+    fn whole_words_recognizes_emphasis_in_front_matter_values() {
+        let rule = whole_word_rule(&["ABC"]);
+        for body in ["Body.", "$x$"] {
+            let content = format!("---\ntitle: \"foo-__abc__-bar\"\n---\n\n{body}\n");
+            let ctx = create_context(&content);
+            assert_eq!(rule.fix(&ctx).unwrap(), content.replace("__abc__", "__ABC__"));
+        }
     }
 
     #[test]
@@ -3671,6 +3690,27 @@ Visit [github documentation](https://github.com/docs) for details.
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn test_wiki_separator_inside_link_or_image_protects_the_destination() {
+        use crate::config::MarkdownFlavor;
+        for flavor in [MarkdownFlavor::Standard, MarkdownFlavor::Obsidian] {
+            let content = concat!(
+                "[[a ![x|y](./github/logo.png)]] github [[a|github]] ![github](./github/logo.png)\n\n",
+                "[[a ![x|![github](u)](v)]] ![[a [x|![icon](i)](./github/logo.png)]]"
+            );
+            let ctx = LintContext::new(content, flavor, None);
+            let rule = MD044ProperNames::new(vec!["GitHub".into()], false);
+            assert_eq!(rule.check(&ctx).unwrap().len(), 4);
+            assert_eq!(
+                rule.fix(&ctx).unwrap(),
+                concat!(
+                    "[[a ![x|y](./github/logo.png)]] GitHub [[a|GitHub]] ![GitHub](./github/logo.png)\n\n",
+                    "[[a ![x|![GitHub](u)](v)]] ![[a [x|![icon](i)](./github/logo.png)]]"
+                )
+            );
         }
     }
 

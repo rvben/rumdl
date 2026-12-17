@@ -1,5 +1,5 @@
 use crate::rule::{Fix, LintError, LintResult, LintWarning, Rule, RuleCategory, Severity};
-use crate::utils::header_id_utils::is_backslash_escaped;
+use crate::utils::header_id_utils::{balanced_end, is_backslash_escaped};
 use pulldown_cmark::LinkType;
 
 /// Rule MD039: No space inside link text
@@ -21,6 +21,55 @@ fn is_link_text_space(c: char) -> bool {
 // Static definition for the warning message
 const WARNING_MESSAGE: &str = "Remove spaces inside link text";
 
+/// Outermost potential delimiters between blank lines. Only whitespace is
+/// removed, so a new wiki delimiter must already have two brackets separated
+/// by label whitespace. Include pairs a second trim could join and markers
+/// that could become active if another edit changes inline parsing.
+#[derive(Default)]
+struct LabelDelimiters {
+    wiki: Vec<std::ops::RangeInclusive<usize>>,
+    math: Vec<std::ops::RangeInclusive<usize>>,
+}
+
+impl LabelDelimiters {
+    fn collect(ctx: &crate::lint_context::LintContext) -> Self {
+        let mut result = Self::default();
+        for lines in ctx
+            .lines
+            .split(|line| line.content(ctx.content).trim_matches([' ', '\t']).is_empty())
+        {
+            let (Some(first), Some(last)) = (lines.first(), lines.last()) else {
+                continue;
+            };
+            let base = first.byte_offset;
+            let block = &ctx.content[base..last.byte_offset + last.byte_len];
+            if let Some((open, _)) = block
+                .match_indices('[')
+                .find(|&(i, _)| block[i + 1..].trim_start_matches(is_link_text_space).starts_with('['))
+                && let Some((close, _)) = block
+                    .rmatch_indices(']')
+                    .find(|&(i, _)| block[..i].trim_end_matches(is_link_text_space).ends_with(']'))
+                && open < close
+            {
+                result.wiki.push(base + open..=base + close);
+            }
+            if let Some(open) = block.find('$')
+                && let Some(close) = block.rfind('$')
+                && open < close
+            {
+                result.math.push(base + open..=base + close);
+            }
+        }
+        result
+    }
+
+    fn can_pair(&self, marker: u8, pos: usize) -> bool {
+        let ranges = if marker == b'$' { &self.math } else { &self.wiki };
+        let i = ranges.partition_point(|range| *range.end() < pos);
+        ranges.get(i).is_some_and(|range| range.contains(&pos))
+    }
+}
+
 impl MD039NoSpaceInLinks {
     pub fn new() -> Self {
         Self
@@ -39,7 +88,9 @@ impl MD039NoSpaceInLinks {
         if trimmed.len() == text.len() {
             return None;
         }
-        if ctx.is_code_span_text_byte(open)
+        if ctx.is_in_obsidian_comment(open)
+            || ctx.is_in_obsidian_comment(close)
+            || ctx.is_code_span_text_byte(open)
             || ctx.is_code_span_text_byte(close)
             || ctx.content.as_bytes().get(close..close + 2) != Some(b"](")
         {
@@ -49,9 +100,13 @@ impl MD039NoSpaceInLinks {
         Some(trimmed)
     }
 
-    /// A bracket in code or HTML can fool the forward image scan. Check
-    /// competing boundaries independently from the destination end.
+    /// Trimming can change inline parsing, including emphasis around code.
+    /// Require the raw brackets to agree with the parsed label before editing.
     fn image_boundary_matches(original: &str, image: &crate::lint_context::ParsedImage) -> bool {
+        let after_label = 2 + image.alt_text.len() + 1;
+        if balanced_end(original.as_bytes(), 2, b'[', b']') != Some(after_label) {
+            return false;
+        }
         if original.matches("](").nth(1).is_none() {
             return true;
         }
@@ -70,11 +125,41 @@ impl MD039NoSpaceInLinks {
             .is_some_and(|label| label.len() == image.alt_text.len())
     }
 
-    /// Keep the suffix after the raw label intact, including titles and
-    /// embedded destinations. A trailing odd backslash would escape the
-    /// closing bracket, so that label gets a warning without a fix.
-    fn replacement(span: &str, text: &str, trimmed: &str, prefix: &str) -> Option<String> {
+    /// Keep the raw destination and title. Report the spaces without a fix
+    /// if joining either edge could change the Markdown syntax.
+    fn replacement(
+        span: &str,
+        text: &str,
+        trimmed: &str,
+        prefix: &str,
+        open: usize,
+        can_pair: impl Fn(u8, usize) -> bool,
+    ) -> Option<String> {
         if is_backslash_escaped(trimmed, trimmed.len()) {
+            return None;
+        }
+        let leading = &text[..text.len() - text.trim_start_matches(is_link_text_space).len()];
+        let trailing = &text[text.trim_end_matches(is_link_text_space).len()..];
+        // Joining paragraphs could connect delimiters across a blank line
+        // in a fallback match. Joining a quote continuation to the opening
+        // bracket turns its marker into visible label text.
+        if leading.matches('\n').nth(1).is_some()
+            || trailing.matches('\n').nth(1).is_some()
+            || (trimmed.starts_with('>') && leading.contains(['\n', '\r']))
+        {
+            return None;
+        }
+        if !leading.is_empty()
+            && let Some(marker @ (b'[' | b'$')) = trimmed.as_bytes().first().copied()
+            && can_pair(marker, open)
+        {
+            return None;
+        }
+        if !trailing.is_empty()
+            && let Some(marker @ (b']' | b'$')) = trimmed.as_bytes().last().copied()
+            && !is_backslash_escaped(trimmed, trimmed.len() - 1)
+            && can_pair(marker, open + 1 + text.len())
+        {
             return None;
         }
         let suffix = span.get(prefix.len() + text.len()..)?;
@@ -106,6 +191,8 @@ impl Rule for MD039NoSpaceInLinks {
     fn check(&self, ctx: &crate::lint_context::LintContext) -> LintResult {
         let mut warnings = Vec::new();
         let mut protected = Vec::new();
+        let delimiters = std::cell::LazyCell::new(|| LabelDelimiters::collect(ctx));
+        let can_pair = |marker, pos| delimiters.can_pair(marker, pos);
 
         // Use centralized link parsing from LintContext
         for link in ctx.links() {
@@ -141,7 +228,7 @@ impl Rule for MD039NoSpaceInLinks {
                 continue;
             };
             let original = &ctx.content[link.byte_offset..link.byte_end];
-            let fix = Self::replacement(original, &link.text, trimmed, "[")
+            let fix = Self::replacement(original, &link.text, trimmed, "[", link.byte_offset, can_pair)
                 .map(|fixed| Fix::new(link.byte_offset..link.byte_end, fixed));
             if fix.is_none() {
                 protected.push(link.byte_offset);
@@ -190,8 +277,15 @@ impl Rule for MD039NoSpaceInLinks {
                 protected.push(image.byte_offset);
                 continue;
             }
-            let fix = Self::replacement(original, &image.alt_text, trimmed, "![")
-                .map(|fixed| Fix::new(image.byte_offset..image.byte_end, fixed));
+            let fix = Self::replacement(
+                original,
+                &image.alt_text,
+                trimmed,
+                "![",
+                image.byte_offset + 1,
+                can_pair,
+            )
+            .map(|fixed| Fix::new(image.byte_offset..image.byte_end, fixed));
             if fix.is_none() {
                 protected.push(image.byte_offset);
             }
@@ -268,6 +362,81 @@ mod tests {
     use crate::{config::MarkdownFlavor, lint_context::LintContext};
 
     #[test]
+    fn ambiguous_trims_keep_the_warning_without_a_fix() {
+        let rule = MD039NoSpaceInLinks;
+        for prefix in ["", "!"] {
+            for sample in [
+                "> X[\n> label ](u)",
+                ">> X[\n>> label ](u)",
+                "X[ [alt] ](u)",
+                "X[ [a] b ](u) [x [y]](v)",
+                "X[ a [[b] ] ](u)",
+                "$foo X[ $ abc ](u)",
+                "X[ foo $ ](u) x$",
+                r"X[ foo \\$ ](u) x$",
+                "X[ foo $ ](u)\n\u{a0}\nx$",
+                "X[ a $ ](u) `x$ ]]`",
+                "X[ [a] $ ](u) `x$ ]]`",
+            ] {
+                for nl in ["\n", "\r\n"] {
+                    let input = format!("{}\n\n[ ok ](v)\n", sample.replace('X', prefix)).replace('\n', nl);
+                    let ctx = LintContext::new(&input, MarkdownFlavor::Standard, None);
+                    let warnings = rule.check(&ctx).unwrap();
+                    assert_eq!(warnings.len(), 2, "{input:?}");
+                    let first = warnings.iter().find(|w| w.line == 1).unwrap();
+                    assert!(first.fix.is_none(), "{input:?}");
+                    assert_eq!(rule.fix(&ctx).unwrap(), input.replace("[ ok ]", "[ok]"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn simultaneous_trims_cannot_form_wiki_delimiters() {
+        let rule = MD039NoSpaceInLinks;
+        let input = "![ [a] b ](img) [text [tag] ](u)";
+        let ctx = LintContext::new(input, MarkdownFlavor::Standard, None);
+        let warnings = rule.check(&ctx).unwrap();
+        assert_eq!(warnings.len(), 2);
+        assert!(warnings.iter().all(|w| w.fix.is_none()));
+        assert_eq!(rule.fix(&ctx).unwrap(), input);
+    }
+
+    #[test]
+    fn fallback_labels_cannot_remove_a_blank_line() {
+        let rule = MD039NoSpaceInLinks;
+        for label in ["\n\n    z", "z\n\n    ", "\n\n    "] {
+            for nl in ["\n", "\r\n"] {
+                let input = format!("!!! note\n    [ foo $ ](u) [{label}](v) x$\n").replace('\n', nl);
+                let ctx = LintContext::new(&input, MarkdownFlavor::MkDocs, None);
+                let fixed = rule.fix(&ctx).unwrap();
+                assert_eq!(fixed, input.replace("[ foo $ ]", "[foo $]"));
+            }
+        }
+    }
+
+    #[test]
+    fn ordinary_label_edges_remain_fixable() {
+        for (input, expected) in [
+            ("[ > text ](u)", "[> text](u)"),
+            ("[\n plain ](u)", "[plain](u)"),
+            ("![ [foo](url) ](image)", "![[foo](url)](image)"),
+            ("[ text [tag] ](u)", "[text [tag]](u)"),
+            ("[ $10 ](u)", "[$10](u)"),
+            ("[ 10$ ](u)", "[10$](u)"),
+            ("[ $x$ ](u)", "[$x$](u)"),
+            (r"[ cost\$ ](u) x$", r"[cost\$](u) x$"),
+            (r"[[note [ label\] ](u)", r"[[note [label\]](u)"),
+            ("![ [a] c ](u)\n\n[x [y]](v)", "![[a] c](u)\n\n[x [y]](v)"),
+            ("[a $ ](u)\r\n\r\nx$", "[a $](u)\r\n\r\nx$"),
+            ("[a $ ](u)\n \t\nx$", "[a $](u)\n \t\nx$"),
+        ] {
+            let ctx = LintContext::new(input, MarkdownFlavor::Standard, None);
+            assert_eq!(MD039NoSpaceInLinks.fix(&ctx).unwrap(), expected, "{input:?}");
+        }
+    }
+
+    #[test]
     fn skip_labels_with_either_bracket_in_literal_code() {
         let rule = MD039NoSpaceInLinks::new();
         for prefix in ["", "!"] {
@@ -284,6 +453,24 @@ mod tests {
                 assert_eq!(warnings[0].line, 3);
                 assert_eq!(rule.fix(&ctx).unwrap(), input.replace("[ `ok` ]", "[`ok`]"));
             }
+        }
+    }
+
+    #[test]
+    fn image_edits_require_unambiguous_brackets() {
+        for sample in [
+            "![ *`[` *foo** ](u)",
+            "![ *`[` ~~*foo~~ bar* baz** ](u)",
+            "label | ![ a `[` b\n](u)\n--- | ---",
+            "![ [a `[`] $ ](img) `x$ ]]`",
+            "> ![\n> a `[` ](img)",
+        ] {
+            let input = format!("{sample}\n\n![ `[]` ](v)\n");
+            let ctx = LintContext::new(&input, MarkdownFlavor::Standard, None);
+            assert_eq!(
+                MD039NoSpaceInLinks.fix(&ctx).unwrap(),
+                input.replace("![ `[]` ]", "![`[]`]")
+            );
         }
     }
 
@@ -337,9 +524,18 @@ mod tests {
 
     #[test]
     fn protection_propagates_through_overlapping_mkdocs_labels() {
-        let input = "!!! note\n\n    [ a ](u![ \"title\") y ](i '[ c\\ ](v \"end ') ![ d ](j) \")\n";
+        // Unbalanced destinations leave the overlapping candidates to the fallback.
+        let input = "!!! note\n\n    [ a ](u(![ \"title\") y ](i( '[ c\\ ](v( \"end ') ![ d ](j) \")\n";
         let ctx = LintContext::new(input, MarkdownFlavor::MkDocs, None);
         assert_eq!(MD039NoSpaceInLinks.fix(&ctx).unwrap(), input.replace("[ d ]", "[d]"));
+    }
+
+    #[test]
+    fn mkdocs_title_text_does_not_supply_overlapping_images() {
+        let input = "!!! note\n\n    [ a ](u![ \"title\") y ](i '[ c\\ ](v \"end ') ![ d ](j) \")\n";
+        let ctx = LintContext::new(input, MarkdownFlavor::MkDocs, None);
+        assert!(ctx.images().is_empty());
+        assert_eq!(MD039NoSpaceInLinks.fix(&ctx).unwrap(), input.replace("[ a ]", "[a]"));
     }
 
     #[test]

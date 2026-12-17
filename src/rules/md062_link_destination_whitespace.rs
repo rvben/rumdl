@@ -105,6 +105,9 @@ impl MD062LinkDestinationWhitespace {
         close: usize,
         target: (&str, Option<&str>),
     ) -> Option<(WhitespaceIssue, Fix)> {
+        if ctx.is_in_obsidian_comment(span.start) {
+            return None;
+        }
         // MDX records the last label child's end. A continuation prefix
         // can precede the closing bracket on an otherwise empty line.
         let suffix = ctx.content.get(close..span.end)?;
@@ -126,6 +129,7 @@ impl MD062LinkDestinationWhitespace {
         // Trimming after an odd backslash would escape the closing parenthesis.
         if fixed == dest
             || is_backslash_escaped(&fixed, fixed.len())
+            || ctx.overlaps_obsidian_comment(range.start, range.end)
             || ctx.native_list_source().overlaps_code_span(&range)
         {
             return None;
@@ -135,8 +139,8 @@ impl MD062LinkDestinationWhitespace {
         if markers_dropped && fixed.contains(['\n', '\r']) {
             return None;
         }
-        // The MDX parser records image label boundaries. The other
-        // image reader counts brackets, so a competing ]( needs a check.
+        // Fallback images can lack parser events. Check competing ]( boundaries
+        // against the destination and title before editing.
         // A lone CR can also hide a blockquote marker from the line index.
         let original = &ctx.content[span.clone()];
         let ambiguous_image =
@@ -929,7 +933,7 @@ mod tests {
             let link = format!("[{label}]( u )");
             assert_eq!(md062_fix(&link), (1, format!("[{label}](u)")));
             let image = format!("!{link}");
-            assert_eq!(md062_fix(&image), (0, image.clone()));
+            assert_eq!(md062_fix(&image), (1, format!("![{label}](u)")));
         }
     }
 

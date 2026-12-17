@@ -1,6 +1,6 @@
 use crate::lint_context::LazyContLine;
 use crate::rule::{Fix, LintError, LintResult, LintWarning, Rule, RuleCategory, Severity};
-use crate::utils::blockquote::{content_after_blockquote, effective_indent_in_blockquote, parse_blockquote_prefix};
+use crate::utils::blockquote::{effective_indent_in_blockquote, parse_blockquote_prefix};
 use crate::utils::calculate_indentation_width_default;
 use crate::utils::list_fix_guard::{Allowed, drop_structure_changing_fixes, protect_literal_code};
 use crate::utils::pandoc;
@@ -236,6 +236,49 @@ impl MD032BlanksAroundLists {
             .is_some_and(|info| !Self::is_transparent_div_marker(ctx, info))
     }
 
+    /// Byte range within `line` and replacement string to normalize indentation on a
+    /// blockquote lazy continuation line.
+    ///
+    /// When a single space follows the final `>`, that space is kept in place and only
+    /// the indentation after it is replaced. When a tab (or no whitespace) follows the
+    /// final `>`, that tab spans both the marker's optional space and any remaining
+    /// indentation columns, so the edit starts right after `>` and writes the marker
+    /// space plus `expected_indent` spaces.
+    fn blockquote_lazy_fix_edit(
+        line: &str,
+        expected_bq_level: usize,
+        expected_indent: usize,
+    ) -> Option<(std::ops::Range<usize>, String)> {
+        let actual_level = line
+            .chars()
+            .take_while(|c| *c == '>' || c.is_whitespace())
+            .filter(|&c| c == '>')
+            .count();
+        if expected_bq_level == 0 || actual_level != expected_bq_level {
+            return None;
+        }
+
+        let mut after_marker = 0;
+        let mut found = 0;
+        for c in line.chars() {
+            after_marker += c.len_utf8();
+            if c == '>' {
+                found += 1;
+                if found == expected_bq_level {
+                    break;
+                }
+            }
+        }
+
+        let rest = &line[after_marker..];
+        let ws_len = rest.len() - rest.trim_start().len();
+        if rest.starts_with(' ') {
+            Some(((after_marker + 1)..(after_marker + ws_len), " ".repeat(expected_indent)))
+        } else {
+            Some((after_marker..(after_marker + ws_len), " ".repeat(1 + expected_indent)))
+        }
+    }
+
     /// Calculate the fix for a lazy continuation line.
     /// Returns the byte range to replace and the replacement string.
     fn calculate_lazy_continuation_fix(
@@ -255,16 +298,10 @@ impl MD032BlanksAroundLists {
             Some(Fix::new(start_byte..end_byte, replacement))
         } else {
             // List inside blockquote: preserve blockquote prefix, fix indent after it
-            let after_bq = content_after_blockquote(line_content, lazy_info.blockquote_level);
-            let prefix_byte_len = line_content.len().saturating_sub(after_bq.len());
-            if prefix_byte_len == 0 {
-                return None;
-            }
-
-            let current_indent = after_bq.len() - after_bq.trim_start().len();
-            let start_byte = line_info.byte_offset + prefix_byte_len;
-            let end_byte = start_byte + current_indent;
-            let replacement = " ".repeat(lazy_info.expected_indent);
+            let (local_range, replacement) =
+                Self::blockquote_lazy_fix_edit(line_content, lazy_info.blockquote_level, lazy_info.expected_indent)?;
+            let start_byte = line_info.byte_offset + local_range.start;
+            let end_byte = line_info.byte_offset + local_range.end;
 
             Some(Fix::new(start_byte..end_byte, replacement))
         }
@@ -279,15 +316,14 @@ impl MD032BlanksAroundLists {
             format!("{}{}", " ".repeat(lazy_info.expected_indent), content)
         } else {
             // Blockquote list: preserve blockquote prefix, fix indent after it
-            let after_bq = content_after_blockquote(line, lazy_info.blockquote_level);
-            let prefix_len = line.len().saturating_sub(after_bq.len());
-            if prefix_len == 0 {
+            let Some((range, replacement)) =
+                Self::blockquote_lazy_fix_edit(line, lazy_info.blockquote_level, lazy_info.expected_indent)
+            else {
                 return line.to_string();
-            }
-
-            let prefix = &line[..prefix_len];
-            let rest = after_bq.trim_start();
-            format!("{}{}{}", prefix, " ".repeat(lazy_info.expected_indent), rest)
+            };
+            let mut fixed = line.to_string();
+            fixed.replace_range(range, &replacement);
+            fixed
         }
     }
 

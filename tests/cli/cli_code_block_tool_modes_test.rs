@@ -47,6 +47,82 @@ fn embedded_markdown_project(enabled: bool, language_enabled: Option<bool>) -> t
 }
 
 #[test]
+fn embedded_conflict_directives_follow_the_parent_flavor() {
+    let dir = embedded_markdown_project(true, None);
+    fs::write(
+        dir.path().join("doc.md"),
+        "> ~~~markdown\n> %% <!-- rumdl-disable MD092 --> %%\n> <<<<<<< HEAD\n> ~~~\n",
+    )
+    .unwrap();
+    for (global, local, expected) in [("standard", "obsidian", 1), ("obsidian", "standard", 0)] {
+        let check = run(
+            dir.path(),
+            &[
+                "check",
+                "--no-cache",
+                "--only-code-block-tools",
+                "--enable",
+                "MD092",
+                "--flavor",
+                global,
+                "--config",
+                &format!("per-file-flavor.\"doc.md\" = \"{local}\""),
+                "doc.md",
+            ],
+        );
+        let report = output_text(&check);
+        assert_eq!(check.status.code(), Some(expected), "{report}");
+        assert_eq!(report.contains("[MD092]"), local == "obsidian", "{report}");
+    }
+}
+
+#[test]
+fn embedded_tools_respect_obsidian_comments_and_front_matter() {
+    let dir = embedded_markdown_project(true, None);
+    let doc = dir.path().join("doc.md");
+    let run_tools = |mode| {
+        run(
+            dir.path(),
+            &[
+                mode,
+                "--no-cache",
+                "--only-code-block-tools",
+                "--enable",
+                "MD062",
+                "--config",
+                "per-file-flavor.\"doc.md\" = \"obsidian\"",
+                "doc.md",
+            ],
+        )
+    };
+
+    for prefix in [
+        "%%\n~~~markdown\n[hidden]( a )\n~~~\n%%\n\n",
+        "%%\n~~~\n%%\n\n",
+        "%% <!-- rumdl-disable MD062 --> %%\n\n",
+        "---\nexample: |\n  ~~~markdown\n  [hidden]( a )\n  ~~~\n---\n\n",
+        "---\nexample: |\n  ~~~\n---\n\n",
+    ] {
+        fs::write(&doc, format!("{prefix}~~~markdown\n[real]( b )\n~~~\n")).unwrap();
+        let check = run_tools("check");
+        let report = output_text(&check);
+        assert_eq!(check.status.code(), Some(1), "{prefix}{report}");
+        assert_eq!(report.matches("[MD062]").count(), 1, "{report}");
+        assert!(
+            report.contains(&format!("doc.md:{}:1:", prefix.lines().count() + 2)),
+            "{report}"
+        );
+
+        let formatted = run_tools("fmt");
+        assert!(formatted.status.success(), "{}", output_text(&formatted));
+        assert_eq!(
+            fs::read_to_string(&doc).unwrap(),
+            format!("{prefix}~~~markdown\n[real](b)\n~~~\n")
+        );
+    }
+}
+
+#[test]
 fn only_mode_enables_configured_tools_and_suppresses_outer_rules() {
     let dir = embedded_markdown_project(false, None);
     fs::write(

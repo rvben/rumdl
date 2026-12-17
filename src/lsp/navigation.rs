@@ -53,13 +53,16 @@ impl FullLinkTarget {
 
 /// Strip a CommonMark link title from a link target.
 ///
-/// Link titles start after whitespace followed by `"`, `'`, or `(`.
+/// Link titles start after an ASCII space or tab followed by `"`, `'`, or `(`.
 /// E.g., `guide.md "My Title"` -> `guide.md`
 fn strip_link_title(target: &str) -> &str {
-    for (i, _) in target.match_indices(' ') {
+    for (i, c) in target.char_indices() {
+        if !matches!(c, ' ' | '\t') {
+            continue;
+        }
         let after = &target[i + 1..];
         if after.starts_with('"') || after.starts_with('\'') || after.starts_with('(') {
-            return target[..i].trim_end();
+            return target[..i].trim_end_matches([' ', '\t']);
         }
     }
     target
@@ -524,7 +527,7 @@ impl RumdlLanguageServer {
     /// the target file path and optional heading anchor, then returns a `Location`
     /// pointing to the target.
     pub(super) async fn handle_goto_definition(&self, uri: &Url, position: Position) -> Option<GotoDefinitionResponse> {
-        let text = self.get_document_content(uri).await?;
+        let text = self.get_analysis_content(uri).await?;
         let flavor = self.resolve_flavor_for_uri(uri).await;
 
         let link =
@@ -564,7 +567,7 @@ impl RumdlLanguageServer {
     /// - Local files without anchor: shows the file path and first lines
     /// - Local files with anchor: shows the heading and content below it
     pub(super) async fn handle_hover(&self, uri: &Url, position: Position) -> Option<Hover> {
-        let text = self.get_document_content(uri).await?;
+        let text = self.get_analysis_content(uri).await?;
         let flavor = self.resolve_flavor_for_uri(uri).await;
 
         let link =
@@ -586,7 +589,7 @@ impl RumdlLanguageServer {
 
         // Read target file content
         let target_uri = Url::from_file_path(&target_path).ok()?;
-        let target_content = self.get_document_content(&target_uri).await?;
+        let target_content = self.get_analysis_content(&target_uri).await?;
 
         let target_flavor = self.resolve_flavor_for_uri(&target_uri).await;
         let preview = if !link.anchor.is_empty() {
@@ -738,7 +741,7 @@ impl RumdlLanguageServer {
     /// reference this heading. When the cursor is on a link, finds all other links
     /// that point to the same target.
     pub(super) async fn handle_references(&self, uri: &Url, position: Position) -> Option<Vec<Location>> {
-        let text = self.get_document_content(uri).await?;
+        let text = self.get_analysis_content(uri).await?;
         let current_file = super::resolve_uri(uri)?;
         let flavor = self.resolve_flavor_for_uri(uri).await;
 
@@ -978,7 +981,7 @@ impl RumdlLanguageServer {
     /// Validates that the cursor is on a heading and returns the renameable
     /// text range (excluding `#` markers, leading whitespace, and custom anchors).
     pub(super) async fn handle_prepare_rename(&self, uri: &Url, position: Position) -> Option<PrepareRenameResponse> {
-        let text = self.get_document_content(uri).await?;
+        let text = self.get_analysis_content(uri).await?;
         let current_file = super::resolve_uri(uri)?;
 
         let heading_line_1indexed = (position.line as usize) + 1;
@@ -1017,7 +1020,7 @@ impl RumdlLanguageServer {
             return None;
         }
 
-        let text = self.get_document_content(uri).await?;
+        let text = self.get_analysis_content(uri).await?;
         let current_file = super::resolve_uri(uri)?;
 
         let heading_line_1indexed = (position.line as usize) + 1;
@@ -1107,7 +1110,7 @@ impl RumdlLanguageServer {
             // The editor buffer when the file is open, otherwise the file on
             // disk without its byte order mark, which an editor does not show.
             let content = if let Some(content) = self.get_open_document_content(&source_uri).await {
-                content
+                super::line_endings::analysis_text(content)
             } else {
                 match crate::lsp::read_markdown_lossy(&source_path).await {
                     Ok(content) => crate::utils::bom::strip_bom(&content).to_string(),
@@ -1624,6 +1627,17 @@ mod tests {
     }
 
     #[test]
+    fn test_detect_full_link_target_preserves_nbsp_in_filename() {
+        let text = "See [link](guide\u{00A0}(v2).md) here.";
+        let position = Position { line: 0, character: 14 };
+        let result = detect_full_link_target(text, position);
+        assert!(result.is_some());
+        let link = result.unwrap();
+        assert_eq!(link.file_path, "guide\u{00A0}(v2).md");
+        assert_eq!(link.anchor, "");
+    }
+
+    #[test]
     fn test_detect_full_link_target_with_title_and_anchor() {
         let text = r#"See [link](guide.md#install "Install Guide") here."#;
         let position = Position { line: 0, character: 14 };
@@ -1654,6 +1668,11 @@ mod tests {
         let link = result.unwrap();
         assert_eq!(link.file_path, "guide.md");
         assert_eq!(link.anchor, "install");
+    }
+
+    #[test]
+    fn test_strip_link_title_after_tab() {
+        assert_eq!(strip_link_title("file.md\t\"Title\""), "file.md");
     }
 
     #[test]

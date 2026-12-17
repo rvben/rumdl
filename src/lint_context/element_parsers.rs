@@ -114,14 +114,20 @@ fn visit_mkdocs_inline_sources(
         let mut dedented = String::new();
         let mut line_map: Vec<(usize, usize)> = Vec::new();
 
+        let mut html_tags = Vec::new();
         for li in &lines[run_start..run_end] {
-            let dedented_line_start = dedented.len();
             let line_content = li.content(content);
             let bytes_to_strip = min_indent.min(li.indent);
-            let stripped = &line_content[bytes_to_strip..];
-            let original_start = li.byte_offset + bytes_to_strip;
-            line_map.push((dedented_line_start, original_start));
-            dedented.push_str(stripped);
+            let mut stripped = std::borrow::Cow::Borrowed(&line_content[bytes_to_strip..]);
+            if li.in_mkdocs_html_markdown && !separate_blocks {
+                stripped =
+                    crate::utils::mkdocs_html_markdown::inline_source(&line_content[bytes_to_strip..], &mut html_tags);
+            }
+            if !separate_blocks && stripped.contains('|') && stripped.contains('`') {
+                stripped = crate::utils::table_utils::TableUtils::mask_pipes_in_inline_code(&stripped).into();
+            }
+            line_map.push((dedented.len(), li.byte_offset + bytes_to_strip));
+            dedented.push_str(&stripped);
             dedented.push('\n');
         }
 
@@ -209,33 +215,81 @@ fn visit_jsx_inline_sources(
     }
 }
 
-pub(super) fn container_code_spans(
+#[derive(Default)]
+pub(super) struct ContainerInlines {
+    pub code_spans: Vec<(usize, usize)>,
+    pub link_targets: Vec<(usize, usize)>,
+}
+
+pub(super) fn container_inlines(
     flavor: MarkdownFlavor,
     content: &str,
     lines: &[LineInfo],
     existing_ranges: &[(usize, usize)],
-) -> Vec<(usize, usize)> {
-    let mut extra_ranges = Vec::new();
+) -> ContainerInlines {
+    let mut extra = ContainerInlines::default();
     let mut remaining = existing_ranges;
-    visit_container_inline_sources(flavor, content, lines, &['`'], false, |source, line_map| {
-        for (event, range) in Parser::new(source).into_offset_iter() {
-            if let Event::Code(_) = event {
-                let start = dedented_to_original(range.start, line_map);
-                let end = dedented_to_original(range.end, line_map);
-                // Both the primary spans and the mapped container spans arrive in
-                // source order. Keep a primary span until it ends, since it can
-                // overlap several spans in the dedented reading.
-                while remaining.first().is_some_and(|&(_, stop)| stop <= start) {
-                    remaining = &remaining[1..];
-                }
-                if remaining.first().is_none_or(|&(begin, _)| begin >= end) {
-                    extra_ranges.push((start, end));
+    let mkdocs = flavor == MarkdownFlavor::MkDocs;
+    let markers: &[char] = if mkdocs { &['`', '['] } else { &['`'] };
+    visit_container_inline_sources(flavor, content, lines, markers, false, |source, line_map| {
+        if !source.contains('`') && !source.contains("](") {
+            return;
+        }
+        let mut add_code = |range: &std::ops::Range<usize>| {
+            let start = dedented_to_original(range.start, line_map);
+            let end = dedented_to_original(range.end, line_map);
+            // Both the primary spans and the mapped container spans arrive in
+            // source order. Keep a primary span until it ends, since it can
+            // overlap several spans in the dedented reading.
+            while remaining.first().is_some_and(|&(_, stop)| stop <= start) {
+                remaining = &remaining[1..];
+            }
+            if remaining.first().is_none_or(|&(begin, _)| begin >= end) {
+                extra.code_spans.push((start, end));
+            }
+        };
+        // A pipe between cells ends an apparent link. The table parser
+        // drops excess cells, so retain code in those cells independently.
+        let table = mkdocs && source.contains('|') && source.contains("](");
+        if table && source.contains('`') {
+            for (event, range) in Parser::new(source).into_offset_iter() {
+                if matches!(event, Event::Code(_)) {
+                    add_code(&range);
                 }
             }
         }
+        let options = if table {
+            Options::ENABLE_TABLES
+        } else {
+            Options::empty()
+        };
+        let mut child_end = 0;
+        for (event, range) in Parser::new_ext(source, options).into_offset_iter() {
+            if !table && matches!(event, Event::Code(_)) {
+                add_code(&range);
+            } else if mkdocs
+                && matches!(event, Event::End(TagEnd::Link | TagEnd::Image))
+                && let Some(suffix) = source.get(child_end..range.end)
+                && let Some((_, target)) = suffix.split_once("](")
+                && target.contains(['[', '('])
+            {
+                // Only the destination and title are literal. A nested image
+                // in the label remains editable and its target ends first.
+                extra.link_targets.push((
+                    dedented_to_original(range.end - target.len(), line_map),
+                    dedented_to_original(range.end, line_map),
+                ));
+            }
+            // End events span the whole construct. The preceding event ends
+            // at the last child, or opens the label when it is empty.
+            child_end = match event {
+                Event::Start(Tag::Link { .. }) => range.start + 1,
+                Event::Start(Tag::Image { .. }) => range.start + 2,
+                _ => range.end,
+            };
+        }
     });
-    extra_ranges.sort_unstable_by_key(|&(start, _)| start);
-    extra_ranges
+    extra
 }
 
 pub(super) fn sentence_emphasis(
@@ -827,7 +881,7 @@ fn container_code_spans_respect_half_open_primary_ranges() {
                 .filter(|&(start, end)| !existing.iter().any(|&(s, e)| s < end && e > start))
                 .collect();
             assert_eq!(
-                container_code_spans(flavor, source, &ctx.lines, &existing),
+                container_inlines(flavor, source, &ctx.lines, &existing).code_spans,
                 expected,
                 "{flavor:?} with {existing:?}"
             );

@@ -14,8 +14,8 @@
 use crate::lint_context::LintContext;
 use crate::rule::LintWarning;
 use crate::utils::fix_utils::apply_warning_fixes;
-use crate::utils::parser_options::rumdl_parser_options_for;
-use pulldown_cmark::{Event, Parser, Tag, TagEnd};
+use crate::utils::parser_options::{MarkdownBody, rumdl_parser_options_for};
+use pulldown_cmark::{Event, Tag, TagEnd};
 use std::collections::HashSet;
 use std::ops::Range;
 
@@ -28,12 +28,12 @@ pub(crate) enum Allowed {
     ListStart,
 }
 
-/// Whether a marker or diagnostic position belongs to template/MDX source code.
+/// Whether a marker or diagnostic position belongs to literal or hidden text.
 pub(crate) fn is_inside_literal_code(ctx: &LintContext, position: usize) -> bool {
-    ctx.is_inside_template_code(position) || ctx.is_inside_mdx_code(position)
+    ctx.is_inside_template_code(position) || ctx.is_inside_mdx_code(position) || ctx.is_in_obsidian_comment(position)
 }
 
-/// Ignore list formatting inside template/MDX code and protect literal values.
+/// Ignore hidden markers and protect literal values from overlapping edits.
 /// Template-owned continuation edits invalidate the whole atomic fix. Native
 /// MDX deindents list-owned prefixes while reading expressions, so those safe
 /// container moves remain eligible; its primary marker edits are protected.
@@ -46,6 +46,7 @@ pub(crate) fn protect_literal_code(ctx: &LintContext, warnings: &mut Vec<LintWar
         if warning.fix.as_ref().is_some_and(|fix| {
             std::iter::once(fix).chain(&fix.additional_edits).any(|edit| {
                 ctx.overlaps_template_code(edit.range.start, edit.range.end)
+                    || ctx.overlaps_obsidian_comment(edit.range.start, edit.range.end)
                     || (edit.range.is_empty() && ctx.is_inside_template_code(edit.range.start))
             }) || ctx.overlaps_mdx_code(fix.range.start, fix.range.end)
                 || (fix.range.is_empty() && ctx.is_inside_mdx_code(fix.range.start))
@@ -92,6 +93,62 @@ fn drop_commonmark_structure_changing_fixes(ctx: &LintContext, warnings: &mut [L
         // A fix outside every list forms a group of its own.
         Some(list_at(start).unwrap_or(lists.len() + start))
     };
+
+    // CommonMark does not see the hard break a trailing tab can create
+    // in other flavors. Check each edit independently, including shifts
+    // of continuation lines, since an editor may apply just one fix.
+    if content.contains('\t') {
+        for warning in warnings.iter_mut() {
+            let Some(fix) = &warning.fix else {
+                continue;
+            };
+            let mut shifts_tab = false;
+            for edit in std::iter::once(fix).chain(&fix.additional_edits) {
+                let idx = before.line_of(edit.range.start);
+                let Some(info) = ctx.lines.get(idx) else { continue };
+                let line = ctx.raw_lines()[idx];
+                let body = info.blockquote.as_ref().map_or(line, |quote| quote.content.as_str());
+                let body = info
+                    .list_item
+                    .as_ref()
+                    .and_then(|item| body.trim_start().strip_prefix(&item.marker))
+                    .unwrap_or(body);
+                // A plain-looking continuation can be the middle of a code
+                // span. Its opening and closing delimiters are on other lines.
+                let continuation_tab = info.list_item.is_none()
+                    && (ctx.flavor.is_pandoc_compatible() || ctx.flavor == crate::config::MarkdownFlavor::MkDocs)
+                    && body.trim_matches([' ', '\t', '\r']).contains('\t');
+                if info.in_code_block
+                    || !(crate::utils::text_reflow::tab_sensitive_break(ctx, idx)
+                        || continuation_tab
+                        || crate::utils::text_reflow::has_literal_tab(ctx, std::iter::once(body)))
+                {
+                    continue;
+                }
+                // Pandoc and Python-Markdown default to four-column tab stops.
+                let start = crate::lint_context::column_at(line, edit.range.start - info.byte_offset);
+                // Inserting a blank line leaves the following marker at column zero.
+                let end = |text: &str| {
+                    text.chars().fold(start, |column, ch| {
+                        if ch == '\n' {
+                            0
+                        } else {
+                            crate::lint_context::column_after(column, ch)
+                        }
+                    })
+                };
+                if end(&content[edit.range.clone()]) % 4 != end(&edit.replacement) % 4 {
+                    shifts_tab = true;
+                    break;
+                }
+            }
+            // Keep dependent edits atomic. The structure check below
+            // sees the exact set of remaining fixes, including siblings.
+            if shifts_tab {
+                warning.fix = None;
+            }
+        }
+    }
 
     let mut groups: Vec<usize> = warnings.iter().filter_map(group_of).collect();
     groups.sort_unstable();
@@ -596,7 +653,8 @@ impl<'a> Parsed<'a> {
         #[cfg(test)]
         Self::record_parse();
         let mut parsed = Self::empty(text);
-        for (event, range) in Parser::new_ext(text, rumdl_parser_options_for(text)).into_offset_iter() {
+        let body = MarkdownBody::detect(text, parsed.line_starts());
+        for (event, range) in body.events(rumdl_parser_options_for(body.text())) {
             parsed.push(event, &range);
         }
         parsed
