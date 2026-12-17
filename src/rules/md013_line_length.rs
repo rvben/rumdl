@@ -4322,7 +4322,20 @@ impl MD013LineLength {
                     let indent_size = if matches!(config.reflow_mode, ReflowMode::Default | ReflowMode::Normalize)
                         && !ctx.flavor.requires_strict_list_indent()
                     {
-                        item_content_col + tab_widening
+                        // A task item whose only other blocks are code blocks aligns
+                        // its continuation lines with the checkbox text, as one
+                        // without a nested block does. Code blocks keep their own
+                        // indentation, so nothing else is written at this column.
+                        // Any other block, or a second paragraph, would be
+                        // re-indented to it and become indented code.
+                        let only_code_follows = matches!(blocks.first(), Some(Block::Paragraph { .. }))
+                            && blocks.iter().skip(1).all(|block| matches!(block, Block::Code { .. }));
+                        if marker_len > base_marker_len && only_code_follows && tab_widening == 0 && source_padding == 0
+                        {
+                            self.calculate_string_length(&marker).max(item_content_col)
+                        } else {
+                            item_content_col + tab_widening
+                        }
                     } else {
                         indent_size
                     };
@@ -4678,6 +4691,24 @@ impl MD013LineLength {
                                                 && segment_idx == 0
                                                 && !config.line_length.is_unlimited()
                                             {
+                                                Some(
+                                                    config
+                                                        .line_length
+                                                        .effective_limit()
+                                                        .saturating_sub(self.calculate_string_length(&marker))
+                                                        .max(1),
+                                                )
+                                            } else if matches!(
+                                                config.reflow_mode,
+                                                ReflowMode::Default | ReflowMode::Normalize
+                                            ) && is_first_block
+                                                && segment_idx == 0
+                                                && !config.line_length.is_unlimited()
+                                            {
+                                                // The marker can be wider than the continuation
+                                                // indent (a task checkbox in an item that keeps
+                                                // its parser column), so the first line has a
+                                                // narrower budget than the lines after it.
                                                 Some(
                                                     config
                                                         .line_length

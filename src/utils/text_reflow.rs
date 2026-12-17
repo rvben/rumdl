@@ -2821,6 +2821,34 @@ fn reflow_lines(line: &str, options: &ReflowOptions, footnotes: Option<&HashSet<
         return merge_block_construct_continuations(reflow_elements_semantic(&elements, options, footnotes));
     }
 
+    // A first line with less room than the rest (a marker wider than the
+    // continuation indent) is wrapped behind a stand-in for the width it
+    // lacks, which the greedy wrapper then counts like any other word.
+    if let Some(first) = options.first_line_length
+        && options.line_length != 0
+        && options.line_length != usize::MAX
+        && first < options.line_length
+    {
+        // The stand-in is followed by a space, so it is one column short of the overhang.
+        let overhang = options.line_length - first;
+        let stand_in = "x".repeat(overhang.saturating_sub(1).max(1));
+        let padded = format!("{stand_in} {line}");
+        let mut lines = reflow_greedy(&padded, options, footnotes);
+        // A first word too wide for the first line leaves the stand-in alone on
+        // it. Such a word is never moved off the first line, so wrap without one.
+        let Some(rest) = lines
+            .first()
+            .and_then(|first| first.strip_prefix(&format!("{stand_in} ")))
+        else {
+            return reflow_greedy(line, options, footnotes);
+        };
+        lines[0] = rest.to_string();
+        return lines;
+    }
+    reflow_greedy(line, options, footnotes)
+}
+
+fn reflow_greedy(line: &str, options: &ReflowOptions, footnotes: Option<&HashSet<String>>) -> Vec<String> {
     // Quick check: if line is already short enough or no wrapping requested, return as-is
     // line_length = 0 means no wrapping (unlimited line length)
     if options.line_length == 0 || line_fits(line, options) {

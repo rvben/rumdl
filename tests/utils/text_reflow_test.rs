@@ -7999,3 +7999,74 @@ fn reflow_markdown_wrap_code_spans_false_keeps_code_whole_while_emphasis_wraps()
         "Alpha **bold words that go on\nand on**\n`one two three four five`\nomega."
     );
 }
+
+#[test]
+fn first_line_length_narrows_only_the_first_line_when_wrapping_greedily() {
+    let text = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda";
+    let plain = ReflowOptions {
+        line_length: 20,
+        ..Default::default()
+    };
+    let narrowed = ReflowOptions {
+        line_length: 20,
+        first_line_length: Some(12),
+        ..Default::default()
+    };
+    let plain_lines = reflow_line(text, &plain);
+    let narrowed_lines = reflow_line(text, &narrowed);
+    assert_eq!(plain_lines[0], "alpha beta gamma");
+    assert_eq!(narrowed_lines[0], "alpha beta");
+    assert_eq!(
+        narrowed_lines[1..],
+        ["gamma delta epsilon", "zeta eta theta iota", "kappa lambda"]
+    );
+}
+
+#[test]
+fn first_line_length_keeps_a_word_wider_than_it_on_the_first_line() {
+    let options = ReflowOptions {
+        line_length: 20,
+        first_line_length: Some(5),
+        ..Default::default()
+    };
+    let lines = reflow_line("unbreakable-word and more words here to fill", &options);
+    // The word cannot be broken, so it stays on the first line and the rest
+    // wraps at the line length.
+    assert_eq!(lines, ["unbreakable-word and", "more words here to", "fill"]);
+}
+
+#[test]
+fn first_line_length_leaves_text_that_fits_on_one_line_alone() {
+    let options = ReflowOptions {
+        line_length: 20,
+        first_line_length: Some(12),
+        ..Default::default()
+    };
+    assert_eq!(reflow_line("short text", &options), ["short text"]);
+}
+
+#[test]
+fn first_line_length_boundary_is_inclusive_and_one_more_column_wraps() {
+    let options = ReflowOptions {
+        line_length: 20,
+        first_line_length: Some(13),
+        ..Default::default()
+    };
+    // The first line is exactly 13 columns and stays.
+    let lines = reflow_line("aaaaa bbbbb c dddd eeee", &options);
+    assert_eq!(
+        lines,
+        ["aaaaa bbbbb c", "dddd eeee"],
+        "13 columns must fit the first line"
+    );
+    // One column more does not fit.
+    let lines = reflow_line("aaaaa bbbbb cc dddd eeee", &options);
+    assert_eq!(
+        lines,
+        ["aaaaa bbbbb", "cc dddd eeee"],
+        "14 columns must not fit the first line"
+    );
+    // The lines after the first keep the full width, up to exactly 20.
+    let lines = reflow_line("aaaaa bbbbb c dddddddddd eeeeeeeee f", &options);
+    assert_eq!(lines, ["aaaaa bbbbb c", "dddddddddd eeeeeeeee", "f"]);
+}
