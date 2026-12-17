@@ -616,3 +616,41 @@ fn test_config_no_defaults_json_all_defaults() {
         "JSON should be an object or null when all configs are defaults"
     );
 }
+
+#[test]
+fn test_config_no_defaults_toml_output_keeps_extend_lists() {
+    let temp_dir = tempdir().unwrap();
+    let rumdl_exe = env!("CARGO_BIN_EXE_rumdl");
+
+    let config_content = r#"
+[global]
+extend-enable = ["MD046"]
+extend-disable = ["MD012"]
+
+[code-block-tools]
+enabled = true
+"#;
+    fs::write(temp_dir.path().join(".rumdl.toml"), config_content).unwrap();
+
+    let output = Command::new(rumdl_exe)
+        .args(["config", "--no-defaults", "--output", "toml"])
+        .current_dir(&temp_dir)
+        .output()
+        .expect("Failed to execute 'rumdl config --no-defaults --output toml'");
+
+    assert!(output.status.success());
+    let stdout = String::from_utf8(output.stdout).unwrap();
+
+    assert!(
+        stdout.contains("extend-enable = [\"MD046\"]"),
+        "extend-enable should be kept in --no-defaults output. Output: {stdout}"
+    );
+    assert!(
+        stdout.contains("extend-disable = [\"MD012\"]"),
+        "extend-disable should be kept in --no-defaults output. Output: {stdout}"
+    );
+    assert!(
+        stdout.contains("[code-block-tools]") && stdout.contains("enabled = true"),
+        "code-block-tools should be kept in --no-defaults output. Output: {stdout}"
+    );
+}

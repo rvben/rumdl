@@ -542,21 +542,41 @@ fn filter_sourced_config_to_non_defaults(
     {
         filtered.global.cache_dir = Some(cache_dir.clone());
     }
+    if sourced.global.extend_enable.source != rumdl_config::ConfigSource::Default {
+        filtered.global.extend_enable = sourced.global.extend_enable.clone();
+    }
+    if sourced.global.extend_disable.source != rumdl_config::ConfigSource::Default {
+        filtered.global.extend_disable = sourced.global.extend_disable.clone();
+    }
+    filtered.global.include_withheld = sourced.global.include_withheld.clone();
 
-    // Filter per-file ignores
+    // Filter per-file settings
     if sourced.per_file_ignores.source != rumdl_config::ConfigSource::Default {
         filtered.per_file_ignores = sourced.per_file_ignores.clone();
     }
+    if sourced.per_file_flavor.source != rumdl_config::ConfigSource::Default {
+        filtered.per_file_flavor = sourced.per_file_flavor.clone();
+    }
+    if sourced.code_block_tools.source != rumdl_config::ConfigSource::Default {
+        filtered.code_block_tools = sourced.code_block_tools.clone();
+    }
+    filtered.cli2_ignores = sourced.cli2_ignores.clone();
 
     // Filter rules - only include rules with at least one non-default value
     for (rule_name, rule_cfg) in &sourced.rules {
         let mut filtered_rule = rumdl_config::SourcedRuleConfig::default();
+        if let Some(ref severity) = rule_cfg.severity
+            && severity.source != rumdl_config::ConfigSource::Default
+        {
+            filtered_rule.severity = Some(severity.clone());
+        }
         for (key, sv) in &rule_cfg.values {
             if sv.source != rumdl_config::ConfigSource::Default {
                 filtered_rule.values.insert(key.clone(), sv.clone());
             }
         }
-        if !filtered_rule.values.is_empty() {
+        if !filtered_rule.values.is_empty() || filtered_rule.severity.is_some() {
+            filtered_rule.withheld_keys = rule_cfg.withheld_keys.clone();
             filtered.rules.insert(rule_name.clone(), filtered_rule);
         }
     }
@@ -565,6 +585,10 @@ fn filter_sourced_config_to_non_defaults(
     filtered.loaded_files = sourced.loaded_files.clone();
     filtered.unknown_keys = sourced.unknown_keys.clone();
     filtered.project_root = sourced.project_root.clone();
+    filtered.discovery_warnings = sourced.discovery_warnings.clone();
+    filtered.discovery_trace = sourced.discovery_trace.clone();
+    filtered.validation_warnings = sourced.validation_warnings.clone();
+    filtered.isolated = sourced.isolated;
 
     filtered
 }
