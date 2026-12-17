@@ -957,5 +957,15 @@
     "fix": "Fix is sometimes available.",
     "fix_availability": "Sometimes",
     "url": "https://rumdl.dev/md101/"
+  },
+  {
+    "code": "MD102",
+    "name": "link-boundaries",
+    "aliases": [],
+    "summary": "Links should not cross a configured boundary",
+    "category": "link",
+    "fix": "Fix is not available.",
+    "fix_availability": "None",
+    "url": "https://rumdl.dev/md102/"
   }
 ]
