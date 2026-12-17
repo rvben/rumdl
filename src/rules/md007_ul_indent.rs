@@ -353,6 +353,7 @@ impl Rule for MD007ULIndent {
 
         let mut warnings = Vec::new();
         let mut list_stack: Vec<OpenItem> = Vec::new();
+        let mut in_jsx_list = false;
 
         // Line of each re-indented item -> (its warning, how far its content moves).
         let mut moves = HashMap::new();
@@ -582,6 +583,14 @@ impl Rule for MD007ULIndent {
                 let explicit_fixed =
                     self.config.style_explicit && self.config.style == md007_config::IndentStyle::Fixed;
                 let bullet_regular = Self::is_regular_item(line_info.content(ctx.content), list_item);
+                // A list inside a JSX element is its own list: the items before the
+                // element are not its parents, and the items of the element are not the
+                // parents of a list after it.
+                let jsx_root = ctx.jsx_list_root(line_idx + 1);
+                if jsx_root == Some(line_idx + 1) || (jsx_root.is_none() && in_jsx_list) {
+                    list_stack.retain(|item| item.bq_depth != bq_depth);
+                }
+                in_jsx_list = jsx_root.is_some();
                 // Content column of the nearest ordered item this bullet sits left of.
                 let mut popped_ordered_content_col = None;
                 if ctx.flavor != crate::config::MarkdownFlavor::MkDocs {
@@ -659,10 +668,22 @@ impl Rule for MD007ULIndent {
                     .iter()
                     .find(|item| item.bq_depth == bq_depth)
                     .is_some_and(|item| item.ordered);
-                let start_indent = if self.config.start_indented && !ordered_root {
-                    self.config.start_indent.get() as usize
-                } else {
-                    0
+                // A list inside a JSX element starts where its first item stands: the
+                // component's content column is its author's, not the margin's.
+                let jsx_start = ctx.jsx_list_root(line_idx + 1).and_then(|root| {
+                    let root_item = ctx.list_item_on_line(root)?;
+                    Some(
+                        Self::char_pos_to_visual_column(
+                            ctx.lines.get(root - 1)?.content(ctx.content),
+                            root_item.marker_column(),
+                        )
+                        .saturating_sub(ctx.jsx_list_quote_prefix_width(root)),
+                    )
+                });
+                let start_indent = match jsx_start {
+                    Some(column) if !ordered_root => column,
+                    _ if self.config.start_indented && !ordered_root => self.config.start_indent.get() as usize,
+                    _ => 0,
                 };
                 // Where a child of the ordered item just left would start: the ordered
                 // item was a root when nothing remains open, so no start indent applies.

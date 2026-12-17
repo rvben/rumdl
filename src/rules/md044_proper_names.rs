@@ -408,7 +408,9 @@ impl MD044ProperNames {
 
                 // Skip matches inside HTML tag attributes (handles multi-line tags)
                 let byte_pos = line_info.byte_offset + start_pos;
-                if crate::inline_config::offset_in_ranges(&directive_comments, byte_pos) {
+                if ctx.overlaps_obsidian_comment(byte_pos, line_info.byte_offset + end_pos)
+                    || crate::inline_config::offset_in_ranges(&directive_comments, byte_pos)
+                {
                     continue;
                 }
                 if ctx.is_in_html_tag(byte_pos) {
@@ -1334,6 +1336,16 @@ mod tests {
             [3, 4, 4]
         );
         assert_eq!(rule.fix(&ctx).unwrap(), "123-abc-def\nfoo_abc_bar\nABC\n(ABC) [ABC]\n");
+    }
+
+    #[test]
+    fn whole_words_recognizes_emphasis_in_front_matter_values() {
+        let rule = whole_word_rule(&["ABC"]);
+        for body in ["Body.", "$x$"] {
+            let content = format!("---\ntitle: \"foo-__abc__-bar\"\n---\n\n{body}\n");
+            let ctx = create_context(&content);
+            assert_eq!(rule.fix(&ctx).unwrap(), content.replace("__abc__", "__ABC__"));
+        }
     }
 
     #[test]

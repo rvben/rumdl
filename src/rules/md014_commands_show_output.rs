@@ -24,9 +24,16 @@ pub struct MD014CommandsShowOutput {
 }
 
 impl MD014CommandsShowOutput {
-    pub(crate) fn default_block_would_edit(opener: &str, lines: &[&str]) -> bool {
-        !Self::default()
-            .command_lines_without_output(lines, Self::get_code_block_language(opener))
+    pub(crate) fn default_block_would_edit(text: &str) -> bool {
+        let rule = Self::default();
+        let mut lines = text.lines();
+        let lang = Self::get_code_block_language(lines.next().unwrap_or_default());
+        if !rule.is_shell_language(lang) {
+            return false;
+        }
+        lines.next_back();
+        !rule
+            .command_lines_without_output(&lines.collect::<Vec<_>>(), lang)
             .is_empty()
     }
 
@@ -96,27 +103,27 @@ impl MD014CommandsShowOutput {
             || cmd.starts_with("git reset ")
     }
 
-    fn fix_command_block(&self, block: &[&str]) -> String {
-        block
-            .iter()
-            .map(|line| {
+    fn fix_command_block(&self, block: &str) -> String {
+        let mut fixed = String::with_capacity(block.len());
+        for line in block.split_inclusive('\n') {
+            if self.is_command_line(line) {
                 let trimmed = line.trim_start();
-                if self.is_command_line(line) {
-                    let spaces = line.len() - trimmed.len();
-                    let cmd = trimmed[1..].trim_start();
-                    format!("{}{}", " ".repeat(spaces), cmd)
-                } else {
-                    line.to_string()
-                }
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
+                fixed.push_str(&line[..line.len() - trimmed.len()]);
+                fixed.push_str(trimmed[1..].trim_start());
+            } else {
+                fixed.push_str(line);
+            }
+        }
+        fixed
     }
 
     fn get_code_block_language(block_start: &str) -> &str {
-        block_start
-            .trim_start()
-            .trim_start_matches("```")
+        let trimmed = block_start.trim_start();
+        let Some(marker @ ('`' | '~')) = trimmed.chars().next() else {
+            return "";
+        };
+        trimmed
+            .trim_start_matches(marker)
             .split_whitespace()
             .next()
             .unwrap_or("")
@@ -163,79 +170,79 @@ impl Rule for MD014CommandsShowOutput {
     }
 
     fn check(&self, ctx: &crate::lint_context::LintContext) -> LintResult {
-        let content = ctx.content;
-
         let mut warnings = Vec::new();
+        let lines = ctx.raw_lines();
+        let mut fences: Vec<_> = ctx
+            .code_block_details
+            .iter()
+            .filter(|block| {
+                let outer = ctx.colon_fence_details();
+                let i = outer.partition_point(|fence| fence.start <= block.start);
+                block.is_fenced && block.closed && (i == 0 || outer[i - 1].end <= block.start)
+            })
+            .map(|block| {
+                (
+                    ctx.line_number_at_offset(block.start),
+                    ctx.line_number_at_offset(block.end.saturating_sub(1)),
+                )
+            })
+            .collect();
+        if ctx.flavor == crate::config::MarkdownFlavor::MkDocs {
+            let source = ctx.native_list_source();
+            let nested = crate::utils::pymdown_blocks::nested_fences(lines, |i| {
+                let info = &ctx.lines[i];
+                !info.in_mkdocs_container()
+                    || info.in_markdown_span
+                    || info.in_front_matter
+                    || source.fenced_block_overlaps_line(info)
+            });
+            fences.extend(nested.into_iter().map(|(start, end)| (start + 1, end + 1)));
+            fences.sort_unstable();
+        }
+        for (opener, closer) in fences {
+            // A container prefix such as a quote marker is not a shell prompt.
+            let fence = lines[opener - 1].trim_start();
+            if !fence.starts_with(['`', '~']) || closer <= opener + 1 {
+                continue;
+            }
+            let body = &lines[opener..closer - 1];
+            let commands = self.command_lines_without_output(body, Self::get_code_block_language(fence));
+            if commands.is_empty() {
+                continue;
+            }
 
-        let mut current_block = Vec::new();
+            // Removing a single prompt would turn that command into apparent
+            // output for its neighbors. Offer one atomic edit on the first
+            // diagnostic and keep the remaining command locations reportable.
+            let range = ctx.line_offsets[opener]..ctx.line_offsets[closer - 1];
+            let mut fix = Some(Fix::new(range.clone(), self.fix_command_block(&ctx.content[range])));
+            for (cmd_line_idx, cmd_line) in commands {
+                let cmd_line_num = opener + cmd_line_idx + 1;
+                // Find and highlight the dollar sign or prompt
+                if let Some(cap) = DOLLAR_PROMPT_PATTERN.captures(cmd_line) {
+                    let match_obj = cap.get(1).unwrap(); // The $ or > character
+                    let (start_line, start_col, end_line, end_col) =
+                        calculate_match_range(cmd_line_num, cmd_line, match_obj.start(), match_obj.len());
 
-        let mut in_code_block = false;
+                    // Extract command text from this specific line
+                    let cmd_text = cmd_line.trim()[1..].trim();
+                    let message = if cmd_text.is_empty() {
+                        "Command should show output (add example output or remove $ prompt)".to_string()
+                    } else {
+                        format!("Command '{cmd_text}' should show output (add example output or remove $ prompt)")
+                    };
 
-        let mut block_start_line = 0;
-
-        let mut current_lang = "";
-
-        for (line_num, line) in content.lines().enumerate() {
-            if line.trim_start().starts_with("```") {
-                if in_code_block {
-                    // End of code block
-                    let command_lines = self.command_lines_without_output(&current_block, current_lang);
-                    if !command_lines.is_empty() {
-                        let fix = Fix::new(
-                            {
-                                // Replace the content line(s) between the fences
-                                let content_start_line = block_start_line + 1; // Line after opening fence (0-indexed)
-                                let content_end_line = line_num - 1; // Line before closing fence (0-indexed)
-
-                                // Calculate byte range for the content lines including their newlines
-                                let start_byte = ctx.line_start_byte(content_start_line + 1).unwrap_or(0); // +1 for 1-indexed
-                                let end_byte = ctx.line_start_byte(content_end_line + 2).unwrap_or(start_byte); // +2 to include newline after last content line
-                                start_byte..end_byte
-                            },
-                            format!("{}\n", self.fix_command_block(&current_block)),
-                        );
-
-                        for (cmd_line_idx, cmd_line) in &command_lines {
-                            let cmd_line_num = block_start_line + 1 + cmd_line_idx + 1; // +1 for fence, +1 for 1-indexed
-
-                            // Find and highlight the dollar sign or prompt
-                            if let Some(cap) = DOLLAR_PROMPT_PATTERN.captures(cmd_line) {
-                                let match_obj = cap.get(1).unwrap(); // The $ or > character
-                                let (start_line, start_col, end_line, end_col) =
-                                    calculate_match_range(cmd_line_num, cmd_line, match_obj.start(), match_obj.len());
-
-                                // Extract command text from this specific line
-                                let cmd_text = cmd_line.trim()[1..].trim();
-                                let message = if cmd_text.is_empty() {
-                                    "Command should show output (add example output or remove $ prompt)".to_string()
-                                } else {
-                                    format!(
-                                        "Command '{cmd_text}' should show output (add example output or remove $ prompt)"
-                                    )
-                                };
-
-                                warnings.push(LintWarning {
-                                    rule_name: Some(self.name().to_string()),
-                                    line: start_line,
-                                    column: start_col,
-                                    end_line,
-                                    end_column: end_col,
-                                    message,
-                                    severity: Severity::Warning,
-                                    fix: Some(fix.clone()),
-                                });
-                            }
-                        }
-                    }
-                    current_block.clear();
-                } else {
-                    // Start of code block
-                    block_start_line = line_num;
-                    current_lang = Self::get_code_block_language(line);
+                    warnings.push(LintWarning {
+                        rule_name: Some(self.name().to_string()),
+                        line: start_line,
+                        column: start_col,
+                        end_line,
+                        end_column: end_col,
+                        message,
+                        severity: Severity::Warning,
+                        fix: fix.take(),
+                    });
                 }
-                in_code_block = !in_code_block;
-            } else if in_code_block {
-                current_block.push(line);
             }
         }
 
@@ -265,8 +272,7 @@ impl Rule for MD014CommandsShowOutput {
     }
 
     fn should_skip(&self, ctx: &crate::lint_context::LintContext) -> bool {
-        // Skip if content is empty or has no code blocks
-        ctx.content.is_empty() || !ctx.likely_has_code()
+        !ctx.likely_has_code() && !ctx.content.contains("~~~")
     }
 
     crate::impl_rule_config_methods!(MD014Config);
@@ -390,14 +396,14 @@ mod tests {
     #[test]
     fn test_fix_command_block() {
         let rule = MD014CommandsShowOutput::new();
-        let block = vec!["$ echo test", "$ ls -la"];
-        assert_eq!(rule.fix_command_block(&block), "echo test\nls -la");
+        let block = ["$ echo test", "$ ls -la"];
+        assert_eq!(rule.fix_command_block(&block.join("\n")), "echo test\nls -la");
 
-        let indented = vec!["    $ echo test", "  $ pwd"];
-        assert_eq!(rule.fix_command_block(&indented), "    echo test\n  pwd");
+        let indented = ["    $ echo test", "  $ pwd"];
+        assert_eq!(rule.fix_command_block(&indented.join("\n")), "    echo test\n  pwd");
 
-        let mixed = vec!["> cd /home", "$ mkdir test"];
-        assert_eq!(rule.fix_command_block(&mixed), "cd /home\nmkdir test");
+        let mixed = ["> cd /home", "$ mkdir test"];
+        assert_eq!(rule.fix_command_block(&mixed.join("\n")), "cd /home\nmkdir test");
     }
 
     #[test]

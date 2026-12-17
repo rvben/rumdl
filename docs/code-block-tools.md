@@ -140,11 +140,29 @@ json = { lint = ["jq"], format = ["jq"] }
 Each language can have:
 
 - `enabled` - Whether tools are enabled for this language (default: `true`)
-- `lint` - List of tool IDs to run during `rumdl check`
+- `lint` - List of tool IDs to run during `rumdl check`; every tool in the list runs, as described below
 - `format` - Ordered list of formatters for `rumdl check --fix` and `rumdl fmt`
 - `format-mode` - How the `format` list is applied: `"fallback"` (default) or
   `"pipeline"`, described below
 - `on-error` - Override global error handling for this language
+
+#### Several linters for one language
+
+Every tool in the `lint` list runs on each block of that language, in the order
+listed, and their findings are reported together. The list is not a fallback
+list: a tool that finds nothing, or one that finds problems, does not stop the
+next one.
+
+```toml
+[code-block-tools.languages]
+shell = { lint = ["shellcheck", "shuck:format-check"] }
+```
+
+A tool whose binary is missing follows `on-missing-tool-binary`, and the remaining
+tools still run unless that is `"fail-fast"`. A tool that cannot complete, for
+example because it times out, follows `on-error`: with `"warn"` or `"skip"` the
+remaining tools still run, and with `"fail"` checking stops at that block and the
+findings so far are reported.
 
 #### Fallback and pipeline formatting
 

@@ -10,6 +10,7 @@ mod completion;
 pub mod config_info;
 mod configuration;
 pub mod index_worker;
+mod line_endings;
 mod linting;
 mod navigation;
 mod position;
@@ -41,6 +42,7 @@ pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + S
 pub(crate) async fn read_markdown_lossy(path: impl AsRef<Path>) -> std::io::Result<String> {
     let bytes = tokio::fs::read(path).await?;
     crate::encoding::decode_owned(bytes)
+        .map(line_endings::analysis_text)
         .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "binary file"))
 }
 

@@ -932,7 +932,7 @@ fn test_md032_lazy_continuation_fix_blockquote_existing_indent() {
 /// Issue #342: Blockquote lazy continuation with tab indentation
 #[test]
 fn test_md032_lazy_continuation_fix_blockquote_with_tab() {
-    let content = "> - Item\n>\tlazy with tab\n> - another item\n";
+    use rumdl_lib::lint_context::LintContext;
 
     let mut config = Config::default();
     let mut rule_config = rumdl_lib::config::RuleConfig::default();
@@ -942,30 +942,80 @@ fn test_md032_lazy_continuation_fix_blockquote_with_tab() {
     config.rules.insert("MD032".to_string(), rule_config);
 
     let all_rules = rules::all_rules(&config);
-    let md032_rules: Vec<_> = all_rules.into_iter().filter(|r| r.name() == "MD032").collect();
+    let md032_rule = all_rules.into_iter().find(|r| r.name() == "MD032").unwrap();
 
-    let warnings = rumdl_lib::lint(content, &md032_rules, false, MarkdownFlavor::Standard, None, None).unwrap();
-    let lazy_warning = warnings.iter().find(|w| w.message.contains("Lazy continuation"));
-    assert!(
-        lazy_warning.is_some(),
-        "Should detect lazy continuation in blockquote with tab. Found: {:?}",
-        warnings.iter().map(|w| &w.message).collect::<Vec<_>>()
-    );
+    // At column 0, `>` occupies col 0..1 and `\t` advances to col 4 (3 columns):
+    // 1 column is the blockquote marker's optional space and 2 columns remain as
+    // list continuation indentation, which already satisfies `- ` (2 columns).
+    // Both a tab alone and a tab followed by a space remain unchanged across fix passes.
+    for already_indented in [
+        "> - Item\n>\tcontinuation\n> - another item\n",
+        "> - item\n>\t continuation\n",
+    ] {
+        let ctx = LintContext::new(already_indented, MarkdownFlavor::Standard, None);
+        let warnings = md032_rule.check(&ctx).unwrap();
+        assert!(
+            warnings.is_empty(),
+            "Expected no MD032 warnings for {already_indented:?}, got: {warnings:?}"
+        );
+        let pass1 = md032_rule.fix(&ctx).unwrap();
+        assert_eq!(pass1, already_indented);
+        let pass2 = md032_rule
+            .fix(&LintContext::new(&pass1, MarkdownFlavor::Standard, None))
+            .unwrap();
+        assert_eq!(pass2, already_indented);
+    }
 
-    let fix = lazy_warning.unwrap().fix.as_ref().unwrap();
-    let mut fixed = content.to_string();
-    fixed.replace_range(fix.range.clone(), &fix.replacement);
+    // When the remaining tab columns (+ any trailing space) still fall short of
+    // the list item's content column, MD032 reports a lazy continuation, replaces
+    // the tab range consistently, and leaves the result unchanged on a second fix pass.
+    for (lazy_content, expected_fixed) in [
+        (
+            "> 1. Item\n>\tlazy with tab\n> 2. another item\n",
+            "> 1. Item\n>    lazy with tab\n> 2. another item\n",
+        ),
+        (
+            "> 10. Item\n>\t lazy with tab\n> 11. another item\n",
+            "> 10. Item\n>     lazy with tab\n> 11. another item\n",
+        ),
+        (
+            "  > - Item\n  >\tlazy with tab\n  > - another item\n",
+            "  > - Item\n  >   lazy with tab\n  > - another item\n",
+        ),
+        (
+            "  > - Item\n  >\t lazy with tab\n  > - another item\n",
+            "  > - Item\n  >   lazy with tab\n  > - another item\n",
+        ),
+    ] {
+        let ctx = LintContext::new(lazy_content, MarkdownFlavor::Standard, None);
+        let warnings = md032_rule.check(&ctx).unwrap();
+        let lazy_warning = warnings
+            .iter()
+            .find(|w| w.message.contains("Lazy continuation"))
+            .unwrap_or_else(|| panic!("Expected lazy continuation for {lazy_content:?}, got: {warnings:?}"));
 
-    assert_eq!(
-        fixed, "> - Item\n>  lazy with tab\n> - another item\n",
-        "Fix should normalize tab indentation after blockquote prefix"
-    );
+        let fix = lazy_warning.fix.as_ref().unwrap();
+        let mut range_fixed = lazy_content.to_string();
+        range_fixed.replace_range(fix.range.clone(), &fix.replacement);
+        assert_eq!(range_fixed, expected_fixed, "range fix for {lazy_content:?}");
+
+        let pass1 = md032_rule.fix(&ctx).unwrap();
+        assert_eq!(pass1, expected_fixed, "first fix pass for {lazy_content:?}");
+
+        let pass2_ctx = LintContext::new(&pass1, MarkdownFlavor::Standard, None);
+        assert!(
+            md032_rule.check(&pass2_ctx).unwrap().is_empty(),
+            "Expected 0 warnings after fix for {lazy_content:?}"
+        );
+        let pass2 = md032_rule.fix(&pass2_ctx).unwrap();
+        assert_eq!(pass2, expected_fixed, "second fix pass for {lazy_content:?}");
+    }
 }
 
 /// Issue #342: Blockquote lazy continuation with tab and space after '>'
 #[test]
 fn test_md032_lazy_continuation_fix_blockquote_with_tab_and_space() {
-    let content = "> - Item\n> \tlazy with tab\n> - another item\n";
+    use rumdl_lib::lint_context::LintContext;
 
     let mut config = Config::default();
     let mut rule_config = rumdl_lib::config::RuleConfig::default();
@@ -975,9 +1025,20 @@ fn test_md032_lazy_continuation_fix_blockquote_with_tab_and_space() {
     config.rules.insert("MD032".to_string(), rule_config);
 
     let all_rules = rules::all_rules(&config);
-    let md032_rules: Vec<_> = all_rules.into_iter().filter(|r| r.name() == "MD032").collect();
+    let md032_rule = all_rules.into_iter().find(|r| r.name() == "MD032").unwrap();
 
-    let warnings = rumdl_lib::lint(content, &md032_rules, false, MarkdownFlavor::Standard, None, None).unwrap();
+    // `> \t` consumes `' '` at col 1..2 and expands `\t` from col 2..4 (2 columns),
+    // which satisfies `- ` (2 columns) without needing a fix.
+    let unordered = "> - Item\n> \tcontinuation\n> - another item\n";
+    let unordered_ctx = LintContext::new(unordered, MarkdownFlavor::Standard, None);
+    assert!(md032_rule.check(&unordered_ctx).unwrap().is_empty());
+    assert_eq!(md032_rule.fix(&unordered_ctx).unwrap(), unordered);
+
+    // For `1. ` (3 columns), `> \t` (2 columns) is short by 1 column and is normalized.
+    let content = "> 1. Item\n> \tlazy with tab\n> 2. another item\n";
+    let expected = "> 1. Item\n>    lazy with tab\n> 2. another item\n";
+    let ctx = LintContext::new(content, MarkdownFlavor::Standard, None);
+    let warnings = md032_rule.check(&ctx).unwrap();
     let lazy_warning = warnings.iter().find(|w| w.message.contains("Lazy continuation"));
     assert!(
         lazy_warning.is_some(),
@@ -990,9 +1051,14 @@ fn test_md032_lazy_continuation_fix_blockquote_with_tab_and_space() {
     fixed.replace_range(fix.range.clone(), &fix.replacement);
 
     assert_eq!(
-        fixed, "> - Item\n>   lazy with tab\n> - another item\n",
+        fixed, expected,
         "Fix should normalize tab indentation after spaced blockquote prefix"
     );
+    let pass1 = md032_rule.fix(&ctx).unwrap();
+    assert_eq!(pass1, expected);
+    let pass2_ctx = LintContext::new(&pass1, MarkdownFlavor::Standard, None);
+    assert!(md032_rule.check(&pass2_ctx).unwrap().is_empty());
+    assert_eq!(md032_rule.fix(&pass2_ctx).unwrap(), expected);
 }
 
 /// Issue #342: Idempotency - after fix, no more warnings

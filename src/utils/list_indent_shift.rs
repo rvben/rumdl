@@ -106,6 +106,11 @@ pub fn classify_continuation(
     if content.trim().is_empty() || blank_in_blockquote {
         return Continuation::Skip;
     }
+    // A JSX tag line outside the item's blockquote closes it: the tag opens a
+    // block of its own, so it never continues the quoted paragraph lazily.
+    if bq_level > 0 && info.is_mdx_flow && info.blockquote.as_ref().map_or(0, |bq| bq.nesting_level) < bq_level {
+        return Continuation::Ends;
+    }
     let raw_indent = content.len() - content.trim_start().len();
     if effective_indent_in_blockquote(content, bq_level, raw_indent) < min_indent {
         Continuation::Ends

@@ -443,7 +443,10 @@ impl MD053LinkImageReferenceDefinitions {
 
                     // Text inside a definition (a list-marker line, a title on a
                     // following line) is no usage.
-                    if ctx.is_in_reference_def(match_byte_offset) || inline_link_starts.contains(&match_byte_offset) {
+                    if ctx.is_in_reference_def(match_byte_offset)
+                        || ctx.is_in_obsidian_comment(match_byte_offset)
+                        || inline_link_starts.contains(&match_byte_offset)
+                    {
                         continue;
                     }
 

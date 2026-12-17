@@ -704,7 +704,10 @@ impl MD052ReferenceLinkImages {
                             }
 
                             // Skip if inside HTML comment (uses pre-computed ranges)
-                            if ctx.is_in_html_comment(byte_pos) || ctx.is_in_mdx_comment(byte_pos) {
+                            if ctx.is_in_html_comment(byte_pos)
+                                || ctx.is_in_mdx_comment(byte_pos)
+                                || ctx.is_in_obsidian_comment(byte_pos)
+                            {
                                 continue;
                             }
 

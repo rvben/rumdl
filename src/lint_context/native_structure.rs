@@ -19,7 +19,8 @@ pub(crate) struct NativePreparedStructure<'a> {
     pub(super) html_block_lines: Vec<std::ops::Range<usize>>,
     pub(super) inline_code_ranges: Vec<(usize, usize)>,
     pub(super) code_span_ranges: Vec<(usize, usize)>,
-    pub(super) inline_config: InlineConfig,
+    pub(crate) inline_config: InlineConfig,
+    pub(super) obsidian: super::ObsidianFenceInput,
     pub(super) front_matter_end: usize,
     pub(super) code_spans_without_math_cache: OnceLock<Vec<(usize, usize)>>,
 

@@ -71,8 +71,10 @@ impl IndexConfiguration {
     }
 
     fn build_file_index(&self, content: &str, path: &Path) -> FileIndex {
+        // Cross-file diagnostics are projected onto the editor's lines too.
+        let document = super::line_endings::EditorText::new(content);
         crate::build_file_index_only_with_config(
-            content,
+            &document.text,
             &self.rules,
             self.config.get_flavor_for_file(path),
             Some(path.to_path_buf()),

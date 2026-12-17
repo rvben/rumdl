@@ -108,6 +108,7 @@ impl MD011NoReversedLinks {
                 || ctx.is_in_html_tag(pos)
                 || ctx.is_in_jsx_component_tag(pos)
                 || ctx.is_in_html_comment(pos)
+                || ctx.is_in_obsidian_comment(pos)
                 || ctx.is_in_jinja_range(pos)
                 || ctx.is_in_jsx_expression(pos)
                 || ctx.is_in_mdx_comment(pos)
@@ -347,15 +348,16 @@ impl Rule for MD011NoReversedLinks {
 
                 // A closing bracket inside a literal context cannot complete
                 // reversed link syntax that started outside that context.
-                let in_literal_context = [match_byte_pos, closing_byte_pos].into_iter().any(|pos| {
-                    ctx.is_in_code_block_or_span(pos)
-                        || ctx.is_in_html_tag(pos)
-                        || ctx.is_in_jsx_component_tag(pos)
-                        || ctx.is_in_html_comment(pos)
-                        || ctx.is_in_mdx_comment(pos)
-                        || is_in_math_context(ctx, pos)
-                        || ctx.is_in_jinja_range(pos)
-                });
+                let in_literal_context = ctx.overlaps_obsidian_comment(match_byte_pos, closing_byte_pos + 1)
+                    || [match_byte_pos, closing_byte_pos].into_iter().any(|pos| {
+                        ctx.is_in_code_block_or_span(pos)
+                            || ctx.is_in_html_tag(pos)
+                            || ctx.is_in_jsx_component_tag(pos)
+                            || ctx.is_in_html_comment(pos)
+                            || ctx.is_in_mdx_comment(pos)
+                            || is_in_math_context(ctx, pos)
+                            || ctx.is_in_jinja_range(pos)
+                    });
 
                 // Link labels, destinations, and reference definitions already
                 // belong to another construct. Rewriting their contents can

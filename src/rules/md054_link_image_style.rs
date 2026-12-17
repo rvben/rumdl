@@ -2665,6 +2665,8 @@ mod fix_tests {
             "[a]: /one&amp;amp;two\n\n!!! note\n\n    See [text](/one&amp;two).\n",
             "[a]: /url \"A&amp;amp;B\"\n\n!!! note\n\n    See [text](/url \"A&amp;B\").\n",
             "!!! note\n\n    See [text](/one&amp;two).\n",
+            "!!! note\n\n    [x](/a&#128;b(v2))\n",
+            "!!! note\n\n    ![x](/a(v2) \"a&#128;\")\n",
             "!!! note\n\n    See [text](/url \"A&#38;B\").\n",
             "!!! note\n\n    See ![alt](/one&amp;two.png) and ![alt](/i.png \"A&amp;B\").\n",
         ] {
@@ -3234,6 +3236,43 @@ mod fix_tests {
             fixed("# T\n\n[a](/url \"a b\")\n", MarkdownFlavor::Kramdown),
             "# T\n\n[a][a]\n\n[a]: /url \"a b\"\n"
         );
+    }
+
+    #[test]
+    fn mkdocs_keeps_inline_markup_in_destinations_and_titles_in_place() {
+        let to_full = rule_inline_disallowed();
+        let to_inline = rule_only_inline();
+        for (prefix, target) in [
+            ("", "u \"see `code`\""),
+            ("!", "u \"see [a](v)\""),
+            ("!", "u \"see [a [b]](v)\""),
+            ("", "u \"see [a [b]][r]\""),
+            ("", "u \"see [a] [r]\""),
+            ("", "u \"see [a]\u{a0}[r]\""),
+            ("!", "u \"a\tb\""),
+            ("!", "u \"see [r][]\""),
+            ("", "`path`"),
+            ("!", "[a](v)"),
+            ("", "[a][r]"),
+        ] {
+            let inline = format!("{prefix}[x]({target})\n\n[r]: v\n");
+            let reference = format!("{prefix}[x][x]\n\n[x]: {target}\n[r]: v\n");
+            for (rule, input) in [(&to_full, inline), (&to_inline, reference)] {
+                let ctx = LintContext::new(&input, MarkdownFlavor::MkDocs, None);
+                assert_eq!(rule.fix(&ctx).unwrap(), input);
+            }
+        }
+
+        for input in [
+            "[x](u \"see [a](v)\")\n",
+            "![x](u \"see [a]\")\n",
+            "[products](https://example.com/?filter[price][gte]=10)\n",
+            "[x](u \"see \\[a\\]\\[r\\]\")\n\n[r]: v\n",
+            "[x](u\t\"see \\[a\\]\")\n",
+        ] {
+            let ctx = LintContext::new(input, MarkdownFlavor::MkDocs, None);
+            assert_ne!(to_full.fix(&ctx).unwrap(), input);
+        }
     }
 
     #[test]

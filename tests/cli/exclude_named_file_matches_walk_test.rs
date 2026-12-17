@@ -129,6 +129,32 @@ fn a_directory_name_without_a_slash_excludes_that_directory_at_any_depth() {
 }
 
 #[test]
+fn a_trailing_slash_excludes_directories_and_never_a_file_of_that_name() {
+    assert_routes_lint("top.md/", FILES);
+    assert_routes_lint("./top.md/", FILES);
+    assert_routes_lint("sub/top.md/", FILES);
+    assert_flag_routes_lint("top.md/", FILES);
+
+    // A directory of that name is excluded, walked into or with a file in it named.
+    for (config, linted) in [(exclude_config(&["top.md/"]), false), (String::new(), true)] {
+        let temp = tempfile::tempdir().unwrap();
+        write_project(temp.path(), &config);
+        let directory = temp.path().join("docs/top.md");
+        fs::create_dir_all(&directory).unwrap();
+        fs::write(directory.join("inner.md"), DOCUMENT).unwrap();
+        for args in [&[][..], &["docs/top.md/inner.md"][..]] {
+            let output = run(temp.path(), args, b"");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert_eq!(
+                stdout.contains("inner.md:"),
+                linted,
+                "{args:?} under {config:?}: {stdout}"
+            );
+        }
+    }
+}
+
+#[test]
 fn a_file_name_without_a_slash_excludes_that_file_at_any_depth() {
     assert_routes_lint(
         "x.md",

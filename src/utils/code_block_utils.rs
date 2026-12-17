@@ -8,9 +8,9 @@
 //! - Mixed fence types (tilde fence contains backticks as content)
 //! - Indented code blocks with proper list context handling
 
-use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{CodeBlockKind, Event, Options, Tag, TagEnd};
 
-use super::parser_options::rumdl_parser_options_for;
+use super::parser_options::{MarkdownBody, rumdl_parser_options_for};
 
 /// Detailed information about a code block captured during parsing
 #[derive(Debug, Clone)]
@@ -344,11 +344,11 @@ pub type ListStartValues = std::collections::HashMap<usize, u64>;
 /// Structure facts from document analysis, capturing data needed by individual rules.
 #[derive(Debug, Default)]
 pub struct ParseResult {
-    /// Code block byte ranges (start, end)
+    /// Literal block ranges (start, end), including examples in metadata.
     pub code_blocks: Vec<(usize, usize)>,
     /// Inline code span byte ranges (start, end)
     pub code_spans: Vec<(usize, usize)>,
-    /// Detailed code block info (fenced vs indented, info string)
+    /// Markdown body blocks eligible for structural checks and formatting.
     pub code_block_details: Vec<CodeBlockDetail>,
     /// Strong emphasis span details
     pub strong_spans: Vec<StrongSpanDetail>,
@@ -466,11 +466,11 @@ fn opens_definition(content: &str, start: usize) -> bool {
 /// columns short of where its code begins, less the columns a tab straddling
 /// that point overshot, which the parser supplies as a leading text event
 /// with an empty range.
-fn indented_block_columns(content: &str, options: Options) -> Vec<(usize, usize, usize)> {
+fn indented_block_columns(body: MarkdownBody<'_>, options: Options) -> Vec<(usize, usize, usize)> {
     let mut blocks = Vec::new();
     let mut open: Option<(usize, usize)> = None;
     let mut awaiting_first_event = false;
-    for (event, range) in Parser::new_ext(content, options).into_offset_iter() {
+    for (event, range) in body.events(options) {
         if std::mem::take(&mut awaiting_first_event)
             && let Event::Text(text) = &event
             && range.is_empty()
@@ -480,7 +480,7 @@ fn indented_block_columns(content: &str, options: Options) -> Vec<(usize, usize,
         }
         match event {
             Event::Start(Tag::CodeBlock(CodeBlockKind::Indented)) => {
-                open = Some((range.start, visual_column(content, range.start).saturating_sub(4)));
+                open = Some((range.start, visual_column(body.source, range.start).saturating_sub(4)));
                 awaiting_first_event = true;
             }
             Event::End(TagEnd::CodeBlock) => {
@@ -497,9 +497,8 @@ fn indented_block_columns(content: &str, options: Options) -> Vec<(usize, usize,
 /// The byte ranges of the inline constructs a parse with `options` finds in
 /// `content`, in document order: code spans, math, inline HTML, and the
 /// emphasis, link and image spans holding text.
-fn inline_ranges(content: &str, options: Options) -> Vec<(usize, usize)> {
-    Parser::new_ext(content, options)
-        .into_offset_iter()
+fn inline_ranges(body: MarkdownBody<'_>, options: Options) -> Vec<(usize, usize)> {
+    body.events(options)
         .filter_map(|(event, range)| match event {
             Event::Start(tag) if is_inline_tag(&tag) => Some((range.start, range.end)),
             Event::Code(_) | Event::InlineHtml(_) | Event::InlineMath(_) | Event::DisplayMath(_) => {
@@ -568,24 +567,22 @@ impl CodeBlockUtils {
         let line_starts: Vec<usize> = std::iter::once(0)
             .chain(content.match_indices('\n').map(|(i, _)| i + 1))
             .collect();
-        let options = rumdl_parser_options_for(content);
-        Self::collect_code_blocks_and_spans(
-            content,
-            &line_starts,
-            options,
-            Parser::new_ext(content, options).into_offset_iter(),
-        )
+        let body = MarkdownBody::detect(content, &line_starts);
+        let options = rumdl_parser_options_for(body.text());
+        let events = body.metadata_events().chain(body.events(options));
+        Self::collect_code_blocks_and_spans(body, &line_starts, options, events)
     }
 
     /// Collect structure from an existing parse, sharing its events and source
     /// line index with other document consumers. Recovery parses still use
     /// their own options where rumdl's reading differs from the primary parse.
     pub(crate) fn collect_code_blocks_and_spans<'a>(
-        content: &str,
+        body: MarkdownBody<'a>,
         line_starts: &[usize],
         options: Options,
         events: impl Iterator<Item = (Event<'a>, std::ops::Range<usize>)>,
     ) -> ParseResult {
+        let content = body.source;
         let mut blocks = Vec::new();
         let mut spans = Vec::new();
         let mut details = Vec::new();
@@ -646,6 +643,16 @@ impl CodeBlockUtils {
         let byte_to_line = |byte_offset: usize| -> usize { line_starts.partition_point(|&start| start <= byte_offset) };
 
         for (event, range) in events {
+            // Metadata examples protect literal text from directives and
+            // prose fixes. Only body blocks participate in fence formatting.
+            if range.start < body.start {
+                match event {
+                    Event::Start(Tag::CodeBlock(_)) => blocks.push((range.start, range.end)),
+                    Event::Code(_) => spans.push((range.start, range.end)),
+                    _ => {}
+                }
+                continue;
+            }
             if let Some(&item) = open_items.last()
                 && list_item_spans[item].2.is_none()
                 && !matches!(event, Event::End(_))
@@ -893,7 +900,7 @@ impl CodeBlockUtils {
         }
 
         if !text_reading.is_empty() {
-            let text_blocks = indented_block_columns(content, options - Options::ENABLE_DEFINITION_LIST);
+            let text_blocks = indented_block_columns(body, options - Options::ENABLE_DEFINITION_LIST);
             for detail in details.iter_mut().filter(|d| text_reading.contains(&d.start)) {
                 let lines = (byte_to_line(detail.start), byte_to_line(detail.end.saturating_sub(1)));
                 detail.content_column = text_blocks
@@ -906,8 +913,8 @@ impl CodeBlockUtils {
         // A colon-led definition whose text holds the same inline constructs
         // either way is read the same by both, and drops out.
         if !colon_definitions.is_empty() {
-            let as_definitions = inline_ranges(content, options);
-            let as_text = inline_ranges(content, options - Options::ENABLE_DEFINITION_LIST);
+            let as_definitions = inline_ranges(body, options);
+            let as_text = inline_ranges(body, options - Options::ENABLE_DEFINITION_LIST);
             let mut definition_ranges = InlineRangeCursor::new(&as_definitions);
             let mut text_ranges = InlineRangeCursor::new(&as_text);
             colon_definitions.retain(|detail| {
