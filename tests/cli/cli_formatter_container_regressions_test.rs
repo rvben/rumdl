@@ -1068,3 +1068,12 @@ fn mdx_component_breaks_keep_the_component_indentation() {
         "# T\n\n---\n\n---\n"
     );
 }
+#[test]
+fn mdx_component_headings_keep_the_component_indentation() {
+    // MD023 leaves a heading indented with its component's content.
+    let headings = "<Note>\n\n  # One\n\n  Two\n  ---\n\n</Note>\n";
+    let (check, _) = run_default("check", headings);
+    assert!(!check.contains("MD023"), "{check}");
+    assert_eq!(format("mdx", "MD023", &[], headings), headings);
+    assert_eq!(format("md", "MD023", &[], "# T\n\n  ## Two\n"), "# T\n\n## Two\n");
+}
