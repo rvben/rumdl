@@ -1044,3 +1044,27 @@ fn mdx_indented_break_in_a_component_is_a_break_for_the_blank_line_and_heading_r
         "<Note>\n\n  Intro\n\n  ## Head\n</Note>\n"
     );
 }
+#[test]
+fn mdx_component_breaks_keep_the_component_indentation() {
+    // MD035 restyles a break without pulling it out of the component, and sees
+    // the break indented four columns as well.
+    let input = "<Note>\n\n  ---\n\n  ***\n\n    ___\n\n</Note>\n";
+    let (check, _) = run_default("check", input);
+    assert!(
+        check.contains(":5:1: [MD035]") && check.contains(":7:1: [MD035]"),
+        "{check}"
+    );
+    assert!(!check.contains("should not be indented"), "{check}");
+    let fixed = "<Note>\n\n  ---\n\n  ---\n\n    ---\n\n</Note>\n";
+    assert_eq!(format("mdx", "MD035", &[], input), fixed);
+    assert_eq!(
+        structure(&markdown_projection(fixed)),
+        structure(&markdown_projection(input))
+    );
+
+    // Outside a component the indentation of a break is still an error.
+    assert_eq!(
+        format("md", "MD035", &[], "# T\n\n---\n\n  ***\n"),
+        "# T\n\n---\n\n---\n"
+    );
+}
