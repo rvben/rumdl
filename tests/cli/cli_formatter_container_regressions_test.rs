@@ -1022,3 +1022,25 @@ fn mdx_jsx_list_in_a_component_inside_a_quote_is_measured_after_the_quote_prefix
     );
     assert_eq!(run_default("fmt", &fixed).1, fixed);
 }
+
+#[test]
+fn mdx_indented_break_in_a_component_is_a_break_for_the_blank_line_and_heading_rules() {
+    // Four columns of indentation do not make code in MDX, so the break is a
+    // break: MD065 wants a blank line after it, and MD090 removes it before a heading.
+    let missing_blank = "<Note>\n\n  Intro\n\n    ---\n  Para\n</Note>\n";
+    let (check, _) = run_default("check", missing_blank);
+    assert!(
+        check.contains("[MD065] Missing blank line after horizontal rule"),
+        "{check}"
+    );
+    assert_eq!(
+        format("mdx", "MD065", &[], missing_blank),
+        "<Note>\n\n  Intro\n\n    ---\n\n  Para\n</Note>\n"
+    );
+
+    let before_heading = "<Note>\n\n  Intro\n\n    ---\n  ## Head\n</Note>\n";
+    assert_eq!(
+        format("mdx", "MD090", &[], before_heading),
+        "<Note>\n\n  Intro\n\n  ## Head\n</Note>\n"
+    );
+}

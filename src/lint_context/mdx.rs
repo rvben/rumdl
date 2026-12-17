@@ -515,7 +515,7 @@ impl MdxContext {
                 .is_none()
         }));
         for &start in &self.thematic_break_starts {
-            if !self.applies_at(commonmark_code, start) {
+            if !self.applies_at(commonmark_code, Self::marker_offset(content, start)) {
                 continue;
             }
             let idx = lines.partition_point(|line| line.byte_offset <= start) - 1;

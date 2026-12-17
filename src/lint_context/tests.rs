@@ -8449,3 +8449,24 @@ fn test_mdx_list_in_jsx_controls() {
         vec![4, 5, 9]
     );
 }
+
+#[test]
+fn test_mdx_indented_break_in_jsx_is_a_horizontal_rule() {
+    // MDX has no indented code, so a break indented four or more columns inside
+    // a component is a break, as it is outside one.
+    for (content, line) in [
+        ("<Note>\n\n    ***\n</Note>\n", 3),
+        ("<Note>\n\n  Para.\n\n    ---\n</Note>\n", 5),
+        ("<Note>\n\n        ___\n</Note>\n", 3),
+        ("<Note>\n\n  ***\n</Note>\n", 3),
+        ("Text.\n\n    ***\n", 3),
+    ] {
+        let ctx = LintContext::new(content, MarkdownFlavor::MDX, None);
+        assert_eq!(horizontal_rule_line(&ctx), Some(line), "{content:?}");
+    }
+    // Controls: the same lines in Standard are code, and text is not a break.
+    let ctx = LintContext::new("<Note>\n\n    ***\n</Note>\n", MarkdownFlavor::Standard, None);
+    assert_eq!(horizontal_rule_line(&ctx), None);
+    let ctx = LintContext::new("<Note>\n\n    ***x\n</Note>\n", MarkdownFlavor::MDX, None);
+    assert_eq!(horizontal_rule_line(&ctx), None);
+}
