@@ -379,7 +379,8 @@ impl Rule for MD010NoHardTabs {
                 // Tabs in executable/template code can be string data, rather
                 // than Markdown alignment. Keep these values and attributes
                 // intact while checking prose beside them on the same line.
-                if ctx.overlaps_mdx_inline_code(line_start + start_pos, line_start + end_pos)
+                if ctx.is_in_obsidian_comment(line_start + start_pos)
+                    || ctx.overlaps_mdx_inline_code(line_start + start_pos, line_start + end_pos)
                     || (ctx.flavor.supports_jsx()
                         && (ctx.is_in_html_tag(line_start + start_pos)
                             || ctx.is_in_jsx_component_tag(line_start + start_pos)))

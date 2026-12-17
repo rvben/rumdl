@@ -3,7 +3,7 @@ use crate::utils::code_block_utils::CodeBlockUtils;
 use crate::utils::parser_options::rumdl_parser_options_for;
 #[cfg(test)]
 use pulldown_cmark::BrokenLink;
-use pulldown_cmark::{Event, LinkType, Tag, TagEnd};
+use pulldown_cmark::{CowStr, Event, LinkType, Tag, TagEnd};
 use regex::Regex;
 use std::borrow::Cow;
 use std::collections::HashSet;
@@ -174,6 +174,7 @@ pub(super) fn leading_reference_definition_lines(lines: &[&str]) -> usize {
 /// Regex fallback and code_span filtering happen in the finalize phase.
 pub(super) struct ParsedLinks<'a> {
     pub link_byte_ranges: Vec<(usize, usize)>,
+    pub clipped_labels: Vec<ClippedLabel<'a>>,
     pub links: Vec<ParsedLink<'a>>,
     pub images: Vec<ParsedImage<'a>>,
     pub broken_links: Vec<BrokenLinkInfo>,
@@ -192,30 +193,39 @@ pub(super) fn parse_links_images_pulldown<'a>(
     html_comment_ranges: &[crate::utils::skip_context::ByteRange],
 ) -> ParsedLinks<'a> {
     let mut broken_links = Vec::new();
-    let options = rumdl_parser_options_for(content);
+    // Use the line classification as an independent boundary oracle.
+    let start = lines
+        .iter()
+        .find(|line| !line.in_front_matter)
+        .map_or(content.len(), |line| line.byte_offset);
+    let body = &content[start..];
+    let options = rumdl_parser_options_for(body);
 
     let parser = pulldown_cmark::Parser::new_with_broken_link_callback(
-        content,
+        body,
         options,
         Some(|link: BrokenLink<'_>| {
-            let span_end = extend_collapsed_byte_end(content, link.link_type, link.span.end);
+            let span_end = extend_collapsed_byte_end(body, link.link_type, link.span.end);
             broken_links.push(BrokenLinkInfo {
                 reference: link.reference.to_string(),
-                span: link.span.start..span_end,
+                span: start + link.span.start..start + span_end,
                 link_type: link.link_type,
             });
             None
         }),
     )
-    .into_offset_iter();
+    .into_offset_iter()
+    .map(|(event, range)| (event, start + range.start..start + range.end));
 
+    let prefix = &content[..start];
+    let metadata = pulldown_cmark::Parser::new_ext(prefix, rumdl_parser_options_for(prefix)).into_offset_iter();
     let mut result = collect_links_images(
         content,
         lines,
         code_blocks,
         flavor,
         html_comment_ranges,
-        parser,
+        metadata.chain(parser),
         Vec::new(),
     );
     result.broken_links = broken_links;
@@ -238,313 +248,221 @@ pub(super) fn collect_links_images<'a>(
     let mut positions = super::source_positions::SourcePositions::new(content, lines);
 
     let mut link_byte_ranges = Vec::new();
+    let mut clipped_labels = Vec::new();
     let mut links = Vec::with_capacity(content.len() / 500);
     let mut images = Vec::with_capacity(content.len() / 1000);
     let mut footnote_refs = Vec::new();
     let mut link_found_positions = HashSet::new();
     let mut image_found_positions = HashSet::new();
 
-    type StackEntry<'b> = (
-        usize,
-        pulldown_cmark::CowStr<'b>,
-        LinkType,
-        pulldown_cmark::CowStr<'b>,
-        pulldown_cmark::CowStr<'b>,
-    );
-
-    /// A link the parser has opened but not yet closed.
-    ///
-    /// `label_end` grows to the furthest byte any event inside the label
-    /// reaches, which is where the inline parse puts the label's closing
-    /// bracket.
-    struct OpenLink<'b> {
+    /// The parser supplies the entire source span on both Start and End.
+    /// Only the intervening events tell us where the label itself ends.
+    struct OpenLabel<'b> {
         start: usize,
-        label_end: usize,
-        url: pulldown_cmark::CowStr<'b>,
+        label: std::ops::Range<usize>,
+        image: bool,
+        url: CowStr<'b>,
         link_type: LinkType,
-        id: pulldown_cmark::CowStr<'b>,
-        title: pulldown_cmark::CowStr<'b>,
+        id: CowStr<'b>,
+        title: CowStr<'b>,
     }
 
-    let mut link_stack: Vec<OpenLink<'a>> = Vec::new();
-    let mut image_stack: Vec<StackEntry<'a>> = Vec::new();
-    let mut link_text_chunks: Vec<(String, usize, usize)> = Vec::new();
+    let mut labels: Vec<OpenLabel<'a>> = Vec::new();
+    // Wiki displays include nested image text. An explicit empty display
+    // produces an empty Text event, distinct from receiving no text at all.
+    let mut in_wikilink = false;
+    let mut wiki_text: Option<String> = None;
 
     for (event, range) in events {
-        // The label of an open link ends at the last byte the events inside it
-        // reach, nested image events included. The link's own Start and End
-        // span the whole link, destination and title included, so they say
-        // nothing about where the label closes. A collapsed image's range
-        // stops short of its `[]`, which is part of the label, so its span is
-        // extended the way the image's own record is. The Start carries the
-        // link type and shares the End's range, so the Start is where the
-        // extension is applied.
-        if let Some(open) = link_stack.last_mut()
-            && !matches!(&event, Event::Start(Tag::Link { .. }) | Event::End(TagEnd::Link))
+        // Record the full child span in its parent before opening a child.
+        // The matching End would incorrectly include the child's own target.
+        if let Some(open) = labels.last_mut()
+            && !matches!(&event, Event::End(TagEnd::Link | TagEnd::Image))
         {
-            let event_end = match &event {
-                Event::Start(Tag::Image { link_type, .. }) => extend_collapsed_byte_end(content, *link_type, range.end),
+            let end = match &event {
+                Event::Start(Tag::Image { link_type, .. } | Tag::Link { link_type, .. }) => {
+                    // A collapsed child can consume an escaped opener. Include
+                    // that suffix in the surrounding image description too.
+                    if open.image && *link_type == LinkType::Collapsed && content[range.end..].starts_with(r"\[]") {
+                        range.end + 3
+                    } else {
+                        extend_collapsed_byte_end(content, *link_type, range.end)
+                    }
+                }
                 _ => range.end,
             };
-            open.label_end = open.label_end.max(event_end);
+            open.label.start = open.label.start.min(range.start);
+            open.label.end = open.label.end.max(end);
         }
 
+        let image = matches!(event, Event::Start(Tag::Image { .. }));
         match event {
-            Event::Start(Tag::Link {
-                link_type,
-                dest_url,
-                title,
-                id,
-            }) => {
-                link_stack.push(OpenLink {
+            Event::Start(
+                Tag::Link {
+                    link_type,
+                    dest_url,
+                    title,
+                    id,
+                }
+                | Tag::Image {
+                    link_type,
+                    dest_url,
+                    title,
+                    id,
+                },
+            ) => {
+                let start = range.start + 1 + usize::from(image);
+                labels.push(OpenLabel {
                     start: range.start,
-                    label_end: range.start + 1,
+                    label: start..start,
+                    image,
                     url: dest_url,
                     link_type,
                     id,
                     title,
                 });
-                link_text_chunks.clear();
+                if !image && matches!(link_type, LinkType::WikiLink { .. }) {
+                    in_wikilink = true;
+                }
             }
-            Event::Start(Tag::Image {
-                link_type,
-                dest_url,
-                title,
-                id,
-            }) => {
-                image_stack.push((range.start, dest_url, link_type, id, title));
+            Event::Text(text) if in_wikilink => {
+                wiki_text.get_or_insert_with(String::new).push_str(&text);
             }
-            // Only wikilinks read these chunks; every other link and image
-            // takes its text from the source between its own brackets.
-            Event::Text(text)
-                if link_stack
-                    .last()
-                    .is_some_and(|link| matches!(link.link_type, LinkType::WikiLink { .. })) =>
-            {
-                link_text_chunks.push((text.to_string(), range.start, range.end));
+            Event::Code(code) if in_wikilink => {
+                let display = wiki_text.get_or_insert_with(String::new);
+                display.push('`');
+                display.push_str(&code);
+                display.push('`');
             }
-            Event::Code(code)
-                if link_stack
-                    .last()
-                    .is_some_and(|link| matches!(link.link_type, LinkType::WikiLink { .. })) =>
-            {
-                let code_text = format!("`{code}`");
-                link_text_chunks.push((code_text, range.start, range.end));
-            }
-            Event::End(TagEnd::Link) => {
-                if let Some(OpenLink {
-                    start: start_pos,
-                    label_end,
+            Event::End(TagEnd::Link | TagEnd::Image) => {
+                let Some(OpenLabel {
+                    start,
+                    label,
+                    image,
                     url,
                     link_type,
-                    id: ref_id,
+                    id,
                     title,
-                }) = link_stack.pop()
-                {
-                    let span_end = extend_collapsed_byte_end(content, link_type, range.end);
-                    // Track link byte range for heading detection
-                    link_byte_ranges.push((start_pos, span_end));
+                }) = labels.pop()
+                else {
+                    continue;
+                };
+                let end = extend_collapsed_byte_end(content, link_type, range.end);
+                let wiki = matches!(link_type, LinkType::WikiLink { .. });
+                let display = if wiki && !image {
+                    in_wikilink = false;
+                    Some(wiki_text.take().unwrap_or_else(|| url.to_string()))
+                } else {
+                    None
+                };
 
-                    if is_in_html_comment_ranges(html_comment_ranges, start_pos) {
-                        link_text_chunks.clear();
+                if image {
+                    if CodeBlockUtils::is_in_code_block(code_blocks, start) {
                         continue;
                     }
+                } else {
+                    // Heading detection needs the range even for a filtered link.
+                    link_byte_ranges.push((start, end));
+                }
+                if is_in_html_comment_ranges(html_comment_ranges, start) {
+                    continue;
+                }
 
-                    let (line_idx, line_num, col_start) = positions.position(start_pos);
-
-                    if is_mkdocs_snippet_line(lines[line_idx].content(content), flavor) {
-                        link_text_chunks.clear();
-                        continue;
-                    }
-
-                    let (_, end_line_num, col_end) = positions.position(span_end);
-
-                    let is_reference = matches!(
-                        link_type,
-                        LinkType::Reference | LinkType::Collapsed | LinkType::Shortcut
-                    );
-
-                    // The text is the source between the brackets, so escaping,
-                    // code spans and inline HTML are preserved as written. The
-                    // closing bracket comes from the inline parse rather than
-                    // from a second scan of the bytes, which is what keeps a
-                    // label such as `<i title="[">x</i>` or a code span holding
-                    // `](` from being read as ending somewhere else.
-                    let link_text = if matches!(link_type, LinkType::WikiLink { .. }) {
-                        if !link_text_chunks.is_empty() {
-                            let text: String = link_text_chunks.iter().map(|(t, _, _)| t.as_str()).collect();
-                            Cow::Owned(text)
-                        } else {
-                            Cow::Owned(url.to_string())
-                        }
-                    } else if matches!(link_type, LinkType::Autolink | LinkType::Email) {
-                        // An autolink is written between angle brackets and has
-                        // no label to read.
-                        Cow::Borrowed("")
-                    } else {
-                        // Events cover the label's inline content, so they stop
-                        // at the last of it. What follows is filler the parse
-                        // carries no event for: whitespace ending the label, or
-                        // the blockquote marker on a continuation line. Filler
-                        // holds no inline content, so the first bracket from
-                        // there is the label's own.
-                        let close = label_end + content[label_end..].find(']').unwrap_or(0);
-                        debug_assert!(
-                            close < span_end && content.as_bytes().get(close) == Some(&b']'),
-                            "link label at {start_pos} does not close on a bracket inside its own span: {:?}",
-                            &content[start_pos..span_end.min(content.len())]
-                        );
-                        Cow::Borrowed(&content[start_pos + 1..close])
-                    };
-
-                    let reference_id = if is_reference && !ref_id.is_empty() {
-                        Some(Cow::Owned(ref_id.to_lowercase()))
-                    } else if is_reference {
-                        Some(Cow::Owned(link_text.to_lowercase()))
-                    } else {
-                        None
-                    };
-
-                    link_found_positions.insert(start_pos);
-
-                    // Pulldown-cmark exposes the same empty `CowStr` for both
-                    // `[t](url)` (no title) and `[t](url "")` (explicit empty
-                    // title), so we must rescan the source span when the
-                    // parsed title is empty. Reference-style links carry their
-                    // title in the *definition*, not at the use site, so the
-                    // span scan only applies to inline links.
-                    let title_field = if !title.is_empty() {
-                        Some(source_cow(title))
-                    } else if matches!(link_type, LinkType::Inline)
-                        && has_explicit_empty_inline_title(&content[start_pos..range.end.min(content.len())])
+                let (line_idx, line, start_col) = positions.position(start);
+                if !image && is_mkdocs_snippet_line(lines[line_idx].content(content), flavor) {
+                    continue;
+                }
+                let (_, end_line, end_col) = positions.position(end);
+                // Even a clipped label occupies its parser-reported start.
+                // A fallback match there would reinterpret the destination.
+                if image {
+                    image_found_positions.insert(start);
+                } else {
+                    link_found_positions.insert(start);
+                }
+                let text = if let Some(display) = display {
+                    Cow::Owned(display)
+                } else if wiki || matches!(link_type, LinkType::Autolink | LinkType::Email) {
+                    // A wiki embed's display can specify dimensions.
+                    // An autolink has no label.
+                    Cow::Borrowed("")
+                } else {
+                    let opener = if image { "![" } else { "[" };
+                    let no_children = label.is_empty();
+                    let mut text = raw_label(content, start..end, label, opener);
+                    // With no children, the only evidence of a clipped label
+                    // can be the wiki separator itself. A complete source span
+                    // must account for every pipe in the destination and title,
+                    // including those written as character references.
+                    if no_children
+                        && link_type == LinkType::Inline
+                        && content[..start].ends_with('|')
+                        && labels
+                            .last()
+                            .is_some_and(|parent| matches!(parent.link_type, LinkType::WikiLink { .. }))
                     {
-                        Some(Cow::Borrowed(""))
-                    } else {
-                        None
+                        let pipes = url.matches('|').count() + title.matches('|').count();
+                        if pipes > 0 && unescape_and_decode(&content[start..end]).matches('|').count() < pipes {
+                            text = None;
+                        }
+                    }
+                    let Some(text) = text else {
+                        clipped_labels.push(ClippedLabel {
+                            line,
+                            start_col,
+                            span: start..end,
+                            image_url: image.then(|| source_cow(url)),
+                            reference_id: (!id.is_empty()).then(|| id.to_lowercase()),
+                        });
+                        continue;
                     };
+                    Cow::Borrowed(text)
+                };
 
-                    links.push(ParsedLink {
-                        line: line_num,
-                        end_line: end_line_num,
-                        start_col: col_start,
-                        end_col: col_end,
-                        byte_offset: start_pos,
-                        byte_end: span_end,
-                        text: link_text,
-                        url: source_cow(url),
-                        title: title_field,
+                let is_reference = matches!(
+                    link_type,
+                    LinkType::Reference | LinkType::Collapsed | LinkType::Shortcut
+                );
+                let reference_id = is_reference.then(|| {
+                    let key = if id.is_empty() { text.as_ref() } else { id.as_ref() };
+                    Cow::Owned(key.to_lowercase())
+                });
+                // Pulldown reports the same empty string for a missing and an
+                // explicitly empty title. Reference titles live at the definition.
+                let title = if !title.is_empty() {
+                    Some(source_cow(title))
+                } else if link_type == LinkType::Inline && has_explicit_empty_inline_title(&content[start..end]) {
+                    Some(Cow::Borrowed(""))
+                } else {
+                    None
+                };
+                let url = source_cow(url);
+                if image {
+                    images.push(ParsedImage {
+                        line,
+                        end_line,
+                        start_col,
+                        end_col,
+                        byte_offset: start,
+                        byte_end: end,
+                        alt_text: text,
+                        url,
+                        title,
                         is_reference,
                         reference_id,
                         link_type,
                     });
-
-                    link_text_chunks.clear();
-                }
-            }
-            Event::End(TagEnd::Image) => {
-                if let Some((start_pos, url, link_type, ref_id, title)) = image_stack.pop() {
-                    let span_end = extend_collapsed_byte_end(content, link_type, range.end);
-
-                    if CodeBlockUtils::is_in_code_block(code_blocks, start_pos) {
-                        continue;
-                    }
-
-                    // Skip code_span check here; deferred to finalize phase
-                    // where code_spans are available.
-
-                    if is_in_html_comment_ranges(html_comment_ranges, start_pos) {
-                        continue;
-                    }
-
-                    let (_, line_num, col_start) = positions.position(start_pos);
-                    let (_, end_line_num, col_end) = positions.position(span_end);
-
-                    let is_reference = matches!(
-                        link_type,
-                        LinkType::Reference | LinkType::Collapsed | LinkType::Shortcut
-                    );
-
-                    let alt_text = if matches!(link_type, LinkType::WikiLink { .. }) {
-                        // An embed has no alt-text slot. `![[note]]` transcludes
-                        // the target's content, and the pipe in `![[img.png|100]]`
-                        // sets the rendered dimensions, not a description.
-                        Cow::Borrowed("")
-                    } else if start_pos < content.len() {
-                        let image_bytes = &content.as_bytes()[start_pos..range.end.min(content.len())];
-
-                        let mut close_pos = None;
-                        let mut depth = 0;
-
-                        if image_bytes.len() > 2 {
-                            for (i, &byte) in image_bytes.iter().enumerate().skip(2) {
-                                let mut backslash_count = 0;
-                                let mut j = i;
-                                while j > 0 && image_bytes[j - 1] == b'\\' {
-                                    backslash_count += 1;
-                                    j -= 1;
-                                }
-                                let is_escaped = backslash_count % 2 != 0;
-
-                                if !is_escaped {
-                                    if byte == b'[' {
-                                        depth += 1;
-                                    } else if byte == b']' {
-                                        if depth == 0 {
-                                            close_pos = Some(i);
-                                            break;
-                                        } else {
-                                            depth -= 1;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-                        if let Some(pos) = close_pos {
-                            Cow::Borrowed(std::str::from_utf8(&image_bytes[2..pos]).unwrap_or(""))
-                        } else {
-                            Cow::Borrowed("")
-                        }
-                    } else {
-                        Cow::Borrowed("")
-                    };
-
-                    let url = source_cow(url);
-
-                    let reference_id = if is_reference && !ref_id.is_empty() {
-                        Some(Cow::Owned(ref_id.to_lowercase()))
-                    } else if is_reference {
-                        Some(Cow::Owned(alt_text.to_lowercase()))
-                    } else {
-                        None
-                    };
-
-                    image_found_positions.insert(start_pos);
-
-                    // Same explicit-empty-title disambiguation as the link
-                    // path above: `![alt](url "")` must round-trip with its
-                    // delimiters intact, so we rescan the span when the
-                    // pulldown-cmark title comes back empty.
-                    let title_field = if !title.is_empty() {
-                        Some(source_cow(title))
-                    } else if matches!(link_type, LinkType::Inline)
-                        && has_explicit_empty_inline_title(&content[start_pos..range.end.min(content.len())])
-                    {
-                        Some(Cow::Borrowed(""))
-                    } else {
-                        None
-                    };
-
-                    images.push(ParsedImage {
-                        line: line_num,
-                        end_line: end_line_num,
-                        start_col: col_start,
-                        end_col: col_end,
-                        byte_offset: start_pos,
-                        byte_end: span_end,
-                        alt_text,
+                } else {
+                    links.push(ParsedLink {
+                        line,
+                        end_line,
+                        start_col,
+                        end_col,
+                        byte_offset: start,
+                        byte_end: end,
+                        text,
                         url,
-                        title: title_field,
+                        title,
                         is_reference,
                         reference_id,
                         link_type,
@@ -569,6 +487,7 @@ pub(super) fn collect_links_images<'a>(
 
     ParsedLinks {
         link_byte_ranges,
+        clipped_labels,
         links,
         images,
         broken_links,
@@ -576,6 +495,24 @@ pub(super) fn collect_links_images<'a>(
         link_found_positions,
         image_found_positions,
     }
+}
+
+/// Preserve the source spelling, including escapes, code, and inline HTML.
+/// A wiki separator can move the start of an image past its own children.
+/// Such a range supplies display text but cannot be edited as an image.
+fn raw_label<'a>(
+    content: &'a str,
+    span: std::ops::Range<usize>,
+    label: std::ops::Range<usize>,
+    opener: &str,
+) -> Option<&'a str> {
+    let start = span.start + opener.len();
+    if label.start != start || !content.get(span.clone())?.starts_with(opener) {
+        return None;
+    }
+    // Trailing whitespace and quote continuation markers have no events.
+    let close = label.end + content.get(label.end..span.end)?.find(']')?;
+    content.get(start..close)
 }
 
 /// Retain borrowed source slices and move decoded strings out of the backend.
@@ -601,8 +538,63 @@ fn is_literal_html_context(line_info: &LineInfo) -> bool {
 pub(super) struct LinkExclusions<'a> {
     pub code_blocks: &'a [(usize, usize)],
     pub code_spans: &'a [(usize, usize)],
+    pub container_targets: &'a [(usize, usize)],
     pub html_comment_ranges: &'a [crate::utils::skip_context::ByteRange],
     pub mdx: Option<&'a super::mdx::MdxContext>,
+}
+
+struct ContainerTarget<'a> {
+    end: usize,
+    url: Cow<'a, str>,
+    title: Option<Cow<'a, str>>,
+}
+
+/// Recover a complete target when the bare URL pattern stops at a nested
+/// parenthesis. Only accept a parse covering the exact projected construct.
+fn container_inline_target<'a>(
+    content: &'a str,
+    cap: &regex::Captures<'a>,
+    targets: &[(usize, usize)],
+) -> Option<ContainerTarget<'a>> {
+    let span = cap.get(0)?.range();
+    let first = targets.partition_point(|&(_, stop)| stop <= span.start);
+    if let Some(&(begin, stop)) = targets.get(first)
+        && begin < span.end
+        && span.end < stop
+    {
+        if begin != cap.get(1)?.end() + 2 {
+            return None;
+        }
+        let source = &content[span.start..stop];
+        return pulldown_cmark::Parser::new(source)
+            .into_offset_iter()
+            .find_map(|(event, range)| match event {
+                Event::Start(Tag::Link { dest_url, title, .. } | Tag::Image { dest_url, title, .. })
+                    if range == (0..source.len()) =>
+                {
+                    Some(ContainerTarget {
+                        end: stop,
+                        url: source_cow(dest_url),
+                        title: (!title.is_empty()).then(|| source_cow(title)),
+                    })
+                }
+                _ => None,
+            });
+    }
+
+    // Keep character references as written, but unescape punctuation in
+    // both URL forms and all three title forms.
+    let url = cap.get(2).or_else(|| cap.get(3))?;
+    let title = cap
+        .get(4)
+        .or_else(|| cap.get(5))
+        .or_else(|| cap.get(6))
+        .map(|m| Cow::Owned(unescape_commonmark_punctuation(m.as_str())));
+    Some(ContainerTarget {
+        end: span.end,
+        url: Cow::Owned(unescape_commonmark_punctuation(url.as_str().trim())),
+        title,
+    })
 }
 
 /// Links, images and footnote references after context filtering.
@@ -613,6 +605,7 @@ pub(super) struct LinkExclusions<'a> {
 /// the few readers that need the candidates (the undefined-reference rule and
 /// the line-wrapping and fix-safety guards).
 pub(super) struct FinalizedLinks<'a> {
+    pub clipped_labels: Vec<ClippedLabel<'a>>,
     pub links: Vec<ParsedLink<'a>>,
     pub images: Vec<ParsedImage<'a>>,
     pub unresolved_links: Vec<ParsedLink<'a>>,
@@ -804,6 +797,7 @@ pub(super) fn finalize_links_and_images<'a>(
     let LinkExclusions {
         code_blocks,
         code_spans,
+        container_targets,
         html_comment_ranges,
         mdx,
     } = *exclusions;
@@ -816,6 +810,9 @@ pub(super) fn finalize_links_and_images<'a>(
     result
         .images
         .retain(|img| !super::LintContext::binary_search_ranges(code_spans, img.byte_offset));
+    result
+        .clipped_labels
+        .retain(|img| !super::LintContext::binary_search_ranges(code_spans, img.span.start));
 
     // Convert broken links to ParsedLink and add them to result.links
     for broken in &result.broken_links {
@@ -949,7 +946,9 @@ pub(super) fn finalize_links_and_images<'a>(
             continue;
         }
 
-        if super::LintContext::binary_search_ranges(code_spans, match_start) {
+        if super::LintContext::binary_search_ranges(code_spans, match_start)
+            || super::LintContext::binary_search_ranges(container_targets, match_start)
+        {
             continue;
         }
 
@@ -967,8 +966,6 @@ pub(super) fn finalize_links_and_images<'a>(
             continue;
         }
 
-        let (_, end_line_num, col_end) = positions.position(match_end);
-
         // Match discovery retains the native regex traversal, including spans
         // already covered by parser links. Extract groups only when this match
         // survives the same exclusions and can enter the fallback index.
@@ -979,6 +976,7 @@ pub(super) fn finalize_links_and_images<'a>(
         let text = cap.get(1).map_or("", |m| m.as_str());
 
         if let Some(ref_id) = cap.get(7) {
+            let (_, end_line_num, col_end) = positions.position(match_end);
             let ref_id_str = ref_id.as_str();
             let normalized_ref = if ref_id_str.is_empty() {
                 Cow::Owned(text.to_lowercase())
@@ -1009,22 +1007,15 @@ pub(super) fn finalize_links_and_images<'a>(
         } else if let Some(line_info) = lines.get(line_idx)
             && line_info.in_mkdocs_container()
         {
-            // Inline links inside MkDocs admonitions/tabs that pulldown-cmark missed
-            // because it treated the indented content as code blocks. All three
-            // CommonMark §6.7 title delimiter forms must be recognized so links
-            // like `[x](url (title))` don't get auto-fixed without their title.
-            // CommonMark §6.1 backslash escapes are unescaped to match the
-            // pulldown-cmark path; character references stay as written, so a
-            // rewritten link keeps its text.
-            let url = cap
-                .get(2)
-                .or_else(|| cap.get(3))
-                .map_or(String::new(), |m| unescape_commonmark_punctuation(m.as_str().trim()));
-            let title = cap
-                .get(4)
-                .or_else(|| cap.get(5))
-                .or_else(|| cap.get(6))
-                .map(|m| Cow::Owned(unescape_commonmark_punctuation(m.as_str())));
+            let Some(ContainerTarget {
+                end: match_end,
+                url,
+                title,
+            }) = container_inline_target(content, &cap, container_targets)
+            else {
+                continue;
+            };
+            let (_, end_line_num, col_end) = positions.position(match_end);
             result.links.push(ParsedLink {
                 line: line_num,
                 end_line: end_line_num,
@@ -1033,7 +1024,7 @@ pub(super) fn finalize_links_and_images<'a>(
                 byte_offset: match_start,
                 byte_end: match_end,
                 text: Cow::Borrowed(text),
-                url: Cow::Owned(url),
+                url,
                 title,
                 is_reference: false,
                 reference_id: None,
@@ -1073,6 +1064,7 @@ pub(super) fn finalize_links_and_images<'a>(
 
         if CodeBlockUtils::is_in_code_block(code_blocks, match_start)
             || super::LintContext::binary_search_ranges(code_spans, match_start)
+            || super::LintContext::binary_search_ranges(container_targets, match_start)
             || is_in_html_comment_ranges(html_comment_ranges, match_start)
         {
             continue;
@@ -1084,7 +1076,6 @@ pub(super) fn finalize_links_and_images<'a>(
             continue;
         }
 
-        let (_, end_line_num, col_end) = positions.position(match_end);
         let cap = IMAGE_PATTERN
             .captures_at(content, match_start)
             .expect("the same regex already found this match");
@@ -1092,6 +1083,7 @@ pub(super) fn finalize_links_and_images<'a>(
         let alt_text = cap.get(1).map_or("", |m| m.as_str());
 
         if let Some(ref_id) = cap.get(7) {
+            let (_, end_line_num, col_end) = positions.position(match_end);
             let ref_id_str = ref_id.as_str();
             let normalized_ref = if ref_id_str.is_empty() {
                 Cow::Owned(alt_text.to_lowercase())
@@ -1122,22 +1114,15 @@ pub(super) fn finalize_links_and_images<'a>(
         } else if let Some(line_info) = lines.get(line_idx)
             && line_info.in_mkdocs_container()
         {
-            // Inline images inside MkDocs admonitions/tabs that pulldown-cmark missed
-            // because it treated the indented content as code blocks. All three
-            // CommonMark §6.7 title delimiter forms must be recognized so images
-            // like `![alt](url (title))` don't lose their title on auto-fix.
-            // CommonMark §6.1 backslash escapes are unescaped to match the
-            // pulldown-cmark path; character references stay as written, so a
-            // rewritten link keeps its text.
-            let url = cap
-                .get(2)
-                .or_else(|| cap.get(3))
-                .map_or(String::new(), |m| unescape_commonmark_punctuation(m.as_str().trim()));
-            let title = cap
-                .get(4)
-                .or_else(|| cap.get(5))
-                .or_else(|| cap.get(6))
-                .map(|m| Cow::Owned(unescape_commonmark_punctuation(m.as_str())));
+            let Some(ContainerTarget {
+                end: match_end,
+                url,
+                title,
+            }) = container_inline_target(content, &cap, container_targets)
+            else {
+                continue;
+            };
+            let (_, end_line_num, col_end) = positions.position(match_end);
             result.images.push(ParsedImage {
                 line: line_num,
                 end_line: end_line_num,
@@ -1146,7 +1131,7 @@ pub(super) fn finalize_links_and_images<'a>(
                 byte_offset: match_start,
                 byte_end: match_end,
                 alt_text: Cow::Borrowed(alt_text),
-                url: Cow::Owned(url),
+                url,
                 title,
                 is_reference: false,
                 reference_id: None,
@@ -1158,10 +1143,12 @@ pub(super) fn finalize_links_and_images<'a>(
     // Sort by line number so binary search consumers work correctly.
     result.links.sort_by_key(|l| (l.line, l.byte_offset));
     result.images.sort_by_key(|i| (i.line, i.byte_offset));
+    result.clipped_labels.sort_unstable_by_key(|i| i.span.start);
     unresolved_links.sort_by_key(|l| (l.line, l.byte_offset));
     unresolved_images.sort_by_key(|i| (i.line, i.byte_offset));
 
     FinalizedLinks {
+        clipped_labels: result.clipped_labels,
         links: result.links,
         images: result.images,
         unresolved_links,

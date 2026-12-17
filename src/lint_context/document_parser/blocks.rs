@@ -2,7 +2,7 @@
 //! or inline events are retained. The primary parse and the fallback use the
 //! same options and ignore unresolved links in the same way.
 
-use pulldown_cmark::{Event, Parser, Tag, TagEnd};
+use pulldown_cmark::{Event, Tag, TagEnd};
 use std::ops::Range;
 use std::sync::OnceLock;
 
@@ -105,11 +105,9 @@ impl BlockFacts {
             .filter(|item| item.end > source.start)
     }
 
-    pub(crate) fn parse(content: &str) -> Self {
+    pub(crate) fn parse(body: super::MarkdownBody<'_>) -> Self {
         let mut facts = Self::default();
-        for (event, range) in
-            Parser::new_ext(content, crate::utils::parser_options::rumdl_parser_options_for(content)).into_offset_iter()
-        {
+        for (event, range) in body.events(crate::utils::parser_options::rumdl_parser_options_for(body.text())) {
             facts.push(&event, &range);
         }
         facts

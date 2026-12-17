@@ -164,7 +164,7 @@ impl Rule for MD066FootnoteValidation {
 
                     let in_code_span = ctx.is_in_code_span_byte(byte_offset);
 
-                    if !in_code_span {
+                    if !in_code_span && !ctx.is_in_obsidian_comment(byte_offset) {
                         // Only add if not already found (avoid duplicates with pulldown-cmark)
                         references.entry(id).or_default().push((line_num, byte_offset));
                     }
@@ -199,6 +199,7 @@ impl Rule for MD066FootnoteValidation {
 
             if let Some(caps) = FOOTNOTE_DEF_PATTERN.captures(line_stripped)
                 && let Some(id_match) = caps.get(1)
+                && !ctx.is_in_obsidian_comment(line_info.byte_offset + line_info.indent)
             {
                 let id = id_match.as_str().to_lowercase();
                 let line_num = line_idx + 1; // 1-indexed

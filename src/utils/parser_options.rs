@@ -1,4 +1,63 @@
-use pulldown_cmark::Options;
+use pulldown_cmark::{Event, Options, Parser};
+use std::ops::Range;
+
+/// Parse only the Markdown body, but report every range in document bytes.
+/// A literal fence in metadata must never open or close a block in the body.
+#[derive(Clone, Copy)]
+pub(crate) struct MarkdownBody<'a> {
+    pub source: &'a str,
+    pub start: usize,
+    pub front_matter_end: usize,
+}
+
+impl<'a> MarkdownBody<'a> {
+    pub(crate) fn detect(source: &'a str, offsets: &[usize]) -> Self {
+        #[allow(clippy::disallowed_methods)]
+        let end = crate::rules::front_matter_utils::FrontMatterUtils::get_front_matter_end_line(source);
+        Self::new(source, offsets, end)
+    }
+
+    pub(crate) fn new(source: &'a str, offsets: &[usize], front_matter_end: usize) -> Self {
+        // The delimiter line is one-based. Its index in the zero-based
+        // offsets therefore gives the first body byte, or EOF for metadata alone.
+        let start = offsets.get(front_matter_end).copied().unwrap_or(source.len());
+        Self {
+            source,
+            start,
+            front_matter_end,
+        }
+    }
+
+    pub(crate) fn text(self) -> &'a str {
+        &self.source[self.start..]
+    }
+
+    pub(crate) fn source_range(self, range: Range<usize>) -> Range<usize> {
+        self.start + range.start..self.start + range.end
+    }
+
+    pub(crate) fn events(self, options: Options) -> impl Iterator<Item = (Event<'a>, Range<usize>)> {
+        Parser::new_ext(self.text(), options)
+            .into_offset_iter()
+            .map(move |(event, range)| (event, self.source_range(range)))
+    }
+
+    /// Directives and proper names can occur in metadata values. Keep their
+    /// code and link exclusions local to the prefix. Ordinary scalar fields
+    /// need no second parser.
+    pub(crate) fn rich_metadata(self) -> Option<&'a str> {
+        let prefix = &self.source[..self.start];
+        (!prefix.is_empty()
+            && (prefix.contains(['`', '[', '<', '_', '*', '\t']) || prefix.contains("~~~") || prefix.contains("    ")))
+        .then_some(prefix)
+    }
+
+    pub(crate) fn metadata_events(self) -> impl Iterator<Item = (Event<'a>, Range<usize>)> {
+        self.rich_metadata()
+            .into_iter()
+            .flat_map(|prefix| Parser::new_ext(prefix, rumdl_parser_options_for(prefix)).into_offset_iter())
+    }
+}
 
 /// Standard pulldown-cmark options for rumdl parsing.
 ///

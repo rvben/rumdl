@@ -714,6 +714,13 @@ impl Rule for MD023HeadingStartLeft {
                 ctx.heading_container(line_num + 1)
             };
 
+            // A heading in a JSX component, outside any list item, is indented
+            // with the component's own content: that indentation is not the
+            // heading's, and removing it pulls the heading out of the component.
+            if ctx.flavor.supports_jsx() && line_info.in_jsx_block && matches!(container, HeadingContainer::Outside) {
+                continue;
+            }
+
             // A setext heading's text is the whole paragraph its underline
             // ends, and CommonMark strips the leading whitespace of every one
             // of those lines, so each of them carries indentation of its own

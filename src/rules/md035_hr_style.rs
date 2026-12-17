@@ -33,6 +33,19 @@ impl MD035HRStyle {
         crate::utils::thematic_break::is_thematic_break(line)
     }
 
+    /// Whether line `index` holds a thematic break. Inside a JSX component the
+    /// MDX parser has no indented code, so a break indented four or more columns
+    /// is still a break there.
+    fn is_break_line(ctx: &crate::lint_context::LintContext, index: usize, line: &str) -> bool {
+        Self::is_horizontal_rule(line) || (Self::in_jsx_content(ctx, index) && ctx.lines[index].is_horizontal_rule)
+    }
+
+    /// Whether line `index` sits inside a JSX component, where its indentation
+    /// is the component's own.
+    fn in_jsx_content(ctx: &crate::lint_context::LintContext, index: usize) -> bool {
+        ctx.flavor.supports_jsx() && ctx.lines.get(index).is_some_and(|line| line.in_jsx_block)
+    }
+
     /// Whether line `index` is the underline of a setext heading. The parser records the
     /// heading on the line right above its underline, so a dash line under an indented
     /// code block, a fenced code block, an ATX heading or a list item (where it is a
@@ -110,6 +123,7 @@ impl MD035HRStyle {
             || line.in_html_block
             || ctx.line_holds_html_block(index)
             || line.in_html_comment
+            || ctx.is_in_obsidian_comment(marker_offset)
             || ctx.is_inside_template_code(marker_offset)
             || ctx.is_inside_mdx_code(marker_offset)
     }
@@ -120,7 +134,7 @@ impl MD035HRStyle {
         let mut counts: HashMap<&str, usize> = HashMap::new();
         let mut order: Vec<&str> = Vec::new();
         for (i, line) in lines.iter().enumerate() {
-            if !Self::is_horizontal_rule(line) || Self::should_skip_hr_line(ctx, i) {
+            if !Self::is_break_line(ctx, i, line) || Self::should_skip_hr_line(ctx, i) {
                 continue;
             }
 
@@ -177,7 +191,7 @@ impl Rule for MD035HRStyle {
         let mut container_breaks: Option<std::collections::HashSet<usize>> = None;
 
         for (i, line) in lines.iter().enumerate() {
-            if !Self::is_horizontal_rule(line) || Self::should_skip_hr_line(ctx, i) {
+            if !Self::is_break_line(ctx, i, line) || Self::should_skip_hr_line(ctx, i) {
                 continue;
             }
 
@@ -188,12 +202,14 @@ impl Rule for MD035HRStyle {
 
             // Check if this HR matches the expected style
             let leading = &line[..line.len() - line.trim_start().len()];
-            // Indentation is only an error for a break that sits in no list item or quote;
-            // inside one it is the break's membership in the container and is kept.
+            // Indentation is only an error for a break that sits in no list item, quote or
+            // JSX component; inside one it is the break's membership in the container and
+            // is kept.
             let in_container = !leading.is_empty()
-                && container_breaks
-                    .get_or_insert_with(|| Self::container_break_lines(ctx))
-                    .contains(&i);
+                && (Self::in_jsx_content(ctx, i)
+                    || container_breaks
+                        .get_or_insert_with(|| Self::container_break_lines(ctx))
+                        .contains(&i));
             let has_indentation = !leading.is_empty() && !in_container;
             let style_mismatch = line.trim() != expected_style;
 

@@ -1857,7 +1857,18 @@ impl MD046CodeBlockStyle {
         }
 
         if converted_fenced_to_indented {
-            let reparsed_block_count = crate::utils::CodeBlockUtils::detect_code_blocks(&result).len();
+            let reparsed_block_count =
+                if ctx.flavor == crate::config::MarkdownFlavor::Obsidian && content.contains("%%") {
+                    // Compare visible blocks on both sides. A hidden fence can
+                    // change which blocks the plain Markdown parser recognizes.
+                    crate::lint_context::LintContext::new(&result, ctx.flavor, None)
+                        .code_block_details
+                        .len()
+                } else {
+                    crate::utils::CodeBlockUtils::detect_code_blocks_and_spans(&result)
+                        .code_block_details
+                        .len()
+                };
             if reparsed_block_count != ctx.code_block_details.len() {
                 // A fenced block can interrupt structures that an indented
                 // block cannot. In consistent mode, fenced is the only
@@ -2294,6 +2305,16 @@ mod tests {
         let fixed = rule.fix(&ctx).unwrap();
 
         assert!(fixed.contains("```\ncode line 1\ncode line 2\n```"));
+    }
+
+    #[test]
+    fn obsidian_hidden_fences_do_not_veto_visible_indented_conversion() {
+        let rule = MD046CodeBlockStyle::new(CodeBlockStyle::Indented);
+        for comment in ["%%\n~~~text\nhidden\n~~~\n%%", "%%\n~~~\n%%"] {
+            let content = format!("{comment}\n\n~~~\nreal\n~~~\n");
+            let ctx = LintContext::new(&content, crate::config::MarkdownFlavor::Obsidian, None);
+            assert_eq!(rule.fix(&ctx).unwrap(), format!("{comment}\n\n    real\n"));
+        }
     }
 
     #[test]

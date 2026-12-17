@@ -893,6 +893,286 @@ async fn test_config_update() {
 }
 
 #[tokio::test]
+async fn formatting_and_fix_all_replace_the_entire_editor_buffer() {
+    let server = create_test_server();
+    server.config.write().await.enable_auto_fix = true;
+    server.rumdl_config.write().await.global.enable = vec!["MD019".into()];
+    let uri = Url::parse("untitled:line-endings.md").unwrap();
+    for (first, last) in [
+        ("\n", "\n"),
+        ("\r\n", "\r\n"),
+        ("\n", "\r\n"),
+        ("\r\n", "\n"),
+        ("\r", "\r"),
+        ("\r", "\r\n"),
+        ("\n", "\r"),
+    ] {
+        let text = format!("#  Heading{first}middle{last}end🎉");
+        server.documents.write().await.insert(
+            uri.clone(),
+            DocumentEntry {
+                content: text.clone(),
+                version: Some(1),
+                from_disk: false,
+            },
+        );
+        let params = DocumentFormattingParams {
+            text_document: TextDocumentIdentifier { uri: uri.clone() },
+            options: FormattingOptions::default(),
+            work_done_progress_params: WorkDoneProgressParams::default(),
+        };
+        let edits = server.formatting(params).await.unwrap().unwrap();
+        let on_save = server
+            .will_save_wait_until(WillSaveTextDocumentParams {
+                text_document: TextDocumentIdentifier { uri: uri.clone() },
+                reason: TextDocumentSaveReason::MANUAL,
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        let whole = Range::new(Position::default(), Position::new(2, 5));
+        let actions = server.get_code_actions(&uri, &text, whole).await.unwrap();
+        let fix_all = actions
+            .iter()
+            .find(|action| action.kind == Some(CodeActionKind::new("source.fixAll.rumdl")))
+            .unwrap();
+        let fixes = &fix_all.edit.as_ref().unwrap().changes.as_ref().unwrap()[&uri];
+        for result in [&edits, &on_save, fixes] {
+            let [edit] = result.as_slice() else {
+                panic!("expected a whole-buffer edit: {result:?}")
+            };
+            let applied = content_after_changes(
+                &text,
+                vec![TextDocumentContentChangeEvent {
+                    range: Some(edit.range),
+                    range_length: None,
+                    text: edit.new_text.clone(),
+                }],
+            )
+            .await;
+            assert_eq!(applied, text.replace("#  ", "# "));
+            assert_eq!(edit.range, whole);
+        }
+    }
+}
+
+fn preferred_quick_fix(actions: &[CodeAction]) -> &CodeAction {
+    actions
+        .iter()
+        .find(|action| action.kind == Some(CodeActionKind::QUICKFIX) && action.is_preferred == Some(true))
+        .expect("expected a preferred quick fix")
+}
+
+#[tokio::test]
+async fn diagnostics_and_quick_fixes_follow_editor_lines_after_a_carriage_return() {
+    let server = create_test_server();
+    server.rumdl_config.write().await.global.enable = vec!["MD009".into()];
+    let uri = Url::parse("untitled:trailing-space.md").unwrap();
+    for text in ["# T\r\r🎉x \rend", "# T\r\n\r🎉x \nend", "\u{feff}# T\r\r\n🎉x \r\nend"] {
+        let expected = Range::new(Position::new(2, 3), Position::new(2, 4));
+        let diagnostics = server.lint_document(&uri, text, false).await.unwrap();
+        assert_eq!(diagnostics.len(), 1, "{text:?}");
+        assert_eq!(diagnostics[0].range, expected);
+        let actions = server.get_code_actions(&uri, text, expected).await.unwrap();
+        let fix = preferred_quick_fix(&actions);
+        assert_eq!(apply_code_action(fix, &uri, text), text.replace("x ", "x"));
+        let ignore = actions
+            .iter()
+            .find(|action| action.title.starts_with("Ignore "))
+            .unwrap();
+        assert_eq!(
+            apply_code_action(ignore, &uri, text),
+            text.replace("x ", "x  <!-- rumdl-disable-line no-trailing-spaces -->")
+        );
+    }
+}
+
+#[tokio::test]
+async fn heading_conversion_keeps_unrelated_paragraph_endings() {
+    let server = create_test_server();
+    let mut config = crate::config::Config::default();
+    config.global.enable = vec!["MD041".into()];
+    config
+        .rules
+        .entry("MD041".into())
+        .or_default()
+        .values
+        .insert("fix".into(), toml::Value::Boolean(true));
+    *server.rumdl_config.write().await = config;
+    let uri = Url::parse("untitled:title.md").unwrap();
+    for ending in ["\r", "\r\n", "\n"] {
+        let text = format!("Title\n-----\n\none{ending}two\n");
+        let actions = server.get_code_actions(&uri, &text, Range::default()).await.unwrap();
+        let fix = preferred_quick_fix(&actions);
+        assert_eq!(
+            apply_code_action(fix, &uri, &text),
+            format!("# Title\n\none{ending}two\n")
+        );
+    }
+}
+
+async fn assert_editor_fixes(server: &RumdlLanguageServer, text: &str, expected: &str) {
+    let uri = Url::parse("untitled:mixed.md").unwrap();
+    let range = Range::new(Position::default(), server.get_end_position(text));
+    let actions = server.get_code_actions(&uri, text, range).await.unwrap();
+    let quick = apply_code_action(preferred_quick_fix(&actions), &uri, text);
+    let all = fix_all_text(server, &uri, text).await.unwrap();
+    let formatted = server.apply_all_fixes(&uri, text).await.unwrap().unwrap();
+    assert_eq!(quick, expected, "quick fix");
+    assert_eq!(all, expected, "Fix All");
+    assert_eq!(formatted, expected, "formatting");
+}
+
+#[tokio::test]
+async fn mixed_endings_keep_a_blank_line_before_a_setext_heading() {
+    let server = create_test_server();
+    server.rumdl_config.write().await.global.enable = vec!["MD090".into()];
+    assert_editor_fixes(&server, "Prose\r***\n\nNext\n====\n", "Prose\r\r\nNext\n====\n").await;
+}
+
+#[tokio::test]
+async fn mixed_endings_survive_footnotes_moving_around_a_paragraph() {
+    let server = create_test_server();
+    server.rumdl_config.write().await.global.enable = vec!["MD067".into()];
+    assert_editor_fixes(
+        &server,
+        "Refs[^a][^b].\n\n[^b]: B\n\n    Continued B.\n\nKeep this paragraph.\r\n\n[^a]: A\n",
+        "Refs[^a][^b].\n\n[^a]: A\n\nKeep this paragraph.\r\n\n[^b]: B\n\n    Continued B.\n",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn mixed_endings_keep_the_separators_between_footnote_slots() {
+    let server = create_test_server();
+    server.rumdl_config.write().await.global.enable = vec!["MD067".into()];
+    assert_editor_fixes(
+        &server,
+        "Refs[^a][^b].\n\n[^b]: B\n\nKeep.\n\n[^a]: A\r\n",
+        "Refs[^a][^b].\n\n[^a]: A\n\nKeep.\n\n[^b]: B\r\n",
+    )
+    .await;
+    assert_editor_fixes(
+        &server,
+        "Refs[^a][^b].\n\n[^b]: B\n\n    Continued B.\r\n\nKeep.\r\n\n[^a]: A\n",
+        "Refs[^a][^b].\n\n[^a]: A\r\n\nKeep.\r\n\n[^b]: B\n\n    Continued B.\n",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn mixed_endings_move_the_inside_of_each_footnote_as_one_block() {
+    let server = create_test_server();
+    server.rumdl_config.write().await.global.enable = vec!["MD067".into()];
+    for (before, after) in [
+        ("[^b]: B\n    more\r\n[^a]: A\n", "[^a]: A\r\n[^b]: B\n    more\n"),
+        ("[^b]: B\n\r\n[^a]: A\n", "[^a]: A\n\r\n[^b]: B\n"),
+        (
+            "[^b]: B\n    one\n    two\n\r\n[^a]: A\n",
+            "[^a]: A\n\r\n[^b]: B\n    one\n    two\n",
+        ),
+        (
+            "[^b]: B\r\n\n    \u{a0}\n\n[^a]: A\n",
+            "[^a]: A\n\n[^b]: B\r\n\n    \u{a0}\n",
+        ),
+        (
+            "[^b]: B\n\r\n    more\n\n[^a]: A\n",
+            "[^a]: A\n\n[^b]: B\n\r\n    more\n",
+        ),
+    ] {
+        assert_editor_fixes(
+            &server,
+            &format!("Refs[^a][^b].\n\n{before}"),
+            &format!("Refs[^a][^b].\n\n{after}"),
+        )
+        .await;
+    }
+    // The nested definition occupies the same slot as its parent.
+    assert_editor_fixes(
+        &server,
+        "Refs[^a][^c][^b].\n\n[^b]: > [^x]: X\r\n\n[^c]: C\n\n[^a]: A\n",
+        "Refs[^a][^c][^b].\n\n[^a]: A\r\n\n[^c]: C\n\n[^b]: > [^x]: X\n",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn mixed_endings_stay_at_each_table_destination_when_sorting() {
+    let server = create_test_server();
+    let mut config = crate::config::Config::default();
+    config.global.enable = vec!["MD096".into()];
+    config
+        .rules
+        .entry("MD096".into())
+        .or_default()
+        .values
+        .insert("column".into(), toml::Value::String("Name".into()));
+    *server.rumdl_config.write().await = config;
+    for ending in ["\r", "\r\n", "\n"] {
+        assert_editor_fixes(
+            &server,
+            &format!("| Name |\r\n| --- |\n| Zulu |{ending}| Alpha |\n"),
+            &format!("| Name |\r\n| --- |\n| Alpha |{ending}| Zulu |\n"),
+        )
+        .await;
+    }
+    assert_editor_fixes(
+        &server,
+        "| Name |\n| --- |\r\n| B |\n| C |\n| A |\n",
+        "| Name |\n| --- |\r\n| A |\n| B |\n| C |\n",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn adjacent_deletions_keep_the_one_requested_blank_line() {
+    let server = create_test_server();
+    let mut config = crate::config::Config::default();
+    config.global.enable = vec!["MD022".into()];
+    config
+        .rules
+        .entry("MD022".into())
+        .or_default()
+        .values
+        .insert("lines-above-mode".into(), toml::Value::String("exact".into()));
+    *server.rumdl_config.write().await = config;
+    let uri = Url::parse("untitled:spacing.md").unwrap();
+    for text in ["Text\r\r\n\n\r\n# Heading\n", "Text\r\r\n\r\n\n# Heading\n"] {
+        let range = Range::new(Position::default(), Position::new(4, 0));
+        let actions = server.get_code_actions(&uri, text, range).await.unwrap();
+        let fixed = apply_code_action(preferred_quick_fix(&actions), &uri, text);
+        assert_eq!(fixed, "Text\r\r\n# Heading\n");
+        assert!(server.lint_document(&uri, &fixed, false).await.unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn removing_whitespace_between_cr_and_lf_preserves_the_blank_line() {
+    let server = create_test_server();
+    server.rumdl_config.write().await.global.enable = vec!["MD009".into()];
+    let uri = Url::parse("untitled:blank.md").unwrap();
+    let text = "a\r \nb";
+    let expected = "a\r\r\nb";
+    let range = Range::new(Position::new(1, 0), Position::new(1, 1));
+    let actions = server.get_code_actions(&uri, text, range).await.unwrap();
+    for kind in [CodeActionKind::QUICKFIX, CodeActionKind::new("source.fixAll.rumdl")] {
+        let action = actions
+            .iter()
+            .find(|action| action.kind.as_ref() == Some(&kind) && action.title.starts_with("Fix"))
+            .unwrap();
+        assert_eq!(apply_code_action(action, &uri, text), expected, "{kind:?}");
+    }
+    assert_eq!(
+        server.apply_all_fixes(&uri, text).await.unwrap().as_deref(),
+        Some(expected)
+    );
+    assert_eq!(
+        range_format("a\r \nb\n", (1, 0), (2, 0)).await,
+        vec![line_edit((1, 0), (2, 0), "\r\n")]
+    );
+}
+
+#[tokio::test]
 async fn test_document_formatting() {
     let server = create_test_server();
     let uri = Url::parse("file:///test.md").unwrap();
@@ -2439,77 +2719,6 @@ fn test_apply_formatting_options_keep_crlf_line_endings() {
         crate::config::MarkdownFlavor::Standard,
     );
     assert_eq!(result, "hello\r\nworld\r\n");
-}
-
-#[test]
-fn test_code_action_kind_filtering() {
-    // Test the hierarchical code action kind matching used in code_action handler
-    // LSP spec: source.fixAll.rumdl should match requests for source.fixAll
-
-    let matches = |action_kind: &str, requested: &str| -> bool { action_kind.starts_with(requested) };
-
-    // source.fixAll.rumdl matches source.fixAll (parent kind)
-    assert!(matches("source.fixAll.rumdl", "source.fixAll"));
-
-    // source.fixAll.rumdl matches source.fixAll.rumdl (exact match)
-    assert!(matches("source.fixAll.rumdl", "source.fixAll.rumdl"));
-
-    // source.fixAll.rumdl matches source (grandparent kind)
-    assert!(matches("source.fixAll.rumdl", "source"));
-
-    // quickfix matches quickfix (exact match)
-    assert!(matches("quickfix", "quickfix"));
-
-    // source.fixAll.rumdl does NOT match quickfix
-    assert!(!matches("source.fixAll.rumdl", "quickfix"));
-
-    // quickfix does NOT match source.fixAll
-    assert!(!matches("quickfix", "source.fixAll"));
-
-    // source.fixAll does NOT match source.fixAll.rumdl (child is more specific)
-    assert!(!matches("source.fixAll", "source.fixAll.rumdl"));
-}
-
-#[test]
-fn test_code_action_kind_filter_with_empty_array() {
-    // LSP spec: "If provided with no kinds, all supported kinds are returned"
-    // An empty array should be treated the same as None (return all actions)
-
-    let filter_actions = |kinds: Option<Vec<&str>>| -> bool {
-        // Simulates our filtering logic
-        if let Some(ref k) = kinds
-            && !k.is_empty()
-        {
-            // Would filter
-            false
-        } else {
-            // Return all
-            true
-        }
-    };
-
-    // None returns all actions
-    assert!(filter_actions(None));
-
-    // Empty array returns all actions (per LSP spec)
-    assert!(filter_actions(Some(vec![])));
-
-    // Non-empty array triggers filtering
-    assert!(!filter_actions(Some(vec!["source.fixAll"])));
-}
-
-#[test]
-fn test_code_action_kind_constants() {
-    // Verify our custom code action kind string matches LSP conventions
-    let fix_all_rumdl = CodeActionKind::new("source.fixAll.rumdl");
-    assert_eq!(fix_all_rumdl.as_str(), "source.fixAll.rumdl");
-
-    // Verify it's a sub-kind of SOURCE_FIX_ALL
-    assert!(
-        fix_all_rumdl
-            .as_str()
-            .starts_with(CodeActionKind::SOURCE_FIX_ALL.as_str())
-    );
 }
 
 // ==================== Completion Tests ====================
@@ -12415,6 +12624,19 @@ async fn test_apply_all_fixes_keeps_the_documents_line_endings() {
     // A CRLF document with nothing to fix must not be reported as changed.
     let clean_crlf = "# Title\r\n\r\nText\r\n\r\n- item\r\n";
     assert_eq!(server.apply_all_fixes(&uri, clean_crlf).await.unwrap(), None);
+
+    for (input, expected) in [
+        ("# Title\r\rText\r- item\r", "# Title\r\rText\r\r- item\r"),
+        ("# Title\r\n\r\nText\r- item\n", "# Title\r\n\r\nText\r\r- item\n"),
+    ] {
+        let fixed = server.apply_all_fixes(&uri, input).await.unwrap().unwrap();
+        assert_eq!(fixed, expected);
+        assert_eq!(server.apply_all_fixes(&uri, &fixed).await.unwrap(), None);
+        let range = Range::new(Position::new(3, 0), Position::new(3, 6));
+        let actions = server.get_code_actions(&uri, input, range).await.unwrap();
+        let fix = preferred_quick_fix(&actions);
+        assert_eq!(apply_code_action(fix, &uri, input), expected);
+    }
 }
 
 /// A buffer with mixed endings keeps each untouched line's ending through
@@ -13043,6 +13265,54 @@ async fn wait_for_index_ready(server: &RumdlLanguageServer) {
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
     panic!("workspace index never became ready");
+}
+
+#[tokio::test]
+async fn hover_and_definition_agree_with_the_index_after_a_carriage_return() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().resolve_like_server();
+    let source = root.join("source.md");
+    std::fs::write(&source, "# Source\rabc\n[x](other.md#target)").unwrap();
+    std::fs::write(root.join("other.md"), "intro\rmore\n# Target\n").unwrap();
+    let server = create_test_server();
+    *server.workspace_roots.write().await = vec![root];
+    assert!(server.queue_index_update(IndexUpdate::FullRescan).await);
+    wait_for_index_ready(&server).await;
+
+    let uri = Url::from_file_path(source).unwrap();
+    let position = Position::new(2, 9);
+    let hover = server.handle_hover(&uri, position).await.unwrap();
+    let HoverContents::Markup(markup) = hover.contents else {
+        panic!("expected markup")
+    };
+    assert_eq!(markup.value, "**other.md**\n\n# Target");
+    let Some(GotoDefinitionResponse::Scalar(location)) = server.handle_goto_definition(&uri, position).await else {
+        panic!("expected a target")
+    };
+    assert_eq!(location.range.start, Position::new(2, 0));
+}
+
+#[tokio::test]
+async fn cross_file_warning_uses_the_same_editor_lines_as_local_diagnostics() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().resolve_like_server();
+    let source = root.join("source.md");
+    let text = "a\rabc\n🎉 [x](other.md#missing)";
+    std::fs::write(&source, text).unwrap();
+    std::fs::write(root.join("other.md"), "# Target\n").unwrap();
+    let server = create_test_server();
+    *server.workspace_roots.write().await = vec![root];
+    server.rumdl_config.write().await.global.enable = vec!["MD051".into()];
+    assert!(server.queue_index_update(IndexUpdate::FullRescan).await);
+    wait_for_index_ready(&server).await;
+
+    let uri = Url::from_file_path(source).unwrap();
+    let diagnostics = server.lint_document(&uri, text, false).await.unwrap();
+    let warning = diagnostics
+        .iter()
+        .find(|d| d.code == Some(NumberOrString::String("MD051".into())))
+        .unwrap();
+    assert_eq!(warning.range.start, Position::new(2, 3));
 }
 
 /// Wait until one indexed file reaches a caller-defined state.
@@ -13843,6 +14113,891 @@ async fn test_reflow_action_on_crlf_document_matches_the_lf_action() {
         lf_edit.new_text.replace('\n', "\r\n"),
         "the CRLF action must reflow in the document's own line ending"
     );
+}
+
+#[tokio::test]
+async fn reflow_preserves_editor_boundaries_across_a_lone_cr() {
+    let server = create_test_server();
+    server.rumdl_config.write().await.global.enable = vec!["MD013".into()];
+    let uri = Url::parse("untitled:marked.md").unwrap();
+    let first = format!("{}🎉", "word ".repeat(35));
+    for (prefix, start, end) in [
+        ("\u{feff}", Position::new(0, 1), Position::new(1, 6)),
+        ("# T\n\r\n", Position::new(2, 0), Position::new(3, 6)),
+    ] {
+        let text = format!("{prefix}{first}\rend 🦁");
+        let range = Range::new(start, end);
+        let actions = server.get_code_actions(&uri, &text, range).await.unwrap();
+        let action = actions.iter().find(|a| a.title == "Reflow paragraph").unwrap();
+        let edit = &action.edit.as_ref().unwrap().changes.as_ref().unwrap()[&uri][0];
+        assert_eq!(edit.range, range);
+        let applied = apply_code_action(action, &uri, &text);
+        let body = applied.strip_prefix(prefix).unwrap();
+        assert!(body.contains('\r'));
+        assert_eq!(body.replace('\r', " "), format!("{first} end 🦁"));
+    }
+}
+
+#[tokio::test]
+async fn ignore_line_protects_code_and_still_suppresses_adjacent_prose() {
+    let server = create_test_server();
+    server.rumdl_config.write().await.global.enable = vec!["MD013".into()];
+    let uri = Url::parse("untitled:ignore.md").unwrap();
+    let words = format!("{}end", "word ".repeat(24));
+    for (block, code_line) in [
+        (format!("~~~python\nprint(\"{words}\")\n~~~"), 1),
+        (format!("> ```text\n> {words}\n> ```"), 1),
+        (format!("    {words}"), 0),
+    ] {
+        let text = format!("\u{feff}{block}\n\n{words}").replace('\n', "\r\n");
+        let last = server.get_end_position(&text);
+        let before = server.lint_document(&uri, &text, true).await.unwrap();
+        let lines = |diagnostics: &[Diagnostic]| diagnostics.iter().map(|d| d.range.start.line).collect::<Vec<_>>();
+        assert_eq!(lines(&before), [code_line, last.line]);
+        let actions = server
+            .get_code_actions(&uri, &text, Range::new(Position::default(), last))
+            .await
+            .unwrap();
+        let ignores: Vec<_> = actions.iter().filter(|a| a.title.starts_with("Ignore ")).collect();
+        assert_eq!(ignores.len(), 1, "{block:?}");
+        let edited = apply_code_action(ignores[0], &uri, &text);
+        assert_eq!(edited, format!("{text} <!-- rumdl-disable-line line-length -->"));
+        let after = server.lint_document(&uri, &edited, true).await.unwrap();
+        assert_eq!(lines(&after), [code_line]);
+    }
+}
+
+#[tokio::test]
+async fn ignore_line_protects_opening_and_closing_fences_but_keeps_both_fixes() {
+    let server = md048_server("backtick").await;
+    let uri = Url::parse("untitled:fences.md").unwrap();
+    let text = "~~~text\ncode\n~~~";
+    for line in [0, 2] {
+        let cursor = Position::new(line, 0);
+        let actions = server
+            .get_code_actions(&uri, text, Range::new(cursor, cursor))
+            .await
+            .unwrap();
+        assert!(actions.iter().all(|a| !a.title.starts_with("Ignore ")));
+        let fix = actions.iter().find(|a| a.title.starts_with("Fix: ")).unwrap();
+        assert_eq!(apply_code_action(fix, &uri, text), "```text\ncode\n```");
+    }
+}
+
+#[tokio::test]
+async fn ignore_line_checks_the_insertion_point_in_multiline_code() {
+    let server = create_test_server();
+    server.rumdl_config.write().await.global.enable = vec!["MD013".into()];
+    let uri = Url::parse("untitled:span.md").unwrap();
+    let words = format!("{}end", "word ".repeat(24));
+    let text = format!("\u{feff}É `{words}\r\n{words}\r\n{words}`");
+    let all = Range::new(Position::default(), server.get_end_position(&text));
+    let before = server.lint_document(&uri, &text, true).await.unwrap();
+    assert_eq!(before.len(), 3);
+    let actions = server.get_code_actions(&uri, &text, all).await.unwrap();
+    let ignores: Vec<_> = actions.iter().filter(|a| a.title.starts_with("Ignore ")).collect();
+    assert_eq!(ignores.len(), 1);
+    let edited = apply_code_action(ignores[0], &uri, &text);
+    assert_eq!(edited, format!("{text} <!-- rumdl-disable-line line-length -->"));
+    let after = server.lint_document(&uri, &edited, true).await.unwrap();
+    let lines: Vec<_> = after.iter().map(|d| d.range.start.line).collect();
+    assert_eq!(lines, [0, 1]);
+}
+
+#[tokio::test]
+async fn ignore_line_protects_code_after_literal_markers() {
+    use crate::config::MarkdownFlavor;
+
+    let uri = Url::parse("untitled:markers.md").unwrap();
+    let words = format!("{}end", "word ".repeat(24));
+    let fence = format!("~~~\n{words}\n~~~");
+    let indented = format!("    {words}");
+    for (flavor, prefix, code) in [
+        (MarkdownFlavor::Standard, "---\nexample: |\n  ~~~\n---\n\n", &fence),
+        (MarkdownFlavor::Kramdown, "{::comment}\n~~~\n{:/comment}\n\n", &fence),
+        (
+            MarkdownFlavor::Standard,
+            "+++\ndescription = '''\n- item\n'''\n+++\n\n",
+            &indented,
+        ),
+        (
+            MarkdownFlavor::Kramdown,
+            "{::comment}\n- item\n{:/comment}\n\n",
+            &indented,
+        ),
+    ] {
+        let server = create_test_server();
+        {
+            let mut config = server.rumdl_config.write().await;
+            config.global.enable = vec!["MD013".into()];
+            config.global.flavor = flavor;
+        }
+        let text = format!("{prefix}{code}");
+        let before = server.lint_document(&uri, &text, true).await.unwrap();
+        assert_eq!(before.len(), 1);
+        let cursor = before[0].range;
+        let actions = server.get_code_actions(&uri, &text, cursor).await.unwrap();
+        assert!(
+            actions.iter().all(|a| !a.title.starts_with("Ignore ")),
+            "{flavor}: {text:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn ignore_line_after_a_front_matter_fence_only_edits_body_prose() {
+    let server = create_test_server();
+    server.rumdl_config.write().await.global.enable = vec!["MD013".into()];
+    let uri = Url::parse("untitled:markers.md").unwrap();
+    let words = format!("{}end", "word ".repeat(24));
+    let text = format!("---\nexample: |\n  ~~~\n---\n\n~~~\n{words}\n~~~\n\n{words}");
+    let all = Range::new(Position::default(), server.get_end_position(&text));
+    let actions = server.get_code_actions(&uri, &text, all).await.unwrap();
+    let ignores: Vec<_> = actions.iter().filter(|a| a.title.starts_with("Ignore ")).collect();
+    assert_eq!(ignores.len(), 1);
+    let edited = apply_code_action(ignores[0], &uri, &text);
+    assert_eq!(edited, format!("{text} <!-- rumdl-disable-line line-length -->"));
+    let after = server.lint_document(&uri, &edited, true).await.unwrap();
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0].range.start.line, 6);
+}
+
+#[tokio::test]
+async fn ignore_line_in_mkdocs_admonition_distinguishes_prose_from_code() {
+    let server = create_test_server();
+    {
+        let mut config = server.rumdl_config.write().await;
+        config.global.enable = vec!["MD013".into()];
+        config.global.flavor = crate::config::MarkdownFlavor::MkDocs;
+    }
+    let uri = Url::parse("untitled:note.md").unwrap();
+    let words = format!("{}end", "word ".repeat(24));
+    let text = format!("---\ntitle: Page\n---\n\n!!! note\n\n    ~~~python\n    {words}\n    ~~~\n\n    {words}");
+    let all = Range::new(Position::default(), server.get_end_position(&text));
+    let before = server.lint_document(&uri, &text, true).await.unwrap();
+    assert_eq!(before.len(), 2);
+    let actions = server.get_code_actions(&uri, &text, all).await.unwrap();
+    let ignores: Vec<_> = actions.iter().filter(|a| a.title.starts_with("Ignore ")).collect();
+    assert_eq!(ignores.len(), 1);
+    let edited = apply_code_action(ignores[0], &uri, &text);
+    assert_eq!(edited, format!("{text} <!-- rumdl-disable-line line-length -->"));
+    let after = server.lint_document(&uri, &edited, true).await.unwrap();
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0].range.start.line, 7);
+}
+
+#[tokio::test]
+async fn ignore_line_keeps_myst_note_prose_editable_after_metadata() {
+    let server = create_test_server();
+    {
+        let mut config = server.rumdl_config.write().await;
+        config.global.enable = vec!["MD013".into()];
+        config.global.flavor = crate::config::MarkdownFlavor::MyST;
+    }
+    let uri = Url::parse("untitled:note.md").unwrap();
+    let text = format!("---\nx: 1\n---\n\n```{{note}}\n{}end\n```", "word ".repeat(24));
+    let all = Range::new(Position::default(), server.get_end_position(&text));
+    let actions = server.get_code_actions(&uri, &text, all).await.unwrap();
+    let ignore = actions.iter().find(|a| a.title.starts_with("Ignore ")).unwrap();
+    let edited = apply_code_action(ignore, &uri, &text);
+    assert!(server.lint_document(&uri, &edited, true).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn md013_action_respects_withheld_edits_and_safe_siblings() {
+    for reflow in [false, true] {
+        for (flavor, width, protected) in [
+            (
+                "pandoc",
+                26,
+                "- Outer\n\n  - Nested\n\n  alpha beta gamma delta (a) before",
+            ),
+            ("quarto", 26, "> - Intro\n>   (a) before and after the long afternoon."),
+            ("mkdocs", 20, "Here are many words to reflow\t\nthis is a line."),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().resolve_like_server();
+            std::fs::write(
+                root.join(".rumdl.toml"),
+                format!(
+                    "[global]\nenable=['MD013']\nflavor='{flavor}'\n[MD013]\nline-length={width}\nreflow={reflow}\n"
+                ),
+            )
+            .unwrap();
+            let file = root.join("test.md");
+            let prose = "A separate line of prose that still wraps.";
+            let text = format!("\u{feff}{protected}\n\n{prose}\n").replace('\n', "\r\n");
+            std::fs::write(&file, &text).unwrap();
+            let uri = Url::from_file_path(file).unwrap();
+            let server = create_test_server();
+            server.workspace_roots.write().await.push(root.clone());
+            let diagnostics = server.lint_document(&uri, &text, true).await.unwrap();
+            assert_eq!(diagnostics.len(), 2, "{flavor} {reflow} {diagnostics:?}");
+            let actions = server
+                .get_code_actions(&uri, &text, diagnostics[0].range)
+                .await
+                .unwrap();
+            assert!(
+                actions
+                    .iter()
+                    .all(|a| a.title != "Reflow paragraph" && !a.title.starts_with("Fix: ")),
+                "{flavor} {reflow} {actions:?}"
+            );
+            let actions = server
+                .get_code_actions(&uri, &text, diagnostics[1].range)
+                .await
+                .unwrap();
+            let action = actions
+                .iter()
+                .find(|a| {
+                    if reflow {
+                        a.title.starts_with("Fix: ")
+                    } else {
+                        a.title == "Reflow paragraph"
+                    }
+                })
+                .unwrap_or_else(|| panic!("{flavor} {reflow} {actions:?}"));
+            let expected = if width == 20 {
+                "A separate line of\r\nprose that still\r\nwraps."
+            } else {
+                "A separate line of prose\r\nthat still wraps."
+            };
+            assert_eq!(apply_code_action(action, &uri, &text), text.replace(prose, expected));
+        }
+    }
+}
+
+#[tokio::test]
+async fn manual_reflow_keeps_nested_headings_on_the_note_marker() {
+    let server = create_test_server();
+    server.rumdl_config.write().await.global.enable = vec!["MD013".into()];
+    let uri = Url::parse("untitled:note.md").unwrap();
+    let prose = "This is an example of a long paragraph which is very long and should wrap normally into two lines.";
+    for marker in ["## ", "- # ", "> # ", "- > ## ", "> - ### ", "- ", "> ", ""] {
+        let text = format!("See[^x].\n\n[^x]: {marker}{prose}\n");
+        let cursor = Position::new(2, 85);
+        let actions = server
+            .get_code_actions(&uri, &text, Range::new(cursor, cursor))
+            .await
+            .unwrap();
+        assert_eq!(
+            actions.iter().any(|a| a.title == "Reflow paragraph"),
+            !marker.contains('#'),
+            "{text}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn manual_reflow_preserves_blocks_in_quoted_items() {
+    let server = create_test_server();
+    server.rumdl_config.write().await.global.enable = vec!["MD013".into()];
+    let uri = Url::parse("untitled:quote.md").unwrap();
+    let prose = "This is an example of a long paragraph which is very long and should wrap normally into two lines.";
+    for note in ["", "\nText.[^1]\n\n[^1]: Note.\n"] {
+        for (tag, end) in [
+            ("## ", ""),
+            ("<div>", "</div>"),
+            ("<pre>", "</pre>"),
+            ("<textarea>", "</textarea>"),
+            ("<script>", "</script>"),
+            ("", ""),
+        ] {
+            let text = format!("> - {tag}{prose}{end}\n{note}");
+            let cursor = Position::new(0, 85);
+            let actions = server
+                .get_code_actions(&uri, &text, Range::new(cursor, cursor))
+                .await
+                .unwrap();
+            let reflow = actions.iter().find(|a| a.title == "Reflow paragraph");
+            if tag.is_empty() {
+                assert_eq!(
+                    apply_code_action(reflow.unwrap(), &uri, &text),
+                    text.replace("wrap normally", "wrap\n>   normally")
+                );
+            } else {
+                assert!(reflow.is_none(), "{text}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn manual_reflow_resolves_enclosing_fences_in_combined_edits() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().resolve_like_server();
+    std::fs::write(
+        root.join(".rumdl.toml"),
+        "[global]\nenable=['MD013']\nflavor='pandoc'\n[MD013]\nline-length=40\nreflow=false\n",
+    )
+    .unwrap();
+    let server = create_test_server();
+    server.workspace_roots.write().await.push(root.clone());
+    let file = root.join("notes.md");
+    let uri = Url::from_file_path(&file).unwrap();
+    let text = "> ~~~\n[^1]: sample\n~~~\n\n[^2]: This footnote has enough ordinary words to exceed the limit.\n\n[^3]: Note\n\n    # Title - one\n";
+    std::fs::write(&file, text).unwrap();
+    let cursor = Position::new(4, 45);
+    let actions = server
+        .get_code_actions(&uri, text, Range::new(cursor, cursor))
+        .await
+        .unwrap();
+    let reflow = actions.iter().find(|a| a.title == "Reflow paragraph").unwrap();
+    assert_eq!(
+        apply_code_action(reflow, &uri, text),
+        text.replace("ordinary words", "ordinary\n    words")
+    );
+}
+
+#[tokio::test]
+async fn manual_reflow_keeps_unicode_spaces_in_list_text() {
+    let server = create_test_server();
+    server.rumdl_config.write().await.global.enable = vec!["MD013".into()];
+    let uri = Url::parse("untitled:indent.md").unwrap();
+    let long = "one two three four five six seven eight nine ten ".repeat(2);
+    for gap in ['\u{a0}', '\u{202f}', '\u{3000}'] {
+        let text = format!("{long}end.\n\n- Item\n  > quote\n\n  {gap}Hello {long}end.\n   words here\n");
+        for line in [0, 5] {
+            let cursor = Position::new(line, 84);
+            let actions = server
+                .get_code_actions(&uri, &text, Range::new(cursor, cursor))
+                .await
+                .unwrap();
+            let reflow = actions.iter().find(|a| a.title == "Reflow paragraph").unwrap();
+            let output = apply_code_action(reflow, &uri, &text);
+            assert_eq!(output.matches(gap).count(), 1);
+            assert!(output.contains(&format!("\n  {gap}Hello ")));
+            assert_eq!(output.starts_with(&format!("{long}end.\n")), line == 5);
+        }
+    }
+}
+
+#[tokio::test]
+async fn manual_reflow_keeps_complete_multiline_reference_definitions() {
+    let server = create_test_server();
+    server.rumdl_config.write().await.global.enable = vec!["MD013".into()];
+    let uri = Url::parse("untitled:link.md").unwrap();
+    let text = format!("[link]:\n    /url \"{}end\"\nRead [link] here.\n", "word ".repeat(16));
+    let cursor = Position::new(1, 84);
+    let actions = server
+        .get_code_actions(&uri, &text, Range::new(cursor, cursor))
+        .await
+        .unwrap();
+    assert!(!actions.iter().any(|a| a.title == "Reflow paragraph"));
+}
+
+#[tokio::test]
+async fn manual_reflow_keeps_openers_at_hard_breaks() {
+    let server = create_test_server();
+    server.rumdl_config.write().await.global.enable = vec!["MD013".into()];
+    let uri = Url::parse("untitled:break.md").unwrap();
+    let prose = "This is an example of a long paragraph which is very long and should wrap normally into two lines.";
+    for (prefix, indent) in [("- \\", "  "), ("1. \\", "   "), ("[^x]: \\", "    ")] {
+        for eol in ["\n", "\r\n"] {
+            let text = format!("{prefix}{eol}{indent}{prose}{eol}");
+            let cursor = Position::new(1, 84);
+            let actions = server
+                .get_code_actions(&uri, &text, Range::new(cursor, cursor))
+                .await
+                .unwrap();
+            let reflow = actions.iter().find(|a| a.title == "Reflow paragraph").unwrap();
+            assert_eq!(
+                apply_code_action(reflow, &uri, &text),
+                text.replace("wrap normally", &format!("wrap{eol}{indent}normally"))
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn manual_reflow_keeps_mkdocs_item_counts() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().resolve_like_server();
+    std::fs::write(
+        root.join(".rumdl.toml"),
+        "[global]\nenable=['MD013']\nflavor='mkdocs'\n[MD013]\nline-length=22\nreflow=false\n",
+    )
+    .unwrap();
+    let server = create_test_server();
+    server.workspace_roots.write().await.push(root.clone());
+    let file = root.join("items.md");
+    let uri = Url::from_file_path(&file).unwrap();
+    for prefix in ["- ", "> - "] {
+        for marker in ["2.", "a."] {
+            let text = format!("{prefix}Please see example {marker} Then continue reading.\n");
+            std::fs::write(&file, &text).unwrap();
+            let cursor = Position::new(0, 27);
+            let actions = server
+                .get_code_actions(&uri, &text, Range::new(cursor, cursor))
+                .await
+                .unwrap();
+            assert_eq!(
+                actions.iter().any(|a| a.title == "Reflow paragraph"),
+                marker == "a.",
+                "{text}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn manual_reflow_keeps_structural_mkdocs_content_and_uses_the_paragraph_margin() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().resolve_like_server();
+    std::fs::write(
+        root.join(".rumdl.toml"),
+        "[global]\nenable=['MD013']\nflavor='mkdocs'\n[MD013]\nline-length=28\nreflow=false\n",
+    )
+    .unwrap();
+    let server = create_test_server();
+    server.workspace_roots.write().await.push(root.clone());
+    let file = root.join("note.md");
+    let uri = Url::from_file_path(&file).unwrap();
+    let prose = "This sentence wraps onto two lines.";
+    for (prefix, tail, line, editable) in [
+        ("!!! note\n    ", "  \n    Next.", 1, false),
+        ("!!! note\n    ", "\n    : Description", 1, false),
+        ("- Item\n\n    !!! note\n        - First\n        - ", "", 4, false),
+        ("- Item\n\n    !!! note\n        ## ", "", 3, false),
+        ("- Item\n\n    !!! note\n            code\n\n        ", "", 5, true),
+    ] {
+        let text = format!("{prefix}{prose}{tail}\n");
+        std::fs::write(&file, &text).unwrap();
+        let cursor = Position::new(line, 30);
+        let actions = server
+            .get_code_actions(&uri, &text, Range::new(cursor, cursor))
+            .await
+            .unwrap();
+        let reflow = actions.iter().find(|a| a.title == "Reflow paragraph");
+        assert_eq!(reflow.is_some(), editable, "{text}");
+        if let Some(action) = reflow {
+            assert_eq!(
+                apply_code_action(action, &uri, &text),
+                text.replace("wraps onto", "wraps\n        onto")
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn manual_reflow_preserves_unselected_list_admonition_spacing() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().resolve_like_server();
+    std::fs::write(
+        root.join(".rumdl.toml"),
+        "[global]\nenable=['MD013']\nflavor='mkdocs'\n[MD013]\nline-length=40\nreflow=false\n",
+    )
+    .unwrap();
+    let server = create_test_server();
+    server.workspace_roots.write().await.push(root.clone());
+    let file = root.join("list.md");
+    let uri = Url::from_file_path(&file).unwrap();
+    let prose = "    This continuation paragraph is long enough to need wrapping.";
+    for gap in ["", "\n"] {
+        let note = format!("    !!! note\n{gap}        Body text.");
+        for body in [format!("{note}\n\n{prose}"), format!("{prose}\n\n{note}")] {
+            for eol in ["\n", "\r\n"] {
+                let text = format!("- Short.\n\n{body}\n").replace('\n', eol);
+                std::fs::write(&file, &text).unwrap();
+                let diagnostics = server.lint_document(&uri, &text, true).await.unwrap();
+                assert_eq!(diagnostics.len(), 1);
+                let actions = server
+                    .get_code_actions(&uri, &text, diagnostics[0].range)
+                    .await
+                    .unwrap();
+                let reflow = actions.iter().find(|a| a.title == "Reflow paragraph").unwrap();
+                assert_eq!(
+                    apply_code_action(reflow, &uri, &text),
+                    text.replace("long enough", &format!("long{eol}    enough"))
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn manual_reflow_targets_only_selected_list_prose() {
+    let server = create_test_server();
+    server.rumdl_config.write().await.global.enable = vec!["MD013".into()];
+    let uri = Url::parse("untitled:list.md").unwrap();
+    let first = "After many attempts today, we all came through! After many attempts today, we all came through!";
+    let last = first.replace("today", "again");
+    let text = format!(
+        "# Test\n\n- {first}\n\n  ~~~text\n  {}\n  ~~~\n\n  {last}\n",
+        "literal code ".repeat(8).trim()
+    );
+    let diagnostics = server.lint_document(&uri, &text, true).await.unwrap();
+    assert_eq!(diagnostics.len(), 3);
+    for diagnostic in diagnostics {
+        let actions = server.get_code_actions(&uri, &text, diagnostic.range).await.unwrap();
+        let reflow = actions.iter().find(|a| a.title == "Reflow paragraph");
+        match diagnostic.range.start.line {
+            5 => assert!(reflow.is_none()),
+            line @ (2 | 8) => {
+                let prose = if line == 2 { first } else { &last };
+                let split = prose.rfind("we all").unwrap();
+                let wrapped = format!("{}\n  {}", &prose[..split + 2], &prose[split + 3..]);
+                assert_eq!(
+                    apply_code_action(reflow.unwrap(), &uri, &text),
+                    text.replace(prose, &wrapped)
+                );
+            }
+            other => panic!("unexpected diagnostic at {other}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn md013_action_never_targets_a_retained_paragraph_in_a_list() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().resolve_like_server();
+    std::fs::write(
+        root.join(".rumdl.toml"),
+        "[global]\nenable=['MD013']\nflavor='pandoc'\n[MD013]\nline-length=20\nreflow=false\n",
+    )
+    .unwrap();
+    let file = root.join("list.md");
+    let uri = Url::from_file_path(&file).unwrap();
+    let server = create_test_server();
+    server.workspace_roots.write().await.push(root.clone());
+    for first in [
+        "- Consider this case (a) before choosing an answer.",
+        "- Here are many words to reflow\t\n  this is a line.",
+    ] {
+        let text = format!("{first}\n\n  This is a separate paragraph here.\n");
+        std::fs::write(&file, &text).unwrap();
+        let diagnostics = server.lint_document(&uri, &text, true).await.unwrap();
+        assert_eq!(diagnostics.len(), 2);
+        let protected = server
+            .get_code_actions(&uri, &text, diagnostics[0].range)
+            .await
+            .unwrap();
+        assert!(protected.iter().any(|a| a.title.starts_with("Ignore ")));
+        assert!(!protected.iter().any(|a| a.title == "Reflow paragraph"), "{first}");
+        for range in [
+            diagnostics[1].range,
+            Range::new(Position::default(), server.get_end_position(&text)),
+        ] {
+            let actions = server.get_code_actions(&uri, &text, range).await.unwrap();
+            let reflow = actions.iter().find(|a| a.title == "Reflow paragraph").unwrap();
+            let selected = reflow.diagnostics.as_ref().unwrap();
+            assert_eq!(selected.len(), 1);
+            assert_eq!(selected[0].range, diagnostics[1].range);
+            assert_eq!(
+                apply_code_action(reflow, &uri, &text),
+                text.replace("separate paragraph", "separate\n  paragraph")
+            );
+        }
+    }
+    let text = "- This is a separate paragraph here.\n\n  Consider this case (a) before choosing an answer.\n\n  This is a separate paragraph here.\n";
+    std::fs::write(&file, text).unwrap();
+    let all = Range::new(Position::default(), server.get_end_position(text));
+    let actions = server.get_code_actions(&uri, text, all).await.unwrap();
+    let mut reflows = actions.iter().filter(|a| a.title == "Reflow paragraph");
+    let action = reflows.next().unwrap();
+    assert!(reflows.next().is_none());
+    let lines: Vec<_> = action
+        .diagnostics
+        .as_ref()
+        .unwrap()
+        .iter()
+        .map(|d| d.range.start.line)
+        .collect();
+    assert_eq!(lines, [0, 4]);
+    assert_eq!(
+        apply_code_action(action, &uri, text),
+        text.replace("separate paragraph", "separate\n  paragraph")
+    );
+}
+
+#[tokio::test]
+async fn manual_reflow_respects_flavor_comment_boundaries() {
+    use crate::config::MarkdownFlavor;
+
+    let uri = Url::parse("untitled:comment.md").unwrap();
+    let comment = "{::comment}\n~~~\n{:/comment}\n\n";
+    let example = "~~~\n{::comment}\n~~~\n\n";
+    let words = "word ".repeat(24);
+    let after_yaml = format!("---\nexample: |\n  ~~~\n---\n\n{comment}~~~\n{words}end\n~~~\n\n");
+    let inline = format!("start %% {words}end %% visible\n\n");
+    for (flavor, prefix, should_reflow) in [
+        (MarkdownFlavor::Obsidian, "%%\n~~~\n%%\n\n", true),
+        (MarkdownFlavor::Obsidian, inline.as_str(), true),
+        (MarkdownFlavor::Kramdown, comment, true),
+        (MarkdownFlavor::Kramdown, example, true),
+        (MarkdownFlavor::Kramdown, after_yaml.as_str(), true),
+        (MarkdownFlavor::Standard, comment, false),
+        (MarkdownFlavor::Standard, example, true),
+    ] {
+        let text = format!("{prefix}{words}end");
+        let server = create_test_server();
+        {
+            let mut config = server.rumdl_config.write().await;
+            config.global.enable = vec!["MD013".into()];
+            config.global.flavor = flavor;
+        }
+        let all = Range::new(Position::default(), server.get_end_position(&text));
+        let actions = server.get_code_actions(&uri, &text, all).await.unwrap();
+        let mut reflows = actions.iter().filter(|a| a.title == "Reflow paragraph");
+        if should_reflow {
+            let applied = apply_code_action(reflows.next().unwrap(), &uri, &text);
+            assert_ne!(applied, text);
+            assert_eq!(
+                applied.strip_prefix(prefix).unwrap().replace('\n', " "),
+                &text[prefix.len()..]
+            );
+        }
+        assert!(reflows.next().is_none(), "{flavor}: {text:?}");
+    }
+}
+
+#[tokio::test]
+async fn manual_reflow_skips_fenced_code_and_wraps_only_the_adjacent_prose() {
+    let server = create_test_server();
+    server.rumdl_config.write().await.global.enable = vec!["MD013".into()];
+    let uri = Url::parse("untitled:fence.md").unwrap();
+    let words = "one two three four five six seven eight nine ten ".repeat(3);
+    let line = words.trim_end();
+    let fence = format!("~~~python\r\nx = 1\r\nprint(\"{line}\")\r\n~~~");
+    let text = format!("{line}\r\n{fence}\r\n{line}");
+    let all = Range::new(Position::default(), server.get_end_position(&text));
+    let actions = server.get_code_actions(&uri, &text, all).await.unwrap();
+    let reflows: Vec<_> = actions.iter().filter(|a| a.title == "Reflow paragraph").collect();
+    let starts: Vec<_> = reflows
+        .iter()
+        .map(|a| {
+            a.edit.as_ref().unwrap().changes.as_ref().unwrap()[&uri][0]
+                .range
+                .start
+                .line
+        })
+        .collect();
+    assert_eq!(starts, [0, 5]);
+    for action in reflows {
+        let applied = apply_code_action(action, &uri, &text);
+        assert!(applied.contains(&format!("\r\n{fence}\r\n")));
+        assert_ne!(applied, text);
+    }
+
+    let cursor = Position::new(3, 90);
+    let inside = server
+        .get_code_actions(&uri, &text, Range::new(cursor, cursor))
+        .await
+        .unwrap();
+    assert!(inside.iter().all(|a| a.title != "Reflow paragraph"));
+    let diagnostics = server.lint_document(&uri, &text, true).await.unwrap();
+    assert!(diagnostics.iter().any(|d| d.range.start.line == 3));
+}
+
+#[tokio::test]
+async fn reflow_targets_the_quoted_lines_after_a_hard_break() {
+    let server = create_test_server();
+    server.rumdl_config.write().await.global.enable = vec!["MD013".into()];
+    let uri = Url::parse("untitled:quote.md").unwrap();
+    let prose = "one two three four five six seven eight nine ten ".repeat(3);
+    for marker in ["  ", "\\"] {
+        let before = format!("> > Keep this line{marker}\r\n");
+        let after = "> > Next segment.";
+        let text = format!("{before}> > {}{marker}\r\n{after}", prose.trim_end());
+        let cursor = Position::new(1, 90);
+        let actions = server
+            .get_code_actions(&uri, &text, Range::new(cursor, cursor))
+            .await
+            .unwrap();
+        let reflow = actions
+            .iter()
+            .find(|a| a.title == "Reflow paragraph")
+            .expect("the quoted line after a hard break can be reflowed");
+        let edit = &reflow.edit.as_ref().unwrap().changes.as_ref().unwrap()[&uri][0];
+        assert_eq!(edit.range, Range::new(Position::new(1, 0), Position::new(2, 0)));
+        let applied = apply_code_action(reflow, &uri, &text);
+        let wrapped = applied
+            .strip_prefix(&before)
+            .unwrap()
+            .strip_suffix(&format!("{marker}\r\n{after}"))
+            .unwrap();
+        assert!(wrapped.contains("\r\n> > "));
+        assert_eq!(wrapped.replace("\r\n> > ", " "), format!("> > {}", prose.trim_end()));
+    }
+}
+
+#[tokio::test]
+async fn reflow_groups_selected_diagnostics_by_paragraph_and_keeps_line_actions() {
+    let server = create_test_server();
+    server.rumdl_config.write().await.global.enable = vec!["MD013".into()];
+    let uri = Url::parse("untitled:paragraphs.md").unwrap();
+    let long = "one two three four five six seven eight nine ten ".repeat(3);
+    let line = long.trim_end();
+    let text = format!("\u{feff}{line}\r\n{line}\r\n\r\n{line}\r\n{line}");
+    let all = Range::new(Position::default(), server.get_end_position(&text));
+    let actions = server.get_code_actions(&uri, &text, all).await.unwrap();
+    let reflows: Vec<_> = actions.iter().filter(|a| a.title == "Reflow paragraph").collect();
+    assert_eq!(reflows.len(), 2, "one reflow per paragraph");
+    let lines = |action: &CodeAction| {
+        action
+            .diagnostics
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|d| d.range.start.line)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(lines(reflows[0]), [0, 1]);
+    assert_eq!(lines(reflows[1]), [3, 4]);
+    let ignored: Vec<_> = actions
+        .iter()
+        .filter(|a| a.title.starts_with("Ignore "))
+        .map(lines)
+        .collect();
+    assert_eq!(ignored, [[0], [1], [3], [4]]);
+
+    // Both paragraphs have identical prose. Only the selected one may change.
+    let applied = apply_code_action(reflows[0], &uri, &text);
+    let first = applied
+        .strip_prefix('\u{feff}')
+        .unwrap()
+        .strip_suffix(&format!("\r\n\r\n{line}\r\n{line}"))
+        .unwrap();
+    assert_eq!(first.replace("\r\n", " "), format!("{line} {line}"));
+    let cursor = Position::new(4, 90);
+    let selected = server
+        .get_code_actions(&uri, &text, Range::new(cursor, cursor))
+        .await
+        .unwrap();
+    let single = selected.iter().find(|a| a.title == "Reflow paragraph").unwrap();
+    assert_eq!(lines(single), [4]);
+    assert_eq!(single.edit, reflows[1].edit);
+}
+
+#[tokio::test]
+async fn paragraph_reflow_code_actions_linear_complexity() {
+    #[derive(Debug, Clone, Copy)]
+    enum Document {
+        Crlf,
+        Mixed,
+        SingleParagraph,
+        AfterToml,
+        QuotedCode,
+        FencedCode,
+        IndentedSpan,
+        References,
+        Metadata,
+    }
+
+    async fn elapsed(count: u32, document: Document) -> std::time::Duration {
+        let server = create_test_server();
+        server.rumdl_config.write().await.global.enable = vec!["MD013".into()];
+        let uri = Url::parse("untitled:reflow.md").unwrap();
+        let long = format!("{}end\r\n", "word ".repeat(24));
+        let content = match document {
+            Document::Crlf => format!("{long}\r\n").repeat(count as usize),
+            Document::References => {
+                let mut text = format!("{long}\r\n").repeat(count as usize);
+                for i in 0..count {
+                    text.push_str(&format!("[ref{i}]: /url{i}\r\n"));
+                }
+                text
+            }
+            // LF blank lines put every CRLF paragraph through ending restoration.
+            Document::Mixed => format!("{long}\n").repeat(count as usize),
+            Document::SingleParagraph => long.repeat(count as usize),
+            // Without a blank line, the proposed edit would include the closing
+            // delimiter. Reject the entire span once, even for many warnings.
+            Document::AfterToml => format!("+++\r\nx = 1\r\n+++\r\n{}", long.repeat(count as usize)),
+            Document::QuotedCode => format!("> ~~~text\r\n{}> ~~~\r\n", format!("> {long}").repeat(count as usize)),
+            Document::FencedCode => format!("~~~text\r\n{}~~~\r\n", long.repeat(count as usize)),
+            Document::IndentedSpan => format!(
+                "{}> Code `a\r\n>   b` here.",
+                format!("> {long}").repeat(count as usize)
+            ),
+            Document::Metadata => {
+                // These warnings must be rejected before attempting to reflow
+                // the entire metadata block for each field.
+                let mut text = String::from("\u{feff}\u{feff}---\r\n");
+                for i in 0..count {
+                    text.push_str(&format!("key{i}: {long}"));
+                }
+                text.push_str("---\r\n");
+                text
+            }
+        };
+        // Even when every action is withheld, exercise all the warnings.
+        let diagnostics = server.lint_document(&uri, &content, true).await.unwrap();
+        assert_eq!(diagnostics.len(), count as usize, "{document:?}");
+        let end = if matches!(document, Document::References) {
+            1
+        } else {
+            content.lines().count() as u32
+        };
+        server.documents.write().await.insert(
+            uri.clone(),
+            DocumentEntry {
+                content,
+                version: Some(1),
+                from_disk: false,
+            },
+        );
+        let params = CodeActionParams {
+            text_document: TextDocumentIdentifier { uri: uri.clone() },
+            range: Range::new(Position::default(), Position::new(end, 0)),
+            context: CodeActionContext {
+                only: Some(vec![CodeActionKind::QUICKFIX]),
+                ..Default::default()
+            },
+            work_done_progress_params: WorkDoneProgressParams::default(),
+            partial_result_params: PartialResultParams::default(),
+        };
+        let mut fastest = std::time::Duration::MAX;
+        for _ in 0..3 {
+            let start = std::time::Instant::now();
+            let actions = server.code_action(params.clone()).await.unwrap().unwrap();
+            fastest = fastest.min(start.elapsed());
+            let (paragraphs, lines_per_paragraph, ignores) = match document {
+                Document::Crlf | Document::Mixed => (count, 1, count),
+                Document::References => (1, 1, 1),
+                Document::SingleParagraph => (1, count, count),
+                Document::AfterToml | Document::IndentedSpan => (0, 0, count),
+                Document::Metadata | Document::QuotedCode | Document::FencedCode => (0, 0, 0),
+            };
+            assert_eq!(actions.len(), (ignores + paragraphs) as usize, "{document:?}");
+            let mut seen = 0;
+            for action in actions {
+                let CodeActionOrCommand::CodeAction(action) = action else {
+                    panic!("expected an edit")
+                };
+                if action.title == "Reflow paragraph" {
+                    let line = seen * 2;
+                    assert_eq!(action.diagnostics.as_ref().unwrap().len(), lines_per_paragraph as usize);
+                    let edit = &action.edit.as_ref().unwrap().changes.as_ref().unwrap()[&uri][0];
+                    assert_eq!(
+                        edit.range,
+                        Range::new(Position::new(line, 0), Position::new(line + lines_per_paragraph, 0))
+                    );
+                    assert!(edit.new_text.contains("\r\nword ") && edit.new_text.ends_with("end\r\n"));
+                    seen += 1;
+                }
+            }
+            assert_eq!(seen, paragraphs);
+        }
+        fastest
+    }
+
+    for (count, document) in [
+        (100, Document::Crlf),
+        (25, Document::Metadata),
+        (300, Document::Mixed),
+        (64, Document::SingleParagraph),
+        (64, Document::AfterToml),
+        (128, Document::QuotedCode),
+        (128, Document::FencedCode),
+        (128, Document::IndentedSpan),
+        (250, Document::References),
+    ] {
+        let short = elapsed(count, document).await;
+        let long = elapsed(count * 4, document).await;
+        println!("Reflow scaling: {short:?} to {long:?} ({document:?})");
+        assert!(long < short * 8, "Reflow took {short:?} and {long:?} ({document:?})");
+    }
 }
 
 /// An inline `rumdl-configure-file` comment sets the MD013 options the manual
@@ -14647,11 +15802,74 @@ async fn test_file_completion_inserts_a_destination_that_links_to_the_file() {
     );
 }
 
+/// Exercise a whole-document request. Each paragraph has one fixable
+/// warning, so four times the input also produces four times the edits.
+async fn code_action_time(count: u32, only: Option<CodeActionKind>) -> std::time::Duration {
+    let server = create_test_server();
+    server.rumdl_config.write().await.global.enable = vec!["MD009".into()];
+    let uri = Url::parse("untitled:actions.md").unwrap();
+    server.documents.write().await.insert(
+        uri.clone(),
+        DocumentEntry {
+            content: "abc def ghi 🎉 \n\n".repeat(count as usize),
+            version: Some(1),
+            from_disk: false,
+        },
+    );
+    let expected = if only.is_some() { 1 } else { count as usize * 2 + 1 };
+    let params = CodeActionParams {
+        text_document: TextDocumentIdentifier { uri: uri.clone() },
+        range: Range::new(Position::default(), Position::new(count * 2, 0)),
+        context: CodeActionContext {
+            only: only.map(|kind| vec![kind]),
+            ..Default::default()
+        },
+        work_done_progress_params: WorkDoneProgressParams::default(),
+        partial_result_params: PartialResultParams::default(),
+    };
+    let mut fastest = std::time::Duration::MAX;
+    for _ in 0..3 {
+        let start = std::time::Instant::now();
+        let actions = server.code_action(params.clone()).await.unwrap().unwrap();
+        fastest = fastest.min(start.elapsed());
+        assert_eq!(actions.len(), expected);
+        let CodeActionOrCommand::CodeAction(fix_all) = &actions[0] else {
+            panic!("expected Fix All")
+        };
+        let edit = &fix_all.edit.as_ref().unwrap().changes.as_ref().unwrap()[&uri][0];
+        assert_eq!(edit.new_text, "abc def ghi 🎉\n\n".repeat(count as usize));
+    }
+    fastest
+}
+
+#[tokio::test]
+async fn all_code_actions_linear_complexity() {
+    let short = code_action_time(250, None).await;
+    let long = code_action_time(1000, None).await;
+    println!("All actions scaling: {short:?} to {long:?}");
+    assert!(
+        long < short * 8,
+        "All actions took {short:?} for 250 warnings and {long:?} for 1000"
+    );
+}
+
+#[tokio::test]
+async fn fix_all_code_actions_linear_complexity() {
+    let short = code_action_time(250, Some(CodeActionKind::SOURCE_FIX_ALL)).await;
+    let long = code_action_time(1000, Some(CodeActionKind::SOURCE_FIX_ALL)).await;
+    println!("Fix All scaling: {short:?} to {long:?}");
+    assert!(
+        long < short * 8,
+        "Fix All took {short:?} for 250 warnings and {long:?} for 1000"
+    );
+}
+
 /// `only` names kinds hierarchically: a kind matches itself and the kinds
 /// beneath it after a `.`, never a longer or shorter spelling of a segment.
 #[tokio::test]
 async fn test_code_action_only_matches_whole_kind_segments() {
     let server = create_test_server();
+    server.rumdl_config.write().await.global.enable = vec!["MD019".into()];
     let uri = Url::from_file_path(test_temp_path("rumdl-code-action-only/doc.md")).unwrap();
     server.documents.write().await.insert(
         uri.clone(),
@@ -14662,10 +15880,15 @@ async fn test_code_action_only_matches_whole_kind_segments() {
         },
     );
 
-    let kinds_for = |only: &[&str]| {
+    let kinds_for = |only: Option<&[&str]>| {
         let server = server.clone();
         let uri = uri.clone();
-        let only = only.iter().map(|kind| CodeActionKind::from(kind.to_string())).collect();
+        let only = only.map(|kinds| {
+            kinds
+                .iter()
+                .map(|kind| CodeActionKind::from(kind.to_string()))
+                .collect()
+        });
         async move {
             let params = CodeActionParams {
                 text_document: TextDocumentIdentifier { uri },
@@ -14675,7 +15898,7 @@ async fn test_code_action_only_matches_whole_kind_segments() {
                 },
                 context: CodeActionContext {
                     diagnostics: vec![],
-                    only: Some(only),
+                    only,
                     trigger_kind: None,
                 },
                 work_done_progress_params: WorkDoneProgressParams::default(),
@@ -14685,7 +15908,7 @@ async fn test_code_action_only_matches_whole_kind_segments() {
                 .code_action(params)
                 .await
                 .unwrap()
-                .unwrap_or_default()
+                .expect("known document")
                 .into_iter()
                 .filter_map(|action| match action {
                     CodeActionOrCommand::CodeAction(action) => action.kind.map(|kind| kind.as_str().to_string()),
@@ -14693,17 +15916,19 @@ async fn test_code_action_only_matches_whole_kind_segments() {
                 })
                 .collect();
             kinds.sort();
-            kinds.dedup();
             kinds
         }
     };
 
-    // Positive controls: the exact kinds, their parents and the empty root kind.
-    assert_eq!(kinds_for(&[""]).await, ["quickfix", "source.fixAll.rumdl"]);
-    assert_eq!(kinds_for(&["quickfix"]).await, ["quickfix"]);
-    assert_eq!(kinds_for(&["source"]).await, ["source.fixAll.rumdl"]);
-    assert_eq!(kinds_for(&["source.fixAll"]).await, ["source.fixAll.rumdl"]);
-    assert_eq!(kinds_for(&["source.fixAll.rumdl"]).await, ["source.fixAll.rumdl"]);
+    let all = ["quickfix", "quickfix", "source.fixAll.rumdl"];
+    assert_eq!(kinds_for(None).await, all);
+    assert_eq!(kinds_for(Some(&[])).await, all);
+    assert_eq!(kinds_for(Some(&[""])).await, all);
+    assert_eq!(kinds_for(Some(&["quickfix", "source", "source.fixAll"])).await, all);
+    assert_eq!(kinds_for(Some(&["quickfix"])).await, ["quickfix", "quickfix"]);
+    for kind in ["source", "source.fixAll", "source.fixAll.rumdl"] {
+        assert_eq!(kinds_for(Some(&[kind])).await, ["source.fixAll.rumdl"]);
+    }
 
     // A kind is not a string prefix.
     for only in [
@@ -14713,7 +15938,7 @@ async fn test_code_action_only_matches_whole_kind_segments() {
         "quickfixes",
         "source.fixAll.rumdl.more",
     ] {
-        assert!(kinds_for(&[only]).await.is_empty(), "{only}");
+        assert!(kinds_for(Some(&[only])).await.is_empty(), "{only}");
     }
 }
 
@@ -14769,6 +15994,10 @@ fn line_edit(start: (u32, u32), end: (u32, u32), new_text: &str) -> TextEdit {
 /// save of modified lines) rewrote text far outside the selection.
 #[tokio::test]
 async fn test_range_formatting_edits_only_the_requested_lines() {
+    assert_eq!(
+        range_format("# T\r\rtrailing   \r\n\r*  item\n\nfoo\r", (2, 0), (3, 0)).await,
+        vec![line_edit((2, 0), (3, 0), "trailing\r\n")]
+    );
     let text = "# T\n\ntrailing   \n\n*  item\n\nfoo\n";
 
     // A range inside line 2 fixes line 2 and nothing else.

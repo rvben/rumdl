@@ -354,6 +354,14 @@ impl MD053LinkImageReferenceDefinitions {
             }
         }
 
+        for label in &ctx.clipped_labels {
+            if let Some(id) = &label.reference_id
+                && !ctx.is_in_reference_def(label.span.start)
+            {
+                usages.insert(Self::normalize_reference(id));
+            }
+        }
+
         // 3. Add usages from footnote references (e.g., [^1], [^note])
         for footnote_ref in ctx.footnote_references() {
             if !ctx.line_info(footnote_ref.line).is_some_and(|info| info.in_code_block) {
@@ -435,7 +443,10 @@ impl MD053LinkImageReferenceDefinitions {
 
                     // Text inside a definition (a list-marker line, a title on a
                     // following line) is no usage.
-                    if ctx.is_in_reference_def(match_byte_offset) || inline_link_starts.contains(&match_byte_offset) {
+                    if ctx.is_in_reference_def(match_byte_offset)
+                        || ctx.is_in_obsidian_comment(match_byte_offset)
+                        || inline_link_starts.contains(&match_byte_offset)
+                    {
                         continue;
                     }
 
@@ -875,6 +886,18 @@ mod tests {
             2,
             "a definition line must never register as a usage of another definition: {result:?}"
         );
+    }
+
+    #[test]
+    fn wiki_separator_in_a_shortcut_preserves_the_reference_usage() {
+        let rule = MD053LinkImageReferenceDefinitions::new();
+        for usage in ["[[a ![x|y] more]]", "![[a [x|y] more]]"] {
+            let content = format!("{usage}\n\n[x|y]: photo.png\n[unused]: unused.png\n");
+            let ctx = LintContext::new(&content, crate::config::MarkdownFlavor::Standard, None);
+            let warnings = rule.check(&ctx).unwrap();
+            assert_eq!(warnings.len(), 1, "{usage}");
+            assert_eq!(warnings[0].line, 4);
+        }
     }
 
     #[test]

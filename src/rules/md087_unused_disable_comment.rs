@@ -210,7 +210,7 @@ impl Rule for MD087UnusedDisableComment {
 
     fn check_suppressions(&self, ctx: &LintContext, report: &SuppressionReport) -> LintResult {
         let mut warnings = Vec::new();
-        let sites = collect_disable_sites(ctx.content, &ctx.code_blocks, ctx.inline_code_ranges());
+        let sites = collect_disable_sites(ctx.content, &ctx.code_blocks, &ctx.directive_spans());
         if sites.is_empty() {
             return Ok(warnings);
         }

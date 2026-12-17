@@ -99,6 +99,10 @@ impl Style {
         }
     }
 
+    fn is_reference(self) -> bool {
+        matches!(self, Self::Full | Self::Collapsed | Self::Shortcut)
+    }
+
     fn allowed(self, cfg: &MD054Config) -> bool {
         match self {
             Self::Autolink => cfg.autolink,
@@ -204,13 +208,34 @@ fn convert_to_first_readable(
     source: Style,
     facts: LinkFacts,
     cfg: &MD054Config,
-    (url, title): (&str, Option<&str>),
+    (url, title, written): (&str, Option<&str>, &str),
     labels: &mut LabelGenerator,
     mut convert: impl FnMut(Style, &mut LabelGenerator) -> Option<(SpanEdit, Option<RefDefInsert>)>,
 ) -> Option<(SpanEdit, Option<RefDefInsert>)> {
+    // Both pulldown-cmark and the MDX reader count bytes, including any suffix.
+    const MAX_LABEL_BYTES: usize = 999;
+
+    // Tab expansion depends on the column of the value. A tab between the
+    // URL and title is just a separator and belongs to neither value.
+    let preserve_target = ctx.flavor == crate::config::MarkdownFlavor::MkDocs
+        && (url.contains('\t')
+            || title.is_some_and(|t| t.contains('\t'))
+            || if !source.is_reference() && written.contains('\\') {
+                // Only the source spelling distinguishes escaped brackets.
+                mkdocs_inline_markup(ctx, after_link_text(written), facts.is_image)
+            } else {
+                mkdocs_inline_markup(ctx, url, facts.is_image)
+                    || title.is_some_and(|t| mkdocs_inline_markup(ctx, t, facts.is_image))
+            });
     for target in target_styles(source, facts, cfg) {
-        if needs_definition(source, target) && unreadable_as_definition(ctx, url, title) {
+        if preserve_target && source.is_reference() != target.is_reference() {
             continue;
+        }
+        if !source.is_reference() && target.is_reference() {
+            if unreadable_as_definition(ctx, url, title) {
+                continue;
+            }
+            labels.reserve_unresolved(ctx);
         }
         if matches!(target, Style::Inline | Style::UrlInline) && writes_kept_escape(ctx, url, title) {
             continue;
@@ -229,7 +254,8 @@ fn convert_to_first_readable(
         // So is one Python-Markdown would not match: it finds a label written with
         // other whitespace than single spaces between words under no reference.
         if let Some(def) = &new_ref
-            && (writes_kept_escape(ctx, &def.url, def.title.as_deref())
+            && (def.label.len() > MAX_LABEL_BYTES
+                || writes_kept_escape(ctx, &def.url, def.title.as_deref())
                 || (ctx.flavor == crate::config::MarkdownFlavor::MkDocs
                     && !label_written_plainly(&format!("[{}]", def.label))))
         {
@@ -333,10 +359,7 @@ fn reachable(source: Style, target: Style, facts: LinkFacts) -> bool {
         return false;
     }
     // A reference keeps its definition only while it stays a reference.
-    if matches!(source, Full | Collapsed | Shortcut)
-        && !matches!(target, Full | Collapsed | Shortcut)
-        && !facts.definition_reads_alike
-    {
+    if source.is_reference() && !target.is_reference() && !facts.definition_reads_alike {
         return false;
     }
 
@@ -549,18 +572,17 @@ pub(super) fn plan(ctx: &LintContext, cfg: &MD054Config) -> FixPlan {
     let mut pending: Vec<(SpanEdit, Option<RefDefInsert>)> = Vec::new();
 
     for link in ctx.links() {
-        if skip_link(ctx, link.line, link.byte_offset, link.byte_end)
-            || unreadable_fallback_link(ctx, link.line, &link.url, link.title.as_deref())
-            || keeps_backslash(ctx, &content[link.byte_offset..link.byte_end])
-            || reads_paren_title_as_destination(ctx, &content[link.byte_offset..link.byte_end], link.title.is_some())
-        {
-            continue;
-        }
         let text_eq_url = super::link_text_matches_url(&link.text, &link.url);
         let Some(source) = Style::from_link_type(link.link_type, text_eq_url) else {
             continue;
         };
-        if source.allowed(cfg) {
+        let written = &content[link.byte_offset..link.byte_end];
+        if source.allowed(cfg)
+            || skip_link(ctx, link.line, link.byte_offset..link.byte_end, &link.text)
+            || unreadable_fallback_link(ctx, link.line, written, &link.url, link.title.as_deref())
+            || keeps_backslash(ctx, written)
+            || reads_paren_title_as_destination(ctx, written, link.title.is_some())
+        {
             continue;
         }
         // Empty-destination references cannot be rewritten losslessly — same guard as check().
@@ -593,25 +615,24 @@ pub(super) fn plan(ctx: &LintContext, cfg: &MD054Config) -> FixPlan {
             source,
             facts,
             cfg,
-            (&link.url, link.title.as_deref()),
+            (&link.url, link.title.as_deref(), written),
             &mut labels,
             |target, labels| convert_link(content, link, source, target, labels),
         ));
     }
 
     for image in ctx.images() {
-        if skip_link(ctx, image.line, image.byte_offset, image.byte_end)
-            || unreadable_fallback_link(ctx, image.line, &image.url, image.title.as_deref())
-            || keeps_backslash(ctx, &content[image.byte_offset..image.byte_end])
-            || reads_paren_title_as_destination(ctx, &content[image.byte_offset..image.byte_end], image.title.is_some())
-        {
-            continue;
-        }
         let text_eq_url = image.alt_text == image.url;
         let Some(source) = Style::from_link_type(image.link_type, text_eq_url) else {
             continue;
         };
-        if source.allowed(cfg) {
+        let written = &content[image.byte_offset..image.byte_end];
+        if source.allowed(cfg)
+            || skip_link(ctx, image.line, image.byte_offset..image.byte_end, &image.alt_text)
+            || unreadable_fallback_link(ctx, image.line, written, &image.url, image.title.as_deref())
+            || keeps_backslash(ctx, written)
+            || reads_paren_title_as_destination(ctx, written, image.title.is_some())
+        {
             continue;
         }
         if matches!(source, Style::Full | Style::Collapsed | Style::Shortcut) && image.url.is_empty() {
@@ -638,7 +659,7 @@ pub(super) fn plan(ctx: &LintContext, cfg: &MD054Config) -> FixPlan {
             source,
             facts,
             cfg,
-            (&image.url, image.title.as_deref()),
+            (&image.url, image.title.as_deref(), written),
             &mut labels,
             |target, labels| convert_image(content, image, source, target, labels),
         ));
@@ -692,25 +713,51 @@ fn finalize_plan(pending: Vec<(SpanEdit, Option<RefDefInsert>)>) -> FixPlan {
 }
 
 /// Share source exclusions without changing framework diagnostic filtering.
-pub(super) fn skip_non_prose(ctx: &LintContext, line: usize, start: usize, end: usize) -> bool {
+pub(super) fn skip_non_prose(ctx: &LintContext, line: usize, span: Range<usize>, text: &str) -> bool {
     ctx.line_info(line)
         .is_some_and(|info| info.in_front_matter || info.in_code_block || info.is_myst_structural_line())
-        || ctx.overlaps_template_code(start, end)
+        || ctx.overlaps_template_code(span.start, span.end)
+        || syntax_in_literal(ctx, span, text)
+}
+
+/// A reader without math can see a code span across the link syntax.
+/// Code spans and Obsidian comments are safe inside unchanged display text.
+fn syntax_in_literal(ctx: &LintContext, span: Range<usize>, text: &str) -> bool {
+    let source = ctx.native_list_source();
+    let protected = |range: &Range<usize>| {
+        source.overlaps_code_span(range) || ctx.overlaps_obsidian_comment(range.start, range.end)
+    };
+    if !protected(&span) {
+        return false;
+    }
+
+    // Use the parsed text, which can itself contain brackets. Autolinks
+    // and labels that do not match the source have no exempt region.
+    let raw = &ctx.content[span.clone()];
+    let Some(body) = raw.strip_prefix("![").or_else(|| raw.strip_prefix('[')) else {
+        return true;
+    };
+    if !body.strip_prefix(text).is_some_and(|suffix| suffix.starts_with(']')) {
+        return true;
+    }
+    let start = span.end - body.len();
+    protected(&(span.start..start)) || protected(&(start + text.len()..span.end))
 }
 
 /// The planner runs before framework warning filtering, so it must honor
 /// disabled rules independently of the source exclusions used by `check()`.
-fn skip_link(ctx: &LintContext, line: usize, start: usize, end: usize) -> bool {
-    skip_non_prose(ctx, line, start, end) || ctx.is_rule_disabled("MD054", line)
+fn skip_link(ctx: &LintContext, line: usize, span: Range<usize>, text: &str) -> bool {
+    ctx.is_rule_disabled("MD054", line) || skip_non_prose(ctx, line, span, text)
 }
 
-/// Whether a link or image the parser did not read (MkDocs containers) keeps a
-/// character reference in its destination or title. Those values are the
-/// written text, not what the link resolves to, so they can neither be compared
-/// with a definition nor written into a new one; the link is left alone.
-fn unreadable_fallback_link(ctx: &LintContext, line: usize, url: &str, title: Option<&str>) -> bool {
+/// The container fallback keeps character references as written, while
+/// parsing a parenthesized URL decodes them. Check the source too because
+/// Python-Markdown can decode the same number differently.
+fn unreadable_fallback_link(ctx: &LintContext, line: usize, written: &str, url: &str, title: Option<&str>) -> bool {
     ctx.line_info(line).is_some_and(LineInfo::in_mkdocs_container)
-        && (has_character_reference(url) || title.is_some_and(has_character_reference))
+        && (has_character_reference(url)
+            || title.is_some_and(has_character_reference)
+            || (written.contains('&') && has_character_reference(after_link_text(written))))
 }
 
 /// Whether an inline link or image written as `source` holds a backslash in its
@@ -794,11 +841,41 @@ fn after_link_text(source: &str) -> &str {
     source
 }
 
-/// Whether a conversion gives a link a definition it does not have yet, either a
-/// new one or an existing one for the same destination.
-fn needs_definition(source: Style, target: Style) -> bool {
-    use Style::{Collapsed, Full, Shortcut};
-    !matches!(source, Full | Collapsed | Shortcut) && matches!(target, Full | Collapsed | Shortcut)
+/// Python-Markdown processes code spans and reference links before inline
+/// links, then inline links before images. Definitions bypass those passes.
+/// Keep a potential match in its original context in either direction.
+fn mkdocs_inline_markup(ctx: &LintContext, value: &str, image: bool) -> bool {
+    if value.split_once('`').is_some_and(|(_, rest)| rest.contains('`')) {
+        return true;
+    }
+    // Adjacent bracket pairs can also be literal query parameters.
+    let mut opens = Vec::new();
+    for (at, bracket) in value.match_indices(['[', ']']) {
+        if value.as_bytes()[..at].iter().rev().take_while(|&&b| b == b'\\').count() % 2 == 1 {
+            continue;
+        }
+        if bracket == "[" {
+            opens.push(at);
+            continue;
+        }
+        let Some(open) = opens.pop() else { continue };
+        if value[..open].ends_with('!') {
+            continue;
+        }
+        let next = &value[at + 1..];
+        if image && next.starts_with('(') {
+            return true;
+        }
+        let next = next.strip_prefix(char::is_whitespace).unwrap_or(next);
+        if let Some((label, _)) = next.strip_prefix('[').and_then(|s| s.split_once(']'))
+            && ctx
+                .reference_definition(if label.is_empty() { &value[open + 1..at] } else { label })
+                .is_some()
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Whether no definition can carry this destination and title in the flavor.

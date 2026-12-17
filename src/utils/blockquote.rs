@@ -3,6 +3,22 @@
 //! Provides functions for working with blockquote-prefixed lines, including
 //! calculating effective indentation within blockquote context.
 
+/// The type of a callout marker at the start of `content`.
+///
+/// `content` is a line with its indentation and blockquote markers already
+/// removed. A marker is `[!`, one or more alphanumeric characters, `-` or `_`,
+/// then `]`. That covers the GitHub and GitLab alert types (matched without
+/// regard to case by the renderers), and the free-form Obsidian callout types
+/// such as `[!my-type]`. What follows the `]` (a fold marker, a title) is not
+/// examined. The type is returned as written, so a caller that accepts only
+/// some types compares it case-insensitively.
+pub fn callout_marker_type(content: &str) -> Option<&str> {
+    let rest = content.strip_prefix("[!")?;
+    let end = rest.find(']')?;
+    let kind = &rest[..end];
+    (!kind.is_empty() && kind.chars().all(|c| c.is_alphanumeric() || c == '-' || c == '_')).then_some(kind)
+}
+
 /// Parsed blockquote prefix components.
 ///
 /// This parser supports both compact (`>> text`) and spaced (`> > text`) nesting.
@@ -145,25 +161,57 @@ pub fn effective_indent_in_blockquote(line_content: &str, expected_bq_level: usi
         return fallback_indent;
     }
 
-    // Strip blockquote markers and compute indent within the blockquote context
+    // Strip blockquote markers and compute visual indent within the blockquote context.
+    // Per CommonMark, a tab after `>` advances to the next 4-column tab stop; the
+    // marker consumes one optional space column, and any remaining columns of that
+    // tab (plus any following spaces or tabs) count toward content indentation.
     let mut pos = 0;
+    let mut column = 0;
+    let mut indent = 0;
     let mut found_markers = 0;
     for c in line_content.chars() {
         pos += c.len_utf8();
+        match c {
+            '\t' => column += 4 - column % 4,
+            _ => column += 1,
+        }
         if c == '>' {
             found_markers += 1;
             if found_markers == line_bq_level {
-                // Skip optional space after final >
-                if line_content.get(pos..pos + 1) == Some(" ") {
-                    pos += 1;
+                match line_content.get(pos..pos + 1) {
+                    Some(" ") => {
+                        pos += 1;
+                        column += 1;
+                    }
+                    Some("\t") => {
+                        let tab_width = 4 - column % 4;
+                        pos += 1;
+                        column += tab_width;
+                        indent = tab_width - 1;
+                    }
+                    _ => {}
                 }
                 break;
             }
         }
     }
 
-    let after_bq = &line_content[pos..];
-    after_bq.len() - after_bq.trim_start().len()
+    for c in line_content[pos..].chars() {
+        match c {
+            ' ' => {
+                column += 1;
+                indent += 1;
+            }
+            '\t' => {
+                let tab_width = 4 - column % 4;
+                column += tab_width;
+                indent += tab_width;
+            }
+            _ => break,
+        }
+    }
+
+    indent
 }
 
 /// Count the number of blockquote markers (`>`) at the start of a line.
@@ -210,8 +258,8 @@ pub fn content_after_blockquote(line_content: &str, expected_bq_level: usize) ->
         if c == '>' {
             found_markers += 1;
             if found_markers == expected_bq_level {
-                // Skip optional space after final >
-                if line_content.get(pos..pos + 1) == Some(" ") {
+                // Skip the optional space or tab after the final >.
+                if matches!(line_content.get(pos..pos + 1), Some(" " | "\t")) {
                     pos += 1;
                 }
                 break;
@@ -722,5 +770,60 @@ mod tests {
         // If level doesn't match, return original
         assert_eq!(content_after_blockquote("> text", 2), "> text");
         assert_eq!(content_after_blockquote(">> text", 1), ">> text");
+    }
+
+    #[test]
+    fn test_blockquote_helpers_accept_tab_after_marker() {
+        let line = ">\ttext";
+        let parsed = parse_blockquote_prefix(line).expect("tab after marker is valid");
+        assert_eq!(parsed.content, "text");
+        assert_eq!(content_after_blockquote(line, 1), "text");
+        // `>` sits at column 0..1; `\t` advances to column 4 (3 columns), so 1 column
+        // is consumed as the marker's optional space and 2 columns remain as indent.
+        assert_eq!(effective_indent_in_blockquote(line, 1, 99), 2);
+        assert_eq!(effective_indent_in_blockquote(">\t text", 1, 99), 3);
+        assert_eq!(effective_indent_in_blockquote(" >\ttext", 1, 99), 1);
+        assert_eq!(effective_indent_in_blockquote("  >\ttext", 1, 99), 0);
+        assert_eq!(effective_indent_in_blockquote("   >\ttext", 1, 99), 3);
+    }
+}
+
+#[cfg(test)]
+mod callout_marker_tests {
+    use super::callout_marker_type;
+
+    #[test]
+    fn accepts_alert_and_callout_types_in_any_case() {
+        for (content, kind) in [
+            ("[!NOTE]", "NOTE"),
+            ("[!note]", "note"),
+            ("[!Note]", "Note"),
+            ("[!note]-", "note"),
+            ("[!note]+ Title", "note"),
+            ("[!NOTE] inline text", "NOTE"),
+            ("[!my-type]", "my-type"),
+            ("[!my_type]", "my_type"),
+            ("[!bug2]", "bug2"),
+        ] {
+            assert_eq!(callout_marker_type(content), Some(kind), "{content}");
+        }
+    }
+
+    #[test]
+    fn rejects_what_is_not_a_marker() {
+        for content in [
+            "[!]",
+            "[! x]",
+            "[!note",
+            "[note]",
+            "!note]",
+            "[!no te]",
+            "[!a.b]",
+            " [!note]",
+            "text [!note]",
+            "",
+        ] {
+            assert_eq!(callout_marker_type(content), None, "{content:?}");
+        }
     }
 }

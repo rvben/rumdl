@@ -136,6 +136,9 @@ impl Rule for MD068EmptyFootnoteDefinition {
 
             // Extract the content after the colon
             if let Some(caps) = FOOTNOTE_DEF_WITH_CONTENT.captures(line_stripped) {
+                if ctx.is_in_obsidian_comment(line_info.byte_offset + line_info.indent) {
+                    continue;
+                }
                 let id = caps.get(1).map_or("", |m| m.as_str());
                 let content = caps.get(2).map_or("", |m| m.as_str());
 
