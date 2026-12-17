@@ -17,6 +17,15 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use toml;
 
+/// Convert a byte offset in `line` to a visual column, expanding tabs to 4-column CommonMark stops.
+#[inline]
+fn visual_column_at_byte(line: &str, byte_offset: usize) -> usize {
+    let prefix = &line[..byte_offset.min(line.len())];
+    prefix
+        .chars()
+        .fold(0, |col, c| if c == '\t' { (col / 4 + 1) * 4 } else { col + 1 })
+}
+
 /// Type alias for parent content column groups, keyed by (parent_col, is_ordered).
 /// Used by `group_by_parent_content_column` to separate ordered and unordered items.
 type ParentContentGroups<'a> = HashMap<(usize, bool), Vec<(usize, usize, &'a crate::lint_context::LineInfo)>>;
@@ -92,7 +101,7 @@ impl<'a> LineCacheInfo<'a> {
         for (idx, line_info) in ctx.lines.iter().enumerate() {
             let line_content = line_info.content(ctx.content);
             let content = line_content.trim_start();
-            let line_indent = line_info.byte_len - content.len();
+            let line_indent = visual_column_at_byte(line_content, line_info.byte_len - content.len());
 
             indentation.push(line_indent);
 
@@ -111,7 +120,7 @@ impl<'a> LineCacheInfo<'a> {
                 flag |= FLAG_IS_LIST_ITEM;
 
                 let line_num = idx + 1; // Convert to 1-indexed
-                let marker_column = list_item.marker_column();
+                let marker_column = visual_column_at_byte(line_content, list_item.marker_column());
 
                 // Maintain a monotonic stack of indentation levels (O(1) amortized)
                 while let Some(&(indent, popped_line)) = indent_stack.last() {
@@ -328,9 +337,9 @@ impl<'a> LineCacheInfo<'a> {
             .unwrap_or(self.indentation.len() + 1);
         let line = (from_line..end).find(|&line_num| {
             self.is_list_item(line_num - 1)
-                && ctx
-                    .list_item_on_line(line_num)
-                    .is_some_and(|item| item.marker_column() == marker_column)
+                && ctx.list_item_on_line(line_num).is_some_and(|item| {
+                    visual_column_at_byte(item.line_info().content(ctx.content), item.marker_column()) == marker_column
+                })
         });
         self.first_item_at.borrow_mut().insert(key, line);
         line
@@ -610,8 +619,9 @@ impl MD005ListIndent {
             && let Some(parent_list_item) = ctx.list_item_on_line(parent_line)
         {
             let line_info = parent_list_item.line_info();
-            let parent_marker_column = parent_list_item.marker_column();
-            let parent_content_column = parent_list_item.content_column();
+            let parent_line_content = line_info.content(ctx.content);
+            let parent_marker_column = visual_column_at_byte(parent_line_content, parent_list_item.marker_column());
+            let parent_content_column = visual_column_at_byte(parent_line_content, parent_list_item.content_column());
 
             // Get parent's blockquote info for blockquote-aware continuation detection
             let parent_bq_level = line_info.blockquote.as_ref().map_or(0, |bq| bq.nesting_level);
@@ -703,21 +713,21 @@ impl MD005ListIndent {
                 let item_line = list_item.line_num();
                 let line_info = list_item.line_info();
                 // Calculate the effective indentation (considering blockquotes)
+                let visual_marker_col =
+                    visual_column_at_byte(line_info.content(ctx.content), list_item.marker_column());
                 let effective_indent = if let Some(blockquote) = &line_info.blockquote {
                     // For blockquoted lists, use relative indentation within the blockquote.
                     // Inside a JSX component the indentation before the `>` belongs to the
                     // component's content, not to the list.
                     let quote_start = if Self::in_jsx_content(ctx, line_info) {
-                        blockquote.marker_column
+                        visual_column_at_byte(line_info.content(ctx.content), blockquote.marker_column)
                     } else {
                         0
                     };
-                    list_item
-                        .marker_column()
-                        .saturating_sub(quote_start + blockquote.nesting_level * 2)
+                    visual_marker_col.saturating_sub(quote_start + blockquote.nesting_level * 2)
                 } else {
-                    // For normal lists, use the marker column directly
-                    list_item.marker_column()
+                    // For normal lists, use the visual marker column directly
+                    visual_marker_col
                 };
 
                 candidate_items.push((item_line, effective_indent, line_info, list_item));
@@ -870,7 +880,7 @@ impl MD005ListIndent {
                         .and_then(|root| {
                             let item = ctx.list_item_on_line(root)?;
                             Some(
-                                item.marker_column()
+                                visual_column_at_byte(item.line_info().content(ctx.content), item.marker_column())
                                     .saturating_sub(ctx.jsx_list_quote_prefix_width(root)),
                             )
                         })
@@ -2043,5 +2053,36 @@ Even more text";
         assert_eq!(fixed, "> > * Nested blockquote list item");
         let fixed_ctx = LintContext::new(&fixed, crate::config::MarkdownFlavor::Standard, None);
         assert!(rule.check(&fixed_ctx).unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_nested_list_with_tabs() {
+        let rule = MD005ListIndent::default();
+
+        let nested = "- Parent\n\t- Child\n\t\t- Grandchild\n";
+        let ctx = LintContext::new(nested, crate::config::MarkdownFlavor::Standard, None);
+        let result = rule.check(&ctx).unwrap();
+        assert!(
+            result.is_empty(),
+            "Expected no warnings for tab-indented nested list, got: {result:?}"
+        );
+
+        let equivalent = "- Parent\n\t- Child 1\n    - Child 2\n";
+        let ctx = LintContext::new(equivalent, crate::config::MarkdownFlavor::Standard, None);
+        let result = rule.check(&ctx).unwrap();
+        assert!(
+            result.is_empty(),
+            "Expected tab (4 cols) and 4 spaces to match, got: {result:?}"
+        );
+
+        let mismatched = "- Parent\n\t- Child 1\n  - Child 2\n";
+        let ctx = LintContext::new(mismatched, crate::config::MarkdownFlavor::Standard, None);
+        let result = rule.check(&ctx).unwrap();
+        assert_eq!(
+            result.len(),
+            1,
+            "Expected mismatch between tab (4 cols) and 2 spaces, got: {result:?}"
+        );
+        assert!(result[0].message.contains("Expected indentation of 4 spaces, found 2"));
     }
 }
