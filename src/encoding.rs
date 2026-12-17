@@ -108,31 +108,33 @@ pub fn decode_owned(bytes: Vec<u8>) -> Option<String> {
 #[derive(Debug, Clone, Default)]
 pub struct MD094InvalidEncoding;
 
-impl Rule for MD094InvalidEncoding {
-    fn name(&self) -> &'static str {
-        RULE_NAME
-    }
-    fn description(&self) -> &'static str {
-        "File is not valid UTF-8"
-    }
-    fn category(&self) -> RuleCategory {
-        RuleCategory::Other
-    }
-    fn check(&self, ctx: &crate::lint_context::LintContext) -> LintResult {
+impl MD094InvalidEncoding {
+    /// The raw rule exposes every finding. A document report can count
+    /// omitted sequences before allocating their messages and columns.
+    pub(crate) fn findings(
+        ctx: &crate::lint_context::LintContext,
+        mut include: impl FnMut(usize) -> bool,
+    ) -> Vec<LintWarning> {
         let Some(invalid) = ctx.invalid_utf8() else {
-            return Ok(Vec::new());
+            return Vec::new();
         };
         let mut replacements = ctx
             .content
             .match_indices(char::REPLACEMENT_CHARACTER)
             .map(|(offset, _)| offset)
             .enumerate();
-        let mut warnings = Vec::with_capacity(invalid.len());
+        let mut warnings = Vec::with_capacity(invalid.len().min(MAX_REPORTED + 1));
+        let mut positions = crate::lint_context::SourcePositions::new(ctx.content, &ctx.lines);
         for seq in invalid {
             let Some((_, offset)) = replacements.find(|(ordinal, _)| *ordinal == seq.ordinal) else {
                 break;
             };
-            let (line, column) = ctx.offset_to_line_col(offset);
+            let line = ctx.line_number_at_offset(offset);
+            if !include(line) {
+                continue;
+            }
+            let char_index = positions.column_on_line(line - 1, offset);
+            let column = char_index + 1;
             warnings.push(LintWarning {
                 rule_name: Some(RULE_NAME.to_string()),
                 message: format!("Invalid UTF-8 byte sequence {} (shown as U+FFFD)", hex(&seq.bytes)),
@@ -144,7 +146,22 @@ impl Rule for MD094InvalidEncoding {
                 fix: None,
             });
         }
-        Ok(warnings)
+        warnings
+    }
+}
+
+impl Rule for MD094InvalidEncoding {
+    fn name(&self) -> &'static str {
+        RULE_NAME
+    }
+    fn description(&self) -> &'static str {
+        "File is not valid UTF-8"
+    }
+    fn category(&self) -> RuleCategory {
+        RuleCategory::Other
+    }
+    fn check(&self, ctx: &crate::lint_context::LintContext) -> LintResult {
+        Ok(Self::findings(ctx, |_| true))
     }
     fn fix_capability(&self) -> FixCapability {
         FixCapability::Unfixable
@@ -176,13 +193,18 @@ fn hex(bytes: &[u8]) -> String {
 /// summary at the position of the first one not shown. Runs after suppression,
 /// so a suppressed sequence is neither shown nor counted.
 pub fn settle_lossy_warnings(warnings: &mut Vec<LintWarning>) {
+    settle_lossy_report(warnings, 0);
+}
+
+pub(crate) fn settle_lossy_report(warnings: &mut Vec<LintWarning>, omitted: usize) {
     for warning in warnings.iter_mut() {
         warning.fix = None;
     }
-    let total = warnings
-        .iter()
-        .filter(|warning| warning.rule_name.as_deref() == Some(RULE_NAME))
-        .count();
+    let total = omitted
+        + warnings
+            .iter()
+            .filter(|warning| warning.rule_name.as_deref() == Some(RULE_NAME))
+            .count();
     if total <= MAX_REPORTED {
         return;
     }

@@ -1,6 +1,8 @@
 use crate::lint_context::LintContext;
 use crate::rule::{Fix, LintError, LintResult, LintWarning, Rule, RuleCategory, Severity};
-use pulldown_cmark::LinkType;
+use crate::utils::header_id_utils::is_backslash_escaped;
+use pulldown_cmark::{CowStr, Event, LinkType, Parser, Tag};
+use std::ops::Range;
 
 /// Whether `c` is whitespace between a link's parentheses and its destination.
 ///
@@ -57,22 +59,6 @@ impl MD062LinkDestinationWhitespace {
         Self
     }
 
-    /// Returns true when the character at `byte_index` is preceded by an odd
-    /// number of backslashes, which makes it escaped rather than structural.
-    ///
-    /// Callers scanning a whole string track the escape state as they go
-    /// instead: the backwards walk here costs the length of the backslash run
-    /// in front of the index, so calling it per character is quadratic.
-    fn is_escaped(text: &str, byte_index: usize) -> bool {
-        text.as_bytes()[..byte_index]
-            .iter()
-            .rev()
-            .take_while(|&&byte| byte == b'\\')
-            .count()
-            % 2
-            != 0
-    }
-
     /// The link source with the blockquote markers of its continuation lines removed.
     ///
     /// The raw text of a link spanning lines carries the `>` markers of the lines
@@ -110,107 +96,102 @@ impl MD062LinkDestinationWhitespace {
         }
     }
 
-    /// The fix for a link whose source is `raw`, when it has one.
-    ///
-    /// A fix computed from marker-free text replaces the whole link, so it can only
-    /// be used when it is a single line: a destination or title that still spans
-    /// lines would need its markers put back.
-    ///
-    /// `target` is the destination and title the parser read from `raw`. When quote
-    /// markers were dropped, the fix is kept only if parsing it gives back exactly
-    /// that target: a `>` that opens no quote (for instance one indented four
-    /// spaces) is destination text, and dropping it would change the URL.
+    /// Edit only the destination interior. An image in a link label (or a link
+    /// in an image description) can have its own, independent destination edit.
     fn fix_for(
         &self,
         ctx: &LintContext,
-        line: usize,
-        raw: &str,
+        span: Range<usize>,
+        close: usize,
         target: (&str, Option<&str>),
-    ) -> Option<(WhitespaceIssue, String)> {
-        // The label keeps its line breaks and markers; only what follows `](` is rewritten.
-        let (dest_start, _, _) = self.extract_destination_info(raw)?;
-        let (label, tail) = raw.split_at(dest_start);
-        let label_lines = label.matches('\n').count();
-        let tail = Self::without_quote_markers(ctx, line + label_lines, tail);
-        let markers_dropped = matches!(tail, std::borrow::Cow::Owned(_));
-        let source = format!("{label}{tail}");
-        let (_, _, raw_dest) = self.extract_destination_info(&source)?;
-        let issue = self.check_destination_whitespace(raw_dest)?;
-        let fixed = self.create_fix(&source)?;
-        if markers_dropped && fixed[dest_start..].contains(['\n', '\r']) {
+    ) -> Option<(WhitespaceIssue, Fix)> {
+        if ctx.is_in_obsidian_comment(span.start) {
             return None;
         }
-        if markers_dropped && !Self::parses_to_target(&format!("[x]({}", &fixed[dest_start..]), target) {
+        // MDX records the last label child's end. A continuation prefix
+        // can precede the closing bracket on an otherwise empty line.
+        let suffix = ctx.content.get(close..span.end)?;
+        let suffix = if ctx.flavor == crate::config::MarkdownFlavor::MDX {
+            suffix.trim_start_matches([' ', '\t', '\n', '\r', '>'])
+        } else {
+            suffix
+        };
+        let raw = suffix.strip_prefix("](")?.strip_suffix(')')?;
+        let end = span.end - 1;
+        let range = end - raw.len()..end;
+        if raw.is_empty() || is_backslash_escaped(raw, raw.len()) {
             return None;
         }
-        Some((issue, fixed))
-    }
 
-    /// Whether `link` (a label followed by the destination part) is a single inline link with the given destination and title.
-    fn parses_to_target(link: &str, (url, title): (&str, Option<&str>)) -> bool {
-        use pulldown_cmark::{Event, Parser, Tag};
-
-        let mut found = Parser::new(link).filter_map(|event| match event {
-            Event::Start(Tag::Link {
-                dest_url, title: found, ..
-            }) => Some((dest_url, found)),
-            _ => None,
-        });
-        match (found.next(), found.next()) {
-            (Some((dest, found)), None) => dest.as_ref() == url && (found.as_ref() == title.unwrap_or("")),
-            _ => false,
-        }
-    }
-
-    /// Extract the destination portion from a link's raw text
-    /// Returns (dest_start_offset, dest_end_offset, raw_dest) relative to link start
-    fn extract_destination_info<'a>(&self, raw_link: &'a str) -> Option<(usize, usize, &'a str)> {
-        // Find the opening parenthesis for the destination
-        // Handle nested brackets in link text: [text [nested]](url)
-        let mut bracket_depth = 0;
-        let mut paren_start = None;
-
-        let mut escaped = false;
-        for (i, c) in raw_link.char_indices() {
-            if escaped {
-                escaped = false;
-                continue;
-            }
-
-            match c {
-                '\\' => escaped = true,
-                '[' => bracket_depth += 1,
-                ']' => {
-                    bracket_depth -= 1;
-                    if bracket_depth == 0 {
-                        // Next char should be '(' for inline links
-                        let rest = &raw_link[i + 1..];
-                        if rest.starts_with('(') {
-                            paren_start = Some(i + 1);
-                        }
-                        break;
-                    }
-                }
-                _ => {}
-            }
-        }
-
-        let paren_start = paren_start?;
-
-        let dest_content_start = paren_start + 1; // After '('
-        let dest_content_end = raw_link.len().checked_sub(1)?;
-        if raw_link.as_bytes().get(dest_content_end) != Some(&b')')
-            || Self::is_escaped(raw_link, dest_content_end)
-            || dest_content_end < dest_content_start
+        let dest = Self::without_quote_markers(ctx, ctx.line_number_at_offset(range.start), raw);
+        let issue = self.check_destination_whitespace(&dest)?;
+        let fixed = Self::create_fix(&dest)?;
+        // Trimming after an odd backslash would escape the closing parenthesis.
+        if fixed == dest
+            || is_backslash_escaped(&fixed, fixed.len())
+            || ctx.overlaps_obsidian_comment(range.start, range.end)
+            || ctx.native_list_source().overlaps_code_span(&range)
         {
             return None;
         }
 
-        // The parser already bounded raw_link at the matching closing
-        // parenthesis. Only retain the conservative unmatched-angle check that
-        // prevents fixes when the destination itself is not safe to interpret.
-        let dest_content = &raw_link[dest_content_start..dest_content_end];
-        let (url, _) = Self::split_url_and_title(dest_content);
+        let markers_dropped = matches!(dest, std::borrow::Cow::Owned(_));
+        if markers_dropped && fixed.contains(['\n', '\r']) {
+            return None;
+        }
+        // Fallback images can lack parser events. Check competing ]( boundaries
+        // against the destination and title before editing.
+        // A lone CR can also hide a blockquote marker from the line index.
+        let original = &ctx.content[span.clone()];
+        let ambiguous_image =
+            !ctx.has_mdx_parse() && original.starts_with("![") && original.matches("](").nth(1).is_some();
+        let lone_cr = raw.contains('\r') && raw.lines().any(|line| line.contains('\r'));
+        if markers_dropped || lone_cr || ambiguous_image {
+            let candidate = format!("[x]({fixed})");
+            let (url, title) = Self::inline_target(&candidate)?;
+            // A multiline label can depend on its surrounding blockquote.
+            // Tables, MDX and fallback links can decode escapes and entities
+            // differently. Compare both spellings under the same parser if
+            // the document target differs, unless a quote prefix could be lost.
+            let same_target = url.as_ref() == target.0 && title.as_ref() == target.1.unwrap_or("");
+            if !same_target {
+                if markers_dropped || lone_cr {
+                    return None;
+                }
+                let source = Self::without_quote_markers(ctx, ctx.line_number_at_offset(span.start), original);
+                if Self::inline_target(&source)? != (url, title) {
+                    return None;
+                }
+            }
+        }
+        Some((issue, Fix::new(range, fixed)))
+    }
+
+    fn inline_target(source: &str) -> Option<(CowStr<'_>, CowStr<'_>)> {
+        Parser::new(source)
+            .into_offset_iter()
+            .find_map(|(event, range)| match event {
+                Event::Start(
+                    Tag::Link {
+                        link_type: LinkType::Inline,
+                        dest_url,
+                        title,
+                        ..
+                    }
+                    | Tag::Image {
+                        link_type: LinkType::Inline,
+                        dest_url,
+                        title,
+                        ..
+                    },
+                ) if range == (0..source.len()) => Some((dest_url, title)),
+                _ => None,
+            })
+    }
+
+    fn create_fix(dest: &str) -> Option<String> {
+        let (url, title) = Self::split_url_and_title(dest);
+        // Keep an unmatched angle bracket untouched.
         let mut in_angle_brackets = false;
         let mut escaped = false;
         for c in url.chars() {
@@ -229,7 +210,11 @@ impl MD062LinkDestinationWhitespace {
             return None;
         }
 
-        Some((dest_content_start, dest_content_end, dest_content))
+        let url = url.trim_matches(is_destination_space);
+        Some(match title {
+            Some(title) => format!("{url} {title}"),
+            None => url.to_owned(),
+        })
     }
 
     /// Split destination content into (url, optional title).
@@ -289,35 +274,6 @@ impl MD062LinkDestinationWhitespace {
             (false, false) => None,
         }
     }
-
-    /// Create the fixed link text
-    fn create_fix(&self, raw_link: &str) -> Option<String> {
-        let (dest_start, dest_end, _) = self.extract_destination_info(raw_link)?;
-
-        // Get the full destination content (may include title)
-        let full_dest_content = &raw_link[dest_start..dest_end];
-
-        // Split into URL and optional title. Only a balanced quoted title is
-        // recognized; a stray quote stays part of the URL (see split_url_and_title).
-        let (url_raw, title_raw) = Self::split_url_and_title(full_dest_content);
-        let url_part = url_raw.trim_matches(is_destination_space);
-        let title_part = title_raw.map(|title| title.trim_matches(is_destination_space));
-
-        // Reconstruct: text part + ( + trimmed_url + optional_title + )
-        let text_part = &raw_link[..dest_start]; // Includes '[text]('
-
-        let mut fixed = String::with_capacity(raw_link.len());
-        fixed.push_str(text_part);
-        fixed.push_str(url_part);
-        if let Some(title) = title_part {
-            fixed.push(' ');
-            fixed.push_str(title);
-        }
-        fixed.push(')');
-
-        // Only return fix if it actually changed something
-        if fixed != raw_link { Some(fixed) } else { None }
-    }
 }
 
 impl Rule for MD062LinkDestinationWhitespace {
@@ -344,7 +300,6 @@ impl Rule for MD062LinkDestinationWhitespace {
     fn check(&self, ctx: &LintContext) -> LintResult {
         let mut warnings = Vec::new();
 
-        // Process links
         for link in ctx.links() {
             // Only check inline links, not reference links
             if link.is_reference || !matches!(link.link_type, LinkType::Inline) {
@@ -356,11 +311,9 @@ impl Rule for MD062LinkDestinationWhitespace {
                 continue;
             }
 
-            // Get raw link text from content
-            let raw_link = &ctx.content[link.byte_offset..link.byte_end];
-
-            // Extract destination info and check for whitespace issues
-            if let Some((issue, fixed)) = self.fix_for(ctx, link.line, raw_link, (&link.url, link.title.as_deref())) {
+            let close = link.byte_offset + 1 + link.text.len();
+            let span = link.byte_offset..link.byte_end;
+            if let Some((issue, fix)) = self.fix_for(ctx, span, close, (&link.url, link.title.as_deref())) {
                 warnings.push(LintWarning {
                     rule_name: Some(self.name().to_string()),
                     line: link.line,
@@ -369,7 +322,7 @@ impl Rule for MD062LinkDestinationWhitespace {
                     end_column: link.end_col + 1,
                     message: issue.message(false),
                     severity: Severity::Warning,
-                    fix: Some(Fix::new(link.byte_offset..link.byte_end, fixed)),
+                    fix: Some(fix),
                 });
             }
         }
@@ -386,17 +339,9 @@ impl Rule for MD062LinkDestinationWhitespace {
                 continue;
             }
 
-            // Get raw image text from content
-            let raw_image = &ctx.content[image.byte_offset..image.byte_end];
-
-            // For images, skip the leading '!'
-            let link_portion = raw_image.strip_prefix('!').unwrap_or(raw_image);
-
-            // Extract destination info and check for whitespace issues
-            if let Some((issue, fixed_link)) =
-                self.fix_for(ctx, image.line, link_portion, (&image.url, image.title.as_deref()))
-            {
-                let fixed = format!("!{fixed_link}");
+            let close = image.byte_offset + 2 + image.alt_text.len();
+            let span = image.byte_offset..image.byte_end;
+            if let Some((issue, fix)) = self.fix_for(ctx, span, close, (&image.url, image.title.as_deref())) {
                 warnings.push(LintWarning {
                     rule_name: Some(self.name().to_string()),
                     line: image.line,
@@ -405,7 +350,7 @@ impl Rule for MD062LinkDestinationWhitespace {
                     end_column: image.end_col + 1,
                     message: issue.message(true),
                     severity: Severity::Warning,
-                    fix: Some(Fix::new(image.byte_offset..image.byte_end, fixed)),
+                    fix: Some(fix),
                 });
             }
         }
@@ -418,23 +363,22 @@ impl Rule for MD062LinkDestinationWhitespace {
         let warnings =
             crate::utils::fix_utils::filter_warnings_by_inline_config(warnings, ctx.inline_config(), self.name());
 
-        if warnings.is_empty() {
-            return Ok(ctx.content.to_string());
+        let mut fixes: Vec<_> = warnings.into_iter().filter_map(|warning| warning.fix).collect();
+        fixes.sort_unstable_by_key(|fix| fix.range.start);
+
+        // Copy untouched bytes verbatim, including mixed line endings. All
+        // offsets refer to the original source, even when earlier edits shrink it.
+        let mut content = String::with_capacity(ctx.content.len());
+        let mut copied = 0;
+        for fix in fixes {
+            if fix.range.start < copied {
+                continue;
+            }
+            content.push_str(&ctx.content[copied..fix.range.start]);
+            content.push_str(&fix.replacement);
+            copied = fix.range.end;
         }
-
-        let mut content = ctx.content.to_string();
-        let mut fixes: Vec<_> = warnings
-            .into_iter()
-            .filter_map(|w| w.fix.map(|f| (f.range.start, f.range.end, f.replacement)))
-            .collect();
-
-        // Sort by position and apply in reverse order
-        fixes.sort_by_key(|(start, _, _)| *start);
-
-        for (start, end, replacement) in fixes.into_iter().rev() {
-            content.replace_range(start..end, &replacement);
-        }
-
+        content.push_str(&ctx.content[copied..]);
         Ok(content)
     }
 
@@ -471,10 +415,7 @@ mod tests {
         let ctx = LintContext::new(content, MarkdownFlavor::Standard, None);
         let warnings = rule.check(&ctx).unwrap();
         assert_eq!(warnings.len(), 1);
-        assert_eq!(
-            warnings[0].fix.as_ref().unwrap().replacement,
-            "[link](https://example.com)"
-        );
+        assert_eq!(rule.fix(&ctx).unwrap(), "[link](https://example.com)");
     }
 
     #[test]
@@ -484,10 +425,7 @@ mod tests {
         let ctx = LintContext::new(content, MarkdownFlavor::Standard, None);
         let warnings = rule.check(&ctx).unwrap();
         assert_eq!(warnings.len(), 1);
-        assert_eq!(
-            warnings[0].fix.as_ref().unwrap().replacement,
-            "[link](https://example.com)"
-        );
+        assert_eq!(rule.fix(&ctx).unwrap(), "[link](https://example.com)");
     }
 
     #[test]
@@ -497,10 +435,7 @@ mod tests {
         let ctx = LintContext::new(content, MarkdownFlavor::Standard, None);
         let warnings = rule.check(&ctx).unwrap();
         assert_eq!(warnings.len(), 1);
-        assert_eq!(
-            warnings[0].fix.as_ref().unwrap().replacement,
-            "[link](https://example.com)"
-        );
+        assert_eq!(rule.fix(&ctx).unwrap(), "[link](https://example.com)");
     }
 
     #[test]
@@ -510,10 +445,7 @@ mod tests {
         let ctx = LintContext::new(content, MarkdownFlavor::Standard, None);
         let warnings = rule.check(&ctx).unwrap();
         assert_eq!(warnings.len(), 1);
-        assert_eq!(
-            warnings[0].fix.as_ref().unwrap().replacement,
-            "[link](https://example.com)"
-        );
+        assert_eq!(rule.fix(&ctx).unwrap(), "[link](https://example.com)");
     }
 
     #[test]
@@ -523,10 +455,7 @@ mod tests {
         let ctx = LintContext::new(content, MarkdownFlavor::Standard, None);
         let warnings = rule.check(&ctx).unwrap();
         assert_eq!(warnings.len(), 1);
-        assert_eq!(
-            warnings[0].fix.as_ref().unwrap().replacement,
-            "[link](https://example.com \"title\")"
-        );
+        assert_eq!(rule.fix(&ctx).unwrap(), "[link](https://example.com \"title\")");
     }
 
     #[test]
@@ -536,10 +465,7 @@ mod tests {
         let ctx = LintContext::new(content, MarkdownFlavor::Standard, None);
         let warnings = rule.check(&ctx).unwrap();
         assert_eq!(warnings.len(), 1);
-        assert_eq!(
-            warnings[0].fix.as_ref().unwrap().replacement,
-            "![alt](https://example.com/image.png)"
-        );
+        assert_eq!(rule.fix(&ctx).unwrap(), "![alt](https://example.com/image.png)");
     }
 
     #[test]
@@ -641,10 +567,7 @@ mod tests {
         let ctx = LintContext::new(content, MarkdownFlavor::Standard, None);
         let warnings = rule.check(&ctx).unwrap();
         assert_eq!(warnings.len(), 1);
-        assert_eq!(
-            warnings[0].fix.as_ref().unwrap().replacement,
-            "[link](https://example.com)"
-        );
+        assert_eq!(rule.fix(&ctx).unwrap(), "[link](https://example.com)");
     }
 
     // Edge case tests for comprehensive coverage
@@ -656,10 +579,7 @@ mod tests {
         let ctx = LintContext::new(content, MarkdownFlavor::Standard, None);
         let warnings = rule.check(&ctx).unwrap();
         assert_eq!(warnings.len(), 1);
-        assert_eq!(
-            warnings[0].fix.as_ref().unwrap().replacement,
-            "[link](https://example.com \"title\")"
-        );
+        assert_eq!(rule.fix(&ctx).unwrap(), "[link](https://example.com \"title\")");
     }
 
     #[test]
@@ -669,10 +589,7 @@ mod tests {
         let ctx = LintContext::new(content, MarkdownFlavor::Standard, None);
         let warnings = rule.check(&ctx).unwrap();
         assert_eq!(warnings.len(), 1);
-        assert_eq!(
-            warnings[0].fix.as_ref().unwrap().replacement,
-            "[link](https://example.com \"title\")"
-        );
+        assert_eq!(rule.fix(&ctx).unwrap(), "[link](https://example.com \"title\")");
     }
 
     #[test]
@@ -682,10 +599,7 @@ mod tests {
         let ctx = LintContext::new(content, MarkdownFlavor::Standard, None);
         let warnings = rule.check(&ctx).unwrap();
         assert_eq!(warnings.len(), 1);
-        assert_eq!(
-            warnings[0].fix.as_ref().unwrap().replacement,
-            "[link](https://example.com \"title\")"
-        );
+        assert_eq!(rule.fix(&ctx).unwrap(), "[link](https://example.com \"title\")");
     }
 
     #[test]
@@ -695,10 +609,7 @@ mod tests {
         let ctx = LintContext::new(content, MarkdownFlavor::Standard, None);
         let warnings = rule.check(&ctx).unwrap();
         assert_eq!(warnings.len(), 1);
-        assert_eq!(
-            warnings[0].fix.as_ref().unwrap().replacement,
-            "[link](https://example.com 'title')"
-        );
+        assert_eq!(rule.fix(&ctx).unwrap(), "[link](https://example.com 'title')");
     }
 
     #[test]
@@ -708,10 +619,7 @@ mod tests {
         let ctx = LintContext::new(content, MarkdownFlavor::Standard, None);
         let warnings = rule.check(&ctx).unwrap();
         assert_eq!(warnings.len(), 1);
-        assert_eq!(
-            warnings[0].fix.as_ref().unwrap().replacement,
-            "[link](https://example.com 'title')"
-        );
+        assert_eq!(rule.fix(&ctx).unwrap(), "[link](https://example.com 'title')");
     }
 
     #[test]
@@ -723,7 +631,7 @@ mod tests {
         let warnings = rule.check(&ctx).unwrap();
         assert_eq!(warnings.len(), 1);
         assert_eq!(
-            warnings[0].fix.as_ref().unwrap().replacement,
+            rule.fix(&ctx).unwrap(),
             "[wiki](https://en.wikipedia.org/wiki/Rust_(programming_language))"
         );
     }
@@ -747,7 +655,7 @@ mod tests {
         let warnings = rule.check(&ctx).unwrap();
         assert_eq!(warnings.len(), 1);
         assert_eq!(
-            warnings[0].fix.as_ref().unwrap().replacement,
+            rule.fix(&ctx).unwrap(),
             "![alt](https://example.com/img.png \"Image title\")"
         );
     }
@@ -759,7 +667,7 @@ mod tests {
         let ctx = LintContext::new(content, MarkdownFlavor::Standard, None);
         let warnings = rule.check(&ctx).unwrap();
         assert_eq!(warnings.len(), 1);
-        assert_eq!(warnings[0].fix.as_ref().unwrap().replacement, "[link]()");
+        assert_eq!(rule.fix(&ctx).unwrap(), "[link]()");
     }
 
     #[test]
@@ -772,14 +680,261 @@ mod tests {
     }
 
     #[test]
-    fn test_inline_code_not_skipped() {
-        // Links in inline code are not valid markdown anyway
-        let rule = MD062LinkDestinationWhitespace::new();
-        let content = "text `[link]( url )` more text";
-        let ctx = LintContext::new(content, MarkdownFlavor::Standard, None);
-        let warnings = rule.check(&ctx).unwrap();
-        // pulldown-cmark doesn't parse this as a link since it's in code
-        assert!(warnings.is_empty());
+    fn destinations_in_literal_code_are_left_alone() {
+        for prefix in ["", "!"] {
+            for example in [
+                format!("$x`a$ {prefix}[a]( u )`"),
+                format!("text `{prefix}[a]( u )` more text"),
+                format!("$x`a$ {prefix}[a]( u` )"),
+                format!("> $x`a$ {prefix}[a](\r\n> u )`"),
+            ] {
+                let input = format!("{example}\r\n\r\né {prefix}[`ok`]( v )\r\n");
+                let ctx = LintContext::new(&input, MarkdownFlavor::Standard, None);
+                let warnings = MD062LinkDestinationWhitespace.check(&ctx).unwrap();
+                assert_eq!(warnings.len(), 1, "{input:?}");
+                let fix = warnings[0].fix.as_ref().unwrap();
+                assert_eq!(&input[fix.range.clone()], " v ");
+                assert_eq!(fix.replacement, "v");
+                assert_eq!(
+                    MD062LinkDestinationWhitespace.fix(&ctx).unwrap(),
+                    input.replace("( v )", "(v)")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn nested_destinations_preserve_the_suffix_and_fix_in_one_pass() {
+        for suffix in ["Tail", "", "中文"] {
+            for (input, expected) in [
+                ("[outer ![img]( i )]( u )", "[outer ![img](i)](u)"),
+                ("![o [a]( i )]( u )", "![o [a](i)](u)"),
+                ("> [o ![i](\n> i )](\n> u )", "> [o ![i](i)](u)"),
+            ] {
+                let input = format!("{input}{suffix}");
+                let expected = format!("{expected}{suffix}");
+                assert_eq!(md062_fix(&input), (2, expected.clone()));
+                assert_eq!(md062_fix(&expected), (0, expected.clone()));
+            }
+        }
+    }
+
+    #[test]
+    fn keep_whitespace_that_prevents_escaping_the_closing_parenthesis() {
+        for prefix in ["", "!"] {
+            let input = format!(r"{prefix}[a]( url\ )Tail");
+            assert_eq!(md062_fix(&input), (0, input.clone()));
+            let even = format!(r"{prefix}[a]( url\\ )Tail");
+            assert_eq!(md062_fix(&even), (1, format!(r"{prefix}[a](url\\)Tail")));
+        }
+    }
+
+    #[test]
+    fn ambiguous_image_destination_preserves_nested_title() {
+        let input = r#"![a [b](i "]( <x") c](u>)"#;
+        assert_eq!(md062_fix(input), (0, input.to_owned()));
+    }
+
+    #[test]
+    fn image_destination_can_contain_an_apparent_label_boundary() {
+        let input = "![a `[` b](<keep ]( this>)";
+        assert_eq!(md062_fix(input), (0, input.to_owned()));
+        assert_eq!(
+            md062_fix("![a]( <keep ]( this> )"),
+            (1, "![a](<keep ]( this>)".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_code_span_in_image_alt_text_does_not_hide_a_nested_link() {
+        let input = "!!! note\n    ![a `](` [real]( i )](u)\n";
+        let ctx = LintContext::new(input, MarkdownFlavor::MkDocs, None);
+        assert_eq!(
+            MD062LinkDestinationWhitespace.fix(&ctx).unwrap(),
+            input.replace("( i )", "(i)")
+        );
+    }
+
+    #[test]
+    fn mdx_image_title_after_quote_marker_stays_literal() {
+        let lone_cr = "> ![a](u\r>\"see ]( text\")";
+        let ctx = LintContext::new(lone_cr, MarkdownFlavor::MDX, None);
+        assert_eq!(MD062LinkDestinationWhitespace.fix(&ctx).unwrap(), lone_cr);
+        for newline in ["\n", "\r\n"] {
+            for gap in ["", " "] {
+                let input = format!("> ![a](u{newline}>{gap}\"see ]( text\")");
+                let ctx = LintContext::new(&input, MarkdownFlavor::MDX, None);
+                let expected = "> ![a](u \"see ]( text\")";
+                assert_eq!(MD062LinkDestinationWhitespace.fix(&ctx).unwrap(), expected);
+                let fixed = LintContext::new(expected, MarkdownFlavor::MDX, None);
+                assert!(MD062LinkDestinationWhitespace.check(&fixed).unwrap().is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn mdx_image_expression_is_never_part_of_the_destination() {
+        let expected = r#"![{"[x]( <foo)"}](url>)"#;
+        for input in [expected, r#"![{"[x]( <foo)"}]( url> )"#] {
+            let ctx = LintContext::new(input, MarkdownFlavor::MDX, None);
+            assert_eq!(MD062LinkDestinationWhitespace.fix(&ctx).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn mdx_links_keep_quote_prefixes_and_entity_spelling() {
+        for sample in [
+            "> [a\n> ]( u )",
+            "> [a ![i](i)\n>    ]( u )",
+            "> [a ![i](i)\n> b]( x&#128;y )",
+            "> [a ![i](i)\n> ]( a&#128;b )",
+            "[![i](i)]( a&#128;b )",
+            r#"[{"[foo](bar)"}]( a&#128;b )"#,
+            r#"![{"`[`](x)"}]( a&#128;b )"#,
+            "![a [i](i)]( a&#128;b )",
+        ] {
+            for input in [sample.to_owned(), sample.replace('\n', "\r\n")] {
+                let expected = input.replace("( ", "(").replace(" )", ")");
+                let ctx = LintContext::new(&input, MarkdownFlavor::MDX, None);
+                assert_eq!(MD062LinkDestinationWhitespace.fix(&ctx).unwrap(), expected, "{input:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_linked_image_in_a_table_preserves_escaped_pipes() {
+        for count in 1..=4 {
+            let url = format!("a{}|b", "\\".repeat(count));
+            let input = format!("| A | B |\n|---|---|\n| [![i](i)]( {url} ) | z |\n");
+            let expected = input.replace(&format!("( {url} )"), &format!("({url})"));
+            assert_eq!(md062_fix(&input), (1, expected));
+        }
+    }
+
+    #[test]
+    fn a_quoted_multiline_label_keeps_its_container_and_nested_image() {
+        let sample = "<div markdown=\"1\">\n\n> [a ![i](i)\n> b]( u )\n\n</div>\n";
+        for input in [sample.to_owned(), sample.replace('\n', "\r\n")] {
+            let ctx = LintContext::new(&input, MarkdownFlavor::MkDocs, None);
+            assert_eq!(
+                MD062LinkDestinationWhitespace.fix(&ctx).unwrap(),
+                input.replace("( u )", "(u)")
+            );
+        }
+    }
+
+    #[test]
+    fn container_target_verification_keeps_multiline_titles() {
+        for input in [
+            "<div markdown=\"span\">\n[x](a  \"see ![y](v)\nmore\")\n</div>\n",
+            "!!! note\n\n    [x](a  \"see ![y](v)\n    more\")\n",
+        ] {
+            let ctx = LintContext::new(input, MarkdownFlavor::MkDocs, None);
+            assert_eq!(
+                MD062LinkDestinationWhitespace.fix(&ctx).unwrap(),
+                input.replace("(a  ", "(a ")
+            );
+        }
+    }
+
+    #[test]
+    fn container_markup_does_not_hide_adjacent_links() {
+        for sample in [
+            "!!! note\n\n    [a](u 'see\n\n    ![x](v  \"t\")')",
+            "!!! note\n\n    # [a](u 'see\n    ![x](v  \"t\")')",
+            "!!! note\n\n    | A | B |\n    |---|---|\n    | [a](u 'see | ![x](v  \"t\")') |",
+            "!!! note\n\n    | `a|b` | B |\n    |---|---|\n    | [a](u 'see | ![x](v  \"t\")') |",
+            "<div markdown=\"1\">\n<!-- note --> [x](v  \"t\")\n</div>",
+            "!!! note\n\n    <br>\n    [x](v  \"t\")",
+            "!!! note\n\n    [^n]: First paragraph.\n\n        [x](v  \"t\")",
+            "<p markdown=\"span\">    [x](v  \"t\")</p>",
+            "!!! note\n\n    [a](u '![y](<') [x](v  \"t\") >)",
+        ] {
+            for input in [sample.to_owned(), sample.replace('\n', "\r\n")] {
+                let expected = input.replace("[x](v  ", "[x](v ");
+                let ctx = LintContext::new(&input, MarkdownFlavor::MkDocs, None);
+                assert_eq!(
+                    MD062LinkDestinationWhitespace.check(&ctx).unwrap().len(),
+                    1,
+                    "{input:?}"
+                );
+                assert_eq!(MD062LinkDestinationWhitespace.fix(&ctx).unwrap(), expected, "{input:?}");
+                let fixed = LintContext::new(&expected, MarkdownFlavor::MkDocs, None);
+                assert!(
+                    MD062LinkDestinationWhitespace.check(&fixed).unwrap().is_empty(),
+                    "{input:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn container_checks_preserve_multiline_labels_and_encoded_targets() {
+        for (input, url) in [
+            ("<div markdown=\"span\">![a\nb](v  \"t\")</div>", "v"),
+            ("<p markdown=\"1\">[x](v  \"t\")</p>", "v"),
+            ("<div markdown=\"span\">\n<!-- note --> [x](v  \"t\")\n</div>", "v"),
+            ("<div markdown=\"span\">\n<p>raw</p> [x](v  \"t\")\n</div>", "v"),
+            ("<div markdown=\"span\">![a\n<!-- note -->\nb](v  \"t\")</div>", "v"),
+            (
+                "<details markdown=\"1\">\n<summary>More</summary>\n![ok](v  \"t\")\n</details>",
+                "v",
+            ),
+            (
+                "<div markdown=\"1\">\n\n!!! note\n\n    Text\n\n    !!! tip\n\n        [x](a  \"t\")\n\n</div>",
+                "a",
+            ),
+            ("!!! note\n\n    [x](a&amp;b  'see ![y](v)')", "a&amp;b"),
+        ] {
+            let ctx = LintContext::new(input, MarkdownFlavor::MkDocs, None);
+            assert_eq!(
+                MD062LinkDestinationWhitespace.check(&ctx).unwrap().len(),
+                1,
+                "{input:?}"
+            );
+            let expected = input.replace(&format!("({url}  "), &format!("({url} "));
+            assert_eq!(MD062LinkDestinationWhitespace.fix(&ctx).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn genuine_images_in_nested_and_adjacent_containers_are_fixed() {
+        for input in [
+            "!!! note\n\n    Outer text\n\n    !!! warning\n\n        ![ok](v  \"t\")\n",
+            "<div markdown=\"1\">\nText\n</div>\n<div markdown=\"span\">\n![ok](v  \"t\")\n</div>\n",
+            "<section markdown=\"1\">\n<div markdown=\"1\">\nText\n</div>\n![ok](v  \"t\")\n</section>\n",
+            "<section markdown=\"1\"><div markdown=\"1\">\n![ok](v  \"t\")\n</div></section>\n",
+            "<section markdown=\"1\">\n<div markdown=\"1\"></div>\n![ok](v  \"t\")\n</section>\n",
+            "<section markdown=\"1\">\n<div markdown=\"1\">\nText\n</div><div markdown=\"1\">\n![ok](v  \"t\")\n</div>\n</section>\n",
+        ] {
+            let ctx = LintContext::new(input, MarkdownFlavor::MkDocs, None);
+            assert_eq!(
+                MD062LinkDestinationWhitespace.fix(&ctx).unwrap(),
+                input.replace("v  ", "v ")
+            );
+        }
+    }
+
+    #[test]
+    fn lone_cr_cannot_turn_a_quote_marker_into_destination_text() {
+        let input = "> [k](\r>url)";
+        assert_eq!(md062_fix(input), (0, input.to_owned()));
+        assert_eq!(md062_fix("> [k](\r\n>url)"), (1, "> [k](url)".to_owned()));
+    }
+
+    #[test]
+    fn destination_edit_preserves_mixed_line_endings() {
+        assert_eq!(md062_fix("[a]( u )\n`x\r\ny`"), (1, "[a](u)\n`x\r\ny`".to_owned()));
+    }
+
+    #[test]
+    fn label_content_cannot_start_a_destination() {
+        for label in ["a `x ]( y ` b", "a <i title=\"]( u \"> b"] {
+            let link = format!("[{label}]( u )");
+            assert_eq!(md062_fix(&link), (1, format!("[{label}](u)")));
+            let image = format!("!{link}");
+            assert_eq!(md062_fix(&image), (1, format!("![{label}](u)")));
+        }
     }
 
     #[test]
@@ -799,8 +954,8 @@ mod tests {
         let warnings = rule.check(&ctx).unwrap();
         assert_eq!(warnings.len(), 1);
         assert_eq!(
-            warnings[0].fix.as_ref().unwrap().replacement,
-            "[bad](https://example.com)"
+            rule.fix(&ctx).unwrap(),
+            "[good](https://example.com) and [bad](https://example.com) here"
         );
     }
 
@@ -829,10 +984,7 @@ mod tests {
         let ctx = LintContext::new(content, MarkdownFlavor::Standard, None);
         let warnings = rule.check(&ctx).unwrap();
         assert_eq!(warnings.len(), 1);
-        assert_eq!(
-            warnings[0].fix.as_ref().unwrap().replacement,
-            "[link](https://example.com?foo=bar&baz=qux)"
-        );
+        assert_eq!(rule.fix(&ctx).unwrap(), "[link](https://example.com?foo=bar&baz=qux)");
     }
 
     #[test]
@@ -842,10 +994,7 @@ mod tests {
         let ctx = LintContext::new(content, MarkdownFlavor::Standard, None);
         let warnings = rule.check(&ctx).unwrap();
         assert_eq!(warnings.len(), 1);
-        assert_eq!(
-            warnings[0].fix.as_ref().unwrap().replacement,
-            "[link](https://example.com#section)"
-        );
+        assert_eq!(rule.fix(&ctx).unwrap(), "[link](https://example.com#section)");
     }
 
     #[test]
@@ -855,10 +1004,7 @@ mod tests {
         let ctx = LintContext::new(content, MarkdownFlavor::Standard, None);
         let warnings = rule.check(&ctx).unwrap();
         assert_eq!(warnings.len(), 1);
-        assert_eq!(
-            warnings[0].fix.as_ref().unwrap().replacement,
-            "[link](./path/to/file.md)"
-        );
+        assert_eq!(rule.fix(&ctx).unwrap(), "[link](./path/to/file.md)");
     }
 
     #[test]

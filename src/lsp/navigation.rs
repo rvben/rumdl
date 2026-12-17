@@ -524,7 +524,7 @@ impl RumdlLanguageServer {
     /// the target file path and optional heading anchor, then returns a `Location`
     /// pointing to the target.
     pub(super) async fn handle_goto_definition(&self, uri: &Url, position: Position) -> Option<GotoDefinitionResponse> {
-        let text = self.get_document_content(uri).await?;
+        let text = self.get_analysis_content(uri).await?;
         let flavor = self.resolve_flavor_for_uri(uri).await;
 
         let link =
@@ -564,7 +564,7 @@ impl RumdlLanguageServer {
     /// - Local files without anchor: shows the file path and first lines
     /// - Local files with anchor: shows the heading and content below it
     pub(super) async fn handle_hover(&self, uri: &Url, position: Position) -> Option<Hover> {
-        let text = self.get_document_content(uri).await?;
+        let text = self.get_analysis_content(uri).await?;
         let flavor = self.resolve_flavor_for_uri(uri).await;
 
         let link =
@@ -586,7 +586,7 @@ impl RumdlLanguageServer {
 
         // Read target file content
         let target_uri = Url::from_file_path(&target_path).ok()?;
-        let target_content = self.get_document_content(&target_uri).await?;
+        let target_content = self.get_analysis_content(&target_uri).await?;
 
         let target_flavor = self.resolve_flavor_for_uri(&target_uri).await;
         let preview = if !link.anchor.is_empty() {
@@ -738,7 +738,7 @@ impl RumdlLanguageServer {
     /// reference this heading. When the cursor is on a link, finds all other links
     /// that point to the same target.
     pub(super) async fn handle_references(&self, uri: &Url, position: Position) -> Option<Vec<Location>> {
-        let text = self.get_document_content(uri).await?;
+        let text = self.get_analysis_content(uri).await?;
         let current_file = super::resolve_uri(uri)?;
         let flavor = self.resolve_flavor_for_uri(uri).await;
 
@@ -978,7 +978,7 @@ impl RumdlLanguageServer {
     /// Validates that the cursor is on a heading and returns the renameable
     /// text range (excluding `#` markers, leading whitespace, and custom anchors).
     pub(super) async fn handle_prepare_rename(&self, uri: &Url, position: Position) -> Option<PrepareRenameResponse> {
-        let text = self.get_document_content(uri).await?;
+        let text = self.get_analysis_content(uri).await?;
         let current_file = super::resolve_uri(uri)?;
 
         let heading_line_1indexed = (position.line as usize) + 1;
@@ -1017,7 +1017,7 @@ impl RumdlLanguageServer {
             return None;
         }
 
-        let text = self.get_document_content(uri).await?;
+        let text = self.get_analysis_content(uri).await?;
         let current_file = super::resolve_uri(uri)?;
 
         let heading_line_1indexed = (position.line as usize) + 1;
@@ -1107,7 +1107,7 @@ impl RumdlLanguageServer {
             // The editor buffer when the file is open, otherwise the file on
             // disk without its byte order mark, which an editor does not show.
             let content = if let Some(content) = self.get_open_document_content(&source_uri).await {
-                content
+                super::line_endings::analysis_text(content)
             } else {
                 match crate::lsp::read_markdown_lossy(&source_path).await {
                     Ok(content) => crate::utils::bom::strip_bom(&content).to_string(),

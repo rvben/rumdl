@@ -7,6 +7,7 @@ use rumdl_lib::config as rumdl_config;
 use rumdl_lib::doc_comment_lint::is_rust_source;
 use rumdl_lib::document_run::{DocumentAnalysis, DocumentFormatResult, DocumentRun};
 use rumdl_lib::rule::{CacheDependency, FixCapability, LintWarning, Rule};
+use rumdl_lib::rules::rules_reconfigured_by_document_at_path;
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
@@ -15,8 +16,8 @@ use rumdl_lib::code_block_tools::processor::ProcessorError;
 
 use super::discovery::{AuxiliaryExecutionPlan, RuleSets, discovered_display_path, resolve_discovered_display_path};
 use super::embedded::{
-    format_embedded_markdown_blocks, has_fenced_code_blocks, markdown_code_blocks, should_format_embedded_markdown,
-    should_lint_embedded_markdown,
+    format_embedded_markdown_blocks, has_fenced_code_blocks, markdown_code_blocks_for_flavor,
+    should_format_embedded_markdown, should_lint_embedded_markdown,
 };
 use super::fix_reporting::reconcile_fixed_warnings;
 use rumdl_lib::utils::bom::strip_bom;
@@ -121,25 +122,6 @@ pub struct FileProcessResult {
     pub config_warning: bool,
 }
 
-pub fn is_rule_actually_fixable(config: &rumdl_config::Config, rule_name: &str) -> bool {
-    // Check unfixable list
-    if config
-        .global
-        .unfixable
-        .iter()
-        .any(|r| r.eq_ignore_ascii_case(rule_name))
-    {
-        return false;
-    }
-
-    // Check fixable list if specified
-    if !config.global.fixable.is_empty() {
-        return config.global.fixable.iter().any(|r| r.eq_ignore_ascii_case(rule_name));
-    }
-
-    true
-}
-
 /// Check if a rule is fixable via CLI (considers both config AND rule's fix_capability)
 ///
 /// A rule is CLI-fixable if:
@@ -164,7 +146,7 @@ pub fn is_rule_cli_fixable_in(
     rule_name: &str,
 ) -> bool {
     // First check config-based fixability
-    if !is_rule_actually_fixable(config, rule_name) {
+    if !rumdl_lib::fix_coordinator::config_allows_fix(config, rule_name) {
         return false;
     }
 
@@ -177,8 +159,6 @@ pub fn is_rule_cli_fixable_in(
         .find(|r| r.name().eq_ignore_ascii_case(rule_name))
         .is_none_or(|r| r.fix_capability() != FixCapability::Unfixable)
 }
-
-pub use rumdl_lib::rules::rules_reconfigured_by_document;
 
 /// Lint (and, per `fix_mode`, fix) one file and report the outcome.
 ///
@@ -455,7 +435,12 @@ fn process_file_with_formatter_inner(
 
     // The rules this document configures itself, which is what decides whether its
     // warnings carry a fix the CLI will apply.
-    let document_rules = rules_reconfigured_by_document(&rule_sets.document, config, strip_bom(&content));
+    let document_rules = rules_reconfigured_by_document_at_path(
+        &rule_sets.document,
+        config,
+        strip_bom(&content),
+        Some(Path::new(file_path)),
+    );
 
     // Compute filtered rules based on per-file-ignores. The fix coordinator, embedded
     // markdown formatting, and Rust doc-comment formatting all run against this set so
@@ -488,7 +473,7 @@ fn process_file_with_formatter_inner(
         let has_embedded = rule_sets.auxiliary.format
             && !filtered_rule_sets.embedded_markdown.is_empty()
             && has_fenced_code_blocks(strip_bom(&content))
-            && markdown_code_blocks(strip_bom(&content))
+            && markdown_code_blocks_for_flavor(strip_bom(&content), config.get_flavor_for_file(Path::new(file_path)))
                 .iter()
                 .any(|block| !block.code.trim().is_empty());
 
@@ -1067,7 +1052,9 @@ fn apply_auxiliary_fixes_to_analysis(
     // setting also enables it, preserving existing configurations.
     // `embedded_markdown` respects per-file-ignores for the embedded content.
     if !rule_sets.embedded_markdown.is_empty() && should_format_embedded_markdown(&config.code_block_tools) {
-        let outcome = format_embedded_markdown_blocks(content, &rule_sets.embedded_markdown, config);
+        let flavor = config.get_flavor_for_file(Path::new(file_path));
+        let embedded_config = rumdl_lib::embedded_lint::embedded_config(config, flavor);
+        let outcome = format_embedded_markdown_blocks(content, &rule_sets.embedded_markdown, &embedded_config);
         blocks_formatted += outcome.formatted;
         if !silent {
             for refusal in &outcome.refused {
@@ -1326,8 +1313,13 @@ impl CacheHashes {
 
 // Every CLI rule comes from the built-in registry. MD051 and MD074 only report;
 // MD057 is the built-in formatter that can rewrite based on other files.
-fn formatting_has_filesystem_fixes(rules: &[Box<dyn Rule>], config: &rumdl_config::Config, content: &str) -> bool {
-    let overrides = rules_reconfigured_by_document(rules, config, content);
+fn formatting_has_filesystem_fixes(
+    rules: &[Box<dyn Rule>],
+    config: &rumdl_config::Config,
+    content: &str,
+    path: &Path,
+) -> bool {
+    let overrides = rules_reconfigured_by_document_at_path(rules, config, content, Some(path));
     rules.iter().any(|rule| {
         let effective = overrides
             .iter()
@@ -1335,7 +1327,7 @@ fn formatting_has_filesystem_fixes(rules: &[Box<dyn Rule>], config: &rumdl_confi
             .unwrap_or(rule);
         effective.as_any().is::<rumdl_lib::rules::MD057ExistingRelativeLinks>()
             && effective.fix_capability() != FixCapability::Unfixable
-            && is_rule_actually_fixable(config, effective.name())
+            && rumdl_lib::fix_coordinator::config_allows_fix(config, effective.name())
     })
 }
 
@@ -1601,7 +1593,8 @@ pub fn process_file_with_index(
         // Never let a format-only result populate the ordinary diagnostic cache.
         // MD057 can rewrite from filesystem state; inline settings can enable it.
         let format_hashes = cache.as_ref().and_then(|_| {
-            (!formatting_has_filesystem_fixes(rules, config, content)).then(|| match cache_hashes {
+            (!formatting_has_filesystem_fixes(rules, config, content, Path::new(file_path))).then(|| match cache_hashes
+            {
                 Some(hashes) => (
                     Cow::Borrowed(hashes.config_hash.as_str()),
                     Cow::Borrowed(hashes.rules_hash.as_str()),
@@ -1673,7 +1666,7 @@ pub fn process_file_with_index(
         }
         if let (Some(cache), Some((config_hash, rules_hash)), Ok(result)) = (&cache, &format_hashes, &result)
             && result.converged
-            && !formatting_has_filesystem_fixes(rules, config, &fixed)
+            && !formatting_has_filesystem_fixes(rules, config, &fixed, Path::new(file_path))
         {
             cache.set_format_stable(
                 file_path,
@@ -1694,7 +1687,12 @@ pub fn process_file_with_index(
 
     // The rules this document configures itself, which is what decides whether its
     // warnings carry a fix the CLI will apply.
-    let document_rules = rules_reconfigured_by_document(&rule_sets.document, config, strip_bom(content));
+    let document_rules = rules_reconfigured_by_document_at_path(
+        &rule_sets.document,
+        config,
+        strip_bom(content),
+        Some(Path::new(file_path)),
+    );
 
     // MD074 validates the project's navigation and directory contents once
     // per invocation. A per-page report cannot establish that project state.

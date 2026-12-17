@@ -695,6 +695,21 @@ fn test_html_comments_mixed_link_styles() {
 }
 
 #[test]
+fn frontmatter_examples_and_wikilink_targets_survive_proper_name_fixes() {
+    let rule = MD044ProperNames::new(vec!["JavaScript".to_string()], false);
+    for metadata in [
+        "---\nexample: |\n  ~~~sh\n  echo javascript\n  ~~~\n---",
+        "+++\nexample = '''\n```\nrun javascript now\n```\n'''\n+++",
+        "---\ntitle: \"[[javascript|Guide]]\"\n---",
+    ] {
+        let content = format!("{metadata}\n\n# javascript\n");
+        let ctx =
+            rumdl_lib::lint_context::LintContext::new(&content, rumdl_lib::config::MarkdownFlavor::Standard, None);
+        assert_eq!(rule.fix(&ctx).unwrap(), format!("{metadata}\n\n# JavaScript\n"));
+    }
+}
+
+#[test]
 fn test_frontmatter_inline_link_url_skipped() {
     // YAML frontmatter can contain markdown-like link syntax in values
     let names = vec!["Test".to_string()];

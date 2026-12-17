@@ -331,8 +331,8 @@ impl<'a> FormatProof<'a> {
     }
 
     pub(crate) fn analyze(source: &'a str, flavor: MarkdownFlavor) -> Self {
-        Self::analyze_with(source, flavor, |offsets, observe| {
-            ParsedDocument::parse_for_format_proof(source, offsets, observe)
+        Self::analyze_with(source, flavor, |offsets, front_matter_end, observe| {
+            ParsedDocument::parse_for_format_proof(source, offsets, front_matter_end, observe)
         })
     }
 
@@ -354,7 +354,7 @@ impl<'a> FormatProof<'a> {
         {
             return Self::default();
         }
-        Self::analyze_with(source, flavor, |_, observe| {
+        Self::analyze_with(source, flavor, |_, _, observe| {
             let mut parsed = handoff.take().expect("matching proof handoff");
             let events = parsed.take_format_proof_events().expect("captured proof observations");
             events.observe(|event, range| observe(event, range));
@@ -365,7 +365,11 @@ impl<'a> FormatProof<'a> {
     fn analyze_with(
         source: &'a str,
         flavor: MarkdownFlavor,
-        parse: impl FnOnce(&[usize], &mut dyn FnMut(&Event<'a>, &Range<usize>)) -> (ParsedDocument<'a>, Vec<Range<usize>>),
+        parse: impl FnOnce(
+            &[usize],
+            usize,
+            &mut dyn FnMut(&Event<'a>, &Range<usize>),
+        ) -> (ParsedDocument<'a>, Vec<Range<usize>>),
     ) -> Self {
         // A settings override can change a policy even when its base instance
         // has a certificate. Flavors and multiline literal regions whose
@@ -475,18 +479,13 @@ impl<'a> FormatProof<'a> {
             .chain(memchr::memchr_iter(b'\n', source.as_bytes()).map(|byte| byte + 1))
             .collect();
         let mut unsupported = false;
-        let (parsed, references) = parse(&offsets, &mut |event, range| {
+        let (parsed, references) = parse(&offsets, front_matter_end, &mut |event, range| {
             // Continue native parsing for the handoff, but stop collecting a
             // certificate after its unsupported syntax has made it unusable.
             if unsupported {
                 return;
             }
-            if range.start < front_matter_byte_end {
-                // A construct crossing the native metadata boundary has a
-                // different source view; keep its complete native analysis.
-                unsupported |= range.end > front_matter_byte_end;
-                return;
-            }
+            debug_assert!(range.start >= front_matter_byte_end);
             match event {
                 Event::Start(Tag::Paragraph) if !list_stack.is_empty() => {
                     // Paragraph events are emitted for loose lists. Their
@@ -520,6 +519,9 @@ impl<'a> FormatProof<'a> {
                                 == crate::utils::fence_language::FenceLanguage::Missing
                             {
                                 facts.reject(&[40]);
+                            }
+                            if crate::rules::MD014CommandsShowOutput::default_block_would_edit(text) {
+                                facts.reject(&[14]);
                             }
                             let mut block_lines = text.lines();
                             block_lines.next();
@@ -820,9 +822,6 @@ impl<'a> FormatProof<'a> {
         };
         let mut blank_run = 0;
         let mut hr_style = None;
-        let mut raw_prompt_block = false;
-        let mut raw_prompt_opener = "";
-        let mut raw_prompt_lines = Vec::new();
         let mut code_index = 0;
         let mut link_index = 0;
         let mut item_lines: Vec<_> = items.iter().map(|item| item.line).collect();
@@ -852,24 +851,6 @@ impl<'a> FormatProof<'a> {
                 if text.len() != text.trim_start().len() || hr_style.replace(style).is_some_and(|old| old != style) {
                     facts.reject(&[35]);
                 }
-            }
-            // MD014 deliberately has a raw triple-backtick reading; it is
-            // not interchangeable with the structural parser's code blocks.
-            if text.trim_start().starts_with("```") {
-                if raw_prompt_block {
-                    if crate::rules::MD014CommandsShowOutput::default_block_would_edit(
-                        raw_prompt_opener,
-                        &raw_prompt_lines,
-                    ) {
-                        facts.reject(&[14]);
-                    }
-                    raw_prompt_lines.clear();
-                } else {
-                    raw_prompt_opener = text;
-                }
-                raw_prompt_block = !raw_prompt_block;
-            } else if raw_prompt_block {
-                raw_prompt_lines.push(text);
             }
             if text.trim_end_matches(' ').len() != text.len() {
                 facts.reject(&[9]);
@@ -2325,6 +2306,8 @@ mod tests {
             "---\nkey: value\n---",
             "---\n<!-- open\n---\n\n# Hidden\n",
             "```console\n$ cargo run\n```\n",
+            "~~~console\n$ echo yes\n~~~\n",
+            "````shell\n$ echo yes\n````\n",
             "```console\n$ mkdir directory\n```\n",
             "```console\n$ cargo run\n# comment\n```\n",
             "```console\n$ cargo run\n",

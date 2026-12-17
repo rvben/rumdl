@@ -11,8 +11,8 @@ use crate::utils::regex_cache::{
     WIKI_LINK_REGEX,
 };
 use crate::utils::sentence_utils::{
-    SentenceEmphasis, ends_with_latin_sentence_punctuation, get_abbreviations, is_cjk_char, is_cjk_sentence_ending,
-    is_closing_bracket, is_closing_quote, is_opening_quote, text_ends_with_abbreviation,
+    Abbreviations, SentenceEmphasis, ends_with_latin_sentence_punctuation, get_abbreviations, is_cjk_char,
+    is_cjk_sentence_ending, is_closing_bracket, is_closing_quote, is_opening_quote, text_ends_with_abbreviation,
     text_ends_with_numbered_abbreviation,
 };
 use crate::utils::unicode::joins_cjk_soft_break;
@@ -127,13 +127,13 @@ struct ParagraphSpacing<'a> {
     footnotes: Option<&'a HashSet<String>>,
     source: std::cell::OnceCell<(String, Vec<(usize, usize)>)>,
     emphasis: std::cell::OnceCell<SentenceEmphasis>,
-    abbreviations: HashSet<String>,
+    abbreviations: Abbreviations,
 }
 
 impl<'a> ParagraphSpacing<'a> {
     fn new(
         elements: &'a [Element],
-        abbreviations: HashSet<String>,
+        abbreviations: Abbreviations,
         references: Option<&'a HashSet<String>>,
         footnotes: Option<&'a HashSet<String>>,
     ) -> Self {
@@ -304,6 +304,27 @@ fn merge_ranges(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
         }
     }
     merged
+}
+
+/// Complete code, link and image spans in paragraph text, without
+/// interpreting reference-like text on a continuation as a definition.
+pub(crate) fn inline_literal_ranges(text: &str) -> Vec<(usize, usize)> {
+    let mut structure = nested_structure(text, None, false);
+    structure.links.extend(structure.code_spans);
+    if text.contains('$') {
+        // Parse math with the inline grammar so escapes and code delimiters
+        // bind in source order. A closing dollar before a digit is currency.
+        for (event, range) in Parser::new_ext(text, Options::ENABLE_MATH).into_offset_iter() {
+            if matches!(event, Event::InlineMath(_))
+                && !text.as_bytes().get(range.end).is_some_and(u8::is_ascii_digit)
+                && !text[range.start + 1..range.end - 1].starts_with(char::is_whitespace)
+                && !text[range.start + 1..range.end - 1].ends_with(char::is_whitespace)
+            {
+                structure.links.push((range.start, range.end));
+            }
+        }
+    }
+    merge_ranges(structure.links)
 }
 
 /// Classify the inline constructs nested inside a span's content.
@@ -607,7 +628,7 @@ pub struct ReflowOptions {
     pub sentence_per_line: bool,
     /// Whether to pack whole sentences within a soft line-length budget
     pub sentence_pack: bool,
-    /// Sentence packing's first-line budget when its prefix differs from continuation lines
+    /// First-line budget for sentence packing and simple prose with a wider marker.
     pub first_line_length: Option<usize>,
     /// Whether to use semantic line breaks (cascading split strategy)
     pub semantic_line_breaks: bool,
@@ -1161,7 +1182,7 @@ fn cjk_sentence_end(st: &SentenceText<'_>, pos: usize) -> Option<usize> {
 fn sentence_boundary(
     st: &SentenceText<'_>,
     pos: usize,
-    abbreviations: &HashSet<String>,
+    abbreviations: &Abbreviations,
     require_sentence_capital: bool,
 ) -> Option<usize> {
     let SentenceText { text, chars, .. } = *st;
@@ -1408,8 +1429,8 @@ fn sentence_boundary(
     // These abbreviations can end a sentence, so they are deliberately absent
     // from the unconditional abbreviation set. A source break after one still
     // needs the normal capitalization evidence.
-    static SENTENCE_FINAL_ABBREVIATIONS: LazyLock<HashSet<String>> =
-        LazyLock::new(|| ["etc", "inc", "ph.d", "u.s"].into_iter().map(String::from).collect());
+    static SENTENCE_FINAL_ABBREVIATIONS: LazyLock<Abbreviations> =
+        LazyLock::new(|| Abbreviations::from_words(["etc", "inc", "ph.d", "u.s"]));
     let ends_with_optional_abbreviation =
         text_ends_with_abbreviation(&text[..byte_offset_after_punct], &SENTENCE_FINAL_ABBREVIATIONS);
     if chars[space_pos..next_char_pos].contains(&'\n')
@@ -1553,7 +1574,7 @@ fn link_opener_len(chars: &[char], pos: usize, end: usize) -> usize {
 fn parse_terminal_links(
     text: &str,
     references: Option<&HashSet<String>>,
-    abbreviations: &HashSet<String>,
+    abbreviations: &Abbreviations,
 ) -> Vec<TerminalLink> {
     if !text.contains('[') {
         return Vec::new();
@@ -1647,7 +1668,7 @@ fn parse_terminal_links(
 /// Apply the existing period guards to the visible label alone, never the
 /// prose before the link. Probe coordinates stay local: no offset is used to
 /// cut source Markdown.
-fn label_terminator(label: &str, abbreviations: &HashSet<String>) -> Option<char> {
+fn label_terminator(label: &str, abbreviations: &Abbreviations) -> Option<char> {
     let label = label.trim_end_matches(is_closing_quote);
     let punctuation = label.chars().next_back()?;
     if !matches!(punctuation, '.' | '!' | '?') && !is_cjk_sentence_ending(punctuation) {
@@ -1736,7 +1757,7 @@ fn terminal_link_boundary(st: &SentenceText<'_>, pos: usize, punctuation: char) 
 fn sentence_structure_with_links(
     text: &str,
     references: Option<&HashSet<String>>,
-    abbreviations: &HashSet<String>,
+    abbreviations: &Abbreviations,
     policy: LinkTextPunctuation,
     semantic: bool,
 ) -> NestedStructure {
@@ -1846,7 +1867,7 @@ pub(crate) fn semantic_sentence_count(
 /// whole paragraph.
 fn split_into_sentences_with_set(
     text: &str,
-    abbreviations: &HashSet<String>,
+    abbreviations: &Abbreviations,
     require_sentence_capital: bool,
     cjk_soft_break: CjkSoftBreak,
     defined_references: Option<&HashSet<String>>,
@@ -1885,7 +1906,7 @@ fn trim_range(text: &str, start: usize, end: usize) -> Option<(usize, usize)> {
 /// paragraph keeps applying to it.
 fn split_into_sentence_ranges(
     text: &str,
-    abbreviations: &HashSet<String>,
+    abbreviations: &Abbreviations,
     require_sentence_capital: bool,
     cjk_soft_break: CjkSoftBreak,
     defined_references: Option<&HashSet<String>>,
@@ -2334,7 +2355,7 @@ fn is_paragraph_boundary(trimmed: &str, line: &str) -> bool {
 /// CommonMark supports two formats for hard line breaks:
 /// 1. Two or more trailing spaces
 /// 2. A backslash at the end of the line
-fn has_hard_break(line: &str) -> bool {
+pub(crate) fn has_hard_break(line: &str) -> bool {
     let line = line.strip_suffix('\r').unwrap_or(line);
     line.ends_with("  ") || line.ends_with('\\')
 }
@@ -2675,6 +2696,13 @@ fn parse_elements(text: &str, options: &ReflowOptions) -> Vec<Element> {
     )
 }
 
+/// A break marker can force the last line to wrap again. Restrict
+/// the retry to text outside links, code and other inline elements.
+pub(crate) fn plain_text_suffix(source: &str, suffix: &str, options: &ReflowOptions) -> bool {
+    source.ends_with(suffix)
+        && matches!(parse_elements(source, options).last(), Some(Element::Text(text)) if text.ends_with(suffix))
+}
+
 /// Reflow a line, falling back to the input when the result would not preserve it.
 ///
 /// Reflow redistributes whitespace: it decides where lines break, never which
@@ -2707,7 +2735,7 @@ pub(crate) fn reflow_line_with_footnotes(
 /// Reflow may add a boundary the input did not have, since wrapping a script
 /// that writes without spaces has to break somewhere. Removing one is different:
 /// it glues two words into a word the author never wrote.
-fn preserves_content(original: &str, reflowed: &[String]) -> bool {
+pub(crate) fn preserves_content(original: &str, reflowed: &[String]) -> bool {
     let (original_text, original_breaks) = visible_text_and_breaks(original.chars());
     let (reflowed_text, reflowed_breaks) =
         visible_text_and_breaks(reflowed.iter().flat_map(|line| line.chars().chain(['\n'])));
@@ -3984,7 +4012,7 @@ pub(crate) fn is_table_delimiter_row(text: &str) -> bool {
 /// changing the document's structure (a `- ` clause becomes a nested list
 /// item, a `# ` becomes a heading, a `[ref]: url` turns a dangling reference
 /// elsewhere in the document into a live link, and so on).
-fn starts_block_construct(text: &str) -> bool {
+pub(crate) fn starts_block_construct(text: &str) -> bool {
     let text = text.trim_start();
     let bytes = text.as_bytes();
     let Some(&first) = bytes.first() else {
@@ -4657,45 +4685,24 @@ fn clause_break_allowed_after(chars: &[char], i: usize, cjk_soft_break: CjkSoftB
         .is_some_and(|c| has_space != joins_cjk_soft_break(c))
 }
 
-/// Find the closing `)` that balances the `(` at the start of `slice`.
-///
-/// `offset` is the byte position of the `(` in the original full-line string;
-/// it is used to translate local byte positions into global positions for
-/// element-span lookups.  Parens inside markdown element spans are skipped so
-/// that, e.g., the closing `)` of an inline link does not prematurely end the
-/// scan.  The char's *start* byte (not byte-after) is used for the span check
-/// so that closing element delimiters — which sit exactly at the span's
-/// exclusive-end boundary — are correctly excluded.
-///
-/// Returns `(end_local, inner)` where `end_local` is the byte offset within
-/// `slice` just past the closing `)`, and `inner` is the content between the
-/// outermost `(` and `)`.
-fn paren_group_end<'a>(slice: &'a str, element_spans: &[ElementSpan], offset: usize) -> Option<(usize, &'a str)> {
-    debug_assert!(slice.starts_with('('));
-    let mut depth: i32 = 0;
-    for (local_byte, c) in slice.char_indices() {
-        let global_byte = offset + local_byte;
-        // When depth > 0, skip parens that belong to a markdown element.
-        // Use the char's start byte so that a closing element delimiter
-        // (whose byte_after equals the span's exclusive end) is treated as
-        // inside the element rather than outside it.
-        if depth > 0 && is_inside_element(global_byte, element_spans) {
+/// Collect disjoint balanced groups in source order. Closing a parent
+/// subsumes its children. An unmatched opener leaves them available for
+/// splitting without requiring another scan of the suffix.
+fn parenthetical_groups(text: &str, spans: &[ElementSpan]) -> Vec<std::ops::Range<usize>> {
+    let mut groups = Vec::new();
+    let mut stack = Vec::new();
+    for (pos, ch) in text.match_indices(['(', ')']) {
+        if is_inside_element(pos, spans) {
             continue;
         }
-        match c {
-            '(' => depth += 1,
-            ')' => {
-                depth -= 1;
-                if depth == 0 {
-                    let end = local_byte + 1;
-                    let inner = &slice[1..local_byte];
-                    return Some((end, inner));
-                }
-            }
-            _ => {}
+        if ch == "(" {
+            stack.push((pos, groups.len()));
+        } else if let Some((start, children)) = stack.pop() {
+            groups.truncate(children);
+            groups.push(start..pos + 1);
         }
     }
-    None
+    groups
 }
 
 /// Split a line at a parenthetical boundary for semantic line breaks.
@@ -4723,9 +4730,10 @@ fn split_at_parenthetical(
     let min_first_len = ((line_length as f64) * MIN_SPLIT_RATIO) as usize;
 
     // Strategy 1: text starts with '(' — isolate the parenthetical as its own line.
-    if text.starts_with('(')
-        && let Some((end_local, inner)) = paren_group_end(text, element_spans, 0)
-        && inner.contains(' ')
+    let groups = parenthetical_groups(text, element_spans);
+    if let Some(group) = groups.first()
+        && group.start == 0
+        && text[group.clone()].contains(' ')
     {
         // Whatever follows the closing ')' up to the next breakable whitespace
         // belongs to the parenthetical: a break there would render as a space the
@@ -4733,7 +4741,7 @@ fn split_at_parenthetical(
         // `)"`) at the head of the continuation line. Whitespace inside an inline
         // element is that element's own content, so a boundary landing there is
         // no boundary at all and the scan resumes past the element.
-        let mut first_end = end_local;
+        let mut first_end = group.end;
         loop {
             first_end += text[first_end..]
                 .char_indices()
@@ -4759,36 +4767,16 @@ fn split_at_parenthetical(
 
     // Strategy 2: find the rightmost multi-word '(' whose preceding text fits.
     let mut best_open_byte: Option<usize> = None;
-    let mut pos = 0usize;
-    while pos < text.len() {
-        // '(' is ASCII so a single-byte comparison is safe in UTF-8.
-        if text.as_bytes()[pos] != b'(' {
-            let c = text[pos..].chars().next().unwrap();
-            pos += c.len_utf8();
+    for group in groups {
+        let pos = group.start;
+        // Splitting a call such as f(a b) would introduce a space.
+        let first = text[..pos].trim_end_matches(is_breakable_whitespace);
+        if first.len() == pos || first.is_empty() || !text[group].contains(' ') {
             continue;
         }
-        // Skip '(' that are part of a markdown element (use start byte).
-        if is_inside_element(pos, element_spans) {
-            pos += 1;
-            continue;
-        }
-        if let Some((end_local, inner)) = paren_group_end(&text[pos..], element_spans, pos) {
-            let first = text[..pos].trim_end_matches(is_breakable_whitespace);
-            let first_len = measure(first, 0, element_spans, length_mode).effective();
-            // The '(' must follow breakable whitespace: splitting `f(a b)` into
-            // `f` and `(a b)` would render as `f (a b)`.
-            if first.len() < pos
-                && !first.is_empty()
-                && first_len >= min_first_len
-                && first_len <= line_length
-                && inner.contains(' ')
-                && best_open_byte.is_none_or(|prev| pos > prev)
-            {
-                best_open_byte = Some(pos);
-            }
-            pos += end_local;
-        } else {
-            pos += 1;
+        let first_len = measure(first, 0, element_spans, length_mode).effective();
+        if (min_first_len..=line_length).contains(&first_len) {
+            best_open_byte = Some(pos);
         }
     }
 
@@ -5175,6 +5163,14 @@ fn is_standalone_parenthetical(line: &str) -> bool {
     depth == 0
 }
 
+/// Whether `word` is a built-in or configured break-word, ignoring case.
+fn is_break_word(word: &str, custom_break_words: &[String]) -> bool {
+    BREAK_WORDS.iter().any(|default| word.eq_ignore_ascii_case(default))
+        || custom_break_words
+            .iter()
+            .any(|custom| unicase::UniCase::new(word) == unicase::UniCase::new(custom.as_str()))
+}
+
 /// Split a line before the latest break-word that keeps the first part
 /// within `line_length`. Returns None if no valid split point exists or if
 /// the split would create an unreasonably short first line.
@@ -5201,12 +5197,7 @@ fn split_at_break_word(
         };
         let position = offset;
         offset += token.len();
-        if word.is_empty()
-            || !(BREAK_WORDS.iter().any(|default| word.eq_ignore_ascii_case(default))
-                || custom_break_words
-                    .iter()
-                    .any(|custom| unicase::UniCase::new(word) == unicase::UniCase::new(custom.as_str())))
-        {
+        if word.is_empty() || !is_break_word(word, custom_break_words) {
             continue;
         }
         let first_part = text[..position].trim_end();
@@ -5254,6 +5245,399 @@ fn replaces_whitespace(text: &str, first: &str, rest: &str, element_spans: &[Ele
         && !element_spans
             .iter()
             .any(|span| first.len() < span.end && span.start < gap_end)
+}
+
+/// Moving words or indentation before a trailing tab can change its
+/// expansion, creating or removing a hard break or altering inline text.
+pub(crate) fn tab_sensitive_break(ctx: &crate::lint_context::LintContext, idx: usize) -> bool {
+    if !ctx.flavor.is_pandoc_compatible() && ctx.flavor != crate::config::MarkdownFlavor::MkDocs {
+        return false;
+    }
+    let lines = ctx.raw_lines();
+    let line = lines[idx].trim_end_matches('\r');
+    let text = line.trim_end_matches([' ', '\t']);
+    !text.is_empty()
+        && line[text.len()..].contains('\t')
+        && lines
+            .get(idx + 1)
+            .is_some_and(|next| !next.trim_matches([' ', '\t', '\r']).is_empty())
+}
+
+/// Require words, ordinary punctuation and no hard breaks.
+/// Every word can end up at the start of a line, so exclude potential
+/// list markers anywhere, including letter and Roman numeral markers
+/// accepted by Pandoc.
+pub(crate) fn is_plain_prose_line(line: &str) -> bool {
+    !line.ends_with("  ")
+        && line.split([' ', '\t']).filter(|word| !word.is_empty()).all(|word| {
+            let stem = word.strip_suffix([',', ';', ':', '.', '!', '?']).unwrap_or(word);
+            if word.ends_with('.')
+                && (stem.chars().count() == 1
+                    || stem.chars().all(char::is_numeric)
+                    || stem.bytes().all(|b| b"ivxlcdmIVXLCDM".contains(&b)))
+            {
+                return false;
+            }
+            stem.split(['-', '\'', '’'])
+                .all(|part| !part.is_empty() && part.chars().all(char::is_alphanumeric))
+        })
+}
+
+/// A literal tab in markup expands at its source column. The punctuation
+/// identifying a multiline construct can be on a different line from the tab.
+pub(crate) fn has_literal_tab<'a>(
+    ctx: &crate::lint_context::LintContext,
+    mut lines: impl Iterator<Item = &'a str> + Clone,
+) -> bool {
+    (ctx.flavor.is_pandoc_compatible() || ctx.flavor == crate::config::MarkdownFlavor::MkDocs)
+        && lines
+            .clone()
+            .any(|line| line.trim_matches([' ', '\t', '\r']).contains('\t'))
+        && !lines.all(is_plain_prose_line)
+}
+
+/// One paragraph decision for the diagnostic, editor edit and formatter.
+pub(crate) struct PlainLayout {
+    pub(crate) lines: Vec<String>,
+    pub(crate) sentence_count: usize,
+}
+
+/// Default abbreviations from Pandoc 3.13 (pandoc --print-default-data-file=abbreviations).
+/// Unlike the sentence detector, the renderer matches case exactly. It
+/// makes a following space nonbreaking, but leaves a soft newline breakable.
+pub(crate) fn pandoc_abbreviation(word: &str) -> bool {
+    const ABBREVIATIONS: &[&str] = &[
+        "e.g.", "i.e.", "M.A.", "M.D.", "n.b.", "Ph.D.", "q.v.", "s.v.", "s.vv.", "c.", "d.", "f.", "n.", "p.", "aet.",
+        "aetat.", "al.", "Apr.", "Aug.", "bk.", "Bros.", "Capt.", "cf.", "ch.", "chap.", "chs.", "Co.", "col.",
+        "Corp.", "cp.", "Dec.", "Dr.", "ed.", "eds.", "esp.", "fasc.", "Feb.", "ff.", "fig.", "fl.", "fol.", "fols.",
+        "Fr.", "Gen.", "Gov.", "Hon.", "ill.", "Inc.", "incl.", "Jan.", "Jr.", "Jul.", "Jun.", "Ltd.", "Mar.", "Mr.",
+        "Mrs.", "Ms.", "nn.", "No.", "Nov.", "Oct.", "pp.", "Pres.", "Prof.", "pt.", "Rep.", "Rev.", "saec.", "sec.",
+        "Sen.", "Sep.", "Sept.", "Sgt.", "Sr.", "St.", "univ.", "viz.", "vol.", "vs.",
+    ];
+    // Pandoc treats combining marks, hyphens and apostrophes as boundaries.
+    // Rust's is_alphanumeric also accepts some combining marks.
+    static LAST_WORD: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"[\p{L}\p{N}]+(?:\.[\p{L}\p{N}]+)*\.\z").unwrap());
+    word.ends_with('.')
+        && LAST_WORD
+            .find(word)
+            .is_some_and(|last| ABBREVIATIONS.contains(&last.as_str()))
+}
+
+/// Pandoc treats the space after an abbreviation as nonbreaking. Compare
+/// occurrences in order, including a space just before a physical newline.
+pub(crate) fn preserves_pandoc_abbreviations(source: &str, replacement: &str) -> bool {
+    fn gaps(text: &str) -> impl Iterator<Item = (bool, bool)> + '_ {
+        text.lines().flat_map(|line| {
+            let mut words = line.split([' ', '\t']).filter(|word| !word.is_empty()).peekable();
+            std::iter::from_fn(move || {
+                words.find(|word| pandoc_abbreviation(word))?;
+                let at_end = words.peek().is_none();
+                Some((!at_end || line.ends_with([' ', '\t']), at_end))
+            })
+        })
+    }
+    gaps(source).eq(gaps(replacement))
+}
+
+/// Does a hard-break segment contain a double gap that sentence
+/// spacing would collapse? Preserve ambiguous source spacing there.
+pub(crate) fn has_ambiguous_gap(text: &str, options: &ReflowOptions) -> bool {
+    if !options.sentence_double_space || !text.contains("  ") {
+        return false;
+    }
+    let abbreviations = get_abbreviations(&options.abbreviations);
+    let emphasis = SentenceEmphasis::default();
+    let mut offset = 0;
+    for (word, gap) in split_breakable_words_with_gaps(text) {
+        if gap.len() >= 2 && !emphasis.allows_double_space(text, offset, &abbreviations) {
+            return true;
+        }
+        offset += gap.len() + word.len();
+    }
+    false
+}
+
+/// Multiword abbreviations defined in the current MkDocs document.
+/// Layout sees normalized spaces. Validation compares the exact
+/// spelling, including soft breaks that form part of a name.
+pub(crate) struct MkDocsPhrases {
+    exact: aho_corasick::AhoCorasick,
+    projected: Option<aho_corasick::AhoCorasick>,
+}
+
+impl MkDocsPhrases {
+    pub(crate) fn new(names: &std::collections::HashSet<String>) -> Result<Self, aho_corasick::BuildError> {
+        let exact = aho_corasick::AhoCorasick::new(names)?;
+        let projected = names
+            .iter()
+            .any(|name| name.contains('\n'))
+            .then(|| aho_corasick::AhoCorasick::new(names.iter().map(|name| name.replace('\n', " "))))
+            .transpose()?;
+        Ok(Self { exact, projected })
+    }
+
+    fn matches<'a>(
+        matcher: &'a aho_corasick::AhoCorasick,
+        text: &'a str,
+    ) -> impl Iterator<Item = aho_corasick::Match> + 'a {
+        // Python-Markdown uses a word boundary at each end, even
+        // when a name begins or ends with punctuation.
+        // Python counts letters, numbers and the underscore. Rust's
+        // Alphabetic property also includes some combining marks.
+        fn word(c: char) -> bool {
+            if c.is_ascii() {
+                return c == '_' || c.is_ascii_alphanumeric();
+            }
+            static LETTER_OR_NUMBER: LazyLock<regex::Regex> =
+                LazyLock::new(|| regex::Regex::new(r"[\p{L}\p{N}]").unwrap());
+            LETTER_OR_NUMBER.is_match(c.encode_utf8(&mut [0; 4]))
+        }
+        let boundary =
+            move |at| text[..at].chars().next_back().is_some_and(word) != text[at..].chars().next().is_some_and(word);
+        matcher
+            .find_overlapping_iter(text)
+            .filter(move |m| boundary(m.start()) && boundary(m.end()))
+    }
+
+    /// Compare identities and positions in the non-whitespace stream.
+    /// Counting occurrences alone misses a switch to an overlapping name.
+    pub(crate) fn preserves(&self, before: &str, after: &str) -> bool {
+        fn occurrences<'a>(phrases: &'a MkDocsPhrases, text: &'a str) -> impl Iterator<Item = (usize, usize)> + 'a {
+            let mut end = 0;
+            let mut position = 0;
+            MkDocsPhrases::matches(&phrases.exact, text).map(move |m| {
+                position += text.as_bytes()[end..m.end()]
+                    .iter()
+                    .filter(|b| !b.is_ascii_whitespace())
+                    .count();
+                end = m.end();
+                (m.pattern().as_usize(), position)
+            })
+        }
+        occurrences(self, before).eq(occurrences(self, after))
+    }
+}
+
+/// Normalize breakable gaps before detecting sentences and measuring lines.
+/// Record the gaps whose source line matters at their normalized byte offset.
+/// In semantic mode the same layout supplies the diagnostic sentence count.
+pub(crate) fn plain_layout(
+    source: &[&str],
+    options: &ReflowOptions,
+    pandoc: bool,
+    joined: Option<&str>,
+    phrases: Option<&MkDocsPhrases>,
+) -> Option<PlainLayout> {
+    enum Gap {
+        KeepTogether,
+        KeepNewline,
+        DoubleSpace,
+    }
+    // The joined text carries sentence spacing across soft breaks. Keep
+    // source lines too, since an abbreviation can require the original break.
+    let mut spacing = joined.filter(|_| options.sentence_double_space).map(|text| {
+        let abbreviations = get_abbreviations(&options.abbreviations);
+        let emphasis = SentenceEmphasis::default();
+        let mut offset = 0;
+        split_breakable_words_with_gaps(text)
+            .into_iter()
+            .map(move |(word, gap)| {
+                let double = gap.len() >= 2 && emphasis.allows_double_space(text, offset, &abbreviations);
+                offset += gap.len() + word.len();
+                double
+            })
+    });
+    let mut canonical = String::new();
+    let mut protected = std::collections::HashMap::new();
+    let abbreviations = get_abbreviations(&options.abbreviations);
+    let emphasis = SentenceEmphasis::default();
+    let mut after_abbreviation = false;
+    let mut original_breaks = std::collections::HashSet::new();
+    for line in source {
+        if phrases.is_some() && !canonical.is_empty() {
+            original_breaks.insert(canonical.len());
+        }
+        let mut offset = 0;
+        for (index, (word, gap)) in split_breakable_words_with_gaps(line).into_iter().enumerate() {
+            let double = spacing.as_mut().is_some_and(|gaps| gaps.next() == Some(true));
+            // A single-letter abbreviation such as c. becomes an
+            // ordered marker if wrapping puts it at the start of a line.
+            let before_marker = pandoc && index > 0 && word.len() == 2 && pandoc_abbreviation(word);
+            if after_abbreviation || before_marker {
+                // A renderer's nonbreaking gap can still be a sentence gap
+                // for MD064. Measure and protect both spaces as one unit.
+                if index > 0
+                    && options.sentence_double_space
+                    && gap.len() >= 2
+                    && emphasis.allows_double_space(line, offset, &abbreviations)
+                {
+                    protected.insert(canonical.len(), Gap::KeepTogether);
+                    canonical.push(' ');
+                }
+                protected.insert(
+                    canonical.len(),
+                    if index == 0 {
+                        Gap::KeepNewline
+                    } else {
+                        Gap::KeepTogether
+                    },
+                );
+            } else if double {
+                protected.insert(canonical.len(), Gap::DoubleSpace);
+            }
+            if !canonical.is_empty() {
+                canonical.push(' ');
+            }
+            canonical.push_str(word);
+            offset += gap.len() + word.len();
+            after_abbreviation = pandoc && pandoc_abbreviation(word);
+        }
+    }
+    if let Some(phrases) = phrases {
+        // Track the union of overlapping phrases without revisiting
+        // their shared gaps. Joining a source break can create a match.
+        let mut ends = vec![0; canonical.len()];
+        let projected = phrases.projected.as_ref().unwrap_or(&phrases.exact);
+        for m in MkDocsPhrases::matches(projected, &canonical) {
+            ends[m.start()] = m.end();
+        }
+        let mut through = 0;
+        for (i, &end) in ends.iter().enumerate() {
+            through = through.max(end);
+            if i < through && canonical.as_bytes()[i] == b' ' {
+                protected.insert(
+                    i,
+                    if original_breaks.contains(&i) {
+                        Gap::KeepNewline
+                    } else {
+                        Gap::KeepTogether
+                    },
+                );
+            }
+        }
+    }
+    let sentences = if options.semantic_line_breaks {
+        split_into_sentence_ranges(
+            &canonical,
+            &abbreviations,
+            options.require_sentence_capital,
+            options.cjk_soft_break,
+            options.defined_references.as_ref(),
+            None,
+            options.link_text_punctuation,
+        )
+    } else {
+        // Default and normalize modes wrap words across sentence boundaries.
+        std::iter::once((0, canonical.len())).collect()
+    };
+    let mut lines = Vec::with_capacity(sentences.len());
+    // A renderer can keep two sentences on one line. The diagnostic
+    // describes the detected sentences, independent of wrapping.
+    let sentence_count = sentences.len();
+    let mut pending_start = None;
+    let mut words = Vec::new();
+    for (start, end) in sentences {
+        let start = pending_start.take().unwrap_or(start);
+        if matches!(protected.get(&end), Some(Gap::KeepTogether)) {
+            pending_start = Some(start);
+            continue;
+        }
+        let sentence = &canonical[start..end];
+        // An internal period can carry a configured double space even
+        // when the next word is lowercase. Keep the spacing-aware path.
+        if options.sentence_double_space
+            && joined.is_none()
+            && sentence
+                .strip_suffix(['.', '!', '?'])
+                .unwrap_or(sentence)
+                .match_indices(['.', '!', '?'])
+                .any(|(offset, _)| !protected.contains_key(&(start + offset + 1)))
+        {
+            return None;
+        }
+        let mut unit = start;
+        let mut separator = " ";
+        for (offset, _) in sentence.match_indices(' ') {
+            let gap = start + offset;
+            let boundary = protected.get(&gap);
+            if matches!(boundary, Some(Gap::KeepTogether)) {
+                continue;
+            }
+            words.push((&canonical[unit..gap], separator));
+            separator = if matches!(boundary, Some(Gap::DoubleSpace)) {
+                "  "
+            } else {
+                " "
+            };
+            unit = gap + 1;
+            if matches!(boundary, Some(Gap::KeepNewline)) {
+                wrap_plain_words(&words, options, &mut lines);
+                words.clear();
+            }
+        }
+        words.push((&canonical[unit..end], separator));
+        wrap_plain_words(&words, options, &mut lines);
+        words.clear();
+    }
+    Some(PlainLayout { lines, sentence_count })
+}
+
+/// Measure the words and separators that will actually be emitted. Look
+/// through the first overflowing word, which can itself be a break word.
+/// Each semantic cut consumes at least MIN_SPLIT_RATIO of the line, so the
+/// scan never needs to measure the whole remaining sentence for each line.
+fn wrap_plain_words(words: &[(&str, &str)], options: &ReflowOptions, lines: &mut Vec<String>) {
+    let mut start = 0;
+    while start < words.len() {
+        let budget = if lines.is_empty() {
+            options.first_line_length.unwrap_or(options.line_length)
+        } else {
+            options.line_length
+        };
+        let minimum = (budget as f64 * MIN_SPLIT_RATIO) as usize;
+        let mut width = 0;
+        let mut clause = None;
+        let mut break_word = None;
+        let mut end = start;
+        while end < words.len() {
+            let (word, separator) = words[end];
+            if end > start {
+                // A nonbreaking unit can contain several words. Only the
+                // first word is eligible for a break before the unit.
+                let first = word.split(' ').next().unwrap_or(word);
+                if width >= minimum
+                    && (end + 1 < words.len() || first.len() < word.len())
+                    && is_break_word(first, &options.break_words)
+                {
+                    break_word = Some(end);
+                }
+                width += separator.len();
+            }
+            width += display_len(word, options.length_mode);
+            if width > budget {
+                break;
+            }
+            end += 1;
+            if width >= minimum && word.ends_with(is_clause_punctuation) {
+                clause = Some(end);
+            }
+        }
+
+        // The first word can be indivisible and wider than the budget.
+        if end == start {
+            end += 1;
+        } else if end < words.len() && options.semantic_line_breaks {
+            end = clause.or(break_word).unwrap_or(end);
+        }
+        let mut line = words[start].0.to_owned();
+        for &(word, separator) in &words[start + 1..end] {
+            line.push_str(separator);
+            line.push_str(word);
+        }
+        lines.push(line);
+        start = end;
+    }
 }
 
 /// Cascade-split a line that exceeds line_length.
@@ -6783,6 +7167,8 @@ fn is_blockquote_content_boundary(content: &str) -> bool {
     let trimmed = content.trim();
     trimmed.is_empty()
         || is_block_boundary(trimmed)
+        // Removing indentation could expose an underline under the previous line.
+        || is_setext_or_thematic(trimmed)
         || crate::utils::table_utils::TableUtils::is_potential_table_row(content)
         || trimmed.starts_with(":::")
         || crate::utils::is_template_directive_only(content)
@@ -6824,81 +7210,184 @@ fn split_into_segments_strs<'a>(lines: &[&'a str], ends_in_code_span: &[bool]) -
     segments
 }
 
-fn reflow_blockquote_paragraph_at_line(
-    content: &str,
-    lines: &[&str],
+/// A paragraph spans whole lines. Editors can use these zero-based line
+/// bounds directly, while byte-oriented callers can measure the same span.
+pub(crate) struct ReflowPlan {
+    pub lines: std::ops::Range<usize>,
+    /// Keep the bounds of a protected paragraph so the editor can skip
+    /// every warning in it without walking the paragraph again.
+    pub text: Option<String>,
+}
+
+impl ReflowPlan {
+    fn new(lines: std::ops::Range<usize>, mut text: String, trailing_newline: bool) -> Self {
+        // Keep the following line separate without adding a newline at EOF.
+        if trailing_newline {
+            if !text.ends_with('\n') {
+                text.push('\n');
+            }
+        } else {
+            text.truncate(text.trim_end_matches('\n').len());
+        }
+        Self {
+            lines,
+            text: Some(text),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReflowLine {
+    Prose,
+    Protected,
+    EndsInCodeSpan,
+}
+
+/// Source lines shared by all manual paragraph edits in one document.
+pub(crate) struct ReflowSource<'a> {
+    pub lines: &'a [&'a str],
+    context: Vec<ReflowLine>,
+    front_matter_end: usize,
+    final_newline: bool,
+}
+
+impl<'a> ReflowSource<'a> {
+    pub(crate) fn new(text: &str, lines: &'a [&'a str], flavor: crate::config::MarkdownFlavor) -> Self {
+        // A fence in a YAML scalar or a Kramdown comment must not change
+        // how the Markdown following it is parsed. Check for a second
+        // leading mark here too, so it cannot expose editable metadata.
+        let front_matter_end = crate::rules::front_matter_utils::FrontMatterUtils::front_matter_boundary(
+            crate::utils::bom::strip_bom(text),
+        )
+        .map_or(0, |(_, end)| end);
+        let starts: Vec<_> = std::iter::once(0)
+            .chain(memchr::memchr_iter(b'\n', text.as_bytes()).map(|i| i + 1))
+            .collect();
+        let body_start = starts.get(front_matter_end).copied().unwrap_or(text.len());
+        let mut context = vec![ReflowLine::Prose; lines.len()];
+        let body = &text[body_start..];
+        let obsidian = (flavor == crate::config::MarkdownFlavor::Obsidian && body.contains("%%"))
+            .then(|| crate::lint_context::ObsidianFenceInput::new(text));
+        let mut input = std::borrow::Cow::Borrowed(body);
+        if let Some(obsidian) = &obsidian {
+            if let Some(masked) = &obsidian.masked {
+                input = std::borrow::Cow::Borrowed(&masked[body_start..]);
+            }
+            // Reflow replaces whole lines, including any inline comments.
+            for &(start, end) in &obsidian.comments {
+                let first = starts[1..].partition_point(|&offset| offset <= start);
+                let last = starts[1..].partition_point(|&offset| offset < end);
+                context[first..=last].fill(ReflowLine::Protected);
+            }
+        }
+        if flavor.supports_kramdown_syntax() && body.contains("{::") {
+            let (masked, extensions) = crate::lint_context::LintContext::kramdown_reflow_input(body);
+            for (line, inside) in context[front_matter_end..].iter_mut().zip(extensions) {
+                if inside {
+                    *line = ReflowLine::Protected;
+                }
+            }
+            input = std::borrow::Cow::Owned(masked);
+        }
+
+        // Classify whole blocks once per document. Their interior lines can
+        // look like prose, and either end of a proposed edit can touch one.
+        let line_at = |byte| starts[1..].partition_point(|&offset| offset <= body_start + byte);
+        let mut options = crate::utils::parser_options::rumdl_parser_options_for(&input);
+        // Read backticks even where math delimiters could hide them.
+        options.remove(Options::ENABLE_MATH);
+        for (event, range) in Parser::new_ext(&input, options).into_offset_iter() {
+            match event {
+                Event::Start(Tag::CodeBlock(_) | Tag::Heading { .. } | Tag::HtmlBlock) => {
+                    context[line_at(range.start)..=line_at(range.end.saturating_sub(1))].fill(ReflowLine::Protected);
+                }
+                Event::Code(_) => {
+                    for line in &mut context[line_at(range.start)..line_at(range.end)] {
+                        if *line == ReflowLine::Prose {
+                            *line = ReflowLine::EndsInCodeSpan;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        Self {
+            lines,
+            context,
+            front_matter_end,
+            final_newline: text.ends_with('\n'),
+        }
+    }
+
+    pub(crate) fn has_newline_after(&self, lines: &std::ops::Range<usize>) -> bool {
+        lines.end < self.lines.len() || self.final_newline
+    }
+
+    fn quote_break(&self, idx: usize) -> bool {
+        has_hard_break(self.lines[idx]) && self.context[idx] == ReflowLine::Prose
+    }
+
+    fn can_reflow_quote(&self, span: &std::ops::Range<usize>) -> bool {
+        let context = &self.context;
+        if span.start > 0 && context[span.start - 1] == ReflowLine::EndsInCodeSpan {
+            return false;
+        }
+        for i in span.clone() {
+            match context[i] {
+                ReflowLine::Protected => return false,
+                ReflowLine::EndsInCodeSpan => {
+                    // A partial span cannot be reflowed. Readers also disagree
+                    // about indentation after the optional quote marker space.
+                    if i + 1 == span.end {
+                        return false;
+                    }
+                    let next = self.lines[i + 1];
+                    let content = crate::utils::blockquote::parse_blockquote_prefix(next).map_or(next, |q| q.content);
+                    if content.starts_with([' ', '\t']) {
+                        return false;
+                    }
+                }
+                ReflowLine::Prose => {}
+            }
+        }
+        true
+    }
+}
+
+fn blockquote_paragraph_at_line(
+    source: &ReflowSource<'_>,
     target_idx: usize,
-    options: &ReflowOptions,
-) -> Option<ParagraphReflow> {
-    let mut anchor_idx = target_idx;
-    let mut target_level = if let Some(parsed) = crate::utils::blockquote::parse_blockquote_prefix(lines[target_idx]) {
-        parsed.nesting_level
-    } else {
-        let mut found = None;
-        let mut idx = target_idx;
-        loop {
-            if lines[idx].trim().is_empty() {
-                break;
-            }
-            if let Some(parsed) = crate::utils::blockquote::parse_blockquote_prefix(lines[idx]) {
-                found = Some((idx, parsed.nesting_level));
-                break;
-            }
-            if idx == 0 {
-                break;
-            }
-            idx -= 1;
-        }
-        let (idx, level) = found?;
-        anchor_idx = idx;
-        level
-    };
+) -> Option<(std::ops::Range<usize>, Vec<BlockquoteLineData>)> {
+    let lines = source.lines;
+    let (anchor, level) = (source.front_matter_end..=target_idx)
+        .rev()
+        .take_while(|&i| source.context[i] != ReflowLine::Protected && !lines[i].trim().is_empty())
+        .find_map(|i| crate::utils::blockquote::parse_blockquote_prefix(lines[i]).map(|q| (i, q.nesting_level)))?;
+    let context = &source.context;
 
-    // Expand backward to capture prior quote content at the same nesting level.
-    let mut para_start = anchor_idx;
-    while para_start > 0 {
-        let prev_idx = para_start - 1;
-        let prev_line = lines[prev_idx];
-
-        if prev_line.trim().is_empty() {
+    // Only explicit markers can start the edit. Cross lazy continuations
+    // while looking for an earlier marker at the same nesting level.
+    let mut para_start = anchor;
+    for i in (source.front_matter_end..anchor).rev() {
+        if context[i] == ReflowLine::Protected || source.quote_break(i) {
             break;
         }
-
-        if let Some(parsed) = crate::utils::blockquote::parse_blockquote_prefix(prev_line) {
-            if parsed.nesting_level != target_level || is_blockquote_content_boundary(parsed.content) {
+        if let Some(parsed) = crate::utils::blockquote::parse_blockquote_prefix(lines[i]) {
+            if parsed.nesting_level != level || is_blockquote_content_boundary(parsed.content) {
                 break;
             }
-            para_start = prev_idx;
-            continue;
-        }
-
-        let prev_lazy = prev_line.trim_start();
-        if is_blockquote_content_boundary(prev_lazy) {
+            para_start = i;
+        } else if is_blockquote_content_boundary(lines[i].trim_start()) {
             break;
         }
-        para_start = prev_idx;
     }
 
-    // Lazy continuation cannot precede the first explicit marker.
-    while para_start < lines.len() {
-        let Some(parsed) = crate::utils::blockquote::parse_blockquote_prefix(lines[para_start]) else {
-            para_start += 1;
-            continue;
-        };
-        target_level = parsed.nesting_level;
-        break;
-    }
-
-    if para_start >= lines.len() || para_start > target_idx {
-        return None;
-    }
-
-    // Collect explicit lines at target level and lazy continuation lines.
-    // Each entry is (original_line_idx, BlockquoteLineData).
-    let mut collected: Vec<(usize, BlockquoteLineData)> = Vec::new();
+    // Preserve trailing whitespace until the reflower distinguishes hard
+    // breaks from literal whitespace inside a multiline code span.
+    let mut line_data = Vec::new();
     let mut idx = para_start;
     while idx < lines.len() {
-        if !collected.is_empty() && has_hard_break(&collected[collected.len() - 1].1.content) {
+        if context[idx] == ReflowLine::Protected || (idx > para_start && source.quote_break(idx - 1)) {
             break;
         }
 
@@ -6908,43 +7397,32 @@ fn reflow_blockquote_paragraph_at_line(
         }
 
         if let Some(parsed) = crate::utils::blockquote::parse_blockquote_prefix(line) {
-            if parsed.nesting_level != target_level || is_blockquote_content_boundary(parsed.content) {
+            if parsed.nesting_level != level || is_blockquote_content_boundary(parsed.content) {
                 break;
             }
-            collected.push((
-                idx,
-                BlockquoteLineData::explicit(trim_preserving_hard_break(parsed.content), parsed.prefix.to_string()),
+            line_data.push(BlockquoteLineData::explicit(
+                parsed.content.to_string(),
+                parsed.prefix.to_string(),
             ));
             idx += 1;
             continue;
         }
 
-        let lazy_content = line.trim_start();
+        let lazy_content = line.trim_start_matches(is_breakable_whitespace);
         if is_blockquote_content_boundary(lazy_content) {
             break;
         }
 
-        collected.push((idx, BlockquoteLineData::lazy(trim_preserving_hard_break(lazy_content))));
+        line_data.push(BlockquoteLineData::lazy(lazy_content.to_string()));
         idx += 1;
     }
 
-    if collected.is_empty() {
-        return None;
-    }
+    (target_idx < idx).then_some((para_start..idx, line_data))
+}
 
-    let para_end = collected[collected.len() - 1].0;
-    if target_idx < para_start || target_idx > para_end {
-        return None;
-    }
-
-    let line_data: Vec<BlockquoteLineData> = collected.iter().map(|(_, d)| d.clone()).collect();
-
-    let fallback_prefix = line_data
-        .iter()
-        .find_map(|d| d.prefix.clone())
-        .unwrap_or_else(|| "> ".to_string());
-    let explicit_prefix = dominant_blockquote_prefix(&line_data, &fallback_prefix);
-    let continuation_style = blockquote_continuation_style(&line_data);
+fn reflow_quoted_lines(line_data: &[BlockquoteLineData], options: &ReflowOptions) -> Vec<String> {
+    let explicit_prefix = dominant_blockquote_prefix(line_data, "> ");
+    let continuation_style = blockquote_continuation_style(line_data);
 
     let adjusted_line_length = options
         .line_length
@@ -6968,46 +7446,7 @@ fn reflow_blockquote_paragraph_at_line(
         }
     };
 
-    let styled_lines = reflow_blockquote_content(&line_data, &explicit_prefix, continuation_style, &adjusted_options);
-
-    if styled_lines.is_empty() {
-        return None;
-    }
-
-    // Calculate byte offsets.
-    let mut start_byte = 0;
-    for line in lines.iter().take(para_start) {
-        start_byte += line.len() + 1;
-    }
-
-    let mut end_byte = start_byte;
-    for line in lines.iter().take(para_end + 1).skip(para_start) {
-        end_byte += line.len() + 1;
-    }
-
-    let includes_trailing_newline = para_end != lines.len() - 1 || content.ends_with('\n');
-    if !includes_trailing_newline {
-        end_byte -= 1;
-    }
-
-    let reflowed_joined = styled_lines.join("\n");
-    let reflowed_text = if includes_trailing_newline {
-        if reflowed_joined.ends_with('\n') {
-            reflowed_joined
-        } else {
-            format!("{reflowed_joined}\n")
-        }
-    } else if reflowed_joined.ends_with('\n') {
-        reflowed_joined.trim_end_matches('\n').to_string()
-    } else {
-        reflowed_joined
-    };
-
-    Some(ParagraphReflow {
-        start_byte,
-        end_byte,
-        reflowed_text,
-    })
+    reflow_blockquote_content(line_data, &explicit_prefix, continuation_style, &adjusted_options)
 }
 
 /// Reflow a single paragraph at the specified line number
@@ -7048,9 +7487,9 @@ pub fn reflow_paragraph_at_line_with_mode(
 
 /// Reflow a paragraph at the given line using the provided options.
 ///
-/// This is the canonical implementation used by both the rule's fix mode and the
-/// LSP "Reflow paragraph" action. Passing a fully configured `ReflowOptions` allows
-/// the LSP action to respect user-configured reflow mode, abbreviations, etc.
+/// Shares paragraph selection with the LSP "Reflow paragraph" action.
+/// The returned range addresses the original input and excludes a leading
+/// byte order mark.
 ///
 /// # Returns
 ///
@@ -7064,113 +7503,83 @@ pub fn reflow_paragraph_at_line_with_options(
     if line_number == 0 {
         return None;
     }
-
-    let lines: Vec<&str> = content.lines().collect();
-
-    // Check if line number is valid (1-based)
-    if line_number > lines.len() {
-        return None;
-    }
-
-    let target_idx = line_number - 1; // Convert to 0-based
-    let target_line = lines[target_idx];
-    let trimmed = target_line.trim();
-
-    // Handle blockquote paragraphs (including lazy continuation lines) with
-    // style-preserving output.
-    if let Some(blockquote_reflow) = reflow_blockquote_paragraph_at_line(content, &lines, target_idx, options) {
-        return Some(blockquote_reflow);
-    }
-
-    // Don't reflow special blocks
-    if is_paragraph_boundary(trimmed, target_line) {
-        return None;
-    }
-
-    // Find paragraph start - scan backward until blank line or special block
-    let mut para_start = target_idx;
-    while para_start > 0 {
-        let prev_idx = para_start - 1;
-        let prev_line = lines[prev_idx];
-        let prev_trimmed = prev_line.trim();
-
-        // Stop at blank line or special blocks
-        if is_paragraph_boundary(prev_trimmed, prev_line) {
-            break;
-        }
-
-        para_start = prev_idx;
-    }
-
-    // Find paragraph end - scan forward until blank line or special block
-    let mut para_end = target_idx;
-    while para_end + 1 < lines.len() {
-        let next_idx = para_end + 1;
-        let next_line = lines[next_idx];
-        let next_trimmed = next_line.trim();
-
-        // Stop at blank line or special blocks
-        if is_paragraph_boundary(next_trimmed, next_line) {
-            break;
-        }
-
-        para_end = next_idx;
-    }
-
-    // Extract paragraph lines
-    let paragraph_lines = &lines[para_start..=para_end];
-
-    // Calculate byte offsets
-    let mut start_byte = 0;
-    for line in lines.iter().take(para_start) {
-        start_byte += line.len() + 1; // +1 for newline
-    }
-
-    let mut end_byte = start_byte;
-    for line in paragraph_lines {
-        end_byte += line.len() + 1; // +1 for newline
-    }
-
-    // Track whether the byte range includes a trailing newline
-    // (it doesn't if this is the last line and the file doesn't end with newline)
-    let includes_trailing_newline = para_end != lines.len() - 1 || content.ends_with('\n');
-
-    // Adjust end_byte if the last line doesn't have a newline
-    if !includes_trailing_newline {
-        end_byte -= 1;
-    }
-
-    // Join paragraph lines and reflow
-    let paragraph_text = paragraph_lines.join("\n");
-
-    // Reflow the paragraph using reflow_markdown to handle it properly
-    let reflowed = reflow_markdown(&paragraph_text, options);
-
-    // Ensure reflowed text matches whether the byte range includes a trailing newline
-    // This is critical: if the range includes a newline, the replacement must too,
-    // otherwise the next line will get appended to the reflowed paragraph
-    let reflowed_text = if includes_trailing_newline {
-        // Range includes newline - ensure reflowed text has one
-        if reflowed.ends_with('\n') {
-            reflowed
-        } else {
-            format!("{reflowed}\n")
-        }
-    } else {
-        // Range doesn't include newline - ensure reflowed text doesn't have one
-        if reflowed.ends_with('\n') {
-            reflowed.trim_end_matches('\n').to_string()
-        } else {
-            reflowed
-        }
-    };
-
+    let body = crate::utils::bom::strip_bom(content);
+    let lines: Vec<_> = body.lines().collect();
+    let source = ReflowSource::new(body, &lines, crate::config::MarkdownFlavor::Standard);
+    let result = reflow_paragraph_in_lines(&source, line_number, options)?;
+    // Measure the original spellings of the line endings, including both
+    // bytes of CRLF and any unterminated last line.
+    let mut original = body.split_inclusive('\n');
+    let start_byte =
+        crate::utils::bom::bom_len(content) + original.by_ref().take(result.lines.start).map(str::len).sum::<usize>();
+    let end_byte = start_byte + original.take(result.lines.len()).map(str::len).sum::<usize>();
     Some(ParagraphReflow {
         start_byte,
         end_byte,
-        reflowed_text,
+        reflowed_text: result.text?,
     })
 }
+
+/// Reflow a 1-based line in a document already split with `str::lines`.
+pub(crate) fn reflow_paragraph_in_lines(
+    source: &ReflowSource<'_>,
+    line_number: usize,
+    options: &ReflowOptions,
+) -> Option<ReflowPlan> {
+    let lines = source.lines;
+    let target_idx = line_number.checked_sub(1)?;
+    // A code block may have a warning on every line. Reject those targets
+    // before searching for a quote marker or expanding a prose paragraph.
+    if target_idx < source.front_matter_end || *source.context.get(target_idx)? == ReflowLine::Protected {
+        return None;
+    }
+
+    // Handle blockquote paragraphs (including lazy continuation lines) with
+    // style-preserving output.
+    if let Some((span, data)) = blockquote_paragraph_at_line(source, target_idx) {
+        if !source.can_reflow_quote(&span) {
+            return Some(ReflowPlan {
+                lines: span,
+                text: None,
+            });
+        }
+        let styled = reflow_quoted_lines(&data, options);
+        let trailing_newline = source.has_newline_after(&span);
+        return (!styled.is_empty()).then(|| ReflowPlan::new(span, styled.join("\n"), trailing_newline));
+    }
+
+    let boundary = |idx: usize| {
+        let line = lines[idx];
+        source.context[idx] == ReflowLine::Protected || is_paragraph_boundary(line.trim(), line)
+    };
+    if boundary(target_idx) {
+        return None;
+    }
+
+    let mut span = target_idx..target_idx + 1;
+    while span.start > 0 && !boundary(span.start - 1) {
+        span.start -= 1;
+    }
+    while span.end < lines.len() && !boundary(span.end) {
+        span.end += 1;
+    }
+    // Without a blank line after TOML or JSON, expansion can include the
+    // closing delimiter. Reject that whole group of warnings together.
+    if span.start < source.front_matter_end {
+        return Some(ReflowPlan {
+            lines: span,
+            text: None,
+        });
+    }
+    let paragraph = lines[span.clone()].join("\n");
+    let trailing_newline = source.has_newline_after(&span);
+    Some(ReflowPlan::new(
+        span,
+        reflow_markdown(&paragraph, options),
+        trailing_newline,
+    ))
+}
+
 /// Decomposes a raw inline code span string into its inner content and backtick marker.
 ///
 /// For example, `decompose_code_span("`code`")` returns `Some(("code", "`"))`.

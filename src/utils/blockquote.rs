@@ -3,6 +3,22 @@
 //! Provides functions for working with blockquote-prefixed lines, including
 //! calculating effective indentation within blockquote context.
 
+/// The type of a callout marker at the start of `content`.
+///
+/// `content` is a line with its indentation and blockquote markers already
+/// removed. A marker is `[!`, one or more alphanumeric characters, `-` or `_`,
+/// then `]`. That covers the GitHub and GitLab alert types (matched without
+/// regard to case by the renderers), and the free-form Obsidian callout types
+/// such as `[!my-type]`. What follows the `]` (a fold marker, a title) is not
+/// examined. The type is returned as written, so a caller that accepts only
+/// some types compares it case-insensitively.
+pub fn callout_marker_type(content: &str) -> Option<&str> {
+    let rest = content.strip_prefix("[!")?;
+    let end = rest.find(']')?;
+    let kind = &rest[..end];
+    (!kind.is_empty() && kind.chars().all(|c| c.is_alphanumeric() || c == '-' || c == '_')).then_some(kind)
+}
+
 /// Parsed blockquote prefix components.
 ///
 /// This parser supports both compact (`>> text`) and spaced (`> > text`) nesting.
@@ -769,5 +785,45 @@ mod tests {
         assert_eq!(effective_indent_in_blockquote(" >\ttext", 1, 99), 1);
         assert_eq!(effective_indent_in_blockquote("  >\ttext", 1, 99), 0);
         assert_eq!(effective_indent_in_blockquote("   >\ttext", 1, 99), 3);
+    }
+}
+
+#[cfg(test)]
+mod callout_marker_tests {
+    use super::callout_marker_type;
+
+    #[test]
+    fn accepts_alert_and_callout_types_in_any_case() {
+        for (content, kind) in [
+            ("[!NOTE]", "NOTE"),
+            ("[!note]", "note"),
+            ("[!Note]", "Note"),
+            ("[!note]-", "note"),
+            ("[!note]+ Title", "note"),
+            ("[!NOTE] inline text", "NOTE"),
+            ("[!my-type]", "my-type"),
+            ("[!my_type]", "my_type"),
+            ("[!bug2]", "bug2"),
+        ] {
+            assert_eq!(callout_marker_type(content), Some(kind), "{content}");
+        }
+    }
+
+    #[test]
+    fn rejects_what_is_not_a_marker() {
+        for content in [
+            "[!]",
+            "[! x]",
+            "[!note",
+            "[note]",
+            "!note]",
+            "[!no te]",
+            "[!a.b]",
+            " [!note]",
+            "text [!note]",
+            "",
+        ] {
+            assert_eq!(callout_marker_type(content), None, "{content:?}");
+        }
     }
 }

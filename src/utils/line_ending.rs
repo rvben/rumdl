@@ -124,6 +124,19 @@ impl NormalizedLineEndingMap {
             return Cow::Borrowed(fixed);
         }
 
+        Cow::Owned(Self::restore_mixed(normalized_original, fixed, false, |offset| {
+            self.ending_before(offset)
+        }))
+    }
+
+    /// Align preserved and inserted line breaks with the original document.
+    /// The caller supplies the ending at each LF-normalized byte boundary.
+    pub(crate) fn restore_mixed(
+        normalized_original: &str,
+        fixed: &str,
+        follows_cr: bool,
+        ending_before: impl Fn(usize) -> &'static str,
+    ) -> String {
         let old: Vec<&str> = normalized_original.split_inclusive('\n').collect();
         let new: Vec<&str> = fixed.split_inclusive('\n').collect();
         let line_starts = |lines: &[&str]| {
@@ -140,11 +153,12 @@ impl NormalizedLineEndingMap {
         // The ending of each newline in `fixed`, in order.
         let mut endings: Vec<&'static str> = Vec::with_capacity(new.len());
         // A newline kept from the original at `offset`, or inserted at `offset`.
-        let kept = |offset: usize| self.ending_before(offset + 1);
-        let inserted = |offset: usize| self.ending_before(offset);
+        let kept = |offset: usize| ending_before(offset + 1);
+        let inserted = &ending_before;
         let newlines = |text: &str| text.bytes().filter(|&b| b == b'\n').count();
 
-        for op in similar::capture_diff_slices(similar::Algorithm::Myers, &old, &new) {
+        let diff = similar::capture_diff_slices(similar::Algorithm::Myers, &old, &new);
+        for &op in &diff {
             match op {
                 similar::DiffOp::Equal { old_index, len, .. } => {
                     for line in old_index..old_index + len {
@@ -206,18 +220,59 @@ impl NormalizedLineEndingMap {
             }
         }
 
-        let mut restored = String::with_capacity(fixed.len() + endings.len());
-        let mut endings = endings.into_iter();
-        for line in &new {
+        align_reordered_lines(&old, &new, &diff, &mut endings, |i| ending_before(old_starts[i + 1]));
+        // Only a changed definition can require realigning its separator.
+        if diff
+            .iter()
+            .filter(|op| op.tag() != similar::DiffTag::Equal)
+            .flat_map(|op| &old[op.old_range()])
+            .any(|line| line.contains("[^") && line.contains("]:"))
+        {
+            let before = footnote_slots(normalized_original, &old, &old_starts);
+            let after = footnote_slots(fixed, &new, &new_starts);
+            if before.len() == after.len() && before.len() > 1 {
+                let sources: std::collections::HashMap<_, _> = before.iter().cloned().collect();
+                for (k, ((_, destination), (body, moved))) in before.iter().zip(after).enumerate() {
+                    if let Some(source) = sources.get(body) {
+                        for (i, j) in source.clone().zip(moved.clone()) {
+                            endings[j] = ending_before(old_starts[i + 1]);
+                        }
+                    }
+                    // Copy the entire separator, including blank lines and
+                    // intervening prose, up to the next slot or another edit.
+                    let next = before.get(k + 1).map_or(old.len(), |(_, span)| span.start);
+                    for (i, j) in (destination.end..next).zip(moved.end..endings.len()) {
+                        if i != destination.end && old[i] != new[j] {
+                            break;
+                        }
+                        endings[j] = ending_before(old_starts[i + 1]);
+                    }
+                }
+            }
+        }
+        Self::restore_lines(fixed, follows_cr, |i| endings[i])
+    }
+
+    /// Write one ending per normalized newline. For a partial edit the
+    /// preceding CR can lie just outside the replacement.
+    fn restore_lines(fixed: &str, follows_cr: bool, ending_at: impl Fn(usize) -> &'static str) -> String {
+        let mut restored = String::with_capacity(fixed.len());
+        for (i, line) in fixed.split_inclusive('\n').enumerate() {
             match line.strip_suffix('\n') {
                 Some(body) => {
                     restored.push_str(body);
-                    restored.push_str(endings.next().unwrap_or("\n"));
+                    let ending = ending_at(i);
+                    // The editor can supply a lone CR. Two adjacent breaks
+                    // must not coalesce into one CRLF on an empty line.
+                    if body.is_empty() && ending == "\n" && (restored.ends_with('\r') || (i == 0 && follows_cr)) {
+                        restored.push('\r');
+                    }
+                    restored.push_str(ending);
                 }
                 None => restored.push_str(line),
             }
         }
-        Cow::Owned(restored)
+        restored
     }
 
     /// Convert a byte boundary in normalized content to the corresponding byte
@@ -243,6 +298,89 @@ impl NormalizedLineEndingMap {
         }
         restored.push_str(&normalized[copied..]);
         restored
+    }
+}
+
+/// A footnote move stops at the last character of the definition. The
+/// newline after it separates blocks and stays at the destination.
+fn footnote_slots<'a>(text: &'a str, lines: &[&str], starts: &[usize]) -> Vec<(&'a str, std::ops::Range<usize>)> {
+    use pulldown_cmark::{Event, Parser, Tag};
+
+    let mut covered = 0;
+    Parser::new_ext(text, super::rumdl_parser_options_for(text))
+        .into_offset_iter()
+        .filter_map(|(event, range)| {
+            let Event::Start(Tag::FootnoteDefinition(_)) = event else {
+                return None;
+            };
+            if range.start < covered {
+                return None;
+            }
+            covered = range.end;
+            let first = starts.partition_point(|&start| start <= range.start) - 1;
+            let end = starts.partition_point(|&start| start < range.end);
+            let last = (first..end).rev().find(|&i| {
+                !super::blockquote::strip_blockquote_prefix(lines[i])
+                    .trim_matches([' ', '\t', '\n', '\r'])
+                    .is_empty()
+            })?;
+            let body = text[starts[first]..starts[last + 1]].trim_end_matches('\n');
+            Some((body, first..last))
+        })
+        .collect()
+}
+
+/// A line diff represents moves as deletions and insertions. Match those
+/// lines back up without disturbing any matches the diff already found.
+fn align_reordered_lines(
+    old: &[&str],
+    new: &[&str],
+    diff: &[similar::DiffOp],
+    endings: &mut [&'static str],
+    ending: impl Fn(usize) -> &'static str,
+) {
+    if old.len() < 2 || new.len() < 2 {
+        return;
+    }
+    let changes = diff.iter().filter(|op| op.tag() != similar::DiffTag::Equal);
+    let mut removed = std::collections::HashMap::<_, Vec<usize>>::new();
+    for i in changes.clone().flat_map(similar::DiffOp::old_range).rev() {
+        let line = old[i].trim_end_matches('\n');
+        if !line.trim().is_empty() {
+            removed.entry(line).or_default().push(i);
+        }
+    }
+    let mut sources = Vec::new();
+    for i in changes.flat_map(similar::DiffOp::new_range) {
+        if let Some(source) = removed.get_mut(new[i].trim_end_matches('\n')).and_then(Vec::pop) {
+            sources.resize(new.len(), None);
+            sources[i] = Some(source);
+        }
+    }
+    if sources.is_empty() {
+        return;
+    }
+    for op in diff.iter().filter(|op| op.tag() == similar::DiffTag::Equal) {
+        for (i, j) in op.old_range().zip(op.new_range()) {
+            if !old[i].trim().is_empty() {
+                sources[j] = Some(i);
+            }
+        }
+    }
+
+    // A permutation of a contiguous run (e.g. sorted table rows) keeps the
+    // destination endings. Separate blocks carry their own endings with them.
+    let mut start = 0;
+    for run in sources.split(Option::is_none) {
+        if let Some(&first) = run.iter().flatten().min() {
+            let contiguous = run.iter().flatten().all(|&i| i - first < run.len());
+            for (offset, &source) in run.iter().flatten().enumerate() {
+                if let Some(slot) = endings.get_mut(start + offset) {
+                    *slot = ending(if contiguous { first + offset } else { source });
+                }
+            }
+        }
+        start += run.len() + 1;
     }
 }
 
@@ -548,6 +686,15 @@ mod tests {
             map.restore_fixed(&normalized, fixed),
             expected,
             "{original:?} -> {fixed:?}"
+        );
+    }
+
+    #[test]
+    fn mixed_endings_sort_rows_independently_of_other_fixes() {
+        assert_mixed_restore(
+            "# T \n\n| Name |\n| --- |\r\n| B |\n| C |\n| A |",
+            "# T\n\n| Name |\n| --- |\n| A |\n| B |\n| C |\n",
+            "# T\n\n| Name |\n| --- |\r\n| A |\n| B |\n| C |\n",
         );
     }
 

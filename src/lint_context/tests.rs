@@ -1585,6 +1585,59 @@ fn parsed_list_block_items_keep_source_order_and_container_depth() {
 }
 
 #[test]
+fn list_item_depths_count_enclosing_lists_not_indent_columns() {
+    let depths = |content: &str| -> Vec<(usize, usize)> {
+        let ctx = LintContext::new(content, MarkdownFlavor::Standard, None);
+        let mut depths = ctx.list_item_depths();
+        depths.sort_unstable();
+        depths
+    };
+    // Two, three and four columns per level give the same depths.
+    for content in [
+        "- a\n  - b\n    - c\n",
+        "- a\n   - b\n      - c\n",
+        "- a\n    - b\n        - c\n",
+    ] {
+        assert_eq!(depths(content), vec![(1, 0), (2, 1), (3, 2)], "{content:?}");
+    }
+    // An ordered parent counts, and siblings at odd indents share a depth.
+    assert_eq!(depths("10. a\n    - b\n"), vec![(1, 0), (2, 1)]);
+    assert_eq!(
+        depths(" - a\n- b\n    - c\n  - d\n"),
+        vec![(1, 0), (2, 0), (3, 1), (4, 1)]
+    );
+    // A list in a quote nested in an item is inside that item's list.
+    assert_eq!(depths("- a\n  > - b\n"), vec![(1, 0), (2, 1)]);
+    // A line indented four or more columns from its container opens no block,
+    // so an HTML comment there continues the paragraph and the nested list
+    // stays inside the item.
+    assert_eq!(
+        depths(" 10. item\n    <!-- c -->\n      + item\n"),
+        vec![(1, 0), (3, 1)]
+    );
+    // The block tracker may end a block before an item's own nested list; the
+    // depth still counts the lists around it.
+    assert_eq!(
+        depths("  10. a\n> 1. b\n     + x\n1. c\n   + d\n"),
+        vec![(1, 0), (2, 0), (4, 0), (5, 1)]
+    );
+    // A tab-indented quote line between the item and its nested list does not
+    // detach the nested list from the item.
+    assert_eq!(depths("  10. a\n\t> q\n        + c\n"), vec![(1, 0), (3, 1)]);
+    // An HTML block the line parser keeps open across a later item does not
+    // make the text after that item an HTML line.
+    assert_eq!(
+        depths("1. item\n   <div>\n* item\nlazy text\n   + item\n"),
+        vec![(1, 0), (3, 0), (5, 1)]
+    );
+    // A closing raw-text tag after a paragraph is lazy text, not a block.
+    assert_eq!(depths("* a\n</pre>\n  + c\n"), vec![(1, 0), (3, 1)]);
+    assert_eq!(depths("* a\n</pre>\nfoo\n  + c\n"), vec![(1, 0), (4, 1)]);
+    // Separate lists restart.
+    assert_eq!(depths("- a\n    - b\n\ntext\n\n- c\n"), vec![(1, 0), (2, 1), (6, 0)]);
+}
+
+#[test]
 fn list_block_item_groups_split_a_block_into_its_lists() {
     // One block holds every level; the groups are the lists inside it, one
     // per run of items at a level, closed by the next shallower item, so the
@@ -2289,6 +2342,113 @@ fn test_ref_def_paren_title_with_escaped_parens() {
 }
 
 #[test]
+fn mkdocs_html_keeps_code_spans_and_real_image_offsets() {
+    for (open, close) in [
+        ("<div markdown=\"1\">\r\n", "\r\n</div>"),
+        ("<p markdown=\"1\">", "</p>"),
+        ("<p markdown=\"1\">    ", "</p>"),
+        ("<div markdown=\"1\"><div markdown=\"1\">", "</div></div>"),
+        ("<details markdown=\"1\">\n<summary>More</summary>\n", "\n</details>"),
+        ("<div title=\"a>b\" markdown=\"span\">\n", "\n</div>"),
+    ] {
+        let input = format!("{open}é `` ` ![a](u) [x](v) `` and ![real](w){close}\n");
+        let ctx = LintContext::new(&input, MarkdownFlavor::MkDocs, None);
+        let spans = ctx.code_spans();
+        assert_eq!(spans.len(), 1, "{input}");
+        assert_eq!(
+            &input[spans[0].byte_offset..spans[0].byte_end],
+            "`` ` ![a](u) [x](v) ``"
+        );
+        assert!(ctx.links().is_empty(), "{input}");
+        assert_eq!(ctx.images().len(), 1, "{input}");
+        let image = &ctx.images()[0];
+        assert_eq!(&input[image.byte_offset..image.byte_end], "![real](w)");
+    }
+}
+
+#[test]
+fn mkdocs_multiline_code_stays_within_one_html_element() {
+    let input =
+        "!!! note\n\n    <div markdown=\"1\">\n\n    `start\n    <span>\n    ![a](u)` and ![b](v)\n\n    </div>\n";
+    for markup in [
+        input.to_owned(),
+        input.replace("span", "picture"),
+        "<div markdown=\"1\">\n<span>\n`![a](u)` and ![b](v)\n</span>\n</div>\n".to_owned(),
+    ] {
+        let ctx = LintContext::new(&markup, MarkdownFlavor::MkDocs, None);
+        assert_eq!(ctx.images().len(), 1, "{markup}");
+        assert_eq!(ctx.images()[0].alt_text, "b");
+    }
+
+    for adjacent in [
+        "<p markdown=\"1\">one `</p>\n<p markdown=\"1\">![real](v) `</p>\n",
+        "<p markdown=\"1\">one `</p><p markdown=\"1\">![real](v) `</p>\n",
+        "<div markdown=\"1\">\n<p>one `</p>\n![real](v) `\n</div>\n",
+    ] {
+        let ctx = LintContext::new(adjacent, MarkdownFlavor::MkDocs, None);
+        assert!(ctx.code_spans().is_empty(), "{adjacent}");
+        assert_eq!(ctx.images()[0].alt_text, "real");
+    }
+}
+
+#[test]
+fn mkdocs_table_pipe_inside_code_does_not_expose_an_image() {
+    let input = "!!! note\n\n    | A | B |\n    |---|---|\n    | `x|![a](u)` | ![real](v) |\n";
+    let ctx = LintContext::new(input, MarkdownFlavor::MkDocs, None);
+    assert_eq!(ctx.images().len(), 1);
+    assert_eq!(ctx.images()[0].alt_text, "real");
+    let excess = "!!! note\n\n    | A | B |\n    |---|---|\n    | x | y | `![a](u)` |\n";
+    let ctx = LintContext::new(excess, MarkdownFlavor::MkDocs, None);
+    assert!(ctx.images().is_empty());
+}
+
+#[test]
+fn mkdocs_fallback_keeps_the_complete_parenthesized_destination() {
+    let input = "!!! note\n\n    ![](diagram_(v2).png) and [ Rust ](wiki/Rust_(language) \"title\")\n";
+    let ctx = LintContext::new(input, MarkdownFlavor::MkDocs, None);
+    let image = &ctx.images()[0];
+    assert_eq!(image.url, "diagram_(v2).png");
+    assert_eq!(&input[image.byte_offset..image.byte_end], "![](diagram_(v2).png)");
+    let link = &ctx.links()[0];
+    assert_eq!(link.url, "wiki/Rust_(language)");
+    assert_eq!(link.title.as_deref(), Some("title"));
+    assert_eq!(
+        &input[link.byte_offset..link.byte_end],
+        "[ Rust ](wiki/Rust_(language) \"title\")"
+    );
+}
+
+#[test]
+fn mkdocs_link_targets_cannot_supply_fallback_links_or_images() {
+    for (open, close) in [
+        ("!!! note\n\n    ", ""),
+        ("=== \"Tab\"\n\n    ", ""),
+        ("<div markdown=\"1\">\n", "\n</div>"),
+    ] {
+        for sample in [
+            "[x]( u 'see ![a](u)')",
+            "[x](<foo![a](u)>)",
+            "[x ![nested](v)]( u 'see ![a](u)')",
+            "[]( u \"see ![a](u)\")",
+            "![x]( u 'see [a](u)')",
+            "[x]( u 'see ![a][missing]')",
+            "[x]( u 'see [a][missing]')",
+        ] {
+            let input = format!("{open}{sample} and ![real](w){close}\n");
+            let ctx = LintContext::new(&input, MarkdownFlavor::MkDocs, None);
+            if sample.contains("nested") {
+                assert!(ctx.images().iter().any(|i| i.alt_text == "nested"), "{input}");
+            }
+            assert!(ctx.links().iter().all(|l| l.text != "a"), "{input}");
+            assert!(ctx.unresolved_links().is_empty(), "{input}");
+            assert!(ctx.unresolved_images().is_empty(), "{input}");
+            assert!(ctx.images().iter().all(|i| i.alt_text != "a"), "{input}");
+            assert!(ctx.images().iter().any(|i| i.alt_text == "real"), "{input}");
+        }
+    }
+}
+
+#[test]
 fn test_mkdocs_admonition_link_with_paren_title() {
     // pulldown-cmark treats indented MkDocs admonition content as a code block,
     // so the inline link is recovered by the regex fallback in
@@ -2441,6 +2601,104 @@ fn first_link_text(content: &str) -> String {
 }
 
 #[test]
+fn image_descriptions_follow_the_parsed_label_boundary() {
+    for label in [
+        "`[`",
+        "a ``]`` b",
+        r#"<i title="[">x</i>"#,
+        "a `]( other` b",
+        "a $[$ b",
+        r"a \[ b \] c",
+        "a [link](u]v)",
+        "a ![inner](u]v)",
+        "前 [r][]",
+        "前 ![r][]",
+        r"前 [r]\[]",
+        r"前 ![r]\[]",
+        "a `]`\r\n   ",
+        "plain",
+        "",
+    ] {
+        for (suffix, destination) in [("(u]v)", "u]v"), ("[r]", "/target")] {
+            let source = format!("![{label}]{suffix}\n\n[r]: /target\n");
+            let ctx = LintContext::new(&source, MarkdownFlavor::Standard, None);
+            let outer = ctx.images().iter().find(|image| image.byte_offset == 0).unwrap();
+            assert_eq!(outer.alt_text, label, "{source:?}");
+            assert_eq!(outer.url, destination, "{source:?}");
+            assert_eq!(outer.byte_end, 3 + label.len() + suffix.len(), "{source:?}");
+        }
+    }
+}
+
+#[test]
+fn wiki_display_text_requires_a_complete_image_before_reporting_its_source() {
+    for tail in ["", "中", "![]"] {
+        let content = format!("[[a ![x](u|{tail})]]");
+        let ctx = LintContext::new(&content, MarkdownFlavor::Obsidian, None);
+        assert_eq!(ctx.links()[0].text, "x");
+        assert!(ctx.images().is_empty(), "{content}");
+    }
+    for content in ["[[a ![](u|![](v))]]", "[[a ![](u|![foo](v))]]"] {
+        let ctx = LintContext::new(content, MarkdownFlavor::Obsidian, None);
+        assert!(ctx.images().is_empty(), "{content}");
+    }
+    let ctx = LintContext::new("[[a ![x|![y](u)](v)]]", MarkdownFlavor::Obsidian, None);
+    assert_eq!(ctx.images().len(), 1);
+    assert_eq!(ctx.images()[0].url, "u");
+    assert_eq!(ctx.images()[0].alt_text, "y");
+    let ctx = LintContext::new("[[a|![](url)]]", MarkdownFlavor::Obsidian, None);
+    assert_eq!(ctx.images()[0].alt_text, "");
+    let ctx = LintContext::new("[[a|![x](url)]]", MarkdownFlavor::Obsidian, None);
+    assert_eq!(ctx.links()[0].text, "x");
+    assert_eq!(ctx.images()[0].alt_text, "x");
+    assert_eq!(ctx.images()[0].byte_offset, 4);
+}
+
+#[test]
+fn clipped_wiki_images_protect_only_the_reported_span() {
+    for (source, clipped) in [
+        ("[[a ![x|y](path)]] [[a|![z](url)]]", "y](path)"),
+        ("[[a ![](u|![](v))]] [[a|![z](url)]]", "![](v))"),
+    ] {
+        let ctx = LintContext::new(source, MarkdownFlavor::Obsidian, None);
+        let start = source.find(clipped).unwrap();
+        for pos in 0..=source.len() {
+            assert_eq!(
+                ctx.clipped_label_containing(pos).is_some(),
+                (start..start + clipped.len()).contains(&pos),
+                "{source} at {pos}"
+            );
+        }
+        assert_eq!(ctx.images().len(), 1);
+        assert_eq!(ctx.images()[0].url, "url");
+    }
+}
+
+#[test]
+fn rejected_wiki_image_ranges_do_not_become_reference_images() {
+    let input = "[[a ![x]( u|![fake][missing])]]\n\n![other][unknown]\n";
+    let ctx = LintContext::new(input, MarkdownFlavor::Obsidian, None);
+    assert!(ctx.images().is_empty());
+    assert_eq!(ctx.unresolved_images().len(), 1);
+    assert_eq!(ctx.unresolved_images()[0].alt_text, "other");
+}
+
+#[test]
+fn empty_images_in_wiki_displays_keep_their_container_context() {
+    for (source, url) in [
+        ("> [[a|![](\n> url)]]", "url"),
+        ("> [[a ![](u)|![](\n> url|v)]]", "url|v"),
+        ("[[a|![](url&#124;)]]", "url|"),
+        ("[[a|![](url&vert;)]]", "url|"),
+    ] {
+        let ctx = LintContext::new(source, MarkdownFlavor::Obsidian, None);
+        assert_eq!(ctx.images().len(), 1, "{source}");
+        assert_eq!(ctx.images()[0].alt_text, "");
+        assert_eq!(ctx.images()[0].url, url);
+    }
+}
+
+#[test]
 fn test_label_holding_an_unmatched_backtick_reads_to_its_bracket() {
     // One backtick opens nothing, because no second run closes it. A scan that
     // toggles a code-span flag per backtick reads the rest of the link as code
@@ -2544,6 +2802,14 @@ fn test_a_label_wrapping_inside_a_blockquote_keeps_the_marker() {
     // and no event covers it.
     let content = "> [a\n>   ](url)\n";
     assert_eq!(first_link_text(content), "a\n>   ");
+}
+
+#[test]
+fn explicitly_empty_wikilink_display_is_not_the_target() {
+    let input = "[[here|]] [[here|details]] [[here]]";
+    let ctx = LintContext::new(input, MarkdownFlavor::Obsidian, None);
+    let displays: Vec<_> = ctx.links().iter().map(|link| link.text.as_ref()).collect();
+    assert_eq!(displays, ["", "details", "here"]);
 }
 
 #[test]
@@ -4440,6 +4706,94 @@ fn test_unterminated_html_comment_range_stops_at_its_container() {
         "range {:?} should stop before the text after the quote",
         ranges[0]
     );
+}
+
+#[test]
+fn obsidian_hidden_fences_preserve_visible_code_and_link_offsets() {
+    let content = concat!(
+        "---\r\ntitle: '%%'\r\n---\r\n",
+        "~~~text\r\n%%\r\n~~~\r\n\r\n",
+        "É %% hidden\r\n~~~\r\n%% visible\r\n\r\n",
+        "```rust\r\n%%\r\n```\r\n\r\n",
+        "%%\r\n```\r\n%%\r\n\r\n",
+        "[Visible](page.md) and `code`.\r\n",
+    );
+    let ctx = LintContext::new(content, MarkdownFlavor::Obsidian, None);
+    assert_eq!(ctx.unterminated_obsidian_comment(), None);
+    assert_eq!(ctx.code_block_details.len(), 2);
+    for (block, marker) in ctx.code_block_details.iter().zip(["~~~text", "```rust"]) {
+        assert_eq!(block.start, content.find(marker).unwrap());
+        assert!(block.closed);
+        assert!(!ctx.is_in_obsidian_comment(block.start));
+    }
+    assert!(ctx.is_in_obsidian_comment(content.find("~~~\r\n%%").unwrap()));
+    assert!(ctx.is_in_obsidian_comment(content.find("```\r\n%%").unwrap()));
+    assert!(!ctx.is_in_obsidian_comment(content.find("visible").unwrap()));
+    let link = ctx.link_starting_at(content.find("[Visible]").unwrap()).unwrap();
+    assert_eq!(link.url, "page.md");
+    assert!(ctx.is_in_code_span_byte(content.find("code").unwrap()));
+}
+
+#[test]
+fn obsidian_closer_after_hidden_code_stays_outside_indented_code() {
+    for comment in [
+        "%%\n~~~\nhidden words %%",
+        "%%\n~~~\n    %%",
+        "%%\n~~~\n\t%%",
+        "%%\n-   ~~~\n    %%",
+        "> %%\n> ~~~\n> hidden %%",
+        "%%\n~~~mermaid\n%% note\ngraph TD\n~~~\n%%",
+        "%%\n~~~mermaid\n%% note\ngraph TD\n~~~\nHidden caption.\n%%",
+        "%%\n~~~mermaid\n%% a\n~~~\n\n~~~mermaid\n%% b\n~~~\n%%",
+    ] {
+        let content = format!("{comment}\n\nVisible prose.\n\n~~~\nreal\n~~~\n");
+        let ctx = LintContext::new(&content, MarkdownFlavor::Obsidian, None);
+        assert_eq!(ctx.unterminated_obsidian_comment(), None, "{comment}");
+        assert!(
+            !ctx.is_in_obsidian_comment(content.find("Visible").unwrap()),
+            "{comment}"
+        );
+        assert_eq!(ctx.code_block_details.len(), 1, "{comment}");
+        assert_eq!(ctx.code_block_details[0].start, content.find("~~~\nreal").unwrap());
+    }
+}
+
+#[test]
+fn obsidian_repeated_hidden_fences_keep_the_enclosing_list() {
+    let content =
+        "- a\n  - %%\n    ~~~\n    %%\n\n    %%\n    ~~~\n    %%\n\n    ```js\n    code\n    ```\n\nVisible prose.\n";
+    let ctx = LintContext::new(content, MarkdownFlavor::Obsidian, None);
+    assert_eq!(ctx.unterminated_obsidian_comment(), None);
+    assert_eq!(ctx.code_block_details.len(), 1);
+    let block = &ctx.code_block_details[0];
+    assert_eq!(block.start, content.find("```js").unwrap());
+    assert!(block.is_fenced && block.closed);
+    assert_eq!(block.enclosing.len(), 2);
+    assert!(!ctx.is_in_obsidian_comment(content.find("Visible").unwrap()));
+}
+
+#[test]
+fn obsidian_balanced_examples_keep_inline_and_html_boundaries() {
+    for (before, after) in [("stray `", ""), ("", "Use `%%` here.\n")] {
+        let content =
+            format!("%% {before}\n~~~html\n<!--\n~~~\n{after}%% visible `code`\n\nVisible prose.\n\n<!-- done -->\n");
+        let ctx = LintContext::new(&content, MarkdownFlavor::Obsidian, None);
+        assert_eq!(ctx.unterminated_obsidian_comment(), None);
+        assert!(ctx.code_block_details.is_empty());
+        assert!(!ctx.is_in_obsidian_comment(content.find("visible").unwrap()));
+        assert!(ctx.is_in_code_span_byte(content.find("code").unwrap()));
+        assert!(!ctx.is_in_html_comment(content.find("Visible").unwrap()));
+    }
+}
+
+#[test]
+fn obsidian_comment_ignores_a_delimiter_in_inline_code_before_a_visible_fence() {
+    let content = "%% Use `%%` here %%\n\n~~~\nbody\n~~~\n";
+    let ctx = LintContext::new(content, MarkdownFlavor::Obsidian, None);
+    assert!(ctx.is_in_obsidian_comment(content.find("here").unwrap()));
+    assert_eq!(ctx.unterminated_obsidian_comment(), None);
+    assert_eq!(ctx.code_block_details.len(), 1);
+    assert_eq!(ctx.code_block_details[0].start, content.find("~~~").unwrap());
 }
 
 #[test]
@@ -8045,4 +8399,74 @@ mod definition_reading {
             );
         }
     }
+}
+
+#[test]
+fn test_mdx_list_in_jsx_reads_every_item_including_the_first() {
+    // MDX has no indented code, so the items of a list inside a component are
+    // items at any indentation; the first one must not depend on whether
+    // CommonMark reads its line as code.
+    let item_lines = |content: &str| list_and_break_lines(content, MarkdownFlavor::MDX).0;
+    for indent in [2, 3, 4, 6, 8] {
+        let pad = " ".repeat(indent);
+        for (before, first) in [
+            // Directly under a blank line after the tag, one paragraph, two paragraphs.
+            ("<Note>\n\n", 3),
+            ("<Note>\n  Choose one:\n\n", 4),
+            ("<Note>\n  First.\n\n  Second.\n\n", 6),
+        ] {
+            for markers in [["-", "-", "-"], ["*", "*", "*"], ["1.", "2.", "3."]] {
+                let mut items = String::new();
+                for m in markers {
+                    items.push_str(&format!("{pad}{m} item\n"));
+                }
+                let content = format!("{before}{items}</Note>\n");
+                assert_eq!(
+                    item_lines(&content),
+                    vec![first, first + 1, first + 2],
+                    "indent {indent}: {content:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn test_mdx_list_in_jsx_controls() {
+    let item_lines = |content: &str, flavor| list_and_break_lines(content, flavor).0;
+    // The same text outside a component keeps its CommonMark reading: four
+    // columns after a blank line is indented code, in a flavor with code.
+    assert!(item_lines("Text.\n\n    - a\n    - b\n", MarkdownFlavor::Standard).is_empty());
+    // Directly under the opening tag the lines belong to the HTML block
+    // CommonMark opens, and stay unread (deliberate, unchanged).
+    assert!(item_lines("<Note>\n    - a\n    - b\n</Note>\n", MarkdownFlavor::MDX).is_empty());
+    // Nested components, and a list after a component's closing tag.
+    assert_eq!(
+        item_lines(
+            "<A>\n  <B>\n\n    - a\n    - b\n  </B>\n</A>\n\n    - c\n",
+            MarkdownFlavor::MDX
+        ),
+        vec![4, 5, 9]
+    );
+}
+
+#[test]
+fn test_mdx_indented_break_in_jsx_is_a_horizontal_rule() {
+    // MDX has no indented code, so a break indented four or more columns inside
+    // a component is a break, as it is outside one.
+    for (content, line) in [
+        ("<Note>\n\n    ***\n</Note>\n", 3),
+        ("<Note>\n\n  Para.\n\n    ---\n</Note>\n", 5),
+        ("<Note>\n\n        ___\n</Note>\n", 3),
+        ("<Note>\n\n  ***\n</Note>\n", 3),
+        ("Text.\n\n    ***\n", 3),
+    ] {
+        let ctx = LintContext::new(content, MarkdownFlavor::MDX, None);
+        assert_eq!(horizontal_rule_line(&ctx), Some(line), "{content:?}");
+    }
+    // Controls: the same lines in Standard are code, and text is not a break.
+    let ctx = LintContext::new("<Note>\n\n    ***\n</Note>\n", MarkdownFlavor::Standard, None);
+    assert_eq!(horizontal_rule_line(&ctx), None);
+    let ctx = LintContext::new("<Note>\n\n    ***x\n</Note>\n", MarkdownFlavor::MDX, None);
+    assert_eq!(horizontal_rule_line(&ctx), None);
 }

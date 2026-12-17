@@ -218,6 +218,158 @@ fn links(document: &str) -> Vec<(String, String)> {
 }
 
 #[test]
+fn md057_compacts_image_destinations_and_keeps_reference_labels() {
+    let input = concat!(
+        "![./doc.md](./doc.md \"./doc.md\")\n\n",
+        "![alt][./doc.md] ![./doc.md] ![./doc.md][]\n\n",
+        "[./doc.md]: ./doc.md\n"
+    );
+    let expected = input
+        .replace("](./doc.md ", "](doc.md ")
+        .replace("]: ./doc.md", "]: doc.md");
+    for args in [
+        &["fmt", "--enable", "MD057"][..],
+        &["check", "--fix", "--enable", "MD057"][..],
+    ] {
+        let mut source = input.to_owned();
+        for _ in 0..2 {
+            let (_, fixed, status) = run(args, &source, Some("[MD057]\ncompact-paths = true\n"));
+            assert_eq!(status, Some(0), "{args:?} {fixed}");
+            assert_eq!(fixed, expected);
+            assert_eq!(
+                Parser::new(&fixed)
+                    .filter(|e| matches!(e, Event::Start(Tag::Image { .. })))
+                    .count(),
+                4
+            );
+            source = fixed;
+        }
+    }
+}
+
+#[test]
+fn md054_keeps_literal_brackets_in_commonmark_and_extended_markdown() {
+    let input = "[a](guide.md) and [[a]] and $[A-2]$ and `[a-3]`.\n";
+    let expected = "[a][a-3] and [[a]] and $[A-2]$ and `[a-3]`.\n\n[a-3]: guide.md\n";
+    for args in [
+        &["fmt", "--enable", "MD054"][..],
+        &["check", "--fix", "--enable", "MD054"][..],
+    ] {
+        let mut source = input.to_owned();
+        for _ in 0..2 {
+            let (_, fixed, status) = run(args, &source, Some("[MD054]\ninline = false\n"));
+            assert_eq!(status, Some(0), "{args:?} {fixed}");
+            assert_eq!(links(&fixed), links(input));
+            assert_eq!(
+                Parser::new(&fixed)
+                    .filter(|e| matches!(e, Event::Start(Tag::Link { .. })))
+                    .count(),
+                1,
+                "{fixed}"
+            );
+            assert_eq!(fixed, expected);
+            source = fixed;
+        }
+    }
+}
+
+#[test]
+fn md054_keeps_code_brackets_in_image_descriptions() {
+    for bracket in ["[", "]"] {
+        let input = format!("![see `{bracket}`](img.png)\n");
+        let expected = format!("![see `{bracket}`][see]\n\n[see]: img.png\n");
+        assert_eq!(code_literals(&input), [bracket]);
+        for args in [
+            &["fmt", "--enable", "MD054"][..],
+            &["check", "--fix", "--enable", "MD054"][..],
+        ] {
+            let mut source = input.clone();
+            for _ in 0..2 {
+                let (_, fixed, status) = run(args, &source, Some("[MD054]\ninline = false\n"));
+                assert_eq!(status, Some(0), "{args:?} {fixed}");
+                assert_eq!(code_literals(&fixed), [bracket], "{fixed}");
+                assert_eq!(fixed, expected);
+                source = fixed;
+            }
+        }
+    }
+}
+
+fn code_literals(source: &str) -> Vec<String> {
+    Parser::new(source)
+        .filter_map(|event| match event {
+            Event::Code(code) => Some(code.into_string()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn md054_keeps_code_examples_without_reserving_their_labels() {
+    let settings = "[MD054]\ninline = false\npreferred-style = \"full\"\n";
+    for prefix in ["", "!"] {
+        let example = format!("> - $x`a$ {prefix}[a](u)`");
+        let input = format!("{example} and [a](v)\n");
+        let expected = format!("{example} and [a][a]\n\n[a]: v\n");
+        let code = code_literals(&input);
+        assert_eq!(code, [format!("a$ {prefix}[a](u)")]);
+        for args in [
+            &["fmt", "--enable", "MD054"][..],
+            &["check", "--fix", "--enable", "MD054"][..],
+        ] {
+            let mut source = input.clone();
+            for _ in 0..2 {
+                let (_, fixed, status) = run(args, &source, Some(settings));
+                assert_eq!(status, Some(0), "{args:?} {fixed}");
+                assert_eq!(code_literals(&fixed), code);
+                assert_eq!(fixed, expected);
+                source = fixed;
+            }
+        }
+    }
+}
+
+#[test]
+fn md054_mkdocs_preserves_literal_images_and_converts_prose() {
+    for (before, after) in [
+        ("<div markdown=\"1\">\n`![a](u)` and ", "\n</div>"),
+        ("!!! note\n\n    [x]( u 'see ![a](u)') and ", ""),
+        ("=== \"Tab\"\n\n    [x]( u 'see ![a](u)') and ", ""),
+    ] {
+        let input = format!("{before}![a](v){after}\n");
+        let expected = format!("{before}![a][a]{after}\n\n[a]: v\n");
+        for args in [
+            &["fmt", "--flavor", "mkdocs", "--enable", "MD054"][..],
+            &["check", "--fix", "--flavor", "mkdocs", "--enable", "MD054"][..],
+        ] {
+            let mut source = input.clone();
+            for _ in 0..2 {
+                let (_, fixed, status) = run(args, &source, Some("[MD054]\ninline = false\n"));
+                assert_eq!(status, Some(0), "{args:?} {fixed}");
+                assert_eq!(fixed, expected, "{args:?}");
+                source = fixed;
+            }
+        }
+    }
+}
+
+#[test]
+fn md054_mkdocs_keeps_nested_parentheses_in_the_destination() {
+    for (input, expected) in [
+        ("[x](foo![other](u))", "[x][x]\n\n[x]: foo![other](u)"),
+        ("![x](a(b))", "![x][x]\n\n[x]: a(b)"),
+    ] {
+        let (_, fixed, status) = run(
+            &["fmt", "--flavor", "mkdocs", "--enable", "MD054"],
+            &format!("!!! note\n\n    {input}\n"),
+            Some("[MD054]\ninline = false\n"),
+        );
+        assert_eq!(status, Some(0));
+        assert_eq!(fixed, format!("!!! note\n\n    {expected}\n"));
+    }
+}
+
+#[test]
 fn md054_fix_keeps_every_link_destination_and_title() {
     let cases = [
         // A multi-line titled definition must not attach its title to an untitled link.

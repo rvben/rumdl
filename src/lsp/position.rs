@@ -78,9 +78,7 @@ pub(super) fn analysis_range_to_lsp_range(text: &str, byte_range: std::ops::Rang
 
 /// Convert a byte range of `text` itself into an LSP `Range`.
 ///
-/// A range at or past the end of the text resolves to the end position rather
-/// than failing, so a fix that deletes trailing content still has somewhere to
-/// point.
+/// A range may end at the end of the text, but cannot extend past it.
 pub(super) fn byte_range_to_lsp_range(text: &str, byte_range: std::ops::Range<usize>) -> Option<Range> {
     byte_ranges_to_lsp_ranges(text, std::slice::from_ref(&byte_range))?.pop()
 }
@@ -123,10 +121,10 @@ pub(super) fn byte_ranges_to_lsp_ranges(text: &str, byte_ranges: &[std::ops::Ran
         if pending.peek().is_none() {
             break;
         }
-        if ch == '\n' {
+        if ch == '\n' || (ch == '\r' && text.as_bytes().get(byte_pos + 1) != Some(&b'\n')) {
             position.line += 1;
             position.character = 0;
-        } else {
+        } else if ch != '\r' {
             position.character += ch.len_utf16() as u32;
         }
         byte_pos += ch.len_utf8();
@@ -145,13 +143,33 @@ pub(super) fn byte_ranges_to_lsp_ranges(text: &str, byte_ranges: &[std::ops::Ran
     )
 }
 
+/// The editor's lines, including each terminator so joining slices is lossless.
+pub(super) fn lines_inclusive(mut text: &str) -> impl Iterator<Item = &str> {
+    std::iter::from_fn(move || {
+        if text.is_empty() {
+            return None;
+        }
+        let bytes = text.as_bytes();
+        let end = memchr::memchr2(b'\r', b'\n', bytes).map_or(text.len(), |i| {
+            i + 1 + usize::from(bytes[i] == b'\r' && bytes.get(i + 1) == Some(&b'\n'))
+        });
+        let (line, rest) = text.split_at(end);
+        text = rest;
+        Some(line)
+    })
+}
+
 /// The position just past the last character of the text.
 pub(super) fn end_of_text(text: &str) -> Position {
-    let last_line = text.rsplit('\n').next().unwrap_or("");
-    Position {
-        line: text.matches('\n').count() as u32,
-        character: utf16_len(last_line),
+    let mut end = Position::default();
+    for line in lines_inclusive(text) {
+        if line.ends_with(['\r', '\n']) {
+            end.line += 1;
+        } else {
+            end.character = utf16_len(line);
+        }
     }
+    end
 }
 
 /// Convert an LSP position into a byte offset in `text`.
@@ -161,24 +179,10 @@ pub(super) fn end_of_text(text: &str) -> Position {
 /// past the end of the document resolves to the end of the text, which is how
 /// the specification says a client's out-of-range position is read.
 pub(super) fn lsp_position_to_byte_offset(text: &str, position: Position) -> usize {
-    let bytes = text.as_bytes();
-    let mut line_start = 0;
-    for _ in 0..position.line {
-        let Some(terminator) = bytes[line_start..].iter().position(|&b| b == b'\n' || b == b'\r') else {
-            return text.len();
-        };
-        let terminator = line_start + terminator;
-        line_start = if bytes[terminator] == b'\r' && bytes.get(terminator + 1) == Some(&b'\n') {
-            terminator + 2
-        } else {
-            terminator + 1
-        };
-    }
-    let line_end = bytes[line_start..]
-        .iter()
-        .position(|&b| b == b'\n' || b == b'\r')
-        .map_or(text.len(), |offset| line_start + offset);
-    let line = &text[line_start..line_end];
+    let mut lines = lines_inclusive(text);
+    let line_start: usize = lines.by_ref().take(position.line as usize).map(str::len).sum();
+    let Some(line) = lines.next() else { return text.len() };
+    let line = line.trim_end_matches(['\r', '\n']);
     line_start + utf16_to_byte_offset(line, position.character as usize).unwrap_or(line.len())
 }
 
@@ -343,6 +347,19 @@ mod tests {
         let range = byte_range_to_lsp_range("Hello\nWorld", 0..5).unwrap();
         assert_eq!(range.start, Position { line: 0, character: 0 });
         assert_eq!(range.end, Position { line: 0, character: 5 });
+    }
+
+    #[test]
+    fn editor_positions_round_trip_across_mixed_line_endings() {
+        let text = "a\r🎉\r\nb\nc\r";
+        let offsets = [0, 1, 2, 6, 8, 9, 10, 11, 12];
+        let spans = offsets.map(|offset| offset..offset);
+        let ranges = byte_ranges_to_lsp_ranges(text, &spans).unwrap();
+        assert_eq!(ranges[3].start, Position::new(1, 2));
+        assert_eq!(end_of_text(text), Position::new(4, 0));
+        for (range, offset) in ranges.iter().zip(offsets) {
+            assert_eq!(lsp_position_to_byte_offset(text, range.start), offset);
+        }
     }
 
     #[test]

@@ -24,7 +24,7 @@ impl Rule for MD098BlanketDisable {
     }
 
     fn check(&self, ctx: &LintContext) -> LintResult {
-        let sites = collect_disable_sites(ctx.content, &ctx.code_blocks, ctx.inline_code_ranges());
+        let sites = collect_disable_sites(ctx.content, &ctx.code_blocks, &ctx.directive_spans());
         Ok(sites
             .into_iter()
             .filter(|site| site.rules.is_empty() || site.rules.iter().any(|rule| rule == "*"))

@@ -8,9 +8,10 @@ use super::executor::{ExecutorError, FormatCheckOutput, ToolExecutor, ToolOutput
 use super::linguist::LinguistResolver;
 use super::registry::{BuiltinLintMode, ToolRegistry, ToolSlot};
 use crate::config::MarkdownFlavor;
+use crate::lint_context::ObsidianFenceInput;
 use crate::rule::{LintWarning, Severity};
-use crate::utils::parser_options::rumdl_parser_options_for;
-use pulldown_cmark::{CodeBlockKind, Event, Parser, Tag, TagEnd};
+use crate::utils::parser_options::{MarkdownBody, rumdl_parser_options_for};
+use pulldown_cmark::{CodeBlockKind, Event, Tag, TagEnd};
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
 
@@ -695,11 +696,11 @@ impl<'a> CodeBlockToolProcessor<'a> {
     /// Extract all fenced code blocks from content, including those the flavor
     /// adds (MkDocs admonitions and tabs).
     pub fn extract_code_blocks(&self, content: &str) -> Vec<FencedCodeBlockInfo> {
-        let mut blocks = extract_fenced_code_blocks(content);
+        let (mut blocks, metadata) = extract_fenced_code_blocks_for_flavor(content, self.flavor);
 
         // For MkDocs flavor, also extract code blocks inside admonitions and tabs
         if self.flavor == MarkdownFlavor::MkDocs {
-            let mkdocs_blocks = self.extract_mkdocs_code_blocks(content, &blocks);
+            let mkdocs_blocks = Self::extract_mkdocs_code_blocks(content, &blocks, metadata);
             for mb in mkdocs_blocks {
                 // Deduplicate: only add if no existing block starts at the same line
                 if !blocks.iter().any(|b| b.start_line == mb.start_line) {
@@ -719,13 +720,19 @@ impl<'a> CodeBlockToolProcessor<'a> {
     /// This method manually scans for them, skipping the lines of the
     /// `fenced` blocks the CommonMark parser found: what looks like an
     /// admonition there is code, such as an example in a `markdown` block.
-    fn extract_mkdocs_code_blocks(&self, content: &str, fenced: &[FencedCodeBlockInfo]) -> Vec<FencedCodeBlockInfo> {
+    fn extract_mkdocs_code_blocks(
+        content: &str,
+        fenced: &[FencedCodeBlockInfo],
+        metadata: usize,
+    ) -> Vec<FencedCodeBlockInfo> {
         use crate::utils::mkdocs_admonitions;
         use crate::utils::mkdocs_tabs;
 
         let mut blocks = Vec::new();
         let lines: Vec<&str> = content.lines().collect();
         let mut in_fenced_block = vec![false; lines.len()];
+        // The extra container scan must skip the same metadata as the parser.
+        in_fenced_block[..metadata.min(lines.len())].fill(true);
         for block in fenced {
             let end = block.end_line.min(lines.len().saturating_sub(1));
             if let Some(span) = in_fenced_block.get_mut(block.start_line..=end) {
@@ -2146,14 +2153,18 @@ impl<'a> CodeBlockToolProcessor<'a> {
     }
 }
 
-/// Every fenced code block CommonMark sees in `content`, in document order,
-/// inside containers included.
+/// Fenced code blocks in the Markdown body, including nested containers.
 pub fn extract_fenced_code_blocks(content: &str) -> Vec<FencedCodeBlockInfo> {
+    extract_fenced_code_blocks_for_flavor(content, MarkdownFlavor::Standard).0
+}
+
+/// Return visible fences and the number of metadata lines skipped.
+pub(crate) fn extract_fenced_code_blocks_for_flavor(
+    content: &str,
+    flavor: MarkdownFlavor,
+) -> (Vec<FencedCodeBlockInfo>, usize) {
     let mut blocks = Vec::new();
     let mut current_block: Option<FencedCodeBlockBuilder> = None;
-
-    let options = rumdl_parser_options_for(content);
-    let parser = Parser::new_ext(content, options).into_offset_iter();
 
     // Byte offset at which each line starts, so a fence's line number is a binary
     // search rather than a newline count over everything before it.
@@ -2161,6 +2172,16 @@ pub fn extract_fenced_code_blocks(content: &str) -> Vec<FencedCodeBlockInfo> {
         .chain(content.match_indices('\n').map(|(i, _)| i + 1))
         .collect();
     let line_of = |offset: usize| line_starts.partition_point(|&start| start <= offset) - 1;
+    let mut body = MarkdownBody::detect(content, &line_starts);
+    let obsidian = if flavor == MarkdownFlavor::Obsidian && body.text().contains("%%") {
+        ObsidianFenceInput::new(content)
+    } else {
+        ObsidianFenceInput::default()
+    };
+    if let Some(masked) = &obsidian.masked {
+        body.source = masked;
+    }
+    let parser = body.events(rumdl_parser_options_for(body.text()));
 
     // Where each footnote definition enclosing the current event starts.
     let mut open_footnotes: Vec<usize> = Vec::new();
@@ -2172,6 +2193,9 @@ pub fn extract_fenced_code_blocks(content: &str) -> Vec<FencedCodeBlockInfo> {
                 open_footnotes.pop();
             }
             Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(info))) => {
+                if obsidian.hidden(range.start) {
+                    continue;
+                }
                 let info_string = info.to_string();
                 let language = info_string.split_whitespace().next().unwrap_or("").to_string();
 
@@ -2245,7 +2269,7 @@ pub fn extract_fenced_code_blocks(content: &str) -> Vec<FencedCodeBlockInfo> {
         }
     }
 
-    blocks
+    (blocks, body.front_matter_end)
 }
 
 /// Formatted code waiting to replace the code of a block.
@@ -2526,6 +2550,42 @@ mod tests {
 
     fn default_config() -> CodeBlockToolsConfig {
         CodeBlockToolsConfig::default()
+    }
+
+    #[test]
+    fn quoted_fences_between_thematic_breaks_are_body_content() {
+        for visible in [
+            "---\n\n> ~~~markdown\n> [real]( b )\n> ~~~\n\n---\n",
+            "---\n\n> Example\n  > ~~~markdown\n  > [real]( b )\n  > ~~~\n\n---\n",
+        ] {
+            let blocks = extract_fenced_code_blocks(visible);
+            assert_eq!(blocks.len(), 1, "{visible}");
+            assert_eq!(blocks[0].code, "[real]( b )\n");
+        }
+        let yaml = "---\nexample: |\n  > ~~~markdown\n  > [real]( b )\n  > ~~~\n---\n";
+        assert!(extract_fenced_code_blocks(yaml).is_empty());
+    }
+
+    #[test]
+    fn extract_code_blocks_skips_hidden_examples_and_preserves_source_positions() {
+        let config = default_config();
+        let processor = CodeBlockToolProcessor::new(&config, MarkdownFlavor::Obsidian);
+        for prefix in [
+            "%%\n~~~python\nhidden\n~~~\n%%\n\n",
+            "%%\n~~~\n%%\n\n",
+            "---\nexample: |\n  ~~~python\n  hidden\n  ~~~\n---\n\n",
+            "---\nexample: |\n  ~~~\n---\n\n",
+        ] {
+            let content = format!("{prefix}> ~~~python\n> # %%\n> x=1\n> ~~~\n");
+            let blocks = processor.extract_code_blocks(&content);
+            assert_eq!(blocks.len(), 1, "{content}");
+            assert_eq!(blocks[0].start_line, prefix.lines().count());
+            assert_eq!(blocks[0].code, "# %%\nx=1\n");
+            assert_eq!(
+                &content[blocks[0].content_start..blocks[0].content_end],
+                "> # %%\n> x=1\n"
+            );
+        }
     }
 
     #[test]
@@ -3499,6 +3559,19 @@ fn main() {}
     }
 
     // Issue #423: MkDocs admonition code block detection
+
+    #[test]
+    fn mkdocs_container_tools_skip_front_matter() {
+        let config = default_config();
+        let processor = CodeBlockToolProcessor::new(&config, MarkdownFlavor::MkDocs);
+        let content = "---\nexample: |\n    === \"note\"\n        ~~~python\n        hidden\n        ~~~\n---\n\n!!! note\n    ~~~python\n    real\n    ~~~\n";
+        let blocks = processor.extract_code_blocks(content);
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].start_line, 9);
+        assert_eq!(blocks[0].code, "real\n");
+        let visible = "---\n\n!!! note\n    ~~~python\n    real\n    ~~~\n\n---\n";
+        assert_eq!(processor.extract_code_blocks(visible).len(), 1);
+    }
 
     #[test]
     fn test_extract_mkdocs_admonition_code_block() {

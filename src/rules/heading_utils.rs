@@ -273,6 +273,11 @@ pub(crate) fn setext_to_atx_is_safe(
         return false;
     }
     let joined_lines = &ctx.lines[first_idx..heading_idx];
+    // Inline titles belong to the heading paragraph. Only openings on
+    // its text lines can carry a title across one of these joins.
+    let text_lines = first_idx + 1..=heading_idx + 1;
+    let links = || text_lines.clone().flat_map(|line| ctx.links_on_line(line));
+    let images = || text_lines.clone().flat_map(|line| ctx.images_on_line(line));
     let title_crosses_join = |start: usize, end: usize, title: Option<&str>| {
         if !title.is_some_and(|title| title.contains(['\n', '\r'])) {
             return false;
@@ -285,10 +290,10 @@ pub(crate) fn setext_to_atx_is_safe(
     // Inline title newlines are attribute data. Reference titles live in an
     // untouched definition, and ordinary label soft breaks remain joinable.
     if !joined_lines.is_empty()
-        && (ctx.links().iter().any(|link| {
+        && (links().any(|link| {
             link.link_type == pulldown_cmark::LinkType::Inline
                 && title_crosses_join(link.byte_offset, link.byte_end, link.title.as_deref())
-        }) || ctx.images().iter().any(|image| {
+        }) || images().any(|image| {
             image.link_type == pulldown_cmark::LinkType::Inline
                 && title_crosses_join(image.byte_offset, image.byte_end, image.title.as_deref())
         }))
@@ -302,9 +307,7 @@ pub(crate) fn setext_to_atx_is_safe(
         }
         let text_start = first.byte_offset;
         let text_end = ctx.lines[heading_idx].byte_offset + ctx.lines[heading_idx].byte_len;
-        let expected_links = ctx
-            .links()
-            .iter()
+        let expected_links = links()
             .filter(|link| {
                 link.link_type == pulldown_cmark::LinkType::Inline
                     && link.byte_offset >= text_start
@@ -316,9 +319,7 @@ pub(crate) fn setext_to_atx_is_safe(
             .iter()
             .filter(|link| link.link_type == pulldown_cmark::LinkType::Inline)
             .map(|link| link.title.as_deref().unwrap_or(""));
-        let expected_images = ctx
-            .images()
-            .iter()
+        let expected_images = images()
             .filter(|image| {
                 image.link_type == pulldown_cmark::LinkType::Inline
                     && image.byte_offset >= text_start

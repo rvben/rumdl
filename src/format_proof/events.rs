@@ -7,9 +7,9 @@
 use pulldown_cmark::{CodeBlockKind, CowStr, Event, HeadingLevel, LinkType, Tag, TagEnd};
 use std::ops::Range;
 
+#[derive(Default)]
 pub(crate) struct ProofEvents {
     events: Vec<ProofEvent>,
-    metadata_boundaries: bool,
     pub(crate) references: Vec<Range<usize>>,
 }
 
@@ -40,24 +40,9 @@ enum Kind {
     Rule,
     Table,
     Unsupported,
-    Other,
 }
 
 impl ProofEvents {
-    pub(crate) fn new(source: &str) -> Self {
-        Self {
-            events: Vec::new(),
-            // Even an otherwise unused paragraph/text event can cross the
-            // native metadata boundary. Preserve those ranges whenever the
-            // initial proof could recognize metadata on the first line.
-            metadata_boundaries: matches!(
-                source.lines().next().unwrap_or("").trim_end(),
-                "---" | "+++" | "{" | "- --" | "-- -"
-            ),
-            references: Vec::new(),
-        }
-    }
-
     pub(crate) fn push(&mut self, event: &Event<'_>, range: &Range<usize>) {
         let kind = match event {
             Event::Start(Tag::Paragraph) => Kind::Paragraph,
@@ -82,7 +67,6 @@ impl ProofEvents {
             Event::Start(Tag::FootnoteDefinition(_) | Tag::DefinitionList | Tag::MetadataBlock(_))
             | Event::InlineMath(_)
             | Event::DisplayMath(_) => Kind::Unsupported,
-            _ if self.metadata_boundaries => Kind::Other,
             _ => return,
         };
         self.events.push(ProofEvent {
@@ -136,7 +120,6 @@ impl ProofEvents {
                 Kind::Rule => Event::Rule,
                 Kind::Table => Event::Start(Tag::Table(Vec::new())),
                 Kind::Unsupported => Event::InlineMath(empty()),
-                Kind::Other => Event::Text(empty()),
             };
             observer(&event, &saved.range);
         }

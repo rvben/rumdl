@@ -39,7 +39,6 @@ mod tests;
 
 use crate::config::MarkdownFlavor;
 use crate::inline_config::InlineConfig;
-use crate::rules::front_matter_utils::FrontMatterUtils;
 use crate::utils::code_block_utils::{CodeBlockDetail, CodeBlockUtils};
 use crate::utils::range_utils::byte_to_char_count;
 use std::collections::{HashMap, HashSet};
@@ -377,14 +376,17 @@ pub struct LintContext<'a> {
     document_anchors_cache: OnceLock<anchors::DocumentAnchors>,
     link_destinations_cache: OnceLock<link_destinations::LinkDestinations>,
     html_comment_links_cache: OnceLock<Vec<comment_links::CommentLink>>,
-    links: Vec<ParsedLink<'a>>,                     // Pre-parsed links
-    rendered_link_ends_cache: OnceLock<Vec<usize>>, // Prefix maxima for containment queries
-    parsed_link_ranges: Vec<(usize, usize)>,        // Native links, without undefined-reference fallbacks
-    images: Vec<ParsedImage<'a>>,                   // Pre-parsed images
-    unresolved_links: Vec<ParsedLink<'a>>,          // Reference candidates with no definition (literal text)
-    unresolved_images: Vec<ParsedImage<'a>>,        // Image reference candidates with no definition (literal text)
-    broken_links: Vec<BrokenLinkInfo>,              // Broken/undefined references
+    links: Vec<ParsedLink<'a>>,                         // Pre-parsed links
+    rendered_link_ends_cache: OnceLock<Vec<usize>>,     // Prefix maxima for containment queries
+    parsed_link_ranges: Vec<(usize, usize)>,            // Native links, without undefined-reference fallbacks
+    images: Vec<ParsedImage<'a>>,                       // Pre-parsed images
+    pub(crate) clipped_labels: Box<[ClippedLabel<'a>]>, // Resolved targets without a full source span
+    unresolved_links: Vec<ParsedLink<'a>>,              // Reference candidates with no definition (literal text)
+    unresolved_images: Vec<ParsedImage<'a>>,            // Image reference candidates with no definition (literal text)
+    broken_links: Vec<BrokenLinkInfo>,                  // Broken/undefined references
     footnote_definition_labels: Vec<String>,
+    /// Disjoint outer definitions, in zero-based line coordinates.
+    pub(crate) footnote_lines: Vec<std::ops::Range<usize>>,
     resolved_footnote_labels: OnceLock<HashSet<String>>,
     footnote_refs: Vec<FootnoteRef>,   // Pre-parsed footnote references
     reference_defs: Vec<ReferenceDef>, // Reference definitions
@@ -408,6 +410,7 @@ pub struct LintContext<'a> {
     source_emphasis: Vec<SourceEmphasisSpan>,
     mdx_sentence_delimiters: Option<Vec<(usize, usize, usize)>>,
     emphasis_spans_cache: OnceLock<Arc<Vec<EmphasisSpan>>>, // Lazy-loaded emphasis spans
+    emphasis_by_end_cache: OnceLock<Vec<usize>>,            // Lazy-loaded indices of source_emphasis, by end offset
     bare_urls_cache: OnceLock<Arc<Vec<BareUrl>>>,           // Lazy-loaded bare URLs
     has_mixed_list_nesting_cache: OnceLock<bool>, // Cached result for mixed ordered/unordered list nesting detection
     html_comment_ranges: Vec<crate::utils::skip_context::ByteRange>, // Pre-computed HTML comment ranges
@@ -473,10 +476,49 @@ pub struct CodeRanges {
 /// Building a context costs a parse, so callers filter with it only once they
 /// hold something to filter, and both kinds come back from the one parse.
 pub fn code_ranges(content: &str, flavor: MarkdownFlavor) -> CodeRanges {
-    let ctx = LintContext::new(content, flavor, None);
+    LintContext::new(content, flavor, None).into_code_ranges()
+}
+
+// Check each directive's opening byte. A visible directive can share a
+// line with a hidden one, so a comment acts like a span, not a block.
+fn directive_spans<'s>(
+    spans: &'s [(usize, usize)],
+    comments: &'s [(usize, usize)],
+) -> std::borrow::Cow<'s, [(usize, usize)]> {
+    if comments.is_empty() {
+        std::borrow::Cow::Borrowed(spans)
+    } else if spans.is_empty() {
+        std::borrow::Cow::Borrowed(comments)
+    } else {
+        std::borrow::Cow::Owned([spans, comments].concat())
+    }
+}
+
+pub(crate) fn directive_ranges(content: &str, flavor: MarkdownFlavor) -> CodeRanges {
+    let (mut structure, _) = LintContext::prepare_native_structure(content, flavor, None, None, None);
+    structure.inline_code_ranges.extend(structure.obsidian.comments);
     CodeRanges {
-        spans: ctx.inline_code_ranges.clone(),
-        blocks: ctx.code_blocks,
+        blocks: structure.code_blocks,
+        spans: structure.inline_code_ranges,
+    }
+}
+
+/// Code block tools need the parser's exact input to recover container
+/// prefixes and the resolved comments to skip complete hidden examples.
+#[derive(Default)]
+pub(crate) struct ObsidianFenceInput {
+    pub masked: Option<String>,
+    pub comments: Vec<(usize, usize)>,
+}
+
+impl ObsidianFenceInput {
+    pub(crate) fn new(content: &str) -> Self {
+        let (structure, _) = LintContext::prepare_native_structure(content, MarkdownFlavor::Obsidian, None, None, None);
+        structure.obsidian
+    }
+
+    pub(crate) fn hidden(&self, start: usize) -> bool {
+        LintContext::binary_search_ranges(&self.comments, start)
     }
 }
 
@@ -489,6 +531,13 @@ pub fn code_span_byte_ranges(code_spans: &[CodeSpan]) -> Vec<(usize, usize)> {
 }
 
 impl<'a> LintContext<'a> {
+    pub(crate) fn into_code_ranges(self) -> CodeRanges {
+        CodeRanges {
+            spans: self.inline_code_ranges,
+            blocks: self.code_blocks,
+        }
+    }
+
     pub(crate) fn native_list_spacing_plan(
         &self,
         prepare: impl FnOnce() -> NativeListSpacingPlan,
@@ -513,8 +562,14 @@ impl<'a> LintContext<'a> {
     }
 
     pub(crate) fn parser_blocks(&self) -> &document_parser::blocks::BlockFacts {
-        self.parser_blocks
-            .get_or_init(|| document_parser::blocks::BlockFacts::parse(self.content))
+        self.parser_blocks.get_or_init(|| {
+            let body = crate::utils::parser_options::MarkdownBody::new(
+                self.content,
+                &self.line_offsets,
+                self.front_matter_end,
+            );
+            document_parser::blocks::BlockFacts::parse(body)
+        })
     }
 
     pub(crate) fn with_merge_conflicts(mut self, markers: &[crate::merge_conflict::Marker]) -> Self {
@@ -621,12 +676,71 @@ impl<'a> LintContext<'a> {
         finish(structure)
     }
 
+    /// A fence in an extension can hide the next opener, making its
+    /// closer look like an opener through EOF. Resolve the whole body
+    /// together so code ranges, inline spans and line flags agree.
+    pub(crate) fn kramdown_reflow_context(&self) -> Option<Self> {
+        if !self.flavor.supports_kramdown_syntax() || !self.lines.iter().any(|line| line.in_kramdown_extension_block) {
+            return None;
+        }
+        let extensions: Vec<_> = self.lines.iter().map(|line| line.in_kramdown_extension_block).collect();
+        let masked = line_computation::mask_kramdown_extension_lines(self.content, &self.line_offsets, &extensions);
+        Some(self.masked_reflow_context(&masked))
+    }
+
+    /// The block parser and the footnote pass must agree about which
+    /// delimiters are active. All line slices still refer to the source.
+    pub(crate) fn masked_reflow_context(&self, masked: &str) -> Self {
+        let parsed = document_parser::ParsedDocument::parse_masked(
+            self.content,
+            masked,
+            &self.line_offsets,
+            self.front_matter_end,
+        );
+        let (structure, finish) = Self::prepare_with_footnotes(
+            self.content,
+            self.flavor,
+            self.source_file.clone(),
+            None,
+            Some(parsed),
+            masked,
+        );
+        finish(structure)
+    }
+
+    /// Mask Kramdown extensions for paragraph selection. Use the resolved
+    /// line flags so example tags in code and HTML comments stay literal.
+    pub(crate) fn kramdown_reflow_input(content: &'a str) -> (String, Vec<bool>) {
+        let (structure, _) = Self::prepare_native_structure(content, MarkdownFlavor::Kramdown, None, None, None);
+        let extensions: Vec<_> = structure
+            .lines
+            .iter()
+            .map(|line| line.in_kramdown_extension_block)
+            .collect();
+        let masked = line_computation::mask_kramdown_extension_lines(content, &structure.line_offsets, &extensions);
+        (masked, extensions)
+    }
+
     pub(crate) fn prepare_native_structure(
         content: &'a str,
         flavor: MarkdownFlavor,
         source_file: Option<PathBuf>,
         handoff: Option<document_parser::handoff::OwnedParsedDocument>,
         proof_parsed: Option<document_parser::ParsedDocument<'a>>,
+    ) -> (
+        NativePreparedStructure<'a>,
+        impl FnOnce(NativePreparedStructure<'a>) -> Self,
+    ) {
+        Self::prepare_with_footnotes(content, flavor, source_file, handoff, proof_parsed, content)
+    }
+
+    fn prepare_with_footnotes(
+        content: &'a str,
+        flavor: MarkdownFlavor,
+        source_file: Option<PathBuf>,
+        handoff: Option<document_parser::handoff::OwnedParsedDocument>,
+        proof_parsed: Option<document_parser::ParsedDocument<'a>>,
+        footnote_input: &str,
     ) -> (
         NativePreparedStructure<'a>,
         impl FnOnce(NativePreparedStructure<'a>) -> Self,
@@ -645,15 +759,6 @@ impl<'a> LintContext<'a> {
             line_computation::source_layout(content)
         );
 
-        // Detect front matter boundaries once for all functions that need it.
-        // This is the single allowed call site; rules read the cached value
-        // via front_matter_end_line().
-        #[allow(clippy::disallowed_methods)]
-        let front_matter_end = FrontMatterUtils::get_front_matter_end_line(content);
-        // The delimiter line is 1-indexed, so indexing the offsets at that
-        // number gives the first body byte (or byte zero without front matter).
-        let body_start = line_offsets.get(front_matter_end).copied().unwrap_or(content.len());
-
         // Complete proof facts take precedence over a guard handoff. Both
         // must address these exact bytes, even for internal release callers.
         let proof_parsed = proof_parsed.filter(|parsed| parsed.matches_source(content));
@@ -661,30 +766,40 @@ impl<'a> LintContext<'a> {
 
         // Code structure, links and compatible line facts share one parse.
         // Links are resolved against line classifications later in construction.
-        let document_parser::ParsedDocument {
-            structure: parse_result,
+        let (
+            document_parser::ParsedDocument {
+                front_matter_end,
+                structure: parse_result,
 
-            has_math: parser_has_math,
+                has_math: parser_has_math,
 
-            parser_blocks,
-            pending_links,
-            pending_lines,
-            text_start_lines,
-            definitions: parser_definitions,
-        } = profile_section!("Shared Markdown parse", profile, {
-            proof_parsed.unwrap_or_else(|| {
+                parser_blocks,
+                pending_links,
+                pending_lines,
+                text_start_lines,
+                definitions: parser_definitions,
+            },
+            obsidian_fence_input,
+        ) = profile_section!("Shared Markdown parse", profile, {
+            let parsed = proof_parsed.unwrap_or_else(|| {
                 handoff.map_or_else(
                     || document_parser::ParsedDocument::parse(content, &line_offsets),
                     |document| document.into_document(content),
                 )
-            })
+            });
+            if flavor == MarkdownFlavor::Obsidian {
+                parsed.resolve_obsidian_fences(content, &line_offsets)
+            } else {
+                (parsed, None)
+            }
         });
+        let body_start = line_offsets.get(front_matter_end).copied().unwrap_or(content.len());
         let mut code_blocks = parse_result.code_blocks;
         let parser_code_blocks = code_blocks.clone();
-        let table_ranges = parse_result.table_ranges;
+        let mut table_ranges = parse_result.table_ranges;
         let top_level_blocks = parse_result.top_level_blocks;
         let rejected_definition_ranges = parse_result.rejected_definition_ranges;
-        let list_items = parse_result.list_items;
+        let mut list_items = parse_result.list_items;
         let mut code_span_ranges = parse_result.code_spans;
         let mut mdx_context = if flavor == MarkdownFlavor::MDX {
             mdx::MdxContext::parse(content, body_start)
@@ -694,7 +809,7 @@ impl<'a> LintContext<'a> {
         // Native MDX sees fenced code in JSX children where CommonMark sees
         // raw HTML. Establish code ownership before classifying comments and
         // containers, so all of the byte ranges and per-fence metadata agree.
-        let code_block_details = if let Some(mdx) = &mut mdx_context {
+        let mut code_block_details = if let Some(mdx) = &mut mdx_context {
             code_blocks.clone_from(&mdx.code_blocks);
             code_span_ranges.clone_from(&mdx.code_spans);
             mdx.take_code_block_details(content, parse_result.code_block_details)
@@ -826,6 +941,13 @@ impl<'a> LintContext<'a> {
             })
             .chain(mdx_context.iter().flat_map(mdx::MdxContext::javascript_ranges))
             .collect();
+        // Literal examples in Obsidian comments can contain HTML delimiters
+        // even when the comment cuts a fence short.
+        let comment_code_block_ranges = if flavor == MarkdownFlavor::Obsidian {
+            parser_code_blocks.as_slice()
+        } else {
+            comment_code_block_ranges.as_slice()
+        };
         // Start after front matter so a comment-shaped YAML value cannot pair
         // with a delimiter in the Markdown body.
         let html_comment_scan = profile_section!(
@@ -834,7 +956,7 @@ impl<'a> LintContext<'a> {
             crate::utils::skip_context::scan_html_comments(
                 content,
                 &code_span_ranges,
-                &comment_code_block_ranges,
+                comment_code_block_ranges,
                 body_start
             )
         );
@@ -996,10 +1118,17 @@ impl<'a> LintContext<'a> {
         // footnote continuation lines as indented code blocks.
 
         let mut footnote_definition_labels = Vec::new();
+        let mut footnote_lines = Vec::new();
         let footnote_code_blocks = profile_section!(
             "Footnote definitions",
             profile,
-            detect_footnote_definitions(content, &mut lines, &line_offsets, &mut footnote_definition_labels)
+            detect_footnote_definitions(
+                footnote_input,
+                &mut lines,
+                &line_offsets,
+                &mut footnote_definition_labels,
+                &mut footnote_lines
+            )
         );
 
         // Filter code_blocks to remove false positives from footnote continuation content.
@@ -1252,7 +1381,7 @@ impl<'a> LintContext<'a> {
             &obsidian_comment_ranges,
             content,
             &code_span_ranges,
-            &comment_code_block_ranges,
+            comment_code_block_ranges,
             body_start,
         );
 
@@ -1313,6 +1442,28 @@ impl<'a> LintContext<'a> {
             );
             obsidian_comment_ranges = obsidian_rescan.ranges;
             unterminated_obsidian_comment = obsidian_rescan.unterminated;
+        }
+
+        // Keep literal examples protected from prose rules without
+        // exposing their markers as editable Markdown.
+        if !obsidian_comment_ranges.is_empty() {
+            code_block_details.retain(|block| !Self::binary_search_ranges(&obsidian_comment_ranges, block.start));
+            // A visible header may begin with an inline comment in its first cell.
+            table_ranges.retain(|&(start, _)| {
+                let header = line_offsets.partition_point(|&offset| offset <= start) - 1;
+                !lines[header].in_obsidian_comment
+            });
+
+            // A marker can be hidden even when the comment ends mid-line.
+            // Remove it before grouping lists or choosing a marker style.
+            list_items.retain(|&(start, _, _)| !Self::binary_search_ranges(&obsidian_comment_ranges, start));
+            for line in &mut lines {
+                if let Some(item) = &line.list_item
+                    && Self::binary_search_ranges(&obsidian_comment_ranges, line.byte_offset + item.marker_column)
+                {
+                    line.list_item = None;
+                }
+            }
         }
 
         // Detect MyST role syntax ({role}`content`)
@@ -1446,33 +1597,18 @@ impl<'a> LintContext<'a> {
         // are only materialized if a caller requests the public CodeSpan view.
         let mut inline_code_ranges = code_span_ranges.clone();
 
-        // Supplement code spans for MkDocs container content that pulldown-cmark missed.
-        // pulldown-cmark treats 4-space-indented MkDocs content as indented code blocks,
-        // so backtick code spans within admonitions/tabs/markdown HTML are invisible to it.
-        if flavor == MarkdownFlavor::MkDocs {
+        // The document parser sees indented MkDocs bodies as code blocks
+        // and Markdown-enabled HTML or JSX components as raw HTML.
+        let mut container_targets = Vec::new();
+        if flavor == MarkdownFlavor::MkDocs || (flavor == MarkdownFlavor::MDX && mdx_context.is_none()) {
             let extra = profile_section!(
-                "MkDocs code spans",
+                "Container inline syntax",
                 profile,
-                element_parsers::container_code_spans(flavor, content, &lines, &code_span_ranges)
+                element_parsers::container_inlines(flavor, content, &lines, &code_span_ranges)
             );
-            if !extra.is_empty() {
-                inline_code_ranges.extend(extra);
-                inline_code_ranges.sort_by_key(|span| span.0);
-            }
-        }
-
-        // Supplement code spans for MDX JSX component body content that pulldown-cmark missed.
-        // pulldown-cmark treats JSX component opening tags (e.g. `<ParamField>`) as HTML block
-        // starters, so backtick code spans within component bodies are invisible to the initial
-        // parse.
-        if flavor == MarkdownFlavor::MDX && mdx_context.is_none() {
-            let extra = profile_section!(
-                "MDX JSX code spans",
-                profile,
-                element_parsers::container_code_spans(flavor, content, &lines, &code_span_ranges)
-            );
-            if !extra.is_empty() {
-                inline_code_ranges.extend(extra);
+            container_targets = extra.link_targets;
+            if !extra.code_spans.is_empty() {
+                inline_code_ranges.extend(extra.code_spans);
                 inline_code_ranges.sort_by_key(|span| span.0);
             }
         }
@@ -1501,7 +1637,11 @@ impl<'a> LintContext<'a> {
                     .is_some_and(|line| line.in_kramdown_extension_block)
             })
             .collect();
-        let inline_config = InlineConfig::from_content_with_code_blocks(content, &code_blocks, &inline_code_ranges);
+        let inline_config = InlineConfig::from_content_with_code_blocks(
+            content,
+            &code_blocks,
+            &directive_spans(&inline_code_ranges, &obsidian_comment_ranges),
+        );
         let code_spans_without_math_cache = OnceLock::new();
         let structure = NativePreparedStructure {
             content,
@@ -1515,6 +1655,10 @@ impl<'a> LintContext<'a> {
             inline_code_ranges,
             code_span_ranges,
             inline_config,
+            obsidian: ObsidianFenceInput {
+                masked: obsidian_fence_input,
+                comments: obsidian_comment_ranges,
+            },
             front_matter_end,
             code_spans_without_math_cache,
 
@@ -1536,20 +1680,18 @@ impl<'a> LintContext<'a> {
                 inline_code_ranges,
                 code_span_ranges,
                 inline_config,
+                obsidian:
+                    ObsidianFenceInput {
+                        comments: obsidian_comment_ranges,
+                        ..
+                    },
                 front_matter_end,
                 code_spans_without_math_cache,
 
                 parser_has_math,
             } = structure;
             // Finalize links and images: filter by code_spans and run regex fallbacks
-            let link_parser::FinalizedLinks {
-                links,
-                images,
-                unresolved_links,
-                unresolved_images,
-                broken_links,
-                footnote_refs,
-            } = profile_section!(
+            let mut parsed = profile_section!(
                 "Links & images finalize",
                 profile,
                 link_parser::finalize_links_and_images(
@@ -1559,6 +1701,7 @@ impl<'a> LintContext<'a> {
                     &link_parser::LinkExclusions {
                         code_blocks: &code_blocks,
                         code_spans: &inline_code_ranges,
+                        container_targets: &container_targets,
                         html_comment_ranges: &html_comment_ranges,
                         mdx: mdx_context.as_ref(),
                     },
@@ -1566,13 +1709,37 @@ impl<'a> LintContext<'a> {
                 )
             );
 
-            let reference_defs = profile_section!("Reference defs", profile, {
+            let mut reference_defs = profile_section!("Reference defs", profile, {
                 if let Some(mdx) = &mdx_context {
                     mdx.reference_defs(content)
                 } else {
                     link_parser::parse_reference_defs(content, &lines, flavor, &parser_definitions)
                 }
             });
+
+            // Both the parser and the fallback scanners can see examples in
+            // comments. Filter by opener so a comment in a visible label
+            // does not hide the link itself.
+            if !obsidian_comment_ranges.is_empty() {
+                let visible = |pos| !Self::binary_search_ranges(&obsidian_comment_ranges, pos);
+                parsed.links.retain(|link| visible(link.byte_offset));
+                parsed.images.retain(|image| visible(image.byte_offset));
+                parsed.unresolved_links.retain(|link| visible(link.byte_offset));
+                parsed.unresolved_images.retain(|image| visible(image.byte_offset));
+                parsed.clipped_labels.retain(|label| visible(label.span.start));
+                parsed.broken_links.retain(|link| visible(link.span.start));
+                parsed.footnote_refs.retain(|reference| visible(reference.byte_offset));
+                reference_defs.retain(|def| visible(def.byte_offset));
+            }
+            let link_parser::FinalizedLinks {
+                clipped_labels,
+                links,
+                images,
+                unresolved_links,
+                unresolved_images,
+                broken_links,
+                footnote_refs,
+            } = parsed;
 
             // A row indented four or more columns past its container's edge, under a
             // running paragraph, is text and not a table row. Only a line with a pipe
@@ -1708,6 +1875,9 @@ impl<'a> LintContext<'a> {
             let table_blocks: Vec<_> = table_blocks
                 .into_iter()
                 .filter(|block| flavor == MarkdownFlavor::MDX || !lines[block.header_line].in_markdown_span)
+                .filter(|block| {
+                    !lines[block.header_line].in_obsidian_comment && !lines[block.delimiter_line].in_obsidian_comment
+                })
                 .collect();
             let table_blocks = table_confirm::confirm_table_blocks(
                 table_blocks,
@@ -1984,12 +2154,14 @@ impl<'a> LintContext<'a> {
                 rendered_link_ends_cache: OnceLock::new(),
                 parsed_link_ranges,
                 images,
+                clipped_labels: clipped_labels.into_boxed_slice(),
                 unresolved_links,
                 unresolved_images,
                 broken_links,
                 footnote_refs,
                 reference_defs,
                 footnote_definition_labels,
+                footnote_lines,
                 resolved_footnote_labels: OnceLock::new(),
                 reference_defs_map: OnceLock::new(),
                 definition_candidates,
@@ -2017,6 +2189,7 @@ impl<'a> LintContext<'a> {
                     .as_mut()
                     .map(|mdx| std::mem::take(&mut mdx.sentence_delimiters)),
                 emphasis_spans_cache: OnceLock::new(),
+                emphasis_by_end_cache: OnceLock::new(),
                 bare_urls_cache: OnceLock::new(),
                 has_mixed_list_nesting_cache: OnceLock::new(),
                 html_comment_ranges,
@@ -2156,6 +2329,10 @@ impl<'a> LintContext<'a> {
         &self.inline_config
     }
 
+    pub(crate) fn directive_spans(&self) -> std::borrow::Cow<'_, [(usize, usize)]> {
+        directive_spans(self.inline_code_ranges(), &self.obsidian_comment_ranges)
+    }
+
     /// Azure DevOps colon code fences (`:::lang … :::`), each with its byte range
     /// and the opener's info string. These are detected outside the CommonMark
     /// parse, so they never appear in `code_block_details`. Empty for all other
@@ -2265,10 +2442,21 @@ impl<'a> LintContext<'a> {
 
     /// Get math spans - computed lazily on first access
     pub fn math_spans(&self) -> Arc<Vec<MathSpan>> {
-        Arc::clone(
-            self.math_spans_cache
-                .get_or_init(|| Arc::new(element_parsers::parse_math_spans(self.content, &self.lines))),
-        )
+        Arc::clone(self.cached_math_spans())
+    }
+
+    fn cached_math_spans(&self) -> &Arc<Vec<MathSpan>> {
+        self.math_spans_cache
+            .get_or_init(|| Arc::new(element_parsers::parse_math_spans(self.content, &self.lines)))
+    }
+
+    /// Math events are disjoint and ordered, so both endpoints are
+    /// monotone. Include spans that start or end on the requested line.
+    pub(crate) fn math_spans_on_line(&self, line: usize) -> &[MathSpan] {
+        let spans = self.cached_math_spans();
+        let first = spans.partition_point(|span| span.end_line < line);
+        let count = spans[first..].partition_point(|span| span.line <= line);
+        &spans[first..first + count]
     }
 
     /// Standalone TeX bracket display math, read only by MD013 when opted in.
@@ -2279,7 +2467,7 @@ impl<'a> LintContext<'a> {
 
     /// Check if a byte position is within a math span (inline $...$ or display $$...$$)
     pub fn is_in_math_span(&self, byte_pos: usize) -> bool {
-        let math_spans = self.math_spans();
+        let math_spans = self.cached_math_spans();
         // Binary search: find the last span whose byte_offset <= byte_pos
         let idx = math_spans.partition_point(|span| span.byte_offset <= byte_pos);
         idx > 0 && byte_pos < math_spans[idx - 1].byte_end
@@ -2310,6 +2498,20 @@ impl<'a> LintContext<'a> {
     /// Returns false for non-Obsidian flavors.
     pub fn is_in_obsidian_comment(&self, byte_pos: usize) -> bool {
         Self::binary_search_ranges(&self.obsidian_comment_ranges, byte_pos)
+    }
+
+    pub(crate) fn obsidian_comment_ranges(&self) -> &[(usize, usize)] {
+        &self.obsidian_comment_ranges
+    }
+
+    pub(crate) fn line_overlaps_obsidian_comment(&self, line: &LineInfo) -> bool {
+        self.overlaps_obsidian_comment(line.byte_offset, line.byte_offset + line.byte_len)
+    }
+
+    /// An insertion at a delimiter boundary can still edit visible Markdown.
+    pub(crate) fn overlaps_obsidian_comment(&self, start: usize, end: usize) -> bool {
+        let idx = self.obsidian_comment_ranges.partition_point(|&(open, _)| open < end);
+        idx > 0 && self.obsidian_comment_ranges[idx - 1].1 > start
     }
 
     /// Check if a line/column position is inside an Obsidian comment
@@ -2430,6 +2632,34 @@ impl<'a> LintContext<'a> {
 
     pub(crate) fn source_emphasis_spans(&self) -> &[SourceEmphasisSpan] {
         &self.source_emphasis
+    }
+
+    /// Emphasis whose opening delimiter starts at an offset in `offsets`.
+    pub(crate) fn emphasis_starting_in(&self, offsets: std::ops::Range<usize>) -> &[SourceEmphasisSpan] {
+        // The parser reports emphasis in the order it opens.
+        let first = self
+            .source_emphasis
+            .partition_point(|span| span.byte_offset < offsets.start);
+        let rest = &self.source_emphasis[first..];
+        &rest[..rest.partition_point(|span| span.byte_offset < offsets.end)]
+    }
+
+    /// Emphasis whose closing delimiter ends at an offset in `offsets`.
+    pub(crate) fn emphasis_ending_in(
+        &self,
+        offsets: std::ops::Range<usize>,
+    ) -> impl Iterator<Item = &SourceEmphasisSpan> {
+        let spans = &self.source_emphasis;
+        let by_end = self.emphasis_by_end_cache.get_or_init(|| {
+            let mut indices: Vec<usize> = (0..spans.len()).collect();
+            indices.sort_by_key(|&index| spans[index].byte_end);
+            indices
+        });
+        let first = by_end.partition_point(|&index| spans[index].byte_end < offsets.start);
+        by_end[first..]
+            .iter()
+            .map(|&index| &spans[index])
+            .take_while(move |span| span.byte_end < offsets.end)
     }
 
     /// Materialize owned emphasis spans from the shared source records on first access.
@@ -2802,6 +3032,17 @@ impl<'a> LintContext<'a> {
             .filter(|link| byte_offset < link.byte_end)
     }
 
+    /// A wiki separator can cut through a link or image. Its reported span
+    /// covers the destination, but lacks a reliable boundary for prose edits.
+    pub(crate) fn clipped_label_containing(&self, byte_offset: usize) -> Option<&ClippedLabel<'a>> {
+        let index = self
+            .clipped_labels
+            .partition_point(|image| image.span.start <= byte_offset);
+        self.clipped_labels
+            .get(index.checked_sub(1)?)
+            .filter(|image| byte_offset < image.span.end)
+    }
+
     /// Find the parsed image containing `byte_offset`. O(log n).
     pub fn image_containing(&self, byte_offset: usize) -> Option<&ParsedImage<'a>> {
         let index = self.images.partition_point(|image| image.byte_offset <= byte_offset);
@@ -3106,6 +3347,11 @@ impl<'a> LintContext<'a> {
         idx > 0 && byte_pos < tags[idx - 1].byte_end
     }
 
+    /// Complete template expressions and statements in source order.
+    pub(crate) fn jinja_ranges(&self) -> &[(usize, usize)] {
+        &self.jinja_ranges
+    }
+
     /// Check if a byte position is within a Jinja template ({{ }} or {% %}). O(log n).
     pub fn is_in_jinja_range(&self, byte_pos: usize) -> bool {
         Self::binary_search_ranges(&self.jinja_ranges, byte_pos)
@@ -3165,6 +3411,21 @@ impl<'a> LintContext<'a> {
     /// Cached, ordered MDX comment ranges for consumers of visible prose.
     pub(crate) fn mdx_comment_ranges(&self) -> &[(usize, usize)] {
         &self.mdx_comment_ranges
+    }
+
+    /// MDX module, expression, comment and tag ranges grouped by kind.
+    /// Masking these leaves the Markdown children of JSX elements visible.
+    pub(crate) fn mdx_code_ranges(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+        self.mdx_esm_ranges
+            .iter()
+            .copied()
+            .chain(self.mdx_inline_code_ranges(0, self.content.len()))
+            .chain(
+                self.html_tags_shared()
+                    .iter()
+                    .chain(self.jsx_component_tags_shared().iter())
+                    .map(|tag| (tag.byte_offset, tag.byte_end)),
+            )
     }
 
     /// Cached MDX expression and comment ranges intersecting a nonempty span.
@@ -3569,6 +3830,86 @@ impl<'a> LintContext<'a> {
         ))
     }
 
+    /// The line (1-indexed) of the first item of the list that holds the item on
+    /// `line_num`, when that list is written inside a JSX element.
+    ///
+    /// A component's content starts at whatever column its author chose, and
+    /// MDX has no indented code to make that column significant, so a list
+    /// inside one is measured from where its first item stands rather than from
+    /// the margin. `None` for an item outside JSX, in a quote, in a flavor
+    /// without JSX, or one whose list starts outside the element.
+    #[must_use]
+    pub fn jsx_list_root(&self, line_num: usize) -> Option<usize> {
+        if !self.flavor.supports_jsx() {
+            return None;
+        }
+        // An item is in the content of a JSX element when the element opened on
+        // an earlier line; an inline element on the item's own line does not count.
+        let in_content = |line: usize| {
+            // A quote that starts in the first column wraps the component, so its
+            // items are measured after the `> ` prefix like any other; a quote
+            // indented with the component is content of the component instead.
+            let jsx = |n: usize, quote_allowed: bool| {
+                n >= 1
+                    && self.lines.get(n - 1).is_some_and(|info| {
+                        info.in_jsx_block
+                            && (quote_allowed || info.blockquote.as_ref().is_none_or(|quote| quote.marker_column == 0))
+                    })
+            };
+            // The line above may be a quoted line: a list starts right after it.
+            jsx(line, false) && jsx(line - 1, true)
+        };
+        let block = self.list_blocks.get(
+            self.list_blocks
+                .partition_point(|block| block.start_line <= line_num)
+                .checked_sub(1)?,
+        )?;
+        let at = block.item_lines.binary_search(&line_num).ok()?;
+        if !in_content(line_num) {
+            return None;
+        }
+        // A tag line that opens or closes an element between two items puts them
+        // in different elements; a self-closing tag leaves them in the same one.
+        let separated = |from: usize, to: usize| {
+            self.lines[from..to - 1]
+                .iter()
+                .any(|info| info.is_mdx_flow && !info.content(self.content).trim_end().ends_with("/>"))
+        };
+        let mut root = line_num;
+        for &prev in block.item_lines[..at].iter().rev() {
+            if !in_content(prev) || separated(prev, root) {
+                break;
+            }
+            root = prev;
+        }
+        Some(root)
+    }
+
+    /// The width of the quote prefix (`> `) that a list item line carries when
+    /// the quote wraps its JSX component; list columns are measured after it.
+    #[must_use]
+    pub fn jsx_list_quote_prefix_width(&self, line_num: usize) -> usize {
+        let Some(info) = self.lines.get(line_num.wrapping_sub(1)) else {
+            return 0;
+        };
+        let Some(quote) = info.blockquote.as_ref() else {
+            return 0;
+        };
+        // Each quote level is a `>` and at most one space or tab after it.
+        let mut width = quote.marker_column;
+        let mut chars = info.content(self.content).chars().skip(width).peekable();
+        for _ in 0..quote.nesting_level {
+            if chars.next() != Some('>') {
+                break;
+            }
+            width += 1;
+            if chars.next_if(|c| matches!(c, ' ' | '\t')).is_some() {
+                width += 1;
+            }
+        }
+        width
+    }
+
     /// Borrow the document's parsed list blocks and their item iterators.
     #[must_use]
     pub fn parsed_list_blocks(&self) -> ParsedListBlocks<'_> {
@@ -3581,6 +3922,17 @@ impl<'a> LintContext<'a> {
     #[must_use]
     pub fn list_block_item_groups(&self, block: &ListBlock) -> Vec<Vec<usize>> {
         list_blocks::item_lines_by_list(self.content, &self.lines, block)
+    }
+
+    /// The list depth of every list item line in the document as `(line,
+    /// depth)`: how many lists enclose the list the item sits in, as
+    /// CommonMark nests containers (an item nests in the item whose content
+    /// column it reaches, whatever width that is written with). Ordered lists
+    /// count. The whole document is walked at once, because the block tracker
+    /// may end a block before a list that is nested in its last item.
+    #[must_use]
+    pub fn list_item_depths(&self) -> Vec<(usize, usize)> {
+        list_blocks::item_depths(self.content, &self.lines, &self.list_blocks)
     }
 
     /// Whether the document contains any parsed list items.
@@ -3794,6 +4146,7 @@ fn detect_footnote_definitions(
     lines: &mut [types::LineInfo],
     line_offsets: &[usize],
     labels: &mut Vec<String>,
+    definitions: &mut Vec<std::ops::Range<usize>>,
 ) -> Vec<(usize, usize)> {
     use pulldown_cmark::{CodeBlockKind, Event, Parser, Tag, TagEnd};
 
@@ -3842,6 +4195,16 @@ fn detect_footnote_definitions(
         let start_line = byte_to_line(start);
         let end_line = line_offsets.partition_point(|&offset| offset < end).min(lines.len());
 
+        // The end of a parsed definition can include the indentation
+        // before the next marker. Keep both parts of a shared line in
+        // one scan, leaving definitions on distinct lines independent.
+        if let Some(outer) = definitions.last_mut()
+            && start_line < outer.end
+        {
+            outer.end = outer.end.max(end_line);
+        } else if start_line < end_line {
+            definitions.push(start_line..end_line);
+        }
         for line in &mut lines[start_line..end_line] {
             line.in_footnote_definition = true;
             line.in_code_block = false;

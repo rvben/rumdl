@@ -112,3 +112,197 @@ fn numbered_abbreviations_keep_formatted_numbers_on_the_same_sentence() {
         }
     }
 }
+
+/// Paragraph text with every soft break read as a space: reflow may move line
+/// breaks but never changes this, so it is the structure oracle for the cases
+/// below.
+fn paragraph_texts(content: &str) -> Vec<String> {
+    use pulldown_cmark::{Event, Parser, TagEnd};
+    let mut paragraphs = Vec::new();
+    let mut text = String::new();
+    for event in Parser::new(content) {
+        match event {
+            Event::Text(t) | Event::Code(t) => text.push_str(&t),
+            Event::SoftBreak => text.push(' '),
+            Event::End(TagEnd::Paragraph) => paragraphs.push(std::mem::take(&mut text)),
+            _ => {}
+        }
+    }
+    paragraphs
+}
+
+const SENTENCE_MODES: [&str; 2] = ["sentence-per-line", "semantic-line-breaks"];
+
+#[test]
+fn all_caps_acronyms_do_not_match_default_abbreviations() {
+    // MUST_KEEP: a sentence ending in an acronym that spells a default
+    // abbreviation keeps its line break.
+    for ending in ["MR", "MRs", "MRS", "NO", "DR", "ST", "VS", "AL", "FIG"] {
+        let input = format!("Open an {ending}.\nThen wait for review.\n");
+        for mode in SENTENCE_MODES {
+            assert_reflow(&input, &input, mode, &[]);
+        }
+    }
+    let issue = "# Test\n\nOpen an MR.\nThen wait for review.\n\nI opened two MRs.\nBoth passed.\n";
+    for mode in SENTENCE_MODES {
+        assert_reflow(issue, issue, mode, &[]);
+    }
+    // A sentence break after the acronym is a break when the source has a space too.
+    assert_reflow(
+        "Open an MR. Then wait.\n",
+        "Open an MR.\nThen wait.\n",
+        "sentence-per-line",
+        &[],
+    );
+}
+
+#[test]
+fn mixed_case_and_lowercase_forms_still_match_default_abbreviations() {
+    // MUST_FIX control: these are abbreviations, so the hard-wrapped
+    // continuation is joined; if the acronym rule were too wide they would stay split.
+    for (input, expected) in [
+        ("Ask Mr.\nSmith about it.\n", "Ask Mr. Smith about it.\n"),
+        ("Ask mr.\nsmith about it.\n", "Ask mr. smith about it.\n"),
+        ("Ask Mrs.\nSmith about it.\n", "Ask Mrs. Smith about it.\n"),
+        ("Ask Dr.\nSmith about it.\n", "Ask Dr. Smith about it.\n"),
+        ("See Fig.\n3 for details.\n", "See Fig. 3 for details.\n"),
+        ("Compare A vs.\nB here.\n", "Compare A vs. B here.\n"),
+        ("Use e.g.\nthis one.\n", "Use e.g. this one.\n"),
+        ("Use E.G.\nthis one.\n", "Use E.G. this one.\n"),
+        ("Use I.E.\nthis one.\n", "Use I.E. this one.\n"),
+    ] {
+        for mode in SENTENCE_MODES {
+            assert_reflow(input, expected, mode, &[]);
+        }
+    }
+}
+
+#[test]
+fn custom_abbreviations_keep_case_insensitive_matching() {
+    // A user entry makes `MR.` an abbreviation again, so the next line is joined.
+    for input in [
+        "Open an MR.\nThen wait.\n",
+        "Open an mr.\nThen wait.\n",
+        "Open an Mr.\nThen wait.\n",
+    ] {
+        let expected = input.replacen(".\n", ". ", 1);
+        for mode in SENTENCE_MODES {
+            assert_reflow(input, &expected, mode, &["-c", "MD013.abbreviations=[\"MR\"]"]);
+        }
+    }
+    // A user entry restores the abbreviation reading of an all-caps title.
+    assert_reflow(
+        "Ask DR.\nSmith about it.\n",
+        "Ask DR. Smith about it.\n",
+        "sentence-per-line",
+        &["-c", "MD013.abbreviations=[\"dr\"]"],
+    );
+    // `MR` does not turn the plural `MRs.` into an abbreviation.
+    let input = "I opened two MRs.\nBoth passed.\n";
+    assert_reflow(
+        input,
+        input,
+        "sentence-per-line",
+        &["-c", "MD013.abbreviations=[\"MR\"]"],
+    );
+}
+
+#[test]
+fn acronym_rule_only_moves_line_breaks() {
+    let input = "Open an MR.\nThen wait for review. Ask Mr.\nSmith.\n";
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("doc.md");
+    fs::write(&path, input).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_rumdl"))
+        .args([
+            "fmt",
+            "--isolated",
+            "--no-cache",
+            "--enable",
+            "MD013",
+            "-c",
+            "MD013.reflow=true",
+            "-c",
+            "MD013.line-length=0",
+            "-c",
+            "MD013.reflow-mode=\"sentence-per-line\"",
+        ])
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let fixed = fs::read_to_string(&path).unwrap();
+    assert_eq!(fixed, "Open an MR.\nThen wait for review.\nAsk Mr. Smith.\n");
+    assert_eq!(paragraph_texts(input), paragraph_texts(&fixed));
+}
+
+#[test]
+fn all_caps_acronyms_in_containers_keep_their_break() {
+    for (input, mode) in [
+        ("- Open an MR.\n  Then wait.\n", "sentence-per-line"),
+        ("> Open an MR.\n> Then wait.\n", "semantic-line-breaks"),
+        ("1. Open an MR.\n   Then wait.\n", "sentence-per-line"),
+    ] {
+        assert_reflow(input, input, mode, &[]);
+    }
+}
+
+#[test]
+fn double_space_after_an_acronym_is_a_sentence_end_for_md064() {
+    for (input, expected) in [
+        ("Open an MR.  Then wait.\n", "Open an MR.  Then wait.\n"),
+        ("I opened two MRs.  Both passed.\n", "I opened two MRs.  Both passed.\n"),
+        ("Ask Mr.  Smith about it.\n", "Ask Mr. Smith about it.\n"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("doc.md");
+        fs::write(&path, input).unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_rumdl"))
+            .args([
+                "check",
+                "--fix",
+                "--isolated",
+                "--no-cache",
+                "--enable",
+                "MD064",
+                "-c",
+                "MD064.allow-sentence-double-space=true",
+            ])
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), expected);
+    }
+}
+
+#[test]
+fn all_caps_numbered_references_stay_joined_before_a_number() {
+    // `FIG. 3`, `NO. 5` and `SEC. 230` are standard in patent and legal text,
+    // also across a hard-wrapped line break.
+    for input in [
+        "See FIG. 3 and SEC. 230 and VOL. 2 and CH. 4.\n",
+        "Case NO. 5 was filed.\n",
+        "See FIG.\n3 for details.\n",
+    ] {
+        let expected = input.replace('\n', " ").trim_end().to_string() + "\n";
+        for mode in SENTENCE_MODES {
+            assert_reflow(input, &expected, mode, &[]);
+        }
+    }
+    // Without a number the acronym reading applies, and all-caps titles still split.
+    assert_reflow(
+        "I said NO. Then left.\n",
+        "I said NO.\nThen left.\n",
+        "sentence-per-line",
+        &[],
+    );
+    assert_reflow(
+        "See FIG. Three shows.\n",
+        "See FIG.\nThree shows.\n",
+        "sentence-per-line",
+        &[],
+    );
+    assert_reflow("Ask DR. Smith.\n", "Ask DR.\nSmith.\n", "sentence-per-line", &[]);
+    assert_reflow("In ST. Louis.\n", "In ST.\nLouis.\n", "sentence-per-line", &[]);
+}

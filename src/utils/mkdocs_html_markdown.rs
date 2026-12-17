@@ -285,6 +285,62 @@ pub(crate) fn raw_block_lines(
     raw
 }
 
+/// Project a line inside a Markdown-enabled element for inline parsing.
+/// Use blank lines for block boundaries and preserve every byte offset,
+/// including when a closing tag and the next opener share a line.
+pub(crate) fn inline_source<'a>(mut line: &'a str, stack: &mut Vec<String>) -> std::borrow::Cow<'a, str> {
+    use super::html_block::{TYPE_1_BLOCK_ELEMENTS, complete_tag_len};
+    use std::borrow::Cow;
+
+    if !line.contains('<') {
+        return Cow::Borrowed(line);
+    }
+    let mut out = String::with_capacity(line.len());
+    while !line.is_empty() {
+        let trimmed = line.trim_start();
+        if let Some(end) = complete_tag_len(trimmed) {
+            let name = trimmed[1..end]
+                .trim_start_matches('/')
+                .split([' ', '\t', '/', '>'])
+                .next()
+                .unwrap()
+                .to_ascii_lowercase();
+            if MARKDOWN_ATTRIBUTE_ELEMENTS.contains(&name.as_str()) {
+                if trimmed.starts_with("</") {
+                    if stack.last() == Some(&name) {
+                        stack.pop();
+                    }
+                } else if !trimmed[..end].ends_with("/>") {
+                    stack.push(name);
+                }
+                let rest = trimmed[end..].trim_start();
+                out.extend(std::iter::repeat_n('\n', line.len() - rest.len()));
+                line = rest;
+                continue;
+            }
+            // A standalone inline tag must neither start a raw HTML block
+            // nor introduce a blank line in a multiline code span.
+            if !TYPE_1_BLOCK_ELEMENTS.contains(&name.as_str()) && trimmed[end..].trim().is_empty() {
+                out.extend(std::iter::repeat_n('x', line.len()));
+                break;
+            }
+        }
+        let close = stack.last().and_then(|tag| {
+            line.match_indices("</").find_map(|(i, _)| {
+                let tail = &line[i + 2..];
+                (tail.get(..tag.len())?.eq_ignore_ascii_case(tag)
+                    && tail[tag.len()..].trim_start().starts_with('>')
+                    && complete_tag_len(&line[i..]).is_some())
+                .then_some(i)
+            })
+        });
+        let end = close.unwrap_or(line.len());
+        out.push_str(&line[..end]);
+        line = &line[end..];
+    }
+    Cow::Owned(out)
+}
+
 /// Whether the line holds nothing but the opening tag of an element that declares
 /// block Markdown content, so the content starts on the next line.
 pub fn opens_markdown_block_alone(line: &str) -> bool {

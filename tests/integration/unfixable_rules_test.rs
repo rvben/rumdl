@@ -1,6 +1,7 @@
 //! Tests for unfixable rules functionality (Issue #56)
 
 use rumdl_lib::config::Config;
+use rumdl_lib::fix_coordinator::config_allows_fix;
 use rumdl_lib::rule::{FixCapability, Rule};
 use rumdl_lib::rules::MD018NoMissingSpaceAtx;
 use rumdl_lib::rules::MD033NoInlineHtml;
@@ -58,8 +59,8 @@ fn test_unfixable_config_prevents_fixing() {
     config.global.unfixable = vec!["MD018".to_string()];
 
     // The helper function should identify MD018 as unfixable
-    assert!(!is_rule_actually_fixable(&config, "MD018"));
-    assert!(is_rule_actually_fixable(&config, "MD042"));
+    assert!(!config_allows_fix(&config, "MD018"));
+    assert!(config_allows_fix(&config, "MD042"));
 }
 
 #[test]
@@ -71,9 +72,9 @@ fn test_fixable_list_restricts_fixing() {
     config.global.fixable = vec!["MD042".to_string()];
 
     // Only MD042 should be fixable
-    assert!(!is_rule_actually_fixable(&config, "MD018"));
-    assert!(is_rule_actually_fixable(&config, "MD042"));
-    assert!(!is_rule_actually_fixable(&config, "MD047"));
+    assert!(!config_allows_fix(&config, "MD018"));
+    assert!(config_allows_fix(&config, "MD042"));
+    assert!(!config_allows_fix(&config, "MD047"));
 }
 
 #[test]
@@ -84,9 +85,9 @@ fn test_unfixable_takes_precedence_over_fixable() {
     config.global.fixable = vec!["MD018".to_string(), "MD042".to_string()];
 
     // MD018 should be unfixable (unfixable takes precedence)
-    assert!(!is_rule_actually_fixable(&config, "MD018"));
+    assert!(!config_allows_fix(&config, "MD018"));
     // MD042 should be fixable (only in fixable list)
-    assert!(is_rule_actually_fixable(&config, "MD042"));
+    assert!(config_allows_fix(&config, "MD042"));
 }
 
 #[test]
@@ -95,9 +96,9 @@ fn test_case_insensitive_rule_names() {
     config.global.unfixable = vec!["md018".to_string()]; // lowercase
 
     // Should match regardless of case
-    assert!(!is_rule_actually_fixable(&config, "MD018"));
-    assert!(!is_rule_actually_fixable(&config, "md018"));
-    assert!(!is_rule_actually_fixable(&config, "Md018"));
+    assert!(!config_allows_fix(&config, "MD018"));
+    assert!(!config_allows_fix(&config, "md018"));
+    assert!(!config_allows_fix(&config, "Md018"));
 }
 
 #[test]
@@ -105,29 +106,9 @@ fn test_empty_config_allows_all_fixes() {
     let config = Config::default();
 
     // Everything should be fixable with empty config
-    assert!(is_rule_actually_fixable(&config, "MD018"));
-    assert!(is_rule_actually_fixable(&config, "MD042"));
-    assert!(is_rule_actually_fixable(&config, "MD047"));
-}
-
-// Helper function copied from main.rs for testing
-fn is_rule_actually_fixable(config: &Config, rule_name: &str) -> bool {
-    // Check unfixable list
-    if config
-        .global
-        .unfixable
-        .iter()
-        .any(|r| r.eq_ignore_ascii_case(rule_name))
-    {
-        return false;
-    }
-
-    // Check fixable list if specified
-    if !config.global.fixable.is_empty() {
-        return config.global.fixable.iter().any(|r| r.eq_ignore_ascii_case(rule_name));
-    }
-
-    true
+    assert!(config_allows_fix(&config, "MD018"));
+    assert!(config_allows_fix(&config, "MD042"));
+    assert!(config_allows_fix(&config, "MD047"));
 }
 
 #[test]
@@ -147,8 +128,54 @@ fn test_fix_count_excludes_unfixable() {
     // Count fixable warnings (should exclude MD042)
     let fixable_count = warnings
         .iter()
-        .filter(|(rule, has_fix)| *has_fix && is_rule_actually_fixable(&config, rule))
+        .filter(|(rule, has_fix)| *has_fix && config_allows_fix(&config, rule))
         .count();
 
     assert_eq!(fixable_count, 3); // Should be 3, not 4 (MD042 excluded)
+}
+
+#[test]
+fn unfixable_all_overrides_an_explicit_allowlist() {
+    let mut config = Config::default();
+    config.global.fixable = vec!["MD009".into()];
+    config.global.unfixable = vec!["ALL".into()];
+    assert!(!config_allows_fix(&config, "MD009"));
+}
+
+#[test]
+fn all_keyword_fix_markers_match_the_edits() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("doc.md");
+    let original = "# Title   \n";
+    for (flag, expected) in [("--fixable", true), ("--unfixable", false)] {
+        std::fs::write(&file, original).unwrap();
+        let check = || {
+            let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_rumdl"));
+            cmd.current_dir(dir.path()).args([
+                "check",
+                "--isolated",
+                "--no-cache",
+                "--enable",
+                "MD009",
+                flag,
+                "AlL",
+                "doc.md",
+            ]);
+            cmd
+        };
+        let report = check().output().unwrap();
+        let stdout = String::from_utf8(report.stdout).unwrap();
+        assert_eq!(report.status.code(), Some(1), "{stdout}");
+        assert!(stdout.contains("[MD009]"), "{stdout}");
+        assert_eq!(stdout.contains("[*]"), expected, "{flag} all: {stdout}");
+        assert_eq!(stdout.contains("automatically fix"), expected, "{flag} all: {stdout}");
+        for _ in 0..2 {
+            let result = check().arg("--fix").output().unwrap();
+            assert_eq!(result.status.code(), Some(i32::from(!expected)), "{result:?}");
+            assert_eq!(
+                std::fs::read_to_string(&file).unwrap(),
+                if expected { "# Title\n" } else { original }
+            );
+        }
+    }
 }

@@ -392,7 +392,9 @@ fn test_multiple_violations_fix_produces_valid_output() {
     let warnings = rule.check(&ctx).unwrap();
     assert_eq!(warnings.len(), 3, "All three commands should be flagged");
 
-    // Applying all fixes should produce valid output (deduplication handles identical fixes)
+    // Keep the entire replacement once, regardless of the number of commands.
+    assert!(warnings[0].fix.is_some());
+    assert!(warnings[1..].iter().all(|warning| warning.fix.is_none()));
     let fixed = apply_warning_fixes(content, &warnings).unwrap();
     assert_eq!(fixed, "```bash\necho one\necho two\necho three\n```");
 
@@ -433,6 +435,17 @@ fn assert_fix_roundtrip(content: &str) {
         warnings2.is_empty(),
         "fix output should have no warnings, got: {warnings2:?}"
     );
+}
+
+#[test]
+fn test_shell_fences_preserve_literal_examples_and_source_whitespace() {
+    let rule = MD014CommandsShowOutput::new();
+    for fence in ["~~~", "````"] {
+        let literal = "~~~markdown\r\n```console\r\n$ echo literal\r\n```\r\n~~~\r\n\r\n";
+        let input = format!("{literal}{fence}console\r\n\t$ echo real\r\n{fence}\r\n");
+        let ctx = LintContext::new(&input, rumdl_lib::config::MarkdownFlavor::Standard, None);
+        assert_eq!(rule.fix(&ctx).unwrap(), input.replace("$ echo real", "echo real"));
+    }
 }
 
 #[test]

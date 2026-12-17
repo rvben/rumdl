@@ -5,7 +5,8 @@
 //! functions are used by both the CLI and LSP to lint embedded markdown.
 
 use crate::code_block_tools::{
-    CodeBlockToolsConfig, FencedCodeBlockInfo, RUMDL_BUILTIN_TOOL, extract_fenced_code_blocks, is_rumdl_builtin,
+    CodeBlockToolsConfig, FencedCodeBlockInfo, RUMDL_BUILTIN_TOOL, is_rumdl_builtin,
+    processor::extract_fenced_code_blocks_for_flavor,
 };
 use crate::config as rumdl_config;
 use crate::lint_context::LintContext;
@@ -60,6 +61,19 @@ pub fn has_fenced_code_blocks(content: &str) -> bool {
     content.contains("```") || content.contains("~~~")
 }
 
+/// Fragments have no path of their own. Use the parent's resolved flavor
+/// for extraction, directive suppression and recursive checks and fixes.
+pub fn embedded_config(
+    config: &rumdl_config::Config,
+    flavor: rumdl_config::MarkdownFlavor,
+) -> std::borrow::Cow<'_, rumdl_config::Config> {
+    let mut embedded = std::borrow::Cow::Borrowed(config);
+    if flavor != config.markdown_flavor() {
+        embedded.to_mut().set_explicit_flavor(flavor);
+    }
+    embedded
+}
+
 /// Check markdown content embedded in fenced code blocks with `markdown` or `md` language.
 ///
 /// Detects markdown code blocks and runs lint checks on their content,
@@ -89,7 +103,8 @@ pub(crate) fn check_embedded_markdown_blocks_raw(
         return Vec::new();
     }
 
-    let blocks = markdown_code_blocks(content);
+    let flavor = config.markdown_flavor();
+    let blocks = markdown_code_blocks_for_flavor(content, flavor);
 
     if blocks.is_empty() {
         return Vec::new();
@@ -115,16 +130,10 @@ pub(crate) fn check_embedded_markdown_blocks_raw(
             embedded_depth: depth + 1,
             ..Default::default()
         };
-        let block_warnings = crate::lint_and_index_with_paths(
-            &block.code,
-            &block_rules,
-            false,
-            config.markdown_flavor(),
-            paths,
-            Some(config),
-        )
-        .0
-        .unwrap_or_default();
+        let block_warnings =
+            crate::lint_and_index_with_paths(&block.code, &block_rules, false, flavor, paths, Some(config))
+                .0
+                .unwrap_or_default();
 
         for warning in block_warnings {
             all_warnings.push(place_in_document(warning, &block));
@@ -136,7 +145,15 @@ pub(crate) fn check_embedded_markdown_blocks_raw(
 
 /// The fenced code blocks in `content` whose language is `markdown` or `md`.
 pub fn markdown_code_blocks(content: &str) -> Vec<FencedCodeBlockInfo> {
-    let mut blocks = extract_fenced_code_blocks(content);
+    markdown_code_blocks_for_flavor(content, rumdl_config::MarkdownFlavor::Standard)
+}
+
+/// Markdown examples visible in the parent document's flavor.
+pub fn markdown_code_blocks_for_flavor(
+    content: &str,
+    flavor: rumdl_config::MarkdownFlavor,
+) -> Vec<FencedCodeBlockInfo> {
+    let (mut blocks, _) = extract_fenced_code_blocks_for_flavor(content, flavor);
     blocks.retain(|block| block.language.eq_ignore_ascii_case("markdown") || block.language.eq_ignore_ascii_case("md"));
     blocks
 }
