@@ -355,6 +355,12 @@ impl MD005ListIndent {
     /// Lists that are continuation content typically indent 2 spaces from parent content.
     const STANDARD_CONTINUATION_OFFSET: usize = 2;
 
+    /// Whether the line is inside a JSX component, where the whitespace before
+    /// a blockquote's `>` is the component's own indentation.
+    fn in_jsx_content(ctx: &crate::lint_context::LintContext, line_info: &crate::lint_context::LineInfo) -> bool {
+        ctx.flavor.supports_jsx() && line_info.in_jsx_block
+    }
+
     /// Creates a warning for an indent mismatch.
     fn create_indent_warning(
         &self,
@@ -381,7 +387,12 @@ impl MD005ListIndent {
         // Similar to how MD007 handles this case
         let (fix_range, replacement) = if line_info.blockquote.is_some() {
             // Calculate the range from start of line to the list marker position
-            let start_byte = line_info.byte_offset;
+            let quote_start = line_info
+                .blockquote
+                .as_ref()
+                .filter(|_| Self::in_jsx_content(ctx, line_info))
+                .map_or(0, |quote| quote.marker_column);
+            let start_byte = line_info.byte_offset + quote_start;
             let mut end_byte = line_info.byte_offset;
 
             // Get the list marker position from list_item
@@ -538,7 +549,11 @@ impl MD005ListIndent {
     }
 
     /// Group related list blocks that should be treated as one logical list structure
-    fn group_related_list_blocks<'a>(&self, list_blocks: ParsedListBlocks<'a>) -> Vec<Vec<ParsedListBlock<'a>>> {
+    fn group_related_list_blocks<'a>(
+        &self,
+        ctx: &crate::lint_context::LintContext,
+        list_blocks: ParsedListBlocks<'a>,
+    ) -> Vec<Vec<ParsedListBlock<'a>>> {
         let mut blocks = list_blocks.into_iter();
         let Some(first_block) = blocks.next() else {
             return Vec::new();
@@ -561,7 +576,11 @@ impl MD005ListIndent {
             // measures its indentation from its own quote's margin.
             let same_quote = current_block.blockquote_prefix().matches('>').count()
                 == prev_block.blockquote_prefix().matches('>').count();
-            if same_quote && !separate_lists && line_gap <= Self::LIST_GROUP_GAP_TOLERANCE {
+            // A list in a JSX component is measured from its own first item, so it
+            // shares no indentation history with a list outside the component.
+            let same_component = ctx.jsx_list_root(current_block.start_line()).is_some()
+                == ctx.jsx_list_root(prev_block.start_line()).is_some();
+            if same_quote && same_component && !separate_lists && line_gap <= Self::LIST_GROUP_GAP_TOLERANCE {
                 current_group.push(current_block);
             } else {
                 // Start a new group
@@ -685,8 +704,17 @@ impl MD005ListIndent {
                 let line_info = list_item.line_info();
                 // Calculate the effective indentation (considering blockquotes)
                 let effective_indent = if let Some(blockquote) = &line_info.blockquote {
-                    // For blockquoted lists, use relative indentation within the blockquote
-                    list_item.marker_column().saturating_sub(blockquote.nesting_level * 2)
+                    // For blockquoted lists, use relative indentation within the blockquote.
+                    // Inside a JSX component the indentation before the `>` belongs to the
+                    // component's content, not to the list.
+                    let quote_start = if Self::in_jsx_content(ctx, line_info) {
+                        blockquote.marker_column
+                    } else {
+                        0
+                    };
+                    list_item
+                        .marker_column()
+                        .saturating_sub(quote_start + blockquote.nesting_level * 2)
                 } else {
                     // For normal lists, use the marker column directly
                     list_item.marker_column()
@@ -834,12 +862,23 @@ impl MD005ListIndent {
             group.sort_by_key(|(line_num, _, _)| *line_num);
 
             if level == 1 {
-                // Top-level items should have the configured indentation
+                // Top-level items should have the configured indentation, or the
+                // column their component gave the list.
                 for (line_num, indent, line_info) in &group {
-                    if *indent != self.top_level_indent {
+                    let expected = ctx
+                        .jsx_list_root(*line_num)
+                        .and_then(|root| {
+                            let item = ctx.list_item_on_line(root)?;
+                            Some(
+                                item.marker_column()
+                                    .saturating_sub(ctx.jsx_list_quote_prefix_width(root)),
+                            )
+                        })
+                        .unwrap_or(self.top_level_indent);
+                    if *indent != expected {
                         warnings.push((
-                            self.create_indent_warning(ctx, *line_num, line_info, *indent, self.top_level_indent),
-                            self.top_level_indent as isize - *indent as isize,
+                            self.create_indent_warning(ctx, *line_num, line_info, *indent, expected),
+                            expected as isize - *indent as isize,
                         ));
                     }
                 }
@@ -879,7 +918,7 @@ impl MD005ListIndent {
 
         // Group consecutive list blocks that should be treated as one logical structure
         // This is needed because mixed list types (ordered/unordered) get split into separate blocks
-        let block_groups = self.group_related_list_blocks(list_blocks);
+        let block_groups = self.group_related_list_blocks(ctx, list_blocks);
 
         for group in block_groups {
             self.check_list_block_group(ctx, &cache, &group, &mut warnings);

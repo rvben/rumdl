@@ -775,3 +775,250 @@ fn mdx_md004_leaves_a_list_holding_a_tab_indented_item_whole() {
         "Text:\n    - foo\n    - b\n"
     );
 }
+
+fn run_default(subcommand: &str, input: &str) -> (String, String) {
+    let dir = tempdir().unwrap();
+    let file = dir.path().join("test.mdx");
+    fs::write(&file, input).unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_rumdl"))
+        .args([subcommand, "--isolated", "--no-cache"])
+        .arg(&file)
+        .output()
+        .unwrap();
+    (
+        String::from_utf8_lossy(&result.stdout).into_owned(),
+        fs::read_to_string(file).unwrap(),
+    )
+}
+
+/// The Markdown a JSX element holds, as the structure oracle sees it: the tag
+/// lines dropped and the rest dedented by the indentation common to all of it.
+fn markdown_projection(source: &str) -> String {
+    let body: Vec<&str> = source
+        .lines()
+        .filter(|line| !line.trim_start().starts_with('<'))
+        .collect();
+    let common = body
+        .iter()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| line.len() - line.trim_start().len())
+        .min()
+        .unwrap_or(0);
+    body.iter()
+        .map(|line| line.get(common..).unwrap_or("").trim_end().to_string() + "\n")
+        .collect()
+}
+
+fn structure(markdown: &str) -> Vec<String> {
+    pulldown_cmark::Parser::new(markdown)
+        .map(|event| format!("{event:?}"))
+        .collect()
+}
+
+#[test]
+fn mdx_jsx_list_indent_matches_the_component() {
+    let reporter = "# Title\n\n<Steps>\n  <Step title=\"Install\">\n    Choose one:\n\n    - one\n    - two\n    - three\n  </Step>\n</Steps>\n";
+    let (check, _) = run_default("check", reporter);
+    assert!(!check.contains("MD005") && !check.contains("MD007"), "{check}");
+    assert_eq!(run_default("fmt", reporter).1, reporter);
+
+    // Indent 2..8, zero to two paragraphs before the list, bullets and numbers,
+    // with a nested list: every consistently indented list is left alone.
+    for indent in [2, 3, 4, 6, 8] {
+        let pad = " ".repeat(indent);
+        for before in ["", "Choose one:\n\n", "First.\n\nSecond.\n\n"] {
+            let before: String = before
+                .lines()
+                .map(|line| {
+                    if line.is_empty() {
+                        "\n".to_string()
+                    } else {
+                        format!("{pad}{line}\n")
+                    }
+                })
+                .collect();
+            for items in [
+                "- one\n- two\n- three\n",
+                "* one\n* two\n",
+                "1. one\n2. two\n3. three\n",
+                "- one\n  - nested\n  - nested\n- two\n",
+                "1. one\n   - nested\n2. two\n",
+            ] {
+                let items: String = items.lines().map(|line| format!("{pad}{line}\n")).collect();
+                for (open, close) in [("<Note>", "</Note>"), ("<A>\n<B>", "</B>\n</A>")] {
+                    let input = format!("{open}\n\n{before}{items}{close}\n");
+                    let (check, _) = run_default("check", &input);
+                    assert!(
+                        !check.contains("MD005") && !check.contains("MD007"),
+                        "{input:?}\n{check}"
+                    );
+                    for rule in ["MD005", "MD007"] {
+                        assert_eq!(format("mdx", rule, &[], &input), input, "{rule}: {input:?}");
+                    }
+                    assert_eq!(run_default("fmt", &input).1, input, "{input:?}");
+                }
+            }
+        }
+    }
+
+    // Control: the same list outside a component is still measured from column 0.
+    let outside = "Text.\n\n  - one\n  - two\n";
+    let (check, _) = run_default("check", outside);
+    assert!(check.contains("MD007"), "{check}");
+    assert_eq!(run_default("fmt", outside).1, "Text.\n\n- one\n- two\n");
+
+    // Control: an inline element on the item's own line is not a component, so
+    // the indented list is still measured from column 0.
+    let inline = "Text.\n\n  - <Badge /> a\n  - b\n";
+    let (check, _) = run_default("check", inline);
+    assert_eq!(check.matches("MD007").count(), 2, "{check}");
+    assert_eq!(run_default("fmt", inline).1, "Text.\n\n- <Badge /> a\n- b\n");
+
+    // A component inside a list item starts its own list: a nested list inside
+    // it is consistent with itself and is not judged against the outer item.
+    let in_item = "- item\n\n  <Note>\n\n      - nested\n      - nested2\n  </Note>\n";
+    let (check, _) = run_default("check", in_item);
+    assert!(!check.contains("MD007") && !check.contains("MD005"), "{check}");
+    assert_eq!(run_default("fmt", in_item).1, in_item);
+}
+
+#[test]
+fn mdx_jsx_list_fixes_stay_inside_the_component() {
+    // A nested item off the grid is moved relative to the list's own column,
+    // and no tag line moves with it.
+    let input = "<Steps>\n  <Step>\n\n    - one\n        - nested\n    - two\n  </Step>\n</Steps>\n";
+    let expected = "<Steps>\n  <Step>\n\n    - one\n      - nested\n    - two\n  </Step>\n</Steps>\n";
+    assert_eq!(format("mdx", "MD007", &[], input), expected);
+    assert_eq!(run_default("fmt", input).1, expected);
+    assert_eq!(run_default("fmt", expected).1, expected);
+    assert_eq!(
+        structure(&markdown_projection(&run_default("fmt", input).1)),
+        structure(&markdown_projection(input))
+    );
+
+    // A list after the component is not nested under the component's items.
+    let after = "<Note>\n\n  - one\n  - two\n</Note>\n\n    - out a\n    - out b\n";
+    let (check, _) = run_default("check", after);
+    assert_eq!(check.matches("MD007").count(), 2, "{check}");
+    assert!(check.contains(":7:1: [MD007] Expected 0 spaces"), "{check}");
+
+    // A list in a component nested after an ordered item is measured from its own column.
+    let nested = "# T\n\n<Note>\n\n    2) two\n\n    <Card>\n      - c2\n    </Card>\n</Note>\n";
+    let (check, _) = run_default("check", nested);
+    assert!(!check.contains("MD007") && !check.contains("MD005"), "{check}");
+    assert_eq!(run_default("fmt", nested).1, nested);
+
+    // A self-closing tag between items does not start a new list: the top-level
+    // item after it is still measured from the first item's column.
+    for input in [
+        "<Note>\n\n  - a\n    - b\n      <Tag />\n    - c\n  - d\n</Note>\n",
+        "<Note>\n\n  - a\n\n    <Tag />\n\n    - b\n  - c\n</Note>\n",
+        "<Note>\n\n  1. a\n     <Tag />\n     - b\n  2. c\n</Note>\n",
+    ] {
+        let (check, _) = run_default("check", input);
+        assert!(
+            !check.contains("MD007") && !check.contains("MD005"),
+            "{input:?}\n{check}"
+        );
+        for rule in ["MD005", "MD007"] {
+            assert_eq!(format("mdx", rule, &[], input), input, "{rule} {input:?}");
+        }
+    }
+
+    // A ragged list is aligned to its first item; the closing tags stay put.
+    let ragged = "<Steps>\n  <Step>\n\n    - one\n  - two\n  </Step>\n</Steps>\n";
+    let aligned = "<Steps>\n  <Step>\n\n    - one\n    - two\n  </Step>\n</Steps>\n";
+    assert_eq!(run_default("fmt", ragged).1, aligned);
+    assert_eq!(run_default("fmt", aligned).1, aligned);
+}
+
+/// The node kinds of the MDX tree, nested by indentation, without positions.
+fn mdx_tree(source: &str) -> String {
+    fn walk(node: &markdown::mdast::Node, depth: usize, out: &mut String) {
+        let debug = format!("{node:?}");
+        let kind = debug.split(['(', ' ']).next().unwrap_or("");
+        out.push_str(&format!("{}{kind}\n", "  ".repeat(depth)));
+        for child in node.children().into_iter().flatten() {
+            walk(child, depth + 1, out);
+        }
+    }
+    let tree = markdown::to_mdast(source, &markdown::ParseOptions::mdx()).unwrap();
+    let mut out = String::new();
+    walk(&tree, 0, &mut out);
+    out
+}
+
+#[test]
+fn mdx_tab_indented_nested_list_fix_keeps_the_mdx_tree() {
+    // MDX has no indented code, so the tab-indented items are a nested list
+    // whose items nest further; fixing one item at a time must not rebuild it.
+    let input = "<Note>\n\n  - one\n  - two\n\n\t\t- a\n\t\t- b\n\t\t- c\n</Note>\n";
+    let fixed = format("mdx", "MD007", &[], input);
+    assert_ne!(fixed, input);
+    assert_eq!(mdx_tree(&fixed), mdx_tree(input), "{fixed:?}");
+    assert!(
+        fixed.ends_with("</Note>\n") && fixed.starts_with("<Note>\n"),
+        "{fixed:?}"
+    );
+}
+
+#[test]
+fn mdx_jsx_blockquote_list_keeps_the_component_indentation_and_tags() {
+    // A blockquote's indentation inside a component is the component's own.
+    let clean = "<Steps>\n  <Step>\n\n    > - one\n    > - two\n  </Step>\n</Steps>\n";
+    let (check, _) = run_default("check", clean);
+    assert!(!check.contains("MD005") && !check.contains("MD007"), "{check}");
+    assert_eq!(run_default("fmt", clean).1, clean);
+
+    // A misaligned quoted item is fixed in place; the closing tag does not move.
+    let ragged = "<Steps>\n  <Step>\n\n    > - one\n    >  - two\n  </Step>\n</Steps>\n";
+    let fixed = "<Steps>\n  <Step>\n\n    > - one\n    > - two\n  </Step>\n</Steps>\n";
+    assert_eq!(run_default("fmt", ragged).1, fixed);
+    for rule in ["MD005", "MD007"] {
+        let out = format("mdx", rule, &[], ragged);
+        assert!(
+            out.contains("\n  </Step>\n</Steps>\n") && out.contains("\n    > - one\n"),
+            "{rule} {out:?}"
+        );
+    }
+}
+
+#[test]
+fn mdx_jsx_lists_next_to_quotes_and_outside_lists_keep_their_own_indentation() {
+    // A list right after a quoted line is still a list in the component.
+    // A list after the component is measured from the margin, not from the
+    // component's list.
+    for input in [
+        "<Note>\n\n    > q\n    1. y\n</Note>\n",
+        "<Note>\n\n    > - a\n    > - b\n    - y\n</Note>\n",
+        "<Note>\n\n  - x\n</Note>\n\n- a\n  - b\n  - c\n",
+    ] {
+        let (check, _) = run_default("check", input);
+        assert!(
+            !check.contains("MD005") && !check.contains("MD007"),
+            "{input:?}\n{check}"
+        );
+        assert_eq!(run_default("fmt", input).1, input);
+    }
+}
+#[test]
+fn mdx_jsx_list_in_a_component_inside_a_quote_is_measured_after_the_quote_prefix() {
+    let clean = "> <Note>\n>\n>     - a\n>       - b\n>     - c\n> </Note>\n";
+    let (check, _) = run_default("check", clean);
+    assert!(!check.contains("MD005") && !check.contains("MD007"), "{check}");
+    assert_eq!(run_default("fmt", clean).1, clean);
+
+    // A tab after the quote marker is a prefix like a space.
+    let tabbed = ">\t<Note>\n>\n>\t- a\n>\t- b\n>\t</Note>\n";
+    let (check, _) = run_default("check", tabbed);
+    assert!(!check.contains("MD005") && !check.contains("MD007"), "{check}");
+
+    // A misaligned item is fixed in place; the quoted closing tag stays put.
+    let ragged = "> <Note>\n>\n>     - a\n>      - b\n> </Note>\n";
+    let fixed = run_default("fmt", ragged).1;
+    assert!(
+        fixed.starts_with("> <Note>\n>\n>     - a\n") && fixed.ends_with("\n> </Note>\n"),
+        "{fixed:?}"
+    );
+    assert_eq!(run_default("fmt", &fixed).1, fixed);
+}

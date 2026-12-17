@@ -3830,6 +3830,86 @@ impl<'a> LintContext<'a> {
         ))
     }
 
+    /// The line (1-indexed) of the first item of the list that holds the item on
+    /// `line_num`, when that list is written inside a JSX element.
+    ///
+    /// A component's content starts at whatever column its author chose, and
+    /// MDX has no indented code to make that column significant, so a list
+    /// inside one is measured from where its first item stands rather than from
+    /// the margin. `None` for an item outside JSX, in a quote, in a flavor
+    /// without JSX, or one whose list starts outside the element.
+    #[must_use]
+    pub fn jsx_list_root(&self, line_num: usize) -> Option<usize> {
+        if !self.flavor.supports_jsx() {
+            return None;
+        }
+        // An item is in the content of a JSX element when the element opened on
+        // an earlier line; an inline element on the item's own line does not count.
+        let in_content = |line: usize| {
+            // A quote that starts in the first column wraps the component, so its
+            // items are measured after the `> ` prefix like any other; a quote
+            // indented with the component is content of the component instead.
+            let jsx = |n: usize, quote_allowed: bool| {
+                n >= 1
+                    && self.lines.get(n - 1).is_some_and(|info| {
+                        info.in_jsx_block
+                            && (quote_allowed || info.blockquote.as_ref().is_none_or(|quote| quote.marker_column == 0))
+                    })
+            };
+            // The line above may be a quoted line: a list starts right after it.
+            jsx(line, false) && jsx(line - 1, true)
+        };
+        let block = self.list_blocks.get(
+            self.list_blocks
+                .partition_point(|block| block.start_line <= line_num)
+                .checked_sub(1)?,
+        )?;
+        let at = block.item_lines.binary_search(&line_num).ok()?;
+        if !in_content(line_num) {
+            return None;
+        }
+        // A tag line that opens or closes an element between two items puts them
+        // in different elements; a self-closing tag leaves them in the same one.
+        let separated = |from: usize, to: usize| {
+            self.lines[from..to - 1]
+                .iter()
+                .any(|info| info.is_mdx_flow && !info.content(self.content).trim_end().ends_with("/>"))
+        };
+        let mut root = line_num;
+        for &prev in block.item_lines[..at].iter().rev() {
+            if !in_content(prev) || separated(prev, root) {
+                break;
+            }
+            root = prev;
+        }
+        Some(root)
+    }
+
+    /// The width of the quote prefix (`> `) that a list item line carries when
+    /// the quote wraps its JSX component; list columns are measured after it.
+    #[must_use]
+    pub fn jsx_list_quote_prefix_width(&self, line_num: usize) -> usize {
+        let Some(info) = self.lines.get(line_num.wrapping_sub(1)) else {
+            return 0;
+        };
+        let Some(quote) = info.blockquote.as_ref() else {
+            return 0;
+        };
+        // Each quote level is a `>` and at most one space or tab after it.
+        let mut width = quote.marker_column;
+        let mut chars = info.content(self.content).chars().skip(width).peekable();
+        for _ in 0..quote.nesting_level {
+            if chars.next() != Some('>') {
+                break;
+            }
+            width += 1;
+            if chars.next_if(|c| matches!(c, ' ' | '\t')).is_some() {
+                width += 1;
+            }
+        }
+        width
+    }
+
     /// Borrow the document's parsed list blocks and their item iterators.
     #[must_use]
     pub fn parsed_list_blocks(&self) -> ParsedListBlocks<'_> {

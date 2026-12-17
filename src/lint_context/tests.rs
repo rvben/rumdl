@@ -8400,3 +8400,52 @@ mod definition_reading {
         }
     }
 }
+
+#[test]
+fn test_mdx_list_in_jsx_reads_every_item_including_the_first() {
+    // MDX has no indented code, so the items of a list inside a component are
+    // items at any indentation; the first one must not depend on whether
+    // CommonMark reads its line as code.
+    let item_lines = |content: &str| list_and_break_lines(content, MarkdownFlavor::MDX).0;
+    for indent in [2, 3, 4, 6, 8] {
+        let pad = " ".repeat(indent);
+        for (before, first) in [
+            // Directly under a blank line after the tag, one paragraph, two paragraphs.
+            ("<Note>\n\n", 3),
+            ("<Note>\n  Choose one:\n\n", 4),
+            ("<Note>\n  First.\n\n  Second.\n\n", 6),
+        ] {
+            for markers in [["-", "-", "-"], ["*", "*", "*"], ["1.", "2.", "3."]] {
+                let mut items = String::new();
+                for m in markers {
+                    items.push_str(&format!("{pad}{m} item\n"));
+                }
+                let content = format!("{before}{items}</Note>\n");
+                assert_eq!(
+                    item_lines(&content),
+                    vec![first, first + 1, first + 2],
+                    "indent {indent}: {content:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn test_mdx_list_in_jsx_controls() {
+    let item_lines = |content: &str, flavor| list_and_break_lines(content, flavor).0;
+    // The same text outside a component keeps its CommonMark reading: four
+    // columns after a blank line is indented code, in a flavor with code.
+    assert!(item_lines("Text.\n\n    - a\n    - b\n", MarkdownFlavor::Standard).is_empty());
+    // Directly under the opening tag the lines belong to the HTML block
+    // CommonMark opens, and stay unread (deliberate, unchanged).
+    assert!(item_lines("<Note>\n    - a\n    - b\n</Note>\n", MarkdownFlavor::MDX).is_empty());
+    // Nested components, and a list after a component's closing tag.
+    assert_eq!(
+        item_lines(
+            "<A>\n  <B>\n\n    - a\n    - b\n  </B>\n</A>\n\n    - c\n",
+            MarkdownFlavor::MDX
+        ),
+        vec![4, 5, 9]
+    );
+}
