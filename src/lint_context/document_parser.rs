@@ -9,7 +9,7 @@ use super::link_parser::{self, ParsedLinks};
 use super::types::{BrokenLinkInfo, LineInfo, SourceEmphasisSpan};
 use crate::config::MarkdownFlavor;
 use crate::utils::code_block_utils::{CodeBlockUtils, ParseResult};
-use crate::utils::parser_options::rumdl_parser_options_for;
+use crate::utils::parser_options::{MarkdownBody, rumdl_parser_options_for};
 use crate::utils::skip_context::ByteRange;
 use pulldown_cmark::{BrokenLink, CowStr, Event, LinkType, Parser, Tag, TagEnd};
 use std::cell::RefCell;
@@ -19,8 +19,10 @@ pub(crate) mod blocks;
 
 pub(crate) mod handoff;
 mod native;
+mod obsidian;
 
 pub(crate) struct ParsedDocument<'a> {
+    pub(super) front_matter_end: usize,
     pub(super) structure: ParseResult,
 
     pub(super) has_math: bool,
@@ -252,14 +254,41 @@ fn starts_content(event: &Event<'_>) -> bool {
 }
 
 impl<'a> ParsedDocument<'a> {
+    /// Parse a byte-aligned view of the body while keeping edits on the source.
+    pub(super) fn parse_masked(source: &'a str, masked: &str, offsets: &[usize], front_matter_end: usize) -> Self {
+        debug_assert_eq!(source.len(), masked.len());
+        let body = MarkdownBody::new(masked, offsets, front_matter_end);
+        ParsedDocument::parse_pulldown_observing_refs(body, offsets, |_, _| {}, None).on_source(source)
+    }
+
+    fn on_source<'s>(self, source: &'s str) -> ParsedDocument<'s> {
+        // Only link events borrow the temporary input. Keep their values
+        // owned and read all source slices at the original offsets.
+        let links = self.pending_links;
+        ParsedDocument {
+            pending_links: PendingLinks {
+                content: source,
+                events: links
+                    .events
+                    .into_iter()
+                    .map(|(event, range)| (event.into_static(), range))
+                    .collect(),
+                ..links
+            },
+            ..self
+        }
+    }
+
     pub(super) fn matches_source(&self, source: &str) -> bool {
         self.pending_links.content == source
     }
 
     pub(super) fn parse(content: &'a str, line_offsets: &[usize]) -> Self {
-        native::parse(content).unwrap_or_else(|| Self::parse_pulldown(content, line_offsets))
+        let body = MarkdownBody::detect(content, line_offsets);
+        native::parse(body).unwrap_or_else(|| Self::parse_pulldown_observing_refs(body, line_offsets, |_, _| {}, None))
     }
 
+    #[cfg(test)]
     fn parse_pulldown(content: &'a str, line_offsets: &[usize]) -> Self {
         Self::parse_pulldown_observing(content, line_offsets, |_, _| {})
     }
@@ -293,10 +322,10 @@ impl<'a> ParsedDocument<'a> {
         crate::utils::list_fix_guard::Parsed::record_parse();
         let mut guard = crate::utils::list_fix_guard::Parsed::empty(content);
         let offsets = guard.line_starts().to_vec();
-        let mut proof_events = crate::format_proof::events::ProofEvents::new(content);
+        let mut proof_events = crate::format_proof::events::ProofEvents::default();
         let mut references = Vec::new();
         let document = Self::parse_pulldown_observing_refs(
-            content,
+            MarkdownBody::detect(content, &offsets),
             &offsets,
             |event, range| {
                 guard.push(event.clone(), range);
@@ -313,26 +342,29 @@ impl<'a> ParsedDocument<'a> {
         line_offsets: &[usize],
         observe: impl FnMut(&Event<'a>, &Range<usize>),
     ) -> Self {
-        Self::parse_pulldown_observing_refs(content, line_offsets, observe, None)
+        Self::parse_pulldown_observing_refs(MarkdownBody::detect(content, line_offsets), line_offsets, observe, None)
     }
 
     pub(crate) fn parse_for_format_proof(
         content: &'a str,
         line_offsets: &[usize],
+        front_matter_end: usize,
         observe: impl FnMut(&Event<'a>, &Range<usize>),
     ) -> (Self, Vec<Range<usize>>) {
         let mut references = Vec::new();
-        let parsed = Self::parse_pulldown_observing_refs(content, line_offsets, observe, Some(&mut references));
+        let body = MarkdownBody::new(content, line_offsets, front_matter_end);
+        let parsed = Self::parse_pulldown_observing_refs(body, line_offsets, observe, Some(&mut references));
         (parsed, references)
     }
 
     fn parse_pulldown_observing_refs(
-        content: &'a str,
+        body: MarkdownBody<'a>,
         line_offsets: &[usize],
         mut observe: impl FnMut(&Event<'a>, &Range<usize>),
         references: Option<&mut Vec<Range<usize>>>,
     ) -> Self {
-        let options = rumdl_parser_options_for(content);
+        let content = body.source;
+        let options = rumdl_parser_options_for(body.text());
         let mut events = Vec::new();
 
         let mut parser_blocks = blocks::BlockFacts::default();
@@ -342,15 +374,15 @@ impl<'a> ParsedDocument<'a> {
         let mut definition_list = false;
 
         let mut has_math = false;
-        let mut text_start_lines = (content.contains("]:") && content.contains('|')).then(Vec::new);
+        let mut text_start_lines = (body.text().contains("]:") && body.text().contains('|')).then(Vec::new);
         let parser = Parser::new_with_broken_link_callback(
-            content,
+            body.text(),
             options,
             Some(|link: BrokenLink<'_>| {
+                let span = body.source_range(link.span);
                 broken_links.push(BrokenLinkInfo {
                     reference: link.reference.to_string(),
-                    span: link.span.start
-                        ..link_parser::extend_collapsed_byte_end(content, link.link_type, link.span.end),
+                    span: span.start..link_parser::extend_collapsed_byte_end(content, link.link_type, span.end),
                     link_type: link.link_type,
                 });
                 None
@@ -363,7 +395,7 @@ impl<'a> ParsedDocument<'a> {
             .reference_definitions()
             .iter()
             .map(|(_, definition)| ParserDefinition {
-                span: definition.span.clone(),
+                span: body.source_range(definition.span.clone()),
                 dest: definition.dest.to_string(),
                 title: definition.title.as_ref().map(ToString::to_string),
             })
@@ -372,7 +404,26 @@ impl<'a> ParsedDocument<'a> {
         if let Some(references) = references {
             references.extend(definitions.iter().map(|definition| definition.span.clone()));
         }
-        let mut parser = parser.into_offset_iter().inspect(|(event, range)| {
+        let events_in_source = parser
+            .into_offset_iter()
+            .map(|(event, range)| (event, body.source_range(range)));
+        let document_events = body.metadata_events().chain(events_in_source);
+        let mut parser = document_events.inspect(|(event, range)| {
+            if let Some(event) = LineEvent::from_event(event, range) {
+                pending_lines.push(event);
+            }
+            if matches!(event, Event::Start(Tag::Link { .. } | Tag::Image { .. })) {
+                label_depth += 1;
+            }
+            if label_depth > 0 || (range.start >= body.start && matches!(event, Event::FootnoteReference(_))) {
+                events.push((event.clone(), range.clone()));
+            }
+            if matches!(event, Event::End(TagEnd::Link | TagEnd::Image)) {
+                label_depth = label_depth.saturating_sub(1);
+            }
+            if range.start < body.start {
+                return;
+            }
             observe(event, range);
             has_math |= matches!(event, Event::InlineMath(_) | Event::DisplayMath(_));
 
@@ -388,30 +439,19 @@ impl<'a> ParsedDocument<'a> {
                 }
             }
             definition_list |= matches!(event, Event::Start(Tag::DefinitionList));
-            if let Some(event) = LineEvent::from_event(event, range) {
-                pending_lines.push(event);
-            }
-            if matches!(event, Event::Start(Tag::Link { .. } | Tag::Image { .. })) {
-                label_depth += 1;
-            }
-            if label_depth > 0 || matches!(event, Event::FootnoteReference(_)) {
-                events.push((event.clone(), range.clone()));
-            }
-            if matches!(event, Event::End(TagEnd::Link | TagEnd::Image)) {
-                label_depth = label_depth.saturating_sub(1);
-            }
         });
-        let structure = CodeBlockUtils::collect_code_blocks_and_spans(content, line_offsets, options, parser.by_ref());
+        let structure = CodeBlockUtils::collect_code_blocks_and_spans(body, line_offsets, options, parser.by_ref());
         // Keep observed facts complete even if the structural collector stops early.
         for _ in parser {}
         if let Some(lines) = text_start_lines.as_mut() {
             lines.sort_unstable();
             lines.dedup();
         }
-        if definition_list || !compatible_line_view(content, &structure) {
+        if definition_list || !compatible_line_view(body, &structure) {
             pending_lines.disable();
         }
         Self {
+            front_matter_end: body.front_matter_end,
             structure,
 
             has_math,
@@ -434,10 +474,11 @@ impl<'a> ParsedDocument<'a> {
 /// facts when their trigger bytes are absent outside literal code. Definitions
 /// are handled separately from their actual parser events. Smart punctuation
 /// only changes text values, which line classification does not consume.
-fn compatible_line_view(content: &str, structure: &ParseResult) -> bool {
+fn compatible_line_view(body: MarkdownBody<'_>, structure: &ParseResult) -> bool {
+    let content = body.source;
     let mut blocks = structure.code_blocks.iter().peekable();
     let mut spans = structure.code_spans.iter().peekable();
-    let mut at = 0;
+    let mut at = body.start;
     loop {
         let next = match (blocks.peek(), spans.peek()) {
             (Some(block), Some(span)) if block.0 <= span.0 => blocks.next(),
@@ -518,6 +559,32 @@ impl<'a> PendingLinks<'a> {
 mod tests {
     use super::*;
     use crate::lint_context::LintContext;
+
+    #[test]
+    fn front_matter_cannot_own_body_fences_or_shift_source_ranges() {
+        let body = "~~~rust\nlet x = 1;\n~~~\n\n- [ok][id] and [missing][]\n\n[id]: /real\n";
+        for ending in ["\n", "\r\n"] {
+            let source = format!("---\nnotes: |\n  café\n  ~~~\n---\n{body}").replace('\n', ending);
+            let (parsed, _) = ParsedDocument::parse_for_guard(&source);
+            assert_eq!(parsed.definitions.len(), 1);
+            assert_eq!(&source[parsed.definitions[0].span.clone()], "[id]: /real");
+            let flavor = MarkdownFlavor::Standard;
+            for ctx in [
+                LintContext::new(&source, flavor, None),
+                LintContext::new_with_handoff(&source, flavor, None, Some(parsed.into_handoff())),
+            ] {
+                assert_eq!(ctx.code_block_details.len(), 1);
+                let block = &ctx.code_block_details[0];
+                assert_eq!(block.start, source.find("~~~rust").unwrap());
+                assert!(block.closed);
+                assert!(ctx.lines[9].list_item.is_some());
+                assert_eq!(ctx.links.len(), 1);
+                assert_eq!(ctx.links[0].byte_offset, source.find("[ok]").unwrap());
+                assert_eq!(ctx.broken_links.len(), 1);
+                assert_eq!(&source[ctx.broken_links[0].span.clone()], "[missing][]");
+            }
+        }
+    }
 
     #[test]
     fn shared_line_facts_preserve_the_independent_reading() {
@@ -718,6 +785,7 @@ mod tests {
             "```md\n[code](url) ![code](image) [unknown]\n```\n\n`[inline](url)` [real](url)\n",
             "<!-- [hidden](url) ![hidden](image) -->\n\n[visible](url)\n",
             "---\ntitle: '[metadata](url)'\n---\n\n[body](url)\n",
+            "---\nexample: |\n  ~~~\n---\n\n[missing][] [body][id]\n\n[id]: /target\n",
             "!!! note\n    [inside](url)\n\n--8<-- \"[snippet](file.md)\"\n",
             "{::nomarkdown}\n```\n[hidden](url)\n{:/nomarkdown}\n\n[after](url)\n",
             "Term\n: definition [inside](url)\n\nTerm\n:touching [label](url)\n",
@@ -803,7 +871,9 @@ mod block_fact_regressions {
             let source = parts.join(ending);
             let offsets = super::super::line_computation::source_layout(&source).offsets;
             let parsed = ParsedDocument::parse_pulldown(&source, &offsets);
-            prop_assert_eq!(parsed.parser_blocks.unwrap().events, blocks::BlockFacts::parse(&source).events);
+            let body = MarkdownBody::detect(&source, &offsets);
+            let expected = blocks::BlockFacts::parse(body);
+            prop_assert_eq!(&parsed.parser_blocks.unwrap().events, &expected.events);
             // Every flavor receives the same native source parse; independent
             // fallback and extension carving happen after these facts are read.
             for flavor in [crate::config::MarkdownFlavor::Standard, crate::config::MarkdownFlavor::MDX,
@@ -813,7 +883,7 @@ mod block_fact_regressions {
                 crate::config::MarkdownFlavor::MyST, crate::config::MarkdownFlavor::Hugo,
                 crate::config::MarkdownFlavor::MDG, crate::config::MarkdownFlavor::GhAw] {
                 let ctx = crate::lint_context::LintContext::new(&source, flavor, None);
-                prop_assert_eq!(&ctx.parser_blocks().events, &blocks::BlockFacts::parse(&source).events);
+                prop_assert_eq!(&ctx.parser_blocks().events, &expected.events);
             }
         }
     }

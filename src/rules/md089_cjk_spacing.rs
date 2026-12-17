@@ -438,6 +438,9 @@ fn collect_specials(ctx: &LintContext) -> Vec<Unit> {
     for comment in ctx.html_comment_ranges() {
         push(comment.start, comment.end, Kind::Wall);
     }
+    for &(start, end) in ctx.obsidian_comment_ranges() {
+        push(start, end, Kind::Wall);
+    }
     // A reference definition is a whole-line construct (its title may sit on
     // the next line); a blockquoted one starts after the `> ` prefix.
     for def in ctx.reference_definitions() {

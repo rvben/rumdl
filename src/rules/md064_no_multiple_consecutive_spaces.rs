@@ -514,7 +514,10 @@ impl Rule for MD064NoMultipleConsecutiveSpaces {
 
                 // Inline HTML is raw: spaces in a comment or inside a tag (an
                 // attribute value like `title="a  b"`) are not prose to collapse.
-                if ctx.is_in_html_comment(abs_byte_start) || ctx.is_in_html_tag(abs_byte_start) {
+                if ctx.is_in_obsidian_comment(abs_byte_start)
+                    || ctx.is_in_html_comment(abs_byte_start)
+                    || ctx.is_in_html_tag(abs_byte_start)
+                {
                     continue;
                 }
 

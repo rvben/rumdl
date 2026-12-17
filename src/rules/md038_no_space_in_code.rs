@@ -576,7 +576,8 @@ impl Rule for MD038NoSpaceInCode {
                 // Backticks in a quoted Jinja value belong to template data, even
                 // when CommonMark interprets them as a code span. Trimming either
                 // boundary can change that value or edit a span crossing its edge.
-                if ctx.is_in_jinja_string(code_span.byte_offset)
+                if ctx.is_in_obsidian_comment(code_span.byte_offset)
+                    || ctx.is_in_jinja_string(code_span.byte_offset)
                     || ctx.is_in_jinja_string(code_span.byte_end - code_span.backtick_count)
                 {
                     continue;

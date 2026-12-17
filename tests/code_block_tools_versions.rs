@@ -1166,3 +1166,28 @@ fn unavailable_first_formatter_preserves_warn_and_fail_fallback_semantics() {
         assert_eq!(fs::read_to_string(dir.path().join("calls")).unwrap().lines().count(), 1);
     }
 }
+
+/// Runs one fixture-using test in its own process, as nextest runs every test,
+/// and checks what that process leaves in the system temp directory.
+#[test]
+fn a_finished_test_process_leaves_nothing_in_the_temp_directory() {
+    let temp = tempfile::tempdir().unwrap();
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "mismatched_tool_is_reported_and_skipped_before_checking_code",
+        ])
+        .envs(["TMPDIR", "TMP", "TEMP"].map(|name| (name, temp.path())))
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+        "{}",
+        output_text(&output)
+    );
+    let left: Vec<_> = fs::read_dir(temp.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert!(left.is_empty(), "left behind: {left:?}");
+}

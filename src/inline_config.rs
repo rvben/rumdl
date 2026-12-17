@@ -405,6 +405,16 @@ impl InlineConfig {
         Self::from_content_with_code_blocks_internal(content, &parsed.code_blocks, &parsed.code_spans)
     }
 
+    /// Resolve hidden directives when the caller has no prepared context.
+    pub fn from_content_with_flavor(content: &str, flavor: MarkdownFlavor) -> Self {
+        if flavor == MarkdownFlavor::Obsidian && content.contains("%%") && has_inline_config_markers(content) {
+            let (structure, _) =
+                crate::lint_context::LintContext::prepare_native_structure(content, flavor, None, None, None);
+            return structure.inline_config;
+        }
+        Self::from_content(content)
+    }
+
     /// Process all inline comments in the content with precomputed code ranges.
     pub fn from_content_with_code_blocks(
         content: &str,
@@ -1104,7 +1114,7 @@ fn drop_warnings_inside_code(
     if warnings.is_empty() {
         return Vec::new();
     }
-    let code = crate::lint_context::code_ranges(content, flavor);
+    let code = crate::lint_context::directive_ranges(content, flavor);
     if !code.blocks.is_empty() {
         let blocks = CodeRangeIndex::new(&code.blocks);
         // Lines measured over `split('\n')`, whose pieces keep any `\r`, so a
@@ -1659,7 +1669,7 @@ fn collect_inline_config_warnings(
     let multiline_in_code = |open: usize| {
         code_test
             .get_or_init(|| {
-                let ranges = code.get_or_init(|| crate::lint_context::code_ranges(content, flavor));
+                let ranges = code.get_or_init(|| crate::lint_context::directive_ranges(content, flavor));
                 CommentCodeTest::new(content, &ranges.blocks, &ranges.spans)
             })
             .contains(open)

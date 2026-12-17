@@ -111,11 +111,21 @@ impl Rule for MD067FootnoteDefinitionOrder {
 
             if let Some(caps) = FOOTNOTE_DEF_PATTERN.captures(line_stripped)
                 && let Some(id_match) = caps.get(1)
+                && !ctx.is_in_obsidian_comment(line_info.byte_offset + line_info.indent)
             {
                 let id = id_match.as_str().to_lowercase();
                 let line_num = line_idx + 1;
                 definition_order.push((id, line_num, line_info.byte_offset));
             }
+        }
+
+        // A visible reference can resolve only to a hidden definition in
+        // the parser. MD066 reports it as missing, so omit it from the ranks.
+        if !ctx.obsidian_comment_ranges().is_empty() {
+            let active: HashSet<_> = definition_order.iter().map(|(id, _, _)| id.as_str()).collect();
+            reference_order.retain(|id| active.contains(id.as_str()));
+            seen_refs.clear();
+            seen_refs.extend(reference_order.iter().cloned().enumerate().map(|(i, id)| (id, i)));
         }
 
         // Compare definition order against reference order
@@ -251,6 +261,11 @@ fn reordering_fix(
     for (id, line, _) in definitions {
         let Some(&rank) = reference_order.get(id) else { continue };
         let (range, parents) = parsed.get(&(id.clone(), *line))?;
+        // A lazy continuation can include a comment delimiter. Moving
+        // that slot could expose a hidden definition or hide visible prose.
+        if ctx.overlaps_obsidian_comment(range.start, range.end) {
+            return None;
+        }
         let last_line = ctx.lines.partition_point(|line| line.byte_offset < range.end);
         if let Some(following) = ctx.lines.get(last_line) {
             let text = strip_blockquote_prefix(following.content(ctx.content));

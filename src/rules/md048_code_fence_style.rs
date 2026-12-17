@@ -209,7 +209,11 @@ impl MD048CodeFenceStyle {
             };
 
             let marker_offset = ctx.lines[i].byte_offset + marker.fence_start;
-            if !in_code_block && (ctx.is_inside_template_code(marker_offset) || ctx.is_inside_mdx_code(marker_offset)) {
+            if !in_code_block
+                && (ctx.is_inside_template_code(marker_offset)
+                    || ctx.is_inside_mdx_code(marker_offset)
+                    || ctx.is_in_obsidian_comment(marker_offset))
+            {
                 continue;
             }
 
@@ -382,7 +386,11 @@ impl Rule for MD048CodeFenceStyle {
             };
 
             let marker_offset = ctx.lines[line_num].byte_offset + marker.fence_start;
-            if !in_code_block && (ctx.is_inside_template_code(marker_offset) || ctx.is_inside_mdx_code(marker_offset)) {
+            if !in_code_block
+                && (ctx.is_inside_template_code(marker_offset)
+                    || ctx.is_inside_mdx_code(marker_offset)
+                    || ctx.is_in_obsidian_comment(marker_offset))
+            {
                 continue;
             }
 
@@ -648,6 +656,18 @@ impl Rule for MD048CodeFenceStyle {
 mod tests {
     use super::*;
     use crate::lint_context::LintContext;
+
+    #[test]
+    fn obsidian_hidden_fences_neither_choose_the_style_nor_get_converted() {
+        let content = "%%\n~~~text\nfirst\n~~~\n\n~~~\nsecond\n~~~\n%%\n\n```text\nreal\n```\n";
+        let ctx = LintContext::new(content, crate::config::MarkdownFlavor::Obsidian, None);
+        let rule = MD048CodeFenceStyle::new(CodeFenceStyle::Consistent);
+        assert_eq!(rule.detect_style(&ctx), Some(CodeFenceStyle::Backtick));
+        let rule = MD048CodeFenceStyle::new(CodeFenceStyle::Backtick);
+        assert!(rule.check(&ctx).unwrap().is_empty());
+        let rule = MD048CodeFenceStyle::new(CodeFenceStyle::Tilde);
+        assert_eq!(rule.fix(&ctx).unwrap(), content.replace("```", "~~~"));
+    }
 
     #[test]
     fn test_backtick_style_with_backticks() {

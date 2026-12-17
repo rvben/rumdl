@@ -94,6 +94,16 @@ pub(crate) fn add_nested_fences(
     openers: &mut std::collections::BTreeSet<usize>,
     inside: &mut std::collections::BTreeSet<usize>,
 ) {
+    for (first, last) in nested_fences(lines, |idx| openers.contains(&idx) || inside.contains(&idx)) {
+        openers.insert(first);
+        inside.extend(first + 1..=last);
+    }
+}
+
+/// Return zero-based opener and closer pairs, ignoring candidate openers
+/// already owned by a parser fence.
+pub(crate) fn nested_fences(lines: &[&str], skip: impl Fn(usize) -> bool) -> Vec<(usize, usize)> {
+    let mut fences = Vec::new();
     let mut open: Option<(usize, usize, usize, &str)> = None;
     let mut after_blank = false;
     for (idx, &raw) in lines.iter().enumerate() {
@@ -107,26 +117,23 @@ pub(crate) fn add_nested_fences(
             if width >= margin && quotes <= depth && !(after_blank && quotes < depth) {
                 after_blank = false;
                 if width == margin && content == marker {
-                    openers.insert(first);
-                    inside.extend(first + 1..=idx);
+                    fences.push((first, idx));
                     open = None;
                 }
                 continue;
             }
             open = None;
         }
-        if openers.contains(&idx) || inside.contains(&idx) {
-            continue;
-        }
         let (margin, depth, text) = fence_margin(raw, usize::MAX);
         if let Some(&mark @ (b'`' | b'~')) = text.as_bytes().first() {
             let width = text.bytes().take_while(|&b| b == mark).count();
-            if width >= 3 && is_superfence_header(&text[width..]) {
+            if width >= 3 && !skip(idx) && is_superfence_header(&text[width..]) {
                 open = Some((idx, margin, depth, &text[..width]));
                 after_blank = false;
             }
         }
     }
+    fences
 }
 
 /// Check if a line is a block opening marker

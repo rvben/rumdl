@@ -2886,3 +2886,171 @@ fn a_footnote_code_block_leaves_no_state_for_the_next_footnote() {
     );
     assert_reflows_to(&input, 30, &[Mode::Normalize], &expected);
 }
+
+#[test]
+fn semantic_reflow_resumes_only_in_plain_paragraphs() {
+    let modes = &[Mode::SemanticLineBreaks];
+    let input = "After many attempts today, we all came through!";
+    let expected = "After many attempts\ntoday,\nwe all came through!";
+    assert_reflows_to(&format!("{input}\n"), 20, modes, &format!("{expected}\n"));
+    assert_reflows_to(
+        &format!("{input} Great news.\n"),
+        20,
+        modes,
+        &format!("{expected}\nGreat news.\n"),
+    );
+    for (prefix, indent) in [("- ", "  "), ("1. ", "   "), ("> ", "> "), ("[^1]: ", "    ")] {
+        let width = 20 + prefix.len() as u64;
+        assert_reflows_to(
+            &format!("{prefix}{input}\n"),
+            width,
+            modes,
+            &format!("{prefix}After many attempts\n{indent}today, we all came\n{indent}through!\n"),
+        );
+    }
+    for marker in ["\\", "  "] {
+        assert_reflows_to(
+            &format!("{input}{marker}\nNext line.\n"),
+            20,
+            modes,
+            &format!("After many attempts\ntoday, we all came\nthrough!{marker}\nNext line.\n"),
+        );
+        assert_reflows_to(
+            &format!("First line.{marker}\n{input}\n"),
+            20,
+            modes,
+            &format!("First line.{marker}\nAfter many attempts\ntoday, we all came\nthrough!\n"),
+        );
+    }
+}
+
+#[test]
+fn semantic_reflow_measures_the_same_gaps_before_and_after_a_forced_wrap() {
+    for gap in [" ", "  ", "\t"] {
+        let prefix = format!("Some{gap}text,");
+        assert_reflows_to(
+            &format!("{prefix} After many attempts today, we all came through!\n"),
+            20,
+            &[Mode::SemanticLineBreaks],
+            "Some text,\nAfter many attempts\ntoday,\nwe all came through!\n",
+        );
+    }
+}
+
+#[test]
+fn semantic_reflow_needs_a_whole_plain_paragraph() {
+    let input = "After many attempts today, we all came through!";
+    let modes = &[Mode::SemanticLineBreaks];
+    assert_reflows_to(
+        &format!("{input}\n<br>\n"),
+        20,
+        modes,
+        "After many attempts\ntoday, we all came\nthrough!\n<br>\n",
+    );
+    assert_reflows_to(
+        &format!("  \n{input}\n"),
+        20,
+        modes,
+        "  \nAfter many attempts\ntoday,\nwe all came through!\n",
+    );
+}
+
+#[test]
+fn semantic_reflow_does_not_resume_inside_a_fragment_of_another_block() {
+    let prose = "After many attempts\ntoday, we all came\nthrough!\n";
+    for input in [
+        format!("[ref]: url \"Title\n{prose}#tag\"\n\n[ref]\n"),
+        format!("> [!NOTE]\n{prose}"),
+        format!("{prose}<br>\nMore text.\n"),
+    ] {
+        assert_reflows_to(&input, 20, &[Mode::SemanticLineBreaks], &input);
+    }
+}
+
+#[test]
+fn semantic_reflow_resumes_at_break_words_and_clauses_in_prose() {
+    let modes = &[Mode::SemanticLineBreaks];
+    assert_reflows_to(
+        "Alpha beta gamma delta epsilon zeta eta theta iota because kappa lambda mu nu xi omicron pi rho sigma tau.\n",
+        30,
+        modes,
+        "Alpha beta gamma delta epsilon\nzeta eta theta iota\nbecause kappa lambda mu nu xi\nomicron pi rho sigma tau.\n",
+    );
+    assert_reflows_to(
+        "After many attempts today, we won the tournament.\n",
+        20,
+        modes,
+        "After many attempts\ntoday,\nwe won the\ntournament.\n",
+    );
+    assert_reflows_to(
+        "After many attempts today, 我们 回家 好呀!\n",
+        20,
+        modes,
+        "After many attempts\ntoday,\n我们 回家 好呀!\n",
+    );
+    for tail in ["we don't give up!", "we make a U-turn!", "we don’t give up!"] {
+        assert_reflows_to(
+            &format!("After many attempts today, {tail}\n"),
+            20,
+            modes,
+            &format!("After many attempts\ntoday,\n{tail}\n"),
+        );
+    }
+}
+
+#[test]
+fn semantic_reflow_preserves_plain_words_across_line_lengths() {
+    for gap in [" ", "  ", "\t"] {
+        let sentence =
+            format!("After{gap}many attempts today, we came home because the wind changed, and the rain fell.\n");
+        for width in [12, 16, 20, 24, 30, 40, 60] {
+            let settings = ReflowSettings::with_mode(Mode::SemanticLineBreaks, width);
+            let output = reflow(&sentence, &settings).unwrap();
+            assert!(
+                output.lines().all(|line| line.len() <= width as usize),
+                "{width}: {output:?}"
+            );
+            assert_eq!(
+                output.split_whitespace().collect::<Vec<_>>(),
+                sentence.split_whitespace().collect::<Vec<_>>()
+            );
+            check(&sentence, &settings).unwrap();
+        }
+    }
+}
+
+#[test]
+fn semantic_reflow_keeps_protected_content_after_forced_wraps() {
+    let modes = &[Mode::SemanticLineBreaks];
+    assert_reflows_to(
+        "After many attempts today, we finally won! #Success\n",
+        20,
+        modes,
+        "After many attempts\ntoday, we finally\nwon! #Success\n",
+    );
+    let html = "<span> Hello  \n*More*</span>\n";
+    assert_reflows_to(html, 12, modes, html);
+    for (width, input, expected) in [
+        (
+            27,
+            "Find [some more fancy words here xyz](<../big doc name.pdf>)  \nNext.\n",
+            "Find [some more fancy words\nhere\nxyz](<../big doc name.pdf>)  \nNext.\n",
+        ),
+        (
+            33,
+            "Text.[^longer-label]\n\n[^longer-label]: [some more fancy words here xyz](url \"title aa\") and more.\n",
+            "Text.[^longer-label]\n\n[^longer-label]: [some more fancy\n    words here\n    xyz](url \"title aa\")\n    and more.\n",
+        ),
+        (
+            26,
+            "Text.[^1]\n\n[^1]: This section answers additional questions.  \n    Then go on.\n",
+            "Text.[^1]\n\n[^1]: This section answers\n    additional\n    questions.  \n    Then go on.\n",
+        ),
+    ] {
+        let settings = ReflowSettings {
+            break_link_text: true,
+            ..ReflowSettings::with_mode(Mode::SemanticLineBreaks, width)
+        };
+        assert_reflows_with(input, &settings, expected);
+    }
+}

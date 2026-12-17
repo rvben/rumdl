@@ -88,7 +88,9 @@ impl MD039NoSpaceInLinks {
         if trimmed.len() == text.len() {
             return None;
         }
-        if ctx.is_code_span_text_byte(open)
+        if ctx.is_in_obsidian_comment(open)
+            || ctx.is_in_obsidian_comment(close)
+            || ctx.is_code_span_text_byte(open)
             || ctx.is_code_span_text_byte(close)
             || ctx.content.as_bytes().get(close..close + 2) != Some(b"](")
         {
@@ -522,9 +524,18 @@ mod tests {
 
     #[test]
     fn protection_propagates_through_overlapping_mkdocs_labels() {
-        let input = "!!! note\n\n    [ a ](u![ \"title\") y ](i '[ c\\ ](v \"end ') ![ d ](j) \")\n";
+        // Unbalanced destinations leave the overlapping candidates to the fallback.
+        let input = "!!! note\n\n    [ a ](u(![ \"title\") y ](i( '[ c\\ ](v( \"end ') ![ d ](j) \")\n";
         let ctx = LintContext::new(input, MarkdownFlavor::MkDocs, None);
         assert_eq!(MD039NoSpaceInLinks.fix(&ctx).unwrap(), input.replace("[ d ]", "[d]"));
+    }
+
+    #[test]
+    fn mkdocs_title_text_does_not_supply_overlapping_images() {
+        let input = "!!! note\n\n    [ a ](u![ \"title\") y ](i '[ c\\ ](v \"end ') ![ d ](j) \")\n";
+        let ctx = LintContext::new(input, MarkdownFlavor::MkDocs, None);
+        assert!(ctx.images().is_empty());
+        assert_eq!(MD039NoSpaceInLinks.fix(&ctx).unwrap(), input.replace("[ a ]", "[a]"));
     }
 
     #[test]

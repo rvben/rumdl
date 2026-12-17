@@ -193,30 +193,39 @@ pub(super) fn parse_links_images_pulldown<'a>(
     html_comment_ranges: &[crate::utils::skip_context::ByteRange],
 ) -> ParsedLinks<'a> {
     let mut broken_links = Vec::new();
-    let options = rumdl_parser_options_for(content);
+    // Use the line classification as an independent boundary oracle.
+    let start = lines
+        .iter()
+        .find(|line| !line.in_front_matter)
+        .map_or(content.len(), |line| line.byte_offset);
+    let body = &content[start..];
+    let options = rumdl_parser_options_for(body);
 
     let parser = pulldown_cmark::Parser::new_with_broken_link_callback(
-        content,
+        body,
         options,
         Some(|link: BrokenLink<'_>| {
-            let span_end = extend_collapsed_byte_end(content, link.link_type, link.span.end);
+            let span_end = extend_collapsed_byte_end(body, link.link_type, link.span.end);
             broken_links.push(BrokenLinkInfo {
                 reference: link.reference.to_string(),
-                span: link.span.start..span_end,
+                span: start + link.span.start..start + span_end,
                 link_type: link.link_type,
             });
             None
         }),
     )
-    .into_offset_iter();
+    .into_offset_iter()
+    .map(|(event, range)| (event, start + range.start..start + range.end));
 
+    let prefix = &content[..start];
+    let metadata = pulldown_cmark::Parser::new_ext(prefix, rumdl_parser_options_for(prefix)).into_offset_iter();
     let mut result = collect_links_images(
         content,
         lines,
         code_blocks,
         flavor,
         html_comment_ranges,
-        parser,
+        metadata.chain(parser),
         Vec::new(),
     );
     result.broken_links = broken_links;
@@ -529,8 +538,63 @@ fn is_literal_html_context(line_info: &LineInfo) -> bool {
 pub(super) struct LinkExclusions<'a> {
     pub code_blocks: &'a [(usize, usize)],
     pub code_spans: &'a [(usize, usize)],
+    pub container_targets: &'a [(usize, usize)],
     pub html_comment_ranges: &'a [crate::utils::skip_context::ByteRange],
     pub mdx: Option<&'a super::mdx::MdxContext>,
+}
+
+struct ContainerTarget<'a> {
+    end: usize,
+    url: Cow<'a, str>,
+    title: Option<Cow<'a, str>>,
+}
+
+/// Recover a complete target when the bare URL pattern stops at a nested
+/// parenthesis. Only accept a parse covering the exact projected construct.
+fn container_inline_target<'a>(
+    content: &'a str,
+    cap: &regex::Captures<'a>,
+    targets: &[(usize, usize)],
+) -> Option<ContainerTarget<'a>> {
+    let span = cap.get(0)?.range();
+    let first = targets.partition_point(|&(_, stop)| stop <= span.start);
+    if let Some(&(begin, stop)) = targets.get(first)
+        && begin < span.end
+        && span.end < stop
+    {
+        if begin != cap.get(1)?.end() + 2 {
+            return None;
+        }
+        let source = &content[span.start..stop];
+        return pulldown_cmark::Parser::new(source)
+            .into_offset_iter()
+            .find_map(|(event, range)| match event {
+                Event::Start(Tag::Link { dest_url, title, .. } | Tag::Image { dest_url, title, .. })
+                    if range == (0..source.len()) =>
+                {
+                    Some(ContainerTarget {
+                        end: stop,
+                        url: source_cow(dest_url),
+                        title: (!title.is_empty()).then(|| source_cow(title)),
+                    })
+                }
+                _ => None,
+            });
+    }
+
+    // Keep character references as written, but unescape punctuation in
+    // both URL forms and all three title forms.
+    let url = cap.get(2).or_else(|| cap.get(3))?;
+    let title = cap
+        .get(4)
+        .or_else(|| cap.get(5))
+        .or_else(|| cap.get(6))
+        .map(|m| Cow::Owned(unescape_commonmark_punctuation(m.as_str())));
+    Some(ContainerTarget {
+        end: span.end,
+        url: Cow::Owned(unescape_commonmark_punctuation(url.as_str().trim())),
+        title,
+    })
 }
 
 /// Links, images and footnote references after context filtering.
@@ -733,6 +797,7 @@ pub(super) fn finalize_links_and_images<'a>(
     let LinkExclusions {
         code_blocks,
         code_spans,
+        container_targets,
         html_comment_ranges,
         mdx,
     } = *exclusions;
@@ -881,7 +946,9 @@ pub(super) fn finalize_links_and_images<'a>(
             continue;
         }
 
-        if super::LintContext::binary_search_ranges(code_spans, match_start) {
+        if super::LintContext::binary_search_ranges(code_spans, match_start)
+            || super::LintContext::binary_search_ranges(container_targets, match_start)
+        {
             continue;
         }
 
@@ -899,8 +966,6 @@ pub(super) fn finalize_links_and_images<'a>(
             continue;
         }
 
-        let (_, end_line_num, col_end) = positions.position(match_end);
-
         // Match discovery retains the native regex traversal, including spans
         // already covered by parser links. Extract groups only when this match
         // survives the same exclusions and can enter the fallback index.
@@ -911,6 +976,7 @@ pub(super) fn finalize_links_and_images<'a>(
         let text = cap.get(1).map_or("", |m| m.as_str());
 
         if let Some(ref_id) = cap.get(7) {
+            let (_, end_line_num, col_end) = positions.position(match_end);
             let ref_id_str = ref_id.as_str();
             let normalized_ref = if ref_id_str.is_empty() {
                 Cow::Owned(text.to_lowercase())
@@ -941,22 +1007,15 @@ pub(super) fn finalize_links_and_images<'a>(
         } else if let Some(line_info) = lines.get(line_idx)
             && line_info.in_mkdocs_container()
         {
-            // Inline links inside MkDocs admonitions/tabs that pulldown-cmark missed
-            // because it treated the indented content as code blocks. All three
-            // CommonMark §6.7 title delimiter forms must be recognized so links
-            // like `[x](url (title))` don't get auto-fixed without their title.
-            // CommonMark §6.1 backslash escapes are unescaped to match the
-            // pulldown-cmark path; character references stay as written, so a
-            // rewritten link keeps its text.
-            let url = cap
-                .get(2)
-                .or_else(|| cap.get(3))
-                .map_or(String::new(), |m| unescape_commonmark_punctuation(m.as_str().trim()));
-            let title = cap
-                .get(4)
-                .or_else(|| cap.get(5))
-                .or_else(|| cap.get(6))
-                .map(|m| Cow::Owned(unescape_commonmark_punctuation(m.as_str())));
+            let Some(ContainerTarget {
+                end: match_end,
+                url,
+                title,
+            }) = container_inline_target(content, &cap, container_targets)
+            else {
+                continue;
+            };
+            let (_, end_line_num, col_end) = positions.position(match_end);
             result.links.push(ParsedLink {
                 line: line_num,
                 end_line: end_line_num,
@@ -965,7 +1024,7 @@ pub(super) fn finalize_links_and_images<'a>(
                 byte_offset: match_start,
                 byte_end: match_end,
                 text: Cow::Borrowed(text),
-                url: Cow::Owned(url),
+                url,
                 title,
                 is_reference: false,
                 reference_id: None,
@@ -1005,6 +1064,7 @@ pub(super) fn finalize_links_and_images<'a>(
 
         if CodeBlockUtils::is_in_code_block(code_blocks, match_start)
             || super::LintContext::binary_search_ranges(code_spans, match_start)
+            || super::LintContext::binary_search_ranges(container_targets, match_start)
             || is_in_html_comment_ranges(html_comment_ranges, match_start)
         {
             continue;
@@ -1016,7 +1076,6 @@ pub(super) fn finalize_links_and_images<'a>(
             continue;
         }
 
-        let (_, end_line_num, col_end) = positions.position(match_end);
         let cap = IMAGE_PATTERN
             .captures_at(content, match_start)
             .expect("the same regex already found this match");
@@ -1024,6 +1083,7 @@ pub(super) fn finalize_links_and_images<'a>(
         let alt_text = cap.get(1).map_or("", |m| m.as_str());
 
         if let Some(ref_id) = cap.get(7) {
+            let (_, end_line_num, col_end) = positions.position(match_end);
             let ref_id_str = ref_id.as_str();
             let normalized_ref = if ref_id_str.is_empty() {
                 Cow::Owned(alt_text.to_lowercase())
@@ -1054,22 +1114,15 @@ pub(super) fn finalize_links_and_images<'a>(
         } else if let Some(line_info) = lines.get(line_idx)
             && line_info.in_mkdocs_container()
         {
-            // Inline images inside MkDocs admonitions/tabs that pulldown-cmark missed
-            // because it treated the indented content as code blocks. All three
-            // CommonMark §6.7 title delimiter forms must be recognized so images
-            // like `![alt](url (title))` don't lose their title on auto-fix.
-            // CommonMark §6.1 backslash escapes are unescaped to match the
-            // pulldown-cmark path; character references stay as written, so a
-            // rewritten link keeps its text.
-            let url = cap
-                .get(2)
-                .or_else(|| cap.get(3))
-                .map_or(String::new(), |m| unescape_commonmark_punctuation(m.as_str().trim()));
-            let title = cap
-                .get(4)
-                .or_else(|| cap.get(5))
-                .or_else(|| cap.get(6))
-                .map(|m| Cow::Owned(unescape_commonmark_punctuation(m.as_str())));
+            let Some(ContainerTarget {
+                end: match_end,
+                url,
+                title,
+            }) = container_inline_target(content, &cap, container_targets)
+            else {
+                continue;
+            };
+            let (_, end_line_num, col_end) = positions.position(match_end);
             result.images.push(ParsedImage {
                 line: line_num,
                 end_line: end_line_num,
@@ -1078,7 +1131,7 @@ pub(super) fn finalize_links_and_images<'a>(
                 byte_offset: match_start,
                 byte_end: match_end,
                 alt_text: Cow::Borrowed(alt_text),
-                url: Cow::Owned(url),
+                url,
                 title,
                 is_reference: false,
                 reference_id: None,

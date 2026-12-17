@@ -851,13 +851,24 @@ pub fn rules_reconfigured_by_document(
     config: &crate::config::Config,
     content: &str,
 ) -> Vec<Box<dyn Rule>> {
+    rules_reconfigured_by_document_at_path(rules, config, content, None)
+}
+
+/// Resolve the same per-file flavor as linting before interpreting directives.
+pub fn rules_reconfigured_by_document_at_path(
+    rules: &[Box<dyn Rule>],
+    config: &crate::config::Config,
+    content: &str,
+    path: Option<&std::path::Path>,
+) -> Vec<Box<dyn Rule>> {
     // Other inline directives only enable or disable rules. Avoid parsing the
     // document's code ranges when it cannot contain a settings override.
     if !content.contains("configure-file") {
         return Vec::new();
     }
 
-    let inline_config = crate::inline_config::InlineConfig::from_content(content);
+    let flavor = path.map_or_else(|| config.markdown_flavor(), |path| config.get_flavor_for_file(path));
+    let inline_config = crate::inline_config::InlineConfig::from_content_with_flavor(content, flavor);
     if inline_config.get_all_rule_configs().is_empty() {
         return Vec::new();
     }

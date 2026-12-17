@@ -62,7 +62,14 @@ Custom callout types are also supported.
 
 ### Comments
 
-Rules skip Obsidian comment syntax to avoid false positives inside comments:
+Inside Obsidian comments, rumdl preserves spaces, tabs, links, lists, tables,
+and shell examples. Hidden footnotes don't count toward reference order.
+A hidden rumdl directive doesn't change the rules for the rest of the note.
+
+Visible text beside an inline comment can still be fixed. Paragraph reflow
+leaves lines containing comments alone, even when MD013 reports a long line.
+If moving a footnote definition could move a comment delimiter, MD067
+reports the ordering problem without offering a fix.
 
 ```markdown
 This is visible %%this is hidden%% and visible again.
@@ -74,7 +81,23 @@ also supported
 %%
 ```
 
-Rules affected: MD011, MD012, MD034, MD037, MD044, MD049, MD061, MD064, MD069
+A fence inside a comment is literal text, even when it has no matching fence
+before the closing `%%`. For example, `rumdl fmt` leaves the three tildes below
+alone and checks the paragraph after the comment as prose.
+
+```markdown
+%%
+~~~
+%%
+
+This paragraph is visible.
+```
+
+Configured code block tools skip examples in comments and front matter.
+In a real code block or inline code span, `%%` is literal text.
+
+Rules affected include MD011, MD012, MD031, MD034, MD037, MD040, MD044, MD046,
+MD048, MD049, MD061, MD064, MD069 and MD086.
 
 ### Highlights
 
