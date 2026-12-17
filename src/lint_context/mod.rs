@@ -3844,6 +3844,17 @@ impl<'a> LintContext<'a> {
         list_blocks::item_lines_by_list(self.content, &self.lines, block)
     }
 
+    /// The list depth of every list item line in the document as `(line,
+    /// depth)`: how many lists enclose the list the item sits in, as
+    /// CommonMark nests containers (an item nests in the item whose content
+    /// column it reaches, whatever width that is written with). Ordered lists
+    /// count. The whole document is walked at once, because the block tracker
+    /// may end a block before a list that is nested in its last item.
+    #[must_use]
+    pub fn list_item_depths(&self) -> Vec<(usize, usize)> {
+        list_blocks::item_depths(self.content, &self.lines, &self.list_blocks)
+    }
+
     /// Whether the document contains any parsed list items.
     #[must_use]
     pub fn has_list_items(&self) -> bool {
