@@ -206,7 +206,17 @@ impl Rule for MD085ParagraphContinuationIndent {
             match state {
                 // The line that opens a paragraph is its first line, whose indentation
                 // decides what the block is. Only later lines are free whitespace.
-                Block::Between => state = Block::Paragraph,
+                // At four columns or more a top-level line would open an indented code
+                // block, so a paragraph that starts there belongs to a container the
+                // line flags do not record, such as a colon-led definition outside the
+                // MkDocs flavor. Its lines are that container's to indent.
+                Block::Between => {
+                    state = if line.visual_indent >= 4 {
+                        Block::Container
+                    } else {
+                        Block::Paragraph
+                    };
+                }
                 // Prose reached while a container is open is a lazy continuation of
                 // that container, not a paragraph of its own.
                 Block::Container => {}
@@ -505,6 +515,19 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn leaves_a_paragraph_that_opens_at_code_indentation_alone() {
+        // Read as CommonMark the indented lines are a code block, and read with
+        // definition lists they are a second paragraph of the definition. Either way
+        // dedenting only the second line would change what renders.
+        for content in [
+            "Apple\n:   A fruit.\n\n    Apples come in many varieties including\n    Granny Smith and Fuji.\n",
+            "Apple\n:   A fruit.\n\n\tApples come in many varieties including\n\tGranny Smith and Fuji.\n",
+        ] {
+            assert_unchanged(content, MarkdownFlavor::Standard);
         }
     }
 
