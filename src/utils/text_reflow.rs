@@ -11,8 +11,8 @@ use crate::utils::regex_cache::{
     WIKI_LINK_REGEX,
 };
 use crate::utils::sentence_utils::{
-    SentenceEmphasis, ends_with_latin_sentence_punctuation, get_abbreviations, is_cjk_char, is_cjk_sentence_ending,
-    is_closing_bracket, is_closing_quote, is_opening_quote, text_ends_with_abbreviation,
+    Abbreviations, SentenceEmphasis, ends_with_latin_sentence_punctuation, get_abbreviations, is_cjk_char,
+    is_cjk_sentence_ending, is_closing_bracket, is_closing_quote, is_opening_quote, text_ends_with_abbreviation,
     text_ends_with_numbered_abbreviation,
 };
 use crate::utils::unicode::joins_cjk_soft_break;
@@ -127,13 +127,13 @@ struct ParagraphSpacing<'a> {
     footnotes: Option<&'a HashSet<String>>,
     source: std::cell::OnceCell<(String, Vec<(usize, usize)>)>,
     emphasis: std::cell::OnceCell<SentenceEmphasis>,
-    abbreviations: HashSet<String>,
+    abbreviations: Abbreviations,
 }
 
 impl<'a> ParagraphSpacing<'a> {
     fn new(
         elements: &'a [Element],
-        abbreviations: HashSet<String>,
+        abbreviations: Abbreviations,
         references: Option<&'a HashSet<String>>,
         footnotes: Option<&'a HashSet<String>>,
     ) -> Self {
@@ -1182,7 +1182,7 @@ fn cjk_sentence_end(st: &SentenceText<'_>, pos: usize) -> Option<usize> {
 fn sentence_boundary(
     st: &SentenceText<'_>,
     pos: usize,
-    abbreviations: &HashSet<String>,
+    abbreviations: &Abbreviations,
     require_sentence_capital: bool,
 ) -> Option<usize> {
     let SentenceText { text, chars, .. } = *st;
@@ -1429,8 +1429,8 @@ fn sentence_boundary(
     // These abbreviations can end a sentence, so they are deliberately absent
     // from the unconditional abbreviation set. A source break after one still
     // needs the normal capitalization evidence.
-    static SENTENCE_FINAL_ABBREVIATIONS: LazyLock<HashSet<String>> =
-        LazyLock::new(|| ["etc", "inc", "ph.d", "u.s"].into_iter().map(String::from).collect());
+    static SENTENCE_FINAL_ABBREVIATIONS: LazyLock<Abbreviations> =
+        LazyLock::new(|| Abbreviations::from_words(["etc", "inc", "ph.d", "u.s"]));
     let ends_with_optional_abbreviation =
         text_ends_with_abbreviation(&text[..byte_offset_after_punct], &SENTENCE_FINAL_ABBREVIATIONS);
     if chars[space_pos..next_char_pos].contains(&'\n')
@@ -1574,7 +1574,7 @@ fn link_opener_len(chars: &[char], pos: usize, end: usize) -> usize {
 fn parse_terminal_links(
     text: &str,
     references: Option<&HashSet<String>>,
-    abbreviations: &HashSet<String>,
+    abbreviations: &Abbreviations,
 ) -> Vec<TerminalLink> {
     if !text.contains('[') {
         return Vec::new();
@@ -1668,7 +1668,7 @@ fn parse_terminal_links(
 /// Apply the existing period guards to the visible label alone, never the
 /// prose before the link. Probe coordinates stay local: no offset is used to
 /// cut source Markdown.
-fn label_terminator(label: &str, abbreviations: &HashSet<String>) -> Option<char> {
+fn label_terminator(label: &str, abbreviations: &Abbreviations) -> Option<char> {
     let label = label.trim_end_matches(is_closing_quote);
     let punctuation = label.chars().next_back()?;
     if !matches!(punctuation, '.' | '!' | '?') && !is_cjk_sentence_ending(punctuation) {
@@ -1757,7 +1757,7 @@ fn terminal_link_boundary(st: &SentenceText<'_>, pos: usize, punctuation: char) 
 fn sentence_structure_with_links(
     text: &str,
     references: Option<&HashSet<String>>,
-    abbreviations: &HashSet<String>,
+    abbreviations: &Abbreviations,
     policy: LinkTextPunctuation,
     semantic: bool,
 ) -> NestedStructure {
@@ -1867,7 +1867,7 @@ pub(crate) fn semantic_sentence_count(
 /// whole paragraph.
 fn split_into_sentences_with_set(
     text: &str,
-    abbreviations: &HashSet<String>,
+    abbreviations: &Abbreviations,
     require_sentence_capital: bool,
     cjk_soft_break: CjkSoftBreak,
     defined_references: Option<&HashSet<String>>,
@@ -1906,7 +1906,7 @@ fn trim_range(text: &str, start: usize, end: usize) -> Option<(usize, usize)> {
 /// paragraph keeps applying to it.
 fn split_into_sentence_ranges(
     text: &str,
-    abbreviations: &HashSet<String>,
+    abbreviations: &Abbreviations,
     require_sentence_capital: bool,
     cjk_soft_break: CjkSoftBreak,
     defined_references: Option<&HashSet<String>>,

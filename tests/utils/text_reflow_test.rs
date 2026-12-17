@@ -1515,20 +1515,23 @@ fn test_all_abbreviations_comprehensive() {
 }
 
 #[test]
-fn test_abbreviation_case_insensitivity() {
-    // All case variations should work
-    let case_variations = vec![
+fn test_abbreviation_case_forms() {
+    // Mixed-case and lowercase forms are the abbreviation.
+    for input in [
         "Talk to dr. Smith. Next sentence.",
         "Talk to Dr. Smith. Next sentence.",
-        "Talk to DR. Smith. Next sentence.",
         "Talk to dR. Smith. Next sentence.",
-    ];
-
-    for input in case_variations {
+    ] {
         let sentences = split_into_sentences(input, None, true, CjkSoftBreak::Space);
         assert_eq!(sentences.len(), 2, "Case variation '{input}' should work correctly");
         assert!(sentences[0].contains("Smith"), "First sentence should include 'Smith'");
     }
+
+    // A word in all capitals is an acronym, not the built-in abbreviation, so
+    // the sentence ends there.
+    let input = "Talk to DR. Smith. Next sentence.";
+    let sentences = split_into_sentences(input, None, true, CjkSoftBreak::Space);
+    assert_eq!(sentences.len(), 3, "{sentences:?}");
 }
 
 #[test]
