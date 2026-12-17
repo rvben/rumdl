@@ -39,6 +39,7 @@ mod cli_md010_code_span_test;
 mod cli_md010_footnote_test;
 mod cli_md010_tab_structure_test;
 mod cli_md013_abbreviations_test;
+mod cli_md013_alert_marker_case_test;
 mod cli_md013_bare_marker_reflow_test;
 mod cli_md013_break_code_spans_test;
 mod cli_md013_break_words_test;

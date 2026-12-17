@@ -425,20 +425,14 @@ pub(crate) fn is_list_item(line: &str) -> bool {
     is_numbered_list_item(line)
 }
 
-/// Returns true if the content looks like a GitHub Flavored Markdown alert marker.
+/// Returns true if the content is a callout marker line: a GitHub or GitLab
+/// alert (`[!NOTE]`, `[!note]`) or an Obsidian callout (`[!my-type]`,
+/// `[!note]-`, `[!note]+ Title`).
 ///
-/// GFM alert markers take the form `[!TYPE]` where TYPE is uppercase ASCII letters,
-/// optionally followed by content on the same line. They appear as the first line of
-/// a blockquote alert block and must not be merged with subsequent content lines.
-///
-/// Standard types: NOTE, TIP, IMPORTANT, WARNING, CAUTION.
+/// Renderers read the type without regard to case, and text on the marker line
+/// becomes the callout title, so the body must not be joined onto it.
 pub(crate) fn is_github_alert_marker(trimmed: &str) -> bool {
-    if !trimmed.starts_with("[!") {
-        return false;
-    }
-    let rest = &trimmed[2..];
-    let end = rest.find(|c: char| !c.is_ascii_uppercase()).unwrap_or(rest.len());
-    end > 0 && rest[end..].starts_with(']')
+    crate::utils::blockquote::callout_marker_type(trimmed).is_some()
 }
 
 /// Strip the structural prefixes wrapping a line's content: indentation,
@@ -1165,7 +1159,10 @@ mod tests {
         assert!(is_github_alert_marker("[!CUSTOM]"));
 
         // Not an alert marker
-        assert!(!is_github_alert_marker("[!note]")); // lowercase
+        assert!(is_github_alert_marker("[!note]")); // lowercase
+        assert!(is_github_alert_marker("[!Note]")); // mixed case
+        assert!(is_github_alert_marker("[!note]- Folded")); // Obsidian fold marker
+        assert!(is_github_alert_marker("[!my-type]")); // Obsidian custom type
         assert!(!is_github_alert_marker("[Note]")); // missing !
         assert!(!is_github_alert_marker("[!]")); // empty type
         assert!(!is_github_alert_marker("[!NOTE")); // missing closing bracket
