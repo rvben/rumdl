@@ -408,6 +408,38 @@ mod tests {
     }
 
     #[test]
+    fn forgejo_anchor_style_collapses_separator_runs() {
+        // Both headings slug to `the-end-yay` under Forgejo, while GitHub
+        // keeps the punctuation as three hyphens and separates them.
+        let content = "# The End - yay\n\n## The End yay\n";
+        let forgejo = MD080Config {
+            anchor_style: AnchorStyle::Forgejo,
+            ..Default::default()
+        };
+        let github = MD080Config {
+            anchor_style: AnchorStyle::GitHub,
+            ..Default::default()
+        };
+        assert_eq!(
+            check_with(forgejo, content).len(),
+            1,
+            "Forgejo collapses `-` and spaces into one separator"
+        );
+        assert!(
+            check_with(github, content).is_empty(),
+            "GitHub keeps the slugs distinct"
+        );
+    }
+
+    #[test]
+    fn forgejo_anchor_style_is_configurable() {
+        let config: MD080Config = toml::from_str("anchor-style = \"forgejo\"").unwrap();
+        assert_eq!(config.anchor_style, AnchorStyle::Forgejo);
+        // `1.2 Foo bar` -> `1-2-foo-bar`, so it collides with that literal text.
+        assert_eq!(check_with(config, "# 1.2 Foo bar\n\n## 1-2-foo-bar\n").len(), 1);
+    }
+
+    #[test]
     fn anchor_style_changes_collision_outcome() {
         // "a_b" vs "ab": GitHub preserves `_` (slugs `a_b` / `ab`, distinct),
         // Kramdown strips `_` (both become `ab`, a collision).

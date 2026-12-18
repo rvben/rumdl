@@ -4,6 +4,7 @@
 //! the behavior of various Markdown platforms:
 //!
 //! - **GitHub**: GitHub.com's official anchor generation algorithm
+//! - **Forgejo**: Forgejo's `CleanValue` anchor generation
 //! - **KramdownGfm**: Kramdown with GFM input (used by Jekyll/GitHub Pages)
 //! - **Kramdown**: Pure kramdown without GFM extensions
 //!
@@ -13,6 +14,7 @@
 //! Common utilities are shared via the `common` module to avoid duplication.
 
 pub mod common;
+pub mod forgejo;
 pub mod github;
 pub mod kramdown;
 pub mod kramdown_gfm; // Renamed from jekyll for clarity
@@ -29,6 +31,9 @@ pub enum AnchorStyle {
     #[default]
     #[serde(rename = "github")]
     GitHub,
+    /// Forgejo style: Unicode letters and numbers, folded separators, keeps underscores
+    #[serde(rename = "forgejo")]
+    Forgejo,
     /// Kramdown with GFM input: matches Jekyll/GitHub Pages behavior
     /// Accepts "kramdown-gfm", "kramdown_gfm", and "jekyll" (for backward compatibility)
     #[serde(rename = "kramdown-gfm", alias = "kramdown_gfm", alias = "jekyll")]
@@ -60,6 +65,7 @@ impl AnchorStyle {
     pub fn generate_fragment(&self, heading: &str) -> String {
         match self {
             AnchorStyle::GitHub => github::heading_to_fragment(heading),
+            AnchorStyle::Forgejo => forgejo::heading_to_fragment(heading),
             AnchorStyle::KramdownGfm => kramdown_gfm::heading_to_fragment(heading),
             AnchorStyle::Kramdown => kramdown::heading_to_fragment(heading),
             AnchorStyle::PythonMarkdown => python_markdown::heading_to_fragment(heading),
@@ -75,18 +81,18 @@ mod tests {
     fn test_the_whitespace_an_anchor_element_leaves_is_slugged_per_style() {
         // Slug text arrives with the whitespace an anchor element left at either
         // end (`## Alpha <a id="x"></a>` gives `Alpha `). GitHub and kramdown-GFM
-        // slug every space to a hyphen and never trim; Python-Markdown trims and
-        // collapses. Columns verified against GitHub.com, kramdown 2.5.2 and
-        // Python-Markdown 3.10.3.
+        // slug every space to a hyphen and never trim; Python-Markdown and
+        // Forgejo trim and collapse. Columns verified against GitHub.com,
+        // kramdown 2.5.2, Python-Markdown 3.10.3 and Forgejo's `CleanValue`.
         let cases = [
-            ("Alpha ", "alpha-", "alpha-", "alpha"),
-            (" Beta", "-beta", "-beta", "beta"),
-            ("Foo  Bar", "foo--bar", "foo--bar", "foo-bar"),
-            ("Foo Bar", "foo-bar", "foo-bar", "foo-bar"),
-            ("Gamma <!-- note -->", "gamma-", "gamma-", "gamma"),
-            ("<!-- hidden --> Title", "-title", "-title", "title"),
+            ("Alpha ", "alpha-", "alpha-", "alpha", "alpha"),
+            (" Beta", "-beta", "-beta", "beta", "beta"),
+            ("Foo  Bar", "foo--bar", "foo--bar", "foo-bar", "foo-bar"),
+            ("Foo Bar", "foo-bar", "foo-bar", "foo-bar", "foo-bar"),
+            ("Gamma <!-- note -->", "gamma-", "gamma-", "gamma", "gamma"),
+            ("<!-- hidden --> Title", "-title", "-title", "title", "title"),
         ];
-        for (slug_text, github, kramdown_gfm, python_markdown) in cases {
+        for (slug_text, github, kramdown_gfm, python_markdown, forgejo) in cases {
             assert_eq!(
                 AnchorStyle::GitHub.generate_fragment(slug_text),
                 github,
@@ -102,6 +108,11 @@ mod tests {
                 python_markdown,
                 "python-markdown {slug_text:?}"
             );
+            assert_eq!(
+                AnchorStyle::Forgejo.generate_fragment(slug_text),
+                forgejo,
+                "forgejo {slug_text:?}"
+            );
         }
     }
 
@@ -109,6 +120,7 @@ mod tests {
     fn test_anchor_style_serde() {
         // Test serialization (uses primary names)
         assert_eq!(serde_json::to_string(&AnchorStyle::GitHub).unwrap(), "\"github\"");
+        assert_eq!(serde_json::to_string(&AnchorStyle::Forgejo).unwrap(), "\"forgejo\"");
         assert_eq!(
             serde_json::to_string(&AnchorStyle::KramdownGfm).unwrap(),
             "\"kramdown-gfm\""
@@ -123,6 +135,10 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<AnchorStyle>("\"github\"").unwrap(),
             AnchorStyle::GitHub
+        );
+        assert_eq!(
+            serde_json::from_str::<AnchorStyle>("\"forgejo\"").unwrap(),
+            AnchorStyle::Forgejo
         );
         assert_eq!(
             serde_json::from_str::<AnchorStyle>("\"kramdown-gfm\"").unwrap(),
@@ -159,6 +175,17 @@ mod tests {
     }
 
     #[test]
+    fn test_forgejo_issue_1109_examples() {
+        for (heading, expected) in [
+            ("1.2 Foo bar", "1-2-foo-bar"),
+            ("CI/CD Migration", "ci-cd-migration"),
+            ("The End - yay", "the-end-yay"),
+        ] {
+            assert_eq!(AnchorStyle::Forgejo.generate_fragment(heading), expected, "{heading:?}");
+        }
+    }
+
+    #[test]
     fn test_anchor_style_differences() {
         let test_cases = [
             "cbrown --> sbrown: --unsafe-paths",
@@ -169,12 +196,14 @@ mod tests {
 
         for case in test_cases {
             let github = AnchorStyle::GitHub.generate_fragment(case);
+            let forgejo = AnchorStyle::Forgejo.generate_fragment(case);
             let kramdown_gfm = AnchorStyle::KramdownGfm.generate_fragment(case);
             let kramdown = AnchorStyle::Kramdown.generate_fragment(case);
             let python_md = AnchorStyle::PythonMarkdown.generate_fragment(case);
 
             // Each style should produce a valid non-empty result
             assert!(!github.is_empty(), "GitHub style failed for: {case}");
+            assert!(!forgejo.is_empty(), "Forgejo style failed for: {case}");
             assert!(!kramdown_gfm.is_empty(), "KramdownGfm style failed for: {case}");
             assert!(!kramdown.is_empty(), "Kramdown style failed for: {case}");
             assert!(!python_md.is_empty(), "PythonMarkdown style failed for: {case}");
