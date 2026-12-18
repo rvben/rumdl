@@ -141,6 +141,18 @@ mod tests {
     }
 
     #[test]
+    fn test_allow_single_char_with_surrounding_whitespace() {
+        let config: MD088Config = toml::from_str(
+            r#"
+            allow = [" U+2019 ", " ’ "]
+            "#,
+        )
+        .unwrap();
+
+        assert_eq!(config.allow, HashSet::from(['\u{2019}']));
+    }
+
+    #[test]
     fn test_invalid_allow_codepoint_rejected() {
         let err = toml::from_str::<MD088Config>(
             r#"

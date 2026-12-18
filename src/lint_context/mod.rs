@@ -385,6 +385,8 @@ pub struct LintContext<'a> {
     unresolved_images: Vec<ParsedImage<'a>>,            // Image reference candidates with no definition (literal text)
     broken_links: Vec<BrokenLinkInfo>,                  // Broken/undefined references
     footnote_definition_labels: Vec<String>,
+    /// Disjoint outer definitions, in zero-based line coordinates.
+    pub(crate) footnote_lines: Vec<std::ops::Range<usize>>,
     resolved_footnote_labels: OnceLock<HashSet<String>>,
     footnote_refs: Vec<FootnoteRef>,   // Pre-parsed footnote references
     reference_defs: Vec<ReferenceDef>, // Reference definitions
@@ -408,6 +410,7 @@ pub struct LintContext<'a> {
     source_emphasis: Vec<SourceEmphasisSpan>,
     mdx_sentence_delimiters: Option<Vec<(usize, usize, usize)>>,
     emphasis_spans_cache: OnceLock<Arc<Vec<EmphasisSpan>>>, // Lazy-loaded emphasis spans
+    emphasis_by_end_cache: OnceLock<Vec<usize>>,            // Lazy-loaded indices of source_emphasis, by end offset
     bare_urls_cache: OnceLock<Arc<Vec<BareUrl>>>,           // Lazy-loaded bare URLs
     has_mixed_list_nesting_cache: OnceLock<bool>, // Cached result for mixed ordered/unordered list nesting detection
     html_comment_ranges: Vec<crate::utils::skip_context::ByteRange>, // Pre-computed HTML comment ranges
@@ -673,6 +676,38 @@ impl<'a> LintContext<'a> {
         finish(structure)
     }
 
+    /// A fence in an extension can hide the next opener, making its
+    /// closer look like an opener through EOF. Resolve the whole body
+    /// together so code ranges, inline spans and line flags agree.
+    pub(crate) fn kramdown_reflow_context(&self) -> Option<Self> {
+        if !self.flavor.supports_kramdown_syntax() || !self.lines.iter().any(|line| line.in_kramdown_extension_block) {
+            return None;
+        }
+        let extensions: Vec<_> = self.lines.iter().map(|line| line.in_kramdown_extension_block).collect();
+        let masked = line_computation::mask_kramdown_extension_lines(self.content, &self.line_offsets, &extensions);
+        Some(self.masked_reflow_context(&masked))
+    }
+
+    /// The block parser and the footnote pass must agree about which
+    /// delimiters are active. All line slices still refer to the source.
+    pub(crate) fn masked_reflow_context(&self, masked: &str) -> Self {
+        let parsed = document_parser::ParsedDocument::parse_masked(
+            self.content,
+            masked,
+            &self.line_offsets,
+            self.front_matter_end,
+        );
+        let (structure, finish) = Self::prepare_with_footnotes(
+            self.content,
+            self.flavor,
+            self.source_file.clone(),
+            None,
+            Some(parsed),
+            masked,
+        );
+        finish(structure)
+    }
+
     /// Mask Kramdown extensions for paragraph selection. Use the resolved
     /// line flags so example tags in code and HTML comments stay literal.
     pub(crate) fn kramdown_reflow_input(content: &'a str) -> (String, Vec<bool>) {
@@ -692,6 +727,20 @@ impl<'a> LintContext<'a> {
         source_file: Option<PathBuf>,
         handoff: Option<document_parser::handoff::OwnedParsedDocument>,
         proof_parsed: Option<document_parser::ParsedDocument<'a>>,
+    ) -> (
+        NativePreparedStructure<'a>,
+        impl FnOnce(NativePreparedStructure<'a>) -> Self,
+    ) {
+        Self::prepare_with_footnotes(content, flavor, source_file, handoff, proof_parsed, content)
+    }
+
+    fn prepare_with_footnotes(
+        content: &'a str,
+        flavor: MarkdownFlavor,
+        source_file: Option<PathBuf>,
+        handoff: Option<document_parser::handoff::OwnedParsedDocument>,
+        proof_parsed: Option<document_parser::ParsedDocument<'a>>,
+        footnote_input: &str,
     ) -> (
         NativePreparedStructure<'a>,
         impl FnOnce(NativePreparedStructure<'a>) -> Self,
@@ -1069,10 +1118,17 @@ impl<'a> LintContext<'a> {
         // footnote continuation lines as indented code blocks.
 
         let mut footnote_definition_labels = Vec::new();
+        let mut footnote_lines = Vec::new();
         let footnote_code_blocks = profile_section!(
             "Footnote definitions",
             profile,
-            detect_footnote_definitions(content, &mut lines, &line_offsets, &mut footnote_definition_labels)
+            detect_footnote_definitions(
+                footnote_input,
+                &mut lines,
+                &line_offsets,
+                &mut footnote_definition_labels,
+                &mut footnote_lines
+            )
         );
 
         // Filter code_blocks to remove false positives from footnote continuation content.
@@ -2105,6 +2161,7 @@ impl<'a> LintContext<'a> {
                 footnote_refs,
                 reference_defs,
                 footnote_definition_labels,
+                footnote_lines,
                 resolved_footnote_labels: OnceLock::new(),
                 reference_defs_map: OnceLock::new(),
                 definition_candidates,
@@ -2132,6 +2189,7 @@ impl<'a> LintContext<'a> {
                     .as_mut()
                     .map(|mdx| std::mem::take(&mut mdx.sentence_delimiters)),
                 emphasis_spans_cache: OnceLock::new(),
+                emphasis_by_end_cache: OnceLock::new(),
                 bare_urls_cache: OnceLock::new(),
                 has_mixed_list_nesting_cache: OnceLock::new(),
                 html_comment_ranges,
@@ -2574,6 +2632,34 @@ impl<'a> LintContext<'a> {
 
     pub(crate) fn source_emphasis_spans(&self) -> &[SourceEmphasisSpan] {
         &self.source_emphasis
+    }
+
+    /// Emphasis whose opening delimiter starts at an offset in `offsets`.
+    pub(crate) fn emphasis_starting_in(&self, offsets: std::ops::Range<usize>) -> &[SourceEmphasisSpan] {
+        // The parser reports emphasis in the order it opens.
+        let first = self
+            .source_emphasis
+            .partition_point(|span| span.byte_offset < offsets.start);
+        let rest = &self.source_emphasis[first..];
+        &rest[..rest.partition_point(|span| span.byte_offset < offsets.end)]
+    }
+
+    /// Emphasis whose closing delimiter ends at an offset in `offsets`.
+    pub(crate) fn emphasis_ending_in(
+        &self,
+        offsets: std::ops::Range<usize>,
+    ) -> impl Iterator<Item = &SourceEmphasisSpan> {
+        let spans = &self.source_emphasis;
+        let by_end = self.emphasis_by_end_cache.get_or_init(|| {
+            let mut indices: Vec<usize> = (0..spans.len()).collect();
+            indices.sort_by_key(|&index| spans[index].byte_end);
+            indices
+        });
+        let first = by_end.partition_point(|&index| spans[index].byte_end < offsets.start);
+        by_end[first..]
+            .iter()
+            .map(|&index| &spans[index])
+            .take_while(move |span| span.byte_end < offsets.end)
     }
 
     /// Materialize owned emphasis spans from the shared source records on first access.
@@ -3261,6 +3347,11 @@ impl<'a> LintContext<'a> {
         idx > 0 && byte_pos < tags[idx - 1].byte_end
     }
 
+    /// Complete template expressions and statements in source order.
+    pub(crate) fn jinja_ranges(&self) -> &[(usize, usize)] {
+        &self.jinja_ranges
+    }
+
     /// Check if a byte position is within a Jinja template ({{ }} or {% %}). O(log n).
     pub fn is_in_jinja_range(&self, byte_pos: usize) -> bool {
         Self::binary_search_ranges(&self.jinja_ranges, byte_pos)
@@ -3739,6 +3830,86 @@ impl<'a> LintContext<'a> {
         ))
     }
 
+    /// The line (1-indexed) of the first item of the list that holds the item on
+    /// `line_num`, when that list is written inside a JSX element.
+    ///
+    /// A component's content starts at whatever column its author chose, and
+    /// MDX has no indented code to make that column significant, so a list
+    /// inside one is measured from where its first item stands rather than from
+    /// the margin. `None` for an item outside JSX, in a quote, in a flavor
+    /// without JSX, or one whose list starts outside the element.
+    #[must_use]
+    pub fn jsx_list_root(&self, line_num: usize) -> Option<usize> {
+        if !self.flavor.supports_jsx() {
+            return None;
+        }
+        // An item is in the content of a JSX element when the element opened on
+        // an earlier line; an inline element on the item's own line does not count.
+        let in_content = |line: usize| {
+            // A quote that starts in the first column wraps the component, so its
+            // items are measured after the `> ` prefix like any other; a quote
+            // indented with the component is content of the component instead.
+            let jsx = |n: usize, quote_allowed: bool| {
+                n >= 1
+                    && self.lines.get(n - 1).is_some_and(|info| {
+                        info.in_jsx_block
+                            && (quote_allowed || info.blockquote.as_ref().is_none_or(|quote| quote.marker_column == 0))
+                    })
+            };
+            // The line above may be a quoted line: a list starts right after it.
+            jsx(line, false) && jsx(line - 1, true)
+        };
+        let block = self.list_blocks.get(
+            self.list_blocks
+                .partition_point(|block| block.start_line <= line_num)
+                .checked_sub(1)?,
+        )?;
+        let at = block.item_lines.binary_search(&line_num).ok()?;
+        if !in_content(line_num) {
+            return None;
+        }
+        // A tag line that opens or closes an element between two items puts them
+        // in different elements; a self-closing tag leaves them in the same one.
+        let separated = |from: usize, to: usize| {
+            self.lines[from..to - 1]
+                .iter()
+                .any(|info| info.is_mdx_flow && !info.content(self.content).trim_end().ends_with("/>"))
+        };
+        let mut root = line_num;
+        for &prev in block.item_lines[..at].iter().rev() {
+            if !in_content(prev) || separated(prev, root) {
+                break;
+            }
+            root = prev;
+        }
+        Some(root)
+    }
+
+    /// The width of the quote prefix (`> `) that a list item line carries when
+    /// the quote wraps its JSX component; list columns are measured after it.
+    #[must_use]
+    pub fn jsx_list_quote_prefix_width(&self, line_num: usize) -> usize {
+        let Some(info) = self.lines.get(line_num.wrapping_sub(1)) else {
+            return 0;
+        };
+        let Some(quote) = info.blockquote.as_ref() else {
+            return 0;
+        };
+        // Each quote level is a `>` and at most one space or tab after it.
+        let mut width = quote.marker_column;
+        let mut chars = info.content(self.content).chars().skip(width).peekable();
+        for _ in 0..quote.nesting_level {
+            if chars.next() != Some('>') {
+                break;
+            }
+            width += 1;
+            if chars.next_if(|c| matches!(c, ' ' | '\t')).is_some() {
+                width += 1;
+            }
+        }
+        width
+    }
+
     /// Borrow the document's parsed list blocks and their item iterators.
     #[must_use]
     pub fn parsed_list_blocks(&self) -> ParsedListBlocks<'_> {
@@ -3751,6 +3922,17 @@ impl<'a> LintContext<'a> {
     #[must_use]
     pub fn list_block_item_groups(&self, block: &ListBlock) -> Vec<Vec<usize>> {
         list_blocks::item_lines_by_list(self.content, &self.lines, block)
+    }
+
+    /// The list depth of every list item line in the document as `(line,
+    /// depth)`: how many lists enclose the list the item sits in, as
+    /// CommonMark nests containers (an item nests in the item whose content
+    /// column it reaches, whatever width that is written with). Ordered lists
+    /// count. The whole document is walked at once, because the block tracker
+    /// may end a block before a list that is nested in its last item.
+    #[must_use]
+    pub fn list_item_depths(&self) -> Vec<(usize, usize)> {
+        list_blocks::item_depths(self.content, &self.lines, &self.list_blocks)
     }
 
     /// Whether the document contains any parsed list items.
@@ -3964,6 +4146,7 @@ fn detect_footnote_definitions(
     lines: &mut [types::LineInfo],
     line_offsets: &[usize],
     labels: &mut Vec<String>,
+    definitions: &mut Vec<std::ops::Range<usize>>,
 ) -> Vec<(usize, usize)> {
     use pulldown_cmark::{CodeBlockKind, Event, Parser, Tag, TagEnd};
 
@@ -4012,6 +4195,16 @@ fn detect_footnote_definitions(
         let start_line = byte_to_line(start);
         let end_line = line_offsets.partition_point(|&offset| offset < end).min(lines.len());
 
+        // The end of a parsed definition can include the indentation
+        // before the next marker. Keep both parts of a shared line in
+        // one scan, leaving definitions on distinct lines independent.
+        if let Some(outer) = definitions.last_mut()
+            && start_line < outer.end
+        {
+            outer.end = outer.end.max(end_line);
+        } else if start_line < end_line {
+            definitions.push(start_line..end_line);
+        }
         for line in &mut lines[start_line..end_line] {
             line.in_footnote_definition = true;
             line.in_code_block = false;

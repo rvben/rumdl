@@ -53,13 +53,16 @@ impl FullLinkTarget {
 
 /// Strip a CommonMark link title from a link target.
 ///
-/// Link titles start after whitespace followed by `"`, `'`, or `(`.
+/// Link titles start after an ASCII space or tab followed by `"`, `'`, or `(`.
 /// E.g., `guide.md "My Title"` -> `guide.md`
 fn strip_link_title(target: &str) -> &str {
-    for (i, _) in target.match_indices(' ') {
+    for (i, c) in target.char_indices() {
+        if !matches!(c, ' ' | '\t') {
+            continue;
+        }
         let after = &target[i + 1..];
         if after.starts_with('"') || after.starts_with('\'') || after.starts_with('(') {
-            return target[..i].trim_end();
+            return target[..i].trim_end_matches([' ', '\t']);
         }
     }
     target
@@ -1624,6 +1627,17 @@ mod tests {
     }
 
     #[test]
+    fn test_detect_full_link_target_preserves_nbsp_in_filename() {
+        let text = "See [link](guide\u{00A0}(v2).md) here.";
+        let position = Position { line: 0, character: 14 };
+        let result = detect_full_link_target(text, position);
+        assert!(result.is_some());
+        let link = result.unwrap();
+        assert_eq!(link.file_path, "guide\u{00A0}(v2).md");
+        assert_eq!(link.anchor, "");
+    }
+
+    #[test]
     fn test_detect_full_link_target_with_title_and_anchor() {
         let text = r#"See [link](guide.md#install "Install Guide") here."#;
         let position = Position { line: 0, character: 14 };
@@ -1654,6 +1668,11 @@ mod tests {
         let link = result.unwrap();
         assert_eq!(link.file_path, "guide.md");
         assert_eq!(link.anchor, "install");
+    }
+
+    #[test]
+    fn test_strip_link_title_after_tab() {
+        assert_eq!(strip_link_title("file.md\t\"Title\""), "file.md");
     }
 
     #[test]

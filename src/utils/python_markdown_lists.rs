@@ -53,8 +53,21 @@ enum Tag {
     Admonition,
     List,
     Li,
+    Dl,
+    Dd,
+    Boundary,
     P,
     Pre,
+}
+
+impl Tag {
+    fn is_item(self) -> bool {
+        matches!(self, Self::Li | Self::Dd)
+    }
+
+    fn is_list(self) -> bool {
+        matches!(self, Self::List | Self::Dl)
+    }
 }
 
 struct Node {
@@ -79,6 +92,7 @@ enum State {
 struct Parser {
     /// Source lines with a block opener at the margin of their rendered container.
     directive_lines: Option<Vec<bool>>,
+    bodies: Option<Vec<BodyLine>>,
     nodes: Vec<Node>,
     state: Vec<State>,
     kinds: Vec<Vec<Leaf>>,
@@ -95,6 +109,37 @@ struct Parser {
 
 fn leading_spaces(text: &str) -> usize {
     text.bytes().take_while(|&b| b == b' ').count()
+}
+
+/// The underline starts at the container margin. Python-Markdown
+/// determines the heading level from the first marker.
+pub(crate) fn setext_marker(text: &str) -> bool {
+    let underline = text.trim_end_matches(' ');
+    !underline.is_empty() && underline.bytes().all(|b| matches!(b, b'=' | b'-'))
+}
+
+/// Setext takes priority over a rule and only matches the first
+/// two lines. A rule can split a block at any later line.
+fn body_boundary(lines: &[Ln<'_>]) -> Option<(usize, usize)> {
+    if lines.get(1).is_some_and(|line| setext_marker(line.text)) {
+        return Some((0, 2));
+    }
+    let at = lines.iter().position(|line| {
+        let text = line.text.trim_matches(' ');
+        leading_spaces(line.text) < TAB && is_thematic_break(text) && !text.contains("   ")
+    })?;
+    Some((at, at + 1))
+}
+
+/// The definition processor consumes up to three spaces on each
+/// side of the colon. Further padding belongs to the definition body.
+pub(crate) fn definition_body(text: &str) -> Option<&str> {
+    let indent = leading_spaces(text);
+    if indent >= TAB {
+        return None;
+    }
+    let rest = text[indent..].strip_prefix(": ")?;
+    Some(&rest[leading_spaces(rest).min(2)..])
 }
 
 fn is_admonition_opener(text: &str) -> bool {
@@ -133,6 +178,11 @@ fn marker_len(rest: &str, ordered_ok: bool, bullet_ok: bool) -> Option<usize> {
     }
 }
 
+/// A complete marker word at a possible item boundary.
+pub(crate) fn is_marker(word: &str) -> bool {
+    marker_len(word, true, true) == Some(word.len())
+}
+
 /// `^[ ]{min,max}<marker>[ ]+(.*)`: the text after the marker's spaces.
 fn item_match(text: &str, min: usize, max: usize, ordered_ok: bool, bullet_ok: bool) -> Option<&str> {
     let indent = leading_spaces(text);
@@ -146,6 +196,7 @@ fn item_match(text: &str, min: usize, max: usize, ordered_ok: bool, bullet_ok: b
     (spaces > 0).then(|| &after[spaces..])
 }
 
+/// The item body after up to three spaces of indentation and a list marker.
 fn child_match(text: &str) -> Option<&str> {
     item_match(text, 0, TAB - 1, true, true)
 }
@@ -282,6 +333,7 @@ impl Parser {
     fn new(total_lines: usize) -> Self {
         Parser {
             directive_lines: None,
+            bodies: None,
             nodes: vec![Node {
                 tag: Tag::Root,
                 children: Vec::new(),
@@ -379,8 +431,17 @@ impl Parser {
                 self.run_code(parent, &mut blocks);
             } else if let Some(at) = front.iter().position(|l| l.text.starts_with('#')) {
                 self.run_header(parent, &mut blocks, at);
+            } else if self.bodies.is_some()
+                && let Some(boundary) = body_boundary(front)
+            {
+                self.run_boundaries(parent, &mut blocks, boundary);
             } else if olist_test(front) || ulist_test(front) {
                 self.run_list(parent, &mut blocks);
+            } else if self.bodies.is_some()
+                && let Some(at) = front.iter().position(|l| definition_body(l.text).is_some())
+                && (at > 0 || self.last_child(parent).is_some())
+            {
+                self.run_definition(parent, &mut blocks, at);
             } else if self.directive_lines.is_some()
                 && let Some(at) = front.iter().position(|l| quote_content(l.text).is_some())
             {
@@ -390,6 +451,64 @@ impl Parser {
             }
         }
         self.depth -= 1;
+    }
+
+    /// Advance over successive separators without copying or searching
+    /// the remaining block for ATX headings and directives each time.
+    /// An indented suffix must go through the indent processors first.
+    fn run_boundaries(&mut self, parent: usize, blocks: &mut VecDeque<Block<'_>>, mut boundary: (usize, usize)) {
+        let block = blocks.pop_front().unwrap_or_default();
+        let mut lines = block.as_slice();
+        loop {
+            let (start, end) = boundary;
+            if start > 0 {
+                self.parse_blocks(parent, VecDeque::from([lines[..start].to_vec()]));
+            }
+            self.sub_element(parent, Tag::Boundary);
+            lines = &lines[end..];
+            let Some(first) = lines.first() else { return };
+            if !first.text.is_empty()
+                && !first.text.starts_with("    ")
+                && let Some(next) = body_boundary(lines)
+            {
+                boundary = next;
+            } else {
+                blocks.push_front(lines.to_vec());
+                return;
+            }
+        }
+    }
+
+    /// Each definition is a nested block. Its first line follows
+    /// the marker and later blocks can continue inside the same item.
+    fn run_definition(&mut self, parent: usize, blocks: &mut VecDeque<Block<'_>>, at: usize) {
+        let block = blocks.pop_front().unwrap_or_default();
+        let mut lines = block.into_iter().skip(at);
+        let Some(mut first) = lines.next() else { return };
+        first.text = definition_body(first.text).expect("matched definition marker");
+        let tail: Block<'_> = lines.collect();
+        let lazy = tail.first().is_some_and(|l| {
+            let indent = leading_spaces(l.text);
+            indent < TAB && l.text.as_bytes().get(indent).is_some_and(|&b| b != b':')
+        });
+        let (body, rest) = if lazy { (tail, Vec::new()) } else { detab(tail) };
+        if joined_nonempty(&rest) {
+            blocks.push_front(rest);
+        }
+        let loose = at == 0 && self.last_child(parent).is_some_and(|c| self.tag(c) == Tag::P);
+        if loose {
+            self.nodes[parent].children.pop();
+        }
+        let list = match self.last_child(parent) {
+            Some(c) if self.tag(c) == Tag::Dl => c,
+            _ => self.sub_element(parent, Tag::Dl),
+        };
+        let loose = loose || (at == 0 && self.last_child(list).is_some_and(|dd| self.last_child(dd).is_some()));
+        let item = self.sub_element(list, Tag::Dd);
+        self.state.push(if loose { State::LooseList } else { State::List });
+        let content = std::iter::once(first).chain(body).collect();
+        self.parse_blocks(item, VecDeque::from([content]));
+        self.state.pop();
     }
 
     /// Consecutive quote blocks reuse their quote element, including the list it holds.
@@ -445,7 +564,7 @@ impl Parser {
     fn indent_test(&self, parent: usize, block: &Block<'_>) -> bool {
         starts_with_tab(block)
             && !self.is_state(State::Detabbed)
-            && (self.tag(parent) == Tag::Li || self.last_child(parent).is_some_and(|c| self.tag(c) == Tag::List))
+            && (self.tag(parent).is_item() || self.last_child(parent).is_some_and(|c| self.tag(c).is_list()))
     }
 
     fn get_level(&self, parent: usize, block: &Block<'_>) -> (usize, usize) {
@@ -454,8 +573,8 @@ impl Parser {
         let mut parent = parent;
         while indent_level > level {
             match self.last_child(parent) {
-                Some(child) if matches!(self.tag(child), Tag::List | Tag::Li) => {
-                    if self.tag(child) == Tag::List {
+                Some(child) if self.tag(child).is_list() || self.tag(child).is_item() => {
+                    if self.tag(child).is_list() {
                         level += 1;
                     }
                     parent = child;
@@ -471,18 +590,19 @@ impl Parser {
         let (level, sibling) = self.get_level(parent, &block);
         let block = loose_detab(block, level);
         self.state.push(State::Detabbed);
-        if self.tag(parent) == Tag::Li {
+        if self.tag(parent).is_item() {
             match self.last_child(parent) {
-                Some(c) if self.tag(c) == Tag::List => self.parse_blocks(c, VecDeque::from([block])),
+                Some(c) if self.tag(c).is_list() => self.parse_blocks(c, VecDeque::from([block])),
                 _ => self.parse_blocks(parent, VecDeque::from([block])),
             }
-        } else if self.tag(sibling) == Tag::Li {
+        } else if self.tag(sibling).is_item() {
             self.parse_blocks(sibling, VecDeque::from([block]));
-        } else if let Some(li) = self.last_child(sibling).filter(|&c| self.tag(c) == Tag::Li) {
+        } else if let Some(li) = self.last_child(sibling).filter(|&c| self.tag(c).is_item()) {
             self.wrap_text(li);
             self.parse_chunk(li, &block);
         } else {
-            let li = self.sub_element(sibling, Tag::Li);
+            let tag = if self.tag(sibling) == Tag::Dl { Tag::Dd } else { Tag::Li };
+            let li = self.sub_element(sibling, tag);
             self.parse_blocks(li, VecDeque::from([block]));
         }
         self.state.pop();
@@ -513,6 +633,9 @@ impl Parser {
         let (taken, rest) = detab(block);
         self.record(&taken, |l| (!is_blank(l.text)).then_some(Leaf::Code(pre)));
         for line in taken.iter().filter(|l| !is_blank(l.text)) {
+            if let Some(lines) = &mut self.bodies {
+                lines[line.idx] = BodyLine::Code;
+            }
             if let Some(slot) = self.code_text.get_mut(line.idx) {
                 *slot = Some(line.text.to_owned());
             }
@@ -613,7 +736,7 @@ impl Parser {
             self.parse_blocks(parent, VecDeque::from([block]));
         }
         let id = self.fresh_id();
-        let heading = self.sub_element(parent, Tag::P);
+        let heading = self.sub_element(parent, Tag::Boundary);
         self.nodes[heading].text = Some(id);
         self.record(&rest, |_| Some(Leaf::Heading(id)));
         if !after.is_empty() {
@@ -655,6 +778,14 @@ impl Parser {
             for line in &block {
                 lines[line.idx] =
                     !line.text.starts_with("    ") && line.text.trim_start_matches(' ').starts_with("///");
+            }
+        }
+        if let Some(lines) = &mut self.bodies {
+            for line in &block {
+                lines[line.idx] = BodyLine::Paragraph {
+                    first: block[0].idx,
+                    len: line.text.len(),
+                };
             }
         }
         self.record(&block, |l| (!is_blank(l.text)).then_some(Leaf::Para(id)));
@@ -781,8 +912,16 @@ impl Parser {
     }
 }
 
-fn parse_source(source: &Source<'_>, track_directive_lines: bool) -> Option<Parser> {
-    let prepared = preprocess(source, track_directive_lines);
+#[derive(Clone, Copy)]
+enum Track {
+    Lists,
+    Directives,
+    Bodies,
+}
+
+fn parse_source(source: &Source<'_>, track: Track) -> Option<Parser> {
+    let containers = !matches!(track, Track::Lists);
+    let prepared = preprocess(source, containers);
     let lines: Vec<_> = prepared.iter().map(|(idx, text)| Ln { idx: *idx, text }).collect();
     // Every nesting level re-measures the indentation of the lines below it, so
     // the work grows with the square of the indentation; a document past the
@@ -798,8 +937,11 @@ fn parse_source(source: &Source<'_>, track_directive_lines: bool) -> Option<Pars
         return None;
     }
     let mut parser = Parser::new(source.lines.len());
-    if track_directive_lines {
+    if containers {
         parser.directive_lines = Some(vec![false; source.lines.len()]);
+    }
+    if matches!(track, Track::Bodies) {
+        parser.bodies = Some(vec![BodyLine::Other; source.lines.len()]);
     }
     let blocks = split_blocks(&lines);
     parser.parse_blocks(0, blocks);
@@ -808,7 +950,7 @@ fn parse_source(source: &Source<'_>, track_directive_lines: bool) -> Option<Pars
 
 /// Per source line, what the parser produced.
 fn line_model(source: &Source<'_>) -> Option<LineModel> {
-    let parser = parse_source(source, false)?;
+    let parser = parse_source(source, Track::Lists)?;
     let (paras, codes) = parser.leaf_depths();
     let item_depth = parser
         .kinds
@@ -829,9 +971,26 @@ fn line_model(source: &Source<'_>) -> Option<LineModel> {
     })
 }
 
+/// Container-relative lines for Markdown block processors.
+#[derive(Clone, Copy)]
+pub(crate) enum BodyLine {
+    /// The suffix of the expanded line that remains after the container
+    /// margins. A definition may span several lines of one paragraph.
+    Paragraph {
+        first: usize,
+        len: usize,
+    },
+    Code,
+    Other,
+}
+
+pub(crate) fn body_lines(source: &Source<'_>) -> Option<Vec<BodyLine>> {
+    parse_source(source, Track::Bodies)?.bodies
+}
+
 /// PyMdown block, admonition and tab openers after container margins are removed.
 pub(crate) fn directive_lines(source: &Source<'_>) -> Option<Vec<bool>> {
-    parse_source(source, true)?.directive_lines
+    parse_source(source, Track::Directives)?.directive_lines
 }
 
 /// Whether the parser reads each line as the start of a list item. `None`

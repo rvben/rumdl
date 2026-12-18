@@ -11,16 +11,19 @@ use crate::utils::regex_cache::{IMAGE_REF_PATTERN, LINK_REF_PATTERN, URL_PATTERN
 use crate::utils::table_utils::TableUtils;
 use crate::utils::text_reflow::{
     BlockquoteLineData, blockquote_continuation_style, code_span_crosses_last_break, code_span_runs_into_indentation,
-    dominant_blockquote_prefix, is_self_contained_display_math_line, join_double_spaced_sentence_lines,
+    dominant_blockquote_prefix, has_hard_break, is_self_contained_display_math_line, join_double_spaced_sentence_lines,
     join_sentence_lines, join_soft_break_lines, reflow_blockquote_with_footnotes, semantic_sentence_count,
     split_into_sentences_with_link_text, trim_breakable_whitespace,
 };
 use pulldown_cmark::LinkType;
+use std::collections::HashSet;
 use toml;
 
 mod block_builder;
+mod footnotes;
 mod front_matter;
 mod helpers;
+mod layout;
 pub mod md013_config;
 use crate::rules::md030_list_marker_space::MD030Config;
 use crate::utils::html_block::opens_tag_line_html_block;
@@ -28,11 +31,11 @@ use crate::utils::is_template_directive_only;
 use crate::utils::list_indent_shift::is_lazy_continuation;
 use block_builder::{Block, BlockBuilder};
 use helpers::{
-    ends_in_bare_list_marker, extract_list_marker_and_content, has_hard_break, holds_only_container_markers,
-    is_github_alert_marker, is_horizontal_rule, is_html_only_line, is_list_item, is_setext_heading_text_line,
-    is_setext_underline_content, is_standalone_link_or_image_line, is_unwrappable_line, item_owns_lines_from,
-    marker_line_opens_non_paragraph, markers_padded_with_tab, may_be_link_ref_def, source_list_marker,
-    split_into_segments, standalone_link_ends_paragraph, trim_preserving_hard_break,
+    ends_in_bare_list_marker, extract_list_marker_and_content, holds_only_container_markers, is_github_alert_marker,
+    is_horizontal_rule, is_html_only_line, is_list_item, is_setext_heading_text_line, is_setext_underline_content,
+    is_standalone_link_or_image_line, is_unwrappable_line, item_owns_lines_from, marker_line_opens_non_paragraph,
+    markers_padded_with_tab, may_be_link_ref_def, source_list_marker, split_into_segments,
+    standalone_link_ends_paragraph, trim_preserving_hard_break,
 };
 pub use md013_config::MD013Config;
 use md013_config::{CjkSoftBreak, LengthMode, ReflowMode};
@@ -40,6 +43,23 @@ use md013_config::{CjkSoftBreak, LengthMode, ReflowMode};
 #[cfg(test)]
 mod tests;
 use unicode_width::UnicodeWidthStr;
+
+/// Manual actions target the prose under the selected diagnostics.
+/// A single container replacement can also span untouched paragraphs
+/// and code, so its byte range cannot identify those targets.
+#[derive(Default)]
+struct ReflowTargets<'a> {
+    selected: Option<&'a HashSet<usize>>,
+    eligible: HashSet<usize>,
+}
+
+impl ReflowTargets<'_> {
+    fn record(&mut self, numbers: impl IntoIterator<Item = usize>) {
+        if self.selected.is_some() {
+            self.eligible.extend(numbers);
+        }
+    }
+}
 
 #[derive(Clone, Default)]
 pub struct MD013LineLength {
@@ -80,7 +100,7 @@ fn is_potential_mdg_step(ctx: &crate::lint_context::LintContext, line_num: usize
 /// row by the GFM grammar instead, in whatever container the line sits:
 /// a delimiter row holds no `>`, so stripping every leading `>` and space
 /// leaves the row itself.
-fn gfm_table_lines(ctx: &crate::lint_context::LintContext) -> Vec<bool> {
+fn gfm_table_lines(ctx: &crate::lint_context::LintContext, parsed_items: &[std::ops::Range<usize>]) -> Vec<bool> {
     let lines = &ctx.lines;
     let text = |idx: usize| lines[idx].content(ctx.content).trim_start_matches([' ', '\t', '>']);
     // The `>` markers and the width of the whole run of markers and
@@ -111,6 +131,20 @@ fn gfm_table_lines(ctx: &crate::lint_context::LintContext) -> Vec<bool> {
         // another number of `>` markers, or short of the delimiter row's
         // column, is a lazy line, which only a paragraph takes in.
         let (quotes, column) = prefix(idx);
+        // In a footnote, up to three spaces after the four structural
+        // columns are delimiter padding. Nested list items and quotes
+        // have their own content columns.
+        let note_end = if quotes == 0 && lines[idx].in_footnote_definition && (4..8).contains(&lines[idx].visual_indent)
+        {
+            let offset = lines[idx].byte_offset + lines[idx].indent;
+            let note = ctx.footnote_lines.partition_point(|range| range.end <= idx);
+            ctx.footnote_lines
+                .get(note)
+                .filter(|range| range.contains(&header) && !in_parsed_item(parsed_items, offset))
+                .map(|range| range.end)
+        } else {
+            None
+        };
         for (body, flag) in flags.iter_mut().enumerate().skip(idx + 1) {
             let (body_quotes, body_column) = prefix(body);
             if opaque(body)
@@ -118,7 +152,10 @@ fn gfm_table_lines(ctx: &crate::lint_context::LintContext) -> Vec<bool> {
                 || lines[body].heading.is_some()
                 || text(body).is_empty()
                 || body_quotes != quotes
-                || body_column < column
+                || match note_end {
+                    Some(end) => body >= end || lines[body].visual_indent < 4,
+                    None => body_column < column,
+                }
             {
                 break;
             }
@@ -126,6 +163,11 @@ fn gfm_table_lines(ctx: &crate::lint_context::LintContext) -> Vec<bool> {
         }
     }
     flags
+}
+
+fn in_parsed_item(items: &[std::ops::Range<usize>], offset: usize) -> bool {
+    let idx = items.partition_point(|range| range.start <= offset);
+    idx > 0 && items[idx - 1].contains(&offset)
 }
 
 /// Whether line `line_num` (1-based) is touched on either boundary by a code
@@ -597,6 +639,8 @@ impl Rule for MD013LineLength {
     }
 
     fn check(&self, ctx: &crate::lint_context::LintContext) -> LintResult {
+        let resolved = ctx.kramdown_reflow_context();
+        let ctx = resolved.as_ref().unwrap_or(ctx);
         // Use pre-parsed inline config from LintContext
         let config_override = ctx.inline_config().get_rule_config("MD013");
 
@@ -1088,71 +1132,7 @@ impl Rule for MD013LineLength {
 
         // If reflow is enabled, generate paragraph-based fixes
         if effective_config.reflow {
-            let paragraph_warnings = self.generate_paragraph_fixes(ctx, &effective_config, lines);
-            let table_lines = gfm_table_lines(ctx);
-            // Merge paragraph warnings with line warnings, removing duplicates
-            for mut pw in paragraph_warnings {
-                // A list or quote can span a comment even when its first
-                // line is visible. Keep the line warning without this edit.
-                if pw
-                    .fix
-                    .as_ref()
-                    .is_some_and(|fix| ctx.overlaps_obsidian_comment(fix.range.start, fix.range.end))
-                {
-                    continue;
-                }
-                if ctx.flavor == crate::config::MarkdownFlavor::MDG
-                    && (pw.line..=pw.end_line).any(|line_number| is_potential_mdg_step(ctx, line_number))
-                {
-                    // Keep reporting the excessive line, but do not offer a fix
-                    // whose replacement would split a Gherkin step across lines.
-                    pw.fix = None;
-                }
-                if (pw.line..=pw.end_line).any(|line_number| {
-                    let idx = line_number - 1;
-                    table_lines.get(idx).copied().unwrap_or(false) && !ctx.lines[idx].in_table_block
-                }) {
-                    // A table rumdl's table detection does not see is no
-                    // paragraph to reformat: rewrapping its header or joining
-                    // its rows would turn it back into prose, or into a
-                    // different table. The line warnings stand as they would
-                    // for any table.
-                    continue;
-                }
-                // The inline-config filter judges a warning by the lines it is
-                // reported on, and default mode reports one over-long line while
-                // its fix replaces the whole paragraph. So the fix is judged here,
-                // by the lines its byte range covers: when one of them is disabled
-                // the fix is withheld and the warning stays, which keeps an
-                // over-long enabled line reported. The range is end-exclusive, so
-                // the line starting where it ends is not one of them. A line
-                // that a line-scoped directive exempts from another rule counts
-                // too: rewrapping would move its text off the line the
-                // directive covers and the other rule would report it again.
-                let fix_rewrites_disabled_line = pw.fix.as_ref().is_some_and(|fix| {
-                    let first_line = ctx.line_number_at_offset(fix.range.start);
-                    let last_byte = fix.range.end.saturating_sub(1).max(fix.range.start);
-                    let last_line = ctx.line_number_at_offset(last_byte);
-                    (first_line..=last_line).any(|line_number| {
-                        ctx.inline_config().is_rule_disabled(self.name(), line_number)
-                            || ctx.inline_config().has_line_scoped_disable(line_number)
-                    })
-                });
-                if fix_rewrites_disabled_line {
-                    pw.fix = None;
-                }
-                // Span-reported paragraph warnings touching a disabled line still
-                // reach inline-config filtering for disable-comment accounting.
-                // Keep the original per-line warnings in that case so enabled
-                // over-long lines remain visible after the span warning is filtered.
-                let touches_disabled_line = (pw.line..=pw.end_line)
-                    .any(|line_number| ctx.inline_config().is_rule_disabled(self.name(), line_number));
-                if !touches_disabled_line {
-                    // Remove any line warnings that overlap with this paragraph
-                    warnings.retain(|w| w.line < pw.line || w.line > pw.end_line);
-                }
-                warnings.push(pw);
-            }
+            self.add_reflow_warnings(ctx, &effective_config, &mut warnings, None);
         }
 
         Ok(warnings)
@@ -1218,13 +1198,7 @@ impl Rule for MD013LineLength {
     where
         Self: Sized,
     {
-        let rule_config = MD013Config::from_document_config(config);
-        let mut rule = Self::from_config_struct(rule_config);
-        // Pull list-marker spacing from MD030 (via the shared serde config loader)
-        // so reflow rewrites list items with the configured spacing rather than a
-        // hard-coded single space.
-        rule.list_spacing = crate::rule_config_serde::load_rule_config::<MD030Config>(config);
-        Box::new(rule)
+        Box::new(Self::configured(config))
     }
 }
 
@@ -2119,13 +2093,151 @@ impl MD013LineLength {
         (Some(warning), next_idx)
     }
 
+    fn configured(config: &crate::config::Config) -> Self {
+        let rule_config = MD013Config::from_document_config(config);
+        let mut rule = Self::from_config_struct(rule_config);
+        // Pull list-marker spacing from MD030 (via the shared serde config loader)
+        // so reflow rewrites list items with the configured spacing rather than a
+        // hard-coded single space.
+        rule.list_spacing = crate::rule_config_serde::load_rule_config::<MD030Config>(config);
+        rule
+    }
+
+    /// Manual editor actions use the same document plan and vetoes as automatic
+    /// fixes. When automatic reflow is on, a missing fix is already a decision.
+    #[cfg(feature = "native")]
+    pub(crate) fn manual_reflow(
+        config: &crate::config::Config,
+        flavor: crate::config::MarkdownFlavor,
+        text: &str,
+        selected: &HashSet<usize>,
+    ) -> (Vec<crate::rule::Fix>, HashSet<usize>) {
+        let mut rule = Self::configured(config);
+        if rule.config.reflow {
+            return Default::default();
+        }
+        rule.config.reflow = true;
+        let ctx = crate::lint_context::LintContext::new(text, flavor, None);
+        let mut warnings = Vec::new();
+        let resolved = ctx.kramdown_reflow_context();
+        let eligible = rule.add_reflow_warnings(
+            resolved.as_ref().unwrap_or(&ctx),
+            &rule.config,
+            &mut warnings,
+            Some(selected),
+        );
+        (warnings.into_iter().filter_map(|w| w.fix).collect(), eligible)
+    }
+
+    fn add_reflow_warnings(
+        &self,
+        ctx: &crate::lint_context::LintContext,
+        config: &MD013Config,
+        warnings: &mut Vec<LintWarning>,
+        selected: Option<&HashSet<usize>>,
+    ) -> HashSet<usize> {
+        let resolved = footnotes::enclosing_fences(ctx);
+        let ctx = resolved.as_ref().unwrap_or(ctx);
+        let mut targets = ReflowTargets {
+            selected,
+            ..Default::default()
+        };
+        let mut retained_lines = HashSet::new();
+        let plan = layout::ReflowPlan::new(ctx);
+        let table_lines = &plan.blocks.tables;
+        let paragraph_warnings =
+            self.generate_paragraph_fixes(ctx, config, ctx.raw_lines(), &plan, &mut retained_lines, &mut targets);
+        let conflicts = plan.conflicts(ctx, paragraph_warnings.iter().filter_map(|pw| pw.fix.as_ref()));
+        // Merge paragraph warnings with line warnings, removing duplicates
+        for mut pw in paragraph_warnings {
+            // Keep the original line warnings if the assembled changes
+            // would alter a protected block or an abbreviation.
+            if pw.fix.as_ref().is_some_and(|fix| conflicts.contains(&fix.range.start)) {
+                continue;
+            }
+            // A list or quote can span a comment even when its first
+            // line is visible. Keep the line warning without this edit.
+            if pw
+                .fix
+                .as_ref()
+                .is_some_and(|fix| ctx.overlaps_obsidian_comment(fix.range.start, fix.range.end))
+            {
+                continue;
+            }
+            // A diagnostic may start after a table or directive that its
+            // edit covers. Test the original byte range before clearing a fix.
+            let affected_lines = pw.fix.as_ref().map_or(pw.line..=pw.end_line, |fix| {
+                let first = ctx.line_number_at_offset(fix.range.start);
+                let last_byte = fix.range.end.saturating_sub(1).max(fix.range.start);
+                first..=ctx.line_number_at_offset(last_byte)
+            });
+            if ctx.flavor == crate::config::MarkdownFlavor::MDG
+                && affected_lines
+                    .clone()
+                    .any(|line_number| is_potential_mdg_step(ctx, line_number))
+            {
+                // Keep reporting the excessive line, but do not offer a fix
+                // whose replacement would split a Gherkin step across lines.
+                pw.fix = None;
+            }
+            if affected_lines.clone().any(|line_number| {
+                let idx = line_number - 1;
+                table_lines.get(idx).copied().unwrap_or(false)
+                    && !ctx.lines[idx].in_table_block
+                    && !retained_lines.contains(&line_number)
+            }) {
+                // A table rumdl's table detection does not see is no
+                // paragraph to reformat: rewrapping its header or joining
+                // its rows would turn it back into prose, or into a
+                // different table. The line warnings stand as they would
+                // for any table.
+                continue;
+            }
+            // The inline-config filter judges a warning by the lines it is
+            // reported on, and default mode reports one over-long line while
+            // its fix replaces the whole paragraph. So the fix is judged here,
+            // by the lines its byte range covers: when one of them is disabled
+            // the fix is withheld and the warning stays, which keeps an
+            // over-long enabled line reported. The range is end-exclusive, so
+            // the line starting where it ends is not one of them. A line
+            // that a line-scoped directive exempts from another rule counts
+            // too: rewrapping would move its text off the line the
+            // directive covers and the other rule would report it again.
+            let fix_rewrites_disabled_line = pw.fix.is_some()
+                && affected_lines.clone().any(|line_number| {
+                    ctx.inline_config().is_rule_disabled(self.name(), line_number)
+                        || ctx.inline_config().has_line_scoped_disable(line_number)
+                });
+            if fix_rewrites_disabled_line {
+                pw.fix = None;
+            }
+            // Span-reported paragraph warnings touching a disabled line still
+            // reach inline-config filtering for disable-comment accounting.
+            // Keep the original per-line warnings in that case so enabled
+            // over-long lines remain visible after the span warning is filtered.
+            let touches_disabled_line = (pw.line..=pw.end_line)
+                .any(|line_number| ctx.inline_config().is_rule_disabled(self.name(), line_number));
+            if selected.is_none() && !touches_disabled_line {
+                // An edit can span a paragraph whose source it preserves.
+                // Keep the independent length warnings on those lines.
+                warnings.retain(|w| w.line < pw.line || w.line > pw.end_line || retained_lines.contains(&w.line));
+            }
+            warnings.push(pw);
+        }
+        targets.eligible
+    }
+
     /// Generate paragraph-based fixes
     fn generate_paragraph_fixes(
         &self,
         ctx: &crate::lint_context::LintContext,
         config: &MD013Config,
         lines: &[&str],
+        plan: &layout::ReflowPlan,
+        retained_lines: &mut HashSet<usize>,
+        targets: &mut ReflowTargets<'_>,
     ) -> Vec<LintWarning> {
+        let selected = targets.selected;
         let mut warnings = Vec::new();
         let defined_references = Self::defined_reference_labels(ctx);
         // A line touched by a code span crossing one of its boundaries is code
@@ -2133,35 +2245,107 @@ impl MD013LineLength {
         // block.
         let code_span_touches = crate::utils::text_reflow::lines_touching_multiline_code_span(ctx.content);
 
-        // The line-based list index can end an item early at table-like lazy
-        // continuation text. CommonMark still owns later indented paragraphs
-        // in that item, so retain their indentation using the parsed ranges.
-        let mut parsed_items = Vec::new();
-        if ctx.flavor == crate::config::MarkdownFlavor::Standard {
-            let mut depth = 0usize;
-            for (event, range) in pulldown_cmark::Parser::new_ext(
-                ctx.content,
-                crate::utils::parser_options::rumdl_parser_options_for(ctx.content),
-            )
-            .into_offset_iter()
+        let regions = &plan.blocks;
+        let table_lines = &regions.tables;
+        let unsafe_footnote_wrap = |source: &[&str], output: &[String]| {
+            // Joining a standalone marker with the next line can turn
+            // ordinary text into a container header.
+            if ctx.flavor == crate::config::MarkdownFlavor::MkDocs
+                && output.iter().any(|line| footnotes::mkdocs_header(line))
             {
-                match event {
-                    pulldown_cmark::Event::Start(pulldown_cmark::Tag::Item) => {
-                        if depth == 0 {
-                            parsed_items.push(range);
-                        }
-                        depth += 1;
-                    }
-                    pulldown_cmark::Event::End(pulldown_cmark::TagEnd::Item) => depth -= 1,
-                    _ => {}
-                }
+                return true;
             }
-        }
+            // The general wrapper can expose an abbreviation as a list marker.
+            // Keep the sequence of initials that start lines intact.
+            let marker = |line: &str| {
+                line.split_ascii_whitespace()
+                    .next()
+                    .filter(|word| word.len() == 2 && crate::utils::text_reflow::pandoc_abbreviation(word))
+                    .map(|word| word.as_bytes()[0])
+            };
+            if ctx.flavor.is_pandoc_compatible()
+                && (!source
+                    .iter()
+                    .filter_map(|line| marker(line))
+                    .eq(output.iter().filter_map(|line| marker(line)))
+                    || !layout::list_markers(ctx.flavor, source.iter().copied())
+                        .eq(layout::list_markers(ctx.flavor, output.iter().map(String::as_str))))
+            {
+                return true;
+            }
+            output.iter().skip(1).any(|line| {
+                let line = line.trim();
+                (ctx.flavor.is_pandoc_compatible()
+                    && line
+                        .strip_prefix(['~', ':'])
+                        .is_some_and(|rest| rest.is_empty() || rest.starts_with([' ', '\t'])))
+                    || (ctx.flavor.supports_attr_lists() && line.starts_with('{') && line.ends_with('}'))
+            })
+        };
+        let protect_tabs = ctx.content.contains('\t');
+        let protected_boundary = |idx| plan.tab_break(idx);
+        let protected_paragraph = |range| plan.protected_paragraph(range);
+        let protected_source = |paragraph: &[(String, usize)]| {
+            let range = paragraph.first()?.1 - 1..paragraph.last()?.1;
+            (selected.is_some_and(|selection| !paragraph.iter().any(|(_, line)| selection.contains(line)))
+                || protected_paragraph(range.clone())
+                // A definition interrupts list prose. Joining it to the
+                // preceding line would turn its label into ordinary text.
+                || (matches!(ctx.flavor, crate::config::MarkdownFlavor::Standard | crate::config::MarkdownFlavor::MkDocs)
+                    && ctx.footnote_lines.get(ctx.footnote_lines.partition_point(|note| note.start <= range.start))
+                        .is_some_and(|note| note.start < range.end))
+                || (ctx.lines[range.start].in_footnote_definition
+                    && paragraph.len() > 1
+                    && code_span_runs_into_indentation(&paragraph.iter().map(|(text, _)| text).collect::<Vec<_>>()))
+                || (protect_tabs
+                    && crate::utils::text_reflow::has_literal_tab(ctx, paragraph.iter().map(|(s, _)| s.as_str()))))
+            .then(|| lines[range].iter().map(ToString::to_string))
+        };
+
         let in_list = |line_idx: usize| {
             let offset = ctx.lines[line_idx].byte_offset;
-            let idx = parsed_items.partition_point(|range| range.start <= offset);
-            ctx.is_in_list_block(line_idx + 1) || (idx > 0 && parsed_items[idx - 1].contains(&offset))
+            ctx.is_in_list_block(line_idx + 1)
+                || (ctx.flavor == crate::config::MarkdownFlavor::Standard
+                    && in_parsed_item(&regions.parsed_items, offset))
         };
+
+        // A blank line can separate paragraphs, literal text or even cells
+        // in a multiline table. Require positive evidence for the entire
+        // document once, including syntax after the paragraph being wrapped.
+        let finite_layout = !config.line_length.is_unlimited() && config.cjk_soft_break == CjkSoftBreak::Space;
+        let semantic_layout = config.reflow_mode == ReflowMode::SemanticLineBreaks && finite_layout;
+        let pandoc_wrap = ctx.flavor.is_pandoc_compatible()
+            && finite_layout
+            && matches!(config.reflow_mode, ReflowMode::Default | ReflowMode::Normalize)
+            && ctx.content.contains('.');
+        let prose_only = (semantic_layout || pandoc_wrap)
+            // Python-Markdown metadata can start with an unfenced key.
+            && ctx.content.split_ascii_whitespace().next().is_none_or(|word| !word.ends_with(':'))
+            && lines.iter().enumerate().all(|(idx, line)| {
+                if line.trim_matches([' ', '\t']).is_empty() {
+                    return true;
+                }
+                let info = &ctx.lines[idx];
+                info.is_paragraph_context()
+                    && !in_list(idx)
+                    && info.blockquote.is_none()
+                    && !info.in_flavor_container()
+                    && !info.in_jsx_block
+                    && !info.in_esm_block
+                    && !protected_boundary(idx)
+                    // A wrap can also expose a new module statement.
+                    && !(ctx.flavor.supports_esm_blocks()
+                        && line.split_ascii_whitespace().any(|word| matches!(word, "import" | "export")))
+                    && !info.in_footnote_definition
+                    && !info.in_markdown_span
+                    && crate::utils::text_reflow::is_plain_prose_line(line)
+            });
+
+        let prose_options =
+            (prose_only && semantic_layout).then(|| Self::reflow_options(ctx, config, config.line_length.get()));
+        // The options own the document's normalized reference labels.
+        // Build them once and reset only the paragraph-specific widths.
+        let mut paragraph_options = None;
 
         // Detect the content's line ending style to preserve it in replacements.
         // The LSP receives content from editors which may use CRLF (Windows).
@@ -2181,6 +2365,19 @@ impl MD013LineLength {
         let mut i = 0;
         while i < lines.len() {
             let line_num = i + 1;
+            // A literal marker line still owns the note's continuations.
+            // Let the collector copy it whole and preserve nested lists.
+            if regions.literal[i]
+                && (table_lines[i]
+                    || !lines[i].trim_start().starts_with("[^")
+                    || ctx
+                        .footnote_lines
+                        .binary_search_by_key(&i, |range| range.start)
+                        .is_err())
+            {
+                i += 1;
+                continue;
+            }
 
             if let Some(span) = span_containing(&quoted_setext_spans, line_num) {
                 i = *span.end();
@@ -2198,7 +2395,7 @@ impl MD013LineLength {
 
             // Handle blockquote paragraphs with style-preserving reflow.
             // Skip blockquotes when blockquotes=false or paragraphs=false
-            if line_num > 0 && line_num <= ctx.lines.len() && ctx.lines[line_num - 1].blockquote.is_some() {
+            if let Some(quote) = ctx.lines.get(i).and_then(|line| line.blockquote.as_deref()) {
                 if !config.blockquotes || !config.paragraphs {
                     // Skip past all blockquote lines (explicit and lazy continuations).
                     // A lazy continuation is a non-blank line without `>` that follows
@@ -2229,16 +2426,56 @@ impl MD013LineLength {
                     i += 1;
                     continue;
                 }
-                let is_bq_list_item = ctx.lines[i]
-                    .blockquote
-                    .as_deref()
-                    .is_some_and(|bq| is_list_item(&bq.content));
+                let is_bq_list_item = is_list_item(&quote.content);
                 let (warning, next_idx) = if is_bq_list_item {
                     self.generate_blockquote_list_item_fix(ctx, config, lines, i, line_ending, &code_span_touches)
                 } else {
                     self.generate_blockquote_paragraph_fix(ctx, config, lines, i, line_ending)
                 };
-                if let Some(warning) = warning {
+                if let Some(warning) = warning
+                    && warning.fix.as_ref().is_none_or(|fix| {
+                        let source = &ctx.content[fix.range.clone()];
+                        // Wrapping adds quote markers before later phrases and list markers.
+                        // Compare positions in the body, keeping lazy lines
+                        // and any literal `>` beyond the paragraph's depth.
+                        let body = |s: &str| {
+                            s.lines()
+                                .map(|line| {
+                                    let margin = crate::utils::blockquote::quote_margin_len(line, quote.nesting_level);
+                                    margin.map_or(line, |n| &line[n..])
+                                })
+                                .collect::<Vec<_>>()
+                                .join("\n")
+                        };
+                        // A quote can contain an item or be nested inside one.
+                        if (ctx.flavor.is_pandoc_compatible() || ctx.flavor == crate::config::MarkdownFlavor::MkDocs)
+                            && (is_bq_list_item
+                                || in_list(i)
+                                || in_parsed_item(&regions.parsed_items, ctx.lines[i].byte_offset))
+                            && !layout::list_markers(ctx.flavor, body(source).lines())
+                                .eq(layout::list_markers(ctx.flavor, body(&fix.replacement).lines()))
+                        {
+                            return false;
+                        }
+                        if let Some(phrases) = &plan.phrases {
+                            phrases.preserves(&body(source), &body(&fix.replacement))
+                        } else {
+                            plan.preserves_line_meaning(ctx, fix.range.clone(), &fix.replacement)
+                        }
+                    })
+                    && !protected_paragraph(i..next_idx)
+                    && !(protect_tabs
+                        && crate::utils::text_reflow::has_literal_tab(
+                            ctx,
+                            (i..next_idx).map(|idx| {
+                                ctx.lines[idx]
+                                    .blockquote
+                                    .as_ref()
+                                    .map_or(lines[idx], |bq| bq.content.as_str())
+                            }),
+                        ))
+                {
+                    targets.record(i + 1..=next_idx);
                     warnings.push(warning);
                 }
                 i = next_idx;
@@ -2267,7 +2504,9 @@ impl MD013LineLength {
             // Footnote definitions (`[^id]: prose`) contain reflowable text,
             // while link reference definitions (`[ref]: URL`) contain URLs
             // that cannot be shortened.
-            let is_link_ref_def = may_be_link_ref_def(lines[i]);
+            // Pandoc accepts nested or spaced caret labels as references.
+            let is_link_ref_def = may_be_link_ref_def(lines[i])
+                || (ctx.flavor.is_pandoc_compatible() && footnotes::reference_tail(lines[i].trim_start()).is_some());
 
             // A setext heading is a heading, not a paragraph: skip every line of
             // its text and its underline together, the way an ATX heading is
@@ -2336,6 +2575,11 @@ impl MD013LineLength {
                     prefix_end
                 };
                 let first_content = &line[content_start..];
+                let math_end = if regions.literal[i] {
+                    i
+                } else {
+                    footnotes::opening_math_end(ctx, i, first_content, config.bracket_display_math)
+                };
 
                 // CommonMark footnotes use 4-space continuation indent
                 const FN_INDENT: usize = 4;
@@ -2348,30 +2592,26 @@ impl MD013LineLength {
                     Empty,
                 }
 
-                // Helper: compute visual indent (tabs = 4 spaces)
-                let visual_indent = |s: &str| -> usize {
-                    s.chars()
-                        .take_while(|c| c.is_whitespace())
-                        .map(|c| if c == '\t' { 4 } else { 1 })
-                        .sum::<usize>()
-                };
-
-                // Helper: check if a trimmed line is a setext underline
-                let is_setext_underline = |s: &str| -> bool {
-                    let t = s.trim();
-                    !t.is_empty()
-                        && (t.chars().all(|c| c == '=' || c == ' ') || t.chars().all(|c| c == '-' || c == ' '))
-                        && t.contains(['=', '-'])
-                };
-
                 // Deferred body: `[^id]:\n    content` — first line has no content,
                 // actual content starts on the next indented line
-                let deferred_body = first_content.trim().is_empty();
+                let deferred_body = trim_breakable_whitespace(first_content).is_empty();
 
                 // Collect all lines belonging to this footnote definition
                 let mut fn_lines: Vec<FnLineType> = Vec::new();
                 if !deferred_body {
-                    fn_lines.push(FnLineType::Content(first_content.to_string(), footnote_start));
+                    // Joining the next paragraph to a thematic break
+                    // turns the rule into ordinary text or list markers.
+                    if regions.literal[footnote_start]
+                        || footnote_start < math_end
+                        || self.line_in_multiline_math_block(line_num, ctx, config)
+                        || table_lines[footnote_start]
+                        || crate::lint_context::is_horizontal_rule_content(first_content.trim_matches([' ', '\t']))
+                    {
+                        retained_lines.insert(footnote_start + 1);
+                        fn_lines.push(FnLineType::Verbatim(line.to_string(), true));
+                    } else {
+                        fn_lines.push(FnLineType::Content(first_content.to_string(), footnote_start));
+                    }
                 }
                 let mut last_consumed = i;
                 i += 1;
@@ -2384,7 +2624,7 @@ impl MD013LineLength {
                     while stripped < FN_INDENT {
                         match chars.next() {
                             Some('\t') => stripped += 4,
-                            Some(c) if c.is_whitespace() => stripped += 1,
+                            Some(' ') => stripped += 1,
                             _ => break,
                         }
                     }
@@ -2399,13 +2639,15 @@ impl MD013LineLength {
                 // length, info string - and where an unclosed block ends are the
                 // parser's, so the collector never matches fences itself.
                 let in_verbatim_block = |idx: usize| -> bool {
-                    ctx.lines.get(idx).is_some_and(|l| l.in_code_block || l.in_html_block)
+                    ctx.lines
+                        .get(idx)
+                        .is_some_and(|l| (l.in_code_block && !regions.resumed[idx]) || l.in_html_block)
                         || ctx.line_holds_html_block(idx)
                 };
 
                 while i < lines.len() {
                     let next = lines[i];
-                    let next_trimmed = next.trim();
+                    let next_trimmed = trim_breakable_whitespace(next);
 
                     // Blank line handling
                     if next_trimmed.is_empty() {
@@ -2416,7 +2658,7 @@ impl MD013LineLength {
                         }
 
                         // Inside a verbatim block, blank lines are part of it
-                        if in_verbatim_block(i) {
+                        if regions.literal[i] || in_verbatim_block(i) {
                             consecutive_blanks = 0; // Don't count blanks inside code blocks
                             fn_lines.push(FnLineType::Verbatim(next.to_string(), true));
                             last_consumed = i;
@@ -2428,10 +2670,12 @@ impl MD013LineLength {
                         // this blank is an internal paragraph separator
                         if i + 1 < lines.len() {
                             let peek = lines[i + 1];
-                            let peek_indent = visual_indent(peek);
-                            if !peek.trim().is_empty() && peek_indent >= FN_INDENT {
+                            let peek_indent = ctx.lines[i + 1].visual_indent;
+                            if !trim_breakable_whitespace(peek).is_empty() && peek_indent >= FN_INDENT {
+                                // Only consume the separator with the next
+                                // block. A heading or another definition
+                                // can end this edit before that block.
                                 fn_lines.push(FnLineType::Empty);
-                                last_consumed = i;
                                 i += 1;
                                 continue;
                             }
@@ -2441,7 +2685,7 @@ impl MD013LineLength {
                     }
 
                     consecutive_blanks = 0;
-                    let indent = visual_indent(next);
+                    let indent = ctx.lines[i].visual_indent;
 
                     // Not indented enough: end of footnote, unless a code span
                     // still open at the end of the line above runs on into this
@@ -2451,7 +2695,16 @@ impl MD013LineLength {
                         break;
                     }
 
-                    // Inside a fenced code block or raw HTML block: verbatim
+                    // A table and its preceding tag can also belong to a
+                    // Markdown HTML block. Keep their original indentation
+                    // and account for every retained row in the edit.
+                    if i < math_end || regions.literal[i] || (table_lines[i] && in_verbatim_block(i)) {
+                        retained_lines.insert(i + 1);
+                        fn_lines.push(FnLineType::Verbatim(next.to_string(), true));
+                        last_consumed = i;
+                        i += 1;
+                        continue;
+                    }
                     if in_verbatim_block(i) {
                         fn_lines.push(FnLineType::Verbatim(strip_fn_indent(next), false));
                         last_consumed = i;
@@ -2464,6 +2717,24 @@ impl MD013LineLength {
                     // the parser read on into this one, so it is prose however it
                     // is spelled.
                     if !continues_code_span {
+                        let underline = is_setext_underline_content(next);
+                        if table_lines[i] || underline {
+                            if underline {
+                                // Keep the entire heading in the verbatim block.
+                                // Its first line may carry the footnote marker.
+                                for prior in fn_lines.iter_mut().rev() {
+                                    let FnLineType::Content(_, idx) = prior else { break };
+                                    retained_lines.insert(*idx + 1);
+                                    *prior = FnLineType::Verbatim(lines[*idx].to_string(), true);
+                                }
+                            }
+                            retained_lines.insert(i + 1);
+                            fn_lines.push(FnLineType::Verbatim(next.to_string(), true));
+                            last_consumed = i;
+                            i += 1;
+                            continue;
+                        }
+
                         // A multi-line display-math block is verbatim: its line breaks
                         // carry meaning (see `line_in_multiline_math_block`).
                         if self.line_in_multiline_math_block(i + 1, ctx, config) {
@@ -2486,16 +2757,13 @@ impl MD013LineLength {
                             || is_list_item(next_trimmed)
                             || next_trimmed.starts_with('>')
                             || TableUtils::is_potential_table_row_with_flavor(next_trimmed, ctx.flavor)
-                            || is_setext_underline(next_trimmed)
                             || is_horizontal_rule(next_trimmed)
                             || crate::utils::mkdocs_footnotes::is_footnote_definition(next_trimmed)
                         {
-                            // Preserve verbatim: blockquotes, tables, lists, setext
-                            // underlines, and horizontal rules inside the footnote
+                            // Preserve blockquotes, tables, lists and horizontal rules.
                             if next_trimmed.starts_with('>')
                                 || TableUtils::is_potential_table_row_with_flavor(next_trimmed, ctx.flavor)
                                 || is_list_item(next_trimmed)
-                                || is_setext_underline(next_trimmed)
                                 || is_horizontal_rule(next_trimmed)
                             {
                                 fn_lines.push(FnLineType::Verbatim(strip_fn_indent(next), false));
@@ -2528,12 +2796,25 @@ impl MD013LineLength {
                         }
                     }
 
+                    // Deeply indented lines stay as written, and so does the line
+                    // a code span carries on into from one.
+                    if continues_code_span
+                        && ctx.lines[i - 1].visual_indent >= FN_INDENT + 4
+                        && matches!(fn_lines.last(), Some(FnLineType::Verbatim(..)))
+                    {
+                        retained_lines.insert(i + 1);
+                        fn_lines.push(FnLineType::Verbatim(next.to_string(), true));
+                        last_consumed = i;
+                        i += 1;
+                        continue;
+                    }
+
                     // Regular prose content. A code span crossing into the line
                     // keeps the indentation past the footnote's own, which leaves
-                    // the footnote as written; a lazy line has none taken off. A
+                    // its paragraph as written. A lazy line has none taken off. A
                     // hard break at the end stays, so the paragraph keeps it.
                     let text = if !ctx.line_starts_inside_code_span_with_or_without_math(&ctx.lines[i]) {
-                        trim_preserving_hard_break(next.trim_start())
+                        trim_preserving_hard_break(next.trim_start_matches([' ', '\t']))
                     } else if indent >= FN_INDENT {
                         trim_preserving_hard_break(&strip_fn_indent(next))
                     } else {
@@ -2552,6 +2833,21 @@ impl MD013LineLength {
                 // The footnote is rebuilt with a fixed indent and its paragraphs
                 // joined, which a definition list inside it does not survive.
                 if holds_definition_list(ctx, footnote_start, last_consumed) {
+                    continue;
+                }
+                // That indent is also short of the later blocks of a note in a
+                // list item, which would leave the note.
+                let note = ctx.footnote_lines.partition_point(|note| note.start < footnote_start);
+                if ctx
+                    .footnote_lines
+                    .get(note)
+                    .is_some_and(|note| note.start == footnote_start)
+                    && plan.note_columns[note] > FN_INDENT
+                    && fn_lines
+                        .iter()
+                        .skip_while(|line| !matches!(line, FnLineType::Empty))
+                        .any(|line| !matches!(line, FnLineType::Empty))
+                {
                     continue;
                 }
                 // This collector trims prose line ends. Leave hard-break footnotes
@@ -2615,18 +2911,10 @@ impl MD013LineLength {
                 if !current_verbatim.is_empty() {
                     blocks.push((blank_before, FnBlock::Verbatim(current_verbatim)));
                 }
-                let span_runs_into_indentation = |block: &FnBlock| match block {
-                    FnBlock::Paragraph(lines) => {
-                        code_span_runs_into_indentation(&lines.iter().map(|(text, _)| text).collect::<Vec<_>>())
-                    }
-                    FnBlock::Verbatim(_) => false,
-                };
-                if blocks.iter().any(|(_, block)| span_runs_into_indentation(block)) {
-                    continue;
-                }
-
                 // --- Reflow paragraphs and reconstruct ---
-                let prefix_display_width = prefix.chars().count() + 1; // +1 for space
+                // Keep enough room for the link splitter to break inside
+                // a label. Plain prose can wrap at narrower widths.
+                let prefix_display_width = self.calculate_string_length(prefix) + 1;
                 let reflow_line_length = if config.line_length.is_unlimited() {
                     usize::MAX
                 } else if config.reflow_mode == ReflowMode::SentencePack {
@@ -2647,11 +2935,47 @@ impl MD013LineLength {
 
                 let indent_str = " ".repeat(FN_INDENT);
                 let mut result_lines: Vec<String> = Vec::new();
-                let mut is_first_block = true;
+                // Keep a standalone marker separate when the footnote has
+                // protected lines. Moving the first paragraph onto the marker
+                // can change a tab stop or merge two source paragraphs.
+                if deferred_body
+                    && (protected_boundary(footnote_start)
+                        || blocks.iter().any(
+                            |(_, block)| matches!(block, FnBlock::Paragraph(para) if protected_source(para).is_some()),
+                        ))
+                {
+                    result_lines.push(line.to_string());
+                    retained_lines.insert(footnote_start + 1);
+                }
+                let mut is_first_block = result_lines.is_empty();
+                let length_mode = matches!(config.reflow_mode, ReflowMode::Default | ReflowMode::Normalize);
+                let mut diagnostic_line = None;
+                let mut max_length = 0;
 
                 for (blank_before, block) in &blocks {
                     match block {
                         FnBlock::Paragraph(para_lines) => {
+                            if let Some(source) = protected_source(para_lines) {
+                                retained_lines.extend(para_lines.iter().map(|(_, number)| *number));
+                                if *blank_before && !result_lines.is_empty() {
+                                    result_lines.push(String::new());
+                                }
+                                result_lines.extend(source);
+                                is_first_block = false;
+                                continue;
+                            }
+                            targets.record(para_lines.iter().map(|(_, line)| *line));
+                            // Code and retained paragraphs cannot justify a
+                            // length fix on a different part of the note.
+                            for &(_, number) in para_lines {
+                                let length = self.calculate_effective_length(lines[number - 1]);
+                                // Anchor at the first violation so the diagnostic
+                                // covers every eligible line that the fix rewrites.
+                                if !length_mode || length > config.line_length.effective_limit() {
+                                    diagnostic_line.get_or_insert(number);
+                                }
+                                max_length = max_length.max(length);
+                            }
                             // A hard break ends a line of the paragraph wherever
                             // reflow puts it, so the text between two of them is
                             // reflowed on its own and the break follows its last
@@ -2687,6 +3011,11 @@ impl MD013LineLength {
                                 let segment_text = Self::join_paragraph_lines(ctx, &texts, config, &defined_references);
                                 let segment_text = trim_breakable_whitespace(&segment_text);
                                 if segment_text.is_empty() {
+                                    // The break can be the entire body of the
+                                    // opening line. It still owns the prefix.
+                                    if break_marker.is_some() {
+                                        reflowed.extend(segment.iter().map(|(line, _)| line.clone()));
+                                    }
                                     continue;
                                 }
                                 reflow_options.first_line_length = if config.reflow_mode == ReflowMode::SentencePack
@@ -2704,7 +3033,115 @@ impl MD013LineLength {
                                 } else {
                                     None
                                 };
-                                reflowed.extend(Self::reflow_document_line(ctx, segment_text, &reflow_options));
+                                let finite = config.reflow_mode != ReflowMode::SentencePack
+                                    && !config.line_length.is_unlimited();
+                                let limit = config.line_length.get();
+                                let initial_indent = if is_first_block && reflowed.is_empty() {
+                                    prefix_display_width
+                                } else {
+                                    FN_INDENT
+                                };
+                                let pandoc = ctx.flavor.is_pandoc_compatible();
+                                let simple = |text: &str| {
+                                    finite
+                                        && config.reflow_mode != ReflowMode::SentencePerLine
+                                        && config.cjk_soft_break == CjkSoftBreak::Space
+                                        // Classify the words on either side of a visible
+                                        // space. Even a space alone is content. The layout
+                                        // receives the original token and cannot split it.
+                                        && !text.contains(['\u{b}', '\u{c}', '\u{85}', '\u{2028}', '\u{2029}'])
+                                        && text.split_whitespace().all(|word| {
+                                            crate::utils::text_reflow::is_plain_prose_line(word)
+                                                || pandoc
+                                                    && crate::utils::text_reflow::pandoc_abbreviation(word)
+                                                    && word.chars().all(|c| c.is_ascii_alphabetic() || c == '.')
+                                        })
+                                };
+                                let original = || texts.iter().map(ToString::to_string).collect::<Vec<_>>();
+                                let mut preserve_spacing = false;
+                                let narrow = limit.saturating_sub(prefix_display_width) < 20
+                                    && segment
+                                        .iter()
+                                        .all(|(_, number)| ctx.lines[number - 1].in_footnote_definition);
+                                reflow_options.line_length = reflow_line_length;
+                                let mut wrapped = if narrow && simple(segment_text) {
+                                    reflow_options.first_line_length =
+                                        Some(limit.saturating_sub(initial_indent).max(1));
+                                    reflow_options.line_length = limit.saturating_sub(FN_INDENT).max(1);
+                                    let candidate = crate::utils::text_reflow::plain_layout(
+                                        &texts,
+                                        &reflow_options,
+                                        pandoc,
+                                        Some(segment_text),
+                                        plan.phrases.as_ref(),
+                                    )
+                                    .map_or_else(original, |layout| layout.lines);
+                                    // A hard break can carry ambiguous spacing.
+                                    // Keep it when the line breaks already match,
+                                    // but still wrap a segment that needs new lines.
+                                    preserve_spacing = !length_mode
+                                        && break_marker.is_some()
+                                        && texts.len() == candidate.len()
+                                        && crate::utils::text_reflow::has_ambiguous_gap(segment_text, &reflow_options)
+                                        && texts
+                                            .iter()
+                                            .zip(&candidate)
+                                            .all(|(a, b)| a.split_ascii_whitespace().eq(b.split_ascii_whitespace()));
+                                    if !preserve_spacing
+                                        && crate::utils::text_reflow::preserves_content(segment_text, &candidate)
+                                    {
+                                        candidate
+                                    } else {
+                                        original()
+                                    }
+                                } else {
+                                    Self::reflow_document_line(ctx, segment_text, &reflow_options)
+                                };
+                                if unsafe_footnote_wrap(&texts, &wrapped) {
+                                    wrapped = original();
+                                } else if let Some(marker) = break_marker
+                                    && !preserve_spacing
+                                    && finite
+                                    && let Some(last) = wrapped.last()
+                                {
+                                    // Only the last line carries the marker. Never
+                                    // squeeze preceding markup into a smaller budget.
+                                    let indent = if wrapped.len() == 1 { initial_indent } else { FN_INDENT };
+                                    let suffix = self.calculate_string_length(marker);
+                                    let width = self.calculate_string_length(last);
+                                    if indent + width + suffix > limit
+                                        && simple(last)
+                                        && crate::utils::text_reflow::plain_text_suffix(
+                                            segment_text,
+                                            last,
+                                            &reflow_options,
+                                        )
+                                    {
+                                        reflow_options.first_line_length =
+                                            Some(limit.saturating_sub(indent + suffix).max(1));
+                                        reflow_options.line_length = limit.saturating_sub(FN_INDENT + suffix).max(1);
+                                        if let Some(layout) = crate::utils::text_reflow::plain_layout(
+                                            &[last],
+                                            &reflow_options,
+                                            pandoc,
+                                            Some(last),
+                                            plan.phrases.as_ref(),
+                                        ) && !unsafe_footnote_wrap(&[last], &layout.lines)
+                                            && crate::utils::text_reflow::preserves_content(last, &layout.lines)
+                                            && layout.lines.iter().enumerate().all(|(i, line)| {
+                                                let length = self.calculate_string_length(line)
+                                                    + if i == 0 { indent } else { FN_INDENT };
+                                                length <= indent + width
+                                                    && length + if i + 1 == layout.lines.len() { suffix } else { 0 }
+                                                        <= limit
+                                            })
+                                        {
+                                            wrapped.pop();
+                                            wrapped.extend(layout.lines);
+                                        }
+                                    }
+                                }
+                                reflowed.extend(wrapped);
                                 if let Some(break_marker) = break_marker
                                     && let Some(last) = reflowed.last_mut()
                                 {
@@ -2717,6 +3154,20 @@ impl MD013LineLength {
 
                             if *blank_before && !result_lines.is_empty() {
                                 result_lines.push(String::new());
+                            }
+
+                            if let Some((_, last)) = para_lines.last()
+                                && (regions.creates_table(*last, para_lines.len(), reflowed.len())
+                                    || plan.phrases.as_ref().is_some_and(|phrases| {
+                                        let source = para_lines
+                                            .iter()
+                                            .map(|(line, _)| line.as_str())
+                                            .collect::<Vec<_>>()
+                                            .join("\n");
+                                        !phrases.preserves(&source, &reflowed.join("\n"))
+                                    }))
+                            {
+                                reflowed = para_lines.iter().map(|(line, _)| line.clone()).collect();
                             }
 
                             for (idx, rline) in reflowed.iter().enumerate() {
@@ -2776,20 +3227,9 @@ impl MD013LineLength {
                 };
 
                 let original_text = &ctx.content[byte_range.clone()];
-                let max_length = (footnote_start..=last_consumed)
-                    .map(|idx| self.calculate_effective_length(lines[idx]))
-                    .max()
-                    .unwrap_or(0);
-                let line_limit = if config.line_length.is_unlimited() {
-                    usize::MAX
-                } else {
-                    config.line_length.get()
-                };
-                if original_text != replacement
-                    && (matches!(
-                        config.reflow_mode,
-                        ReflowMode::SentencePerLine | ReflowMode::SentencePack | ReflowMode::SemanticLineBreaks
-                    ) || max_length > line_limit)
+                if let Some(line) = diagnostic_line
+                    && original_text != replacement
+                    && plan.preserves_line_meaning(ctx, byte_range.clone(), &replacement)
                 {
                     warnings.push(LintWarning {
                         rule_name: Some(self.name().to_string()),
@@ -2806,7 +3246,7 @@ impl MD013LineLength {
                                 config.line_length.get()
                             )
                         },
-                        line: footnote_start + 1,
+                        line,
                         column: 1,
                         end_line: last_consumed + 1,
                         end_column: lines[last_consumed].chars().count() + 1,
@@ -2882,6 +3322,13 @@ impl MD013LineLength {
                     // non-paragraph content (code block, list, heading, empty line)
                     // at the start of an MkDocs container
                     i += 1;
+                    continue;
+                }
+
+                if protected_paragraph(container_start..i)
+                    || (protect_tabs
+                        && crate::utils::text_reflow::has_literal_tab(ctx, container_lines.iter().copied()))
+                {
                     continue;
                 }
 
@@ -2966,7 +3413,8 @@ impl MD013LineLength {
 
                 // Only generate a warning if the replacement is different
                 let original_text = &ctx.content[byte_range.clone()];
-                if original_text != replacement {
+                if original_text != replacement && plan.preserves_line_meaning(ctx, byte_range.clone(), &replacement) {
+                    targets.record(container_start + 1..=end_line + 1);
                     warnings.push(LintWarning {
                         rule_name: Some(self.name().to_string()),
                         message: if config.reflow_mode == ReflowMode::SentencePack {
@@ -3202,7 +3650,11 @@ impl MD013LineLength {
                                 let header_text = raw_content[indent..].trim_end_matches([' ', '\t']).to_string();
                                 list_item_lines.push(LineType::AdmonitionHeader(header_text, indent));
                             } else {
-                                let body_text = raw_content[indent..].trim_end_matches([' ', '\t']).to_string();
+                                let body_text = if protected_boundary(i) {
+                                    raw_content[indent..].to_string()
+                                } else {
+                                    raw_content[indent..].trim_end_matches([' ', '\t']).to_string()
+                                };
                                 list_item_lines.push(LineType::AdmonitionContent(body_text, indent));
                             }
                             i += 1;
@@ -3761,7 +4213,24 @@ impl MD013LineLength {
                 // CommonMark, while markdown-rs counts it as one space of
                 // padding. Only the marker as written keeps both readings of
                 // where the item's lines belong, so it is kept.
-                let rewrites_whole_item = !item_owns_lines_from(ctx, lines, list_start, i);
+                // Retaining any source lines also fixes the content column for
+                // the other paragraphs, even when the marker itself can move.
+                let keeps_source_paragraph = blocks
+                    .iter()
+                    .any(|block| matches!(block, Block::Paragraph { lines, .. } if protected_source(lines).is_some()));
+                // A wrap can expose an inline marker as a sublist. Keeping
+                // the source column lets us restore just that paragraph
+                // without shifting its siblings or changing its indentation.
+                let keeps_marker_column = ctx.flavor.is_pandoc_compatible()
+                    && lines[list_start..i]
+                        .iter()
+                        .flat_map(|line| line.split_ascii_whitespace())
+                        .skip(1) // the item's own marker
+                        .any(layout::ordered_marker);
+                let rewrites_whole_item = !((selected.is_some() && blocks.len() > 1)
+                    || keeps_source_paragraph
+                    || keeps_marker_column
+                    || item_owns_lines_from(ctx, lines, list_start, i));
                 let next_line_column = ctx.lines[i..]
                     .iter()
                     .find(|line| !line.is_blank)
@@ -3853,7 +4322,20 @@ impl MD013LineLength {
                     let indent_size = if matches!(config.reflow_mode, ReflowMode::Default | ReflowMode::Normalize)
                         && !ctx.flavor.requires_strict_list_indent()
                     {
-                        item_content_col + tab_widening
+                        // A task item whose only other blocks are code blocks aligns
+                        // its continuation lines with the checkbox text, as one
+                        // without a nested block does. Code blocks keep their own
+                        // indentation, so nothing else is written at this column.
+                        // Any other block, or a second paragraph, would be
+                        // re-indented to it and become indented code.
+                        let only_code_follows = matches!(blocks.first(), Some(Block::Paragraph { .. }))
+                            && blocks.iter().skip(1).all(|block| matches!(block, Block::Code { .. }));
+                        if marker_len > base_marker_len && only_code_follows && tab_widening == 0 && source_padding == 0
+                        {
+                            self.calculate_string_length(&marker).max(item_content_col)
+                        } else {
+                            item_content_col + tab_widening
+                        }
                     } else {
                         indent_size
                     };
@@ -4065,6 +4547,8 @@ impl MD013LineLength {
                     };
 
                 if needs_reflow {
+                    let retained_before = retained_lines.len();
+                    let mut reflowable_lines = std::collections::HashSet::new();
                     let start_range = ctx.whole_line_byte_range(list_start + 1);
                     let end_line = i - 1;
                     let end_range = if end_line == lines.len() - 1 && !ctx.content.ends_with('\n') {
@@ -4084,9 +4568,17 @@ impl MD013LineLength {
                     let mut reflow_options = Self::reflow_options(ctx, config, reflow_line_length);
 
                     let mut result: Vec<String> = Vec::new();
+                    let mut selection = selected.map(|_| layout::ListSelection::default());
                     let mut is_first_block = true;
 
                     for (block_idx, block) in blocks.iter().enumerate() {
+                        let separate_next = |result: &mut Vec<String>| {
+                            if blocks.get(block_idx + 1).is_some_and(Block::wants_preceding_blank)
+                                && result.last().is_none_or(|line| !line.is_empty())
+                            {
+                                result.push(String::new());
+                            }
+                        };
                         match block {
                             Block::Paragraph { lines: para_lines, .. } => {
                                 // A paragraph whose lines are all exempt (link ref defs,
@@ -4099,8 +4591,12 @@ impl MD013LineLength {
                                 let verbatim = verbatim_line_count(block_idx, para_lines);
                                 let (verbatim_lines, prose_lines) = para_lines.split_at(verbatim);
 
-                                for (line, _) in verbatim_lines {
-                                    if is_first_block {
+                                for (line, number) in verbatim_lines {
+                                    if protected_boundary(*number - 1) {
+                                        retained_lines.insert(*number);
+                                        result.push(lines[*number - 1].to_string());
+                                        is_first_block = false;
+                                    } else if is_first_block {
                                         // The item's first line still carries the
                                         // marker padding past its first space, which
                                         // `marker` already accounts for.
@@ -4110,7 +4606,12 @@ impl MD013LineLength {
                                         result.push(format!("{expected_indent}{line}"));
                                     }
                                 }
-                                if !prose_lines.is_empty() {
+                                if let Some(source) = protected_source(prose_lines) {
+                                    retained_lines.extend(prose_lines.iter().map(|(_, number)| *number));
+                                    result.extend(source);
+                                    is_first_block = false;
+                                } else if !prose_lines.is_empty() {
+                                    let first_output = result.len();
                                     // Split the paragraph into segments at hard break boundaries
                                     // Each segment can be reflowed independently
                                     // Trailing spaces that a code span carries across
@@ -4159,22 +4660,24 @@ impl MD013LineLength {
                                             &defined_references,
                                         ))
                                         .to_string();
-                                        // A single sentence over several lines that would not
-                                        // fit on one line stays as written, hard break and all.
+                                        // A break can own the opening list marker even
+                                        // when it has no prose. Keep its original line,
+                                        // as for a sentence that cannot fit on one line.
                                         let starts_item = is_first_block && segment_idx == 0;
-                                        if config.reflow_mode == ReflowMode::SentencePerLine
-                                            && segment.len() > 1
-                                            && !run_fits_on_one_line(segment, starts_item)
-                                            && split_into_sentences_with_link_text(
-                                                &segment_text,
-                                                Some(&defined_references),
-                                                config.require_sentence_capital,
-                                                config.cjk_soft_break,
-                                                config.link_text_punctuation,
-                                                &config.abbreviations_for_reflow(),
-                                            )
-                                            .len()
-                                                == 1
+                                        if (segment_text.is_empty() && hard_break_type.is_some())
+                                            || (config.reflow_mode == ReflowMode::SentencePerLine
+                                                && segment.len() > 1
+                                                && !run_fits_on_one_line(segment, starts_item)
+                                                && split_into_sentences_with_link_text(
+                                                    &segment_text,
+                                                    Some(&defined_references),
+                                                    config.require_sentence_capital,
+                                                    config.cjk_soft_break,
+                                                    config.link_text_punctuation,
+                                                    &config.abbreviations_for_reflow(),
+                                                )
+                                                .len()
+                                                    == 1)
                                         {
                                             for (_, line_num) in segment {
                                                 let written = ctx.lines[line_num - 1].content(ctx.content);
@@ -4188,6 +4691,24 @@ impl MD013LineLength {
                                                 && segment_idx == 0
                                                 && !config.line_length.is_unlimited()
                                             {
+                                                Some(
+                                                    config
+                                                        .line_length
+                                                        .effective_limit()
+                                                        .saturating_sub(self.calculate_string_length(&marker))
+                                                        .max(1),
+                                                )
+                                            } else if matches!(
+                                                config.reflow_mode,
+                                                ReflowMode::Default | ReflowMode::Normalize
+                                            ) && is_first_block
+                                                && segment_idx == 0
+                                                && !config.line_length.is_unlimited()
+                                            {
+                                                // The marker can be wider than the continuation
+                                                // indent (a task checkbox in an item that keeps
+                                                // its parser column), so the first line has a
+                                                // narrower budget than the lines after it.
                                                 Some(
                                                     config
                                                         .line_length
@@ -4233,15 +4754,27 @@ impl MD013LineLength {
                                             }
                                         }
                                     }
+                                    let source = prose_lines.iter().map(|(_, number)| lines[*number - 1]);
+                                    let output = result[first_output..].iter().map(String::as_str);
+                                    if (ctx.flavor.is_pandoc_compatible()
+                                        || ctx.flavor == crate::config::MarkdownFlavor::MkDocs)
+                                        && !layout::list_markers(ctx.flavor, source)
+                                            .eq(layout::list_markers(ctx.flavor, output))
+                                    {
+                                        result.truncate(first_output);
+                                        for (_, number) in prose_lines {
+                                            retained_lines.insert(*number);
+                                            result.push(lines[*number - 1].to_owned());
+                                        }
+                                    } else {
+                                        if let Some(selected) = &mut selection {
+                                            selected.record(prose_lines, first_output..result.len());
+                                        }
+                                        reflowable_lines.extend(prose_lines.iter().map(|(_, number)| *number));
+                                    }
                                 }
 
-                                // Separate the next block as the source did. Only add a
-                                // blank line if not already ending with one (avoids double blanks).
-                                if blocks.get(block_idx + 1).is_some_and(Block::wants_preceding_blank)
-                                    && result.last().is_none_or(|s: &String| !s.is_empty())
-                                {
-                                    result.push(String::new());
-                                }
+                                separate_next(&mut result);
                             }
                             Block::Code {
                                 lines: code_lines,
@@ -4343,11 +4876,7 @@ impl MD013LineLength {
                                 // Add blank line after HTML block if there's a next block.
                                 // Only add if not already ending with one (avoids double blanks
                                 // when the HTML block itself contained a trailing blank line).
-                                if blocks.get(block_idx + 1).is_some_and(Block::wants_preceding_blank)
-                                    && result.last().is_none_or(|s: &String| !s.is_empty())
-                                {
-                                    result.push(String::new());
-                                }
+                                separate_next(&mut result);
                             }
                             Block::Table {
                                 lines: table_lines,
@@ -4377,15 +4906,12 @@ impl MD013LineLength {
                                 }
 
                                 // Add blank line after table block if there's a next block.
-                                if blocks.get(block_idx + 1).is_some_and(Block::wants_preceding_blank)
-                                    && result.last().is_none_or(|s: &String| !s.is_empty())
-                                {
-                                    result.push(String::new());
-                                }
+                                separate_next(&mut result);
                             }
                             Block::Admonition {
                                 header,
                                 header_indent,
+                                header_line,
                                 content_lines: admon_lines,
                             } => {
                                 // Reconstruct admonition block with header at original indent
@@ -4408,26 +4934,16 @@ impl MD013LineLength {
                                     result.push(format!("{header_indent_str}{header}"));
                                 }
 
-                                // Derive body indent from the first non-empty content line's
-                                // stored indent, falling back to header_indent + 4 for
-                                // empty-body admonitions
-                                let body_indent = admon_lines
-                                    .iter()
-                                    .find(|(content, _)| !content.is_empty())
-                                    .map_or(header_indent + 4, |(_, indent)| *indent);
-                                let body_indent_str = " ".repeat(body_indent);
-
                                 // Segment body content into code blocks (verbatim) and
                                 // text paragraphs (reflowable), separated by blank lines.
-                                // Code lines store (content, orig_indent) to reconstruct
-                                // internal indentation relative to body_indent.
+                                // Code lines keep their own source indentation.
                                 enum AdmonSegment {
-                                    Text(Vec<String>),
+                                    Text(Vec<(String, usize)>),
                                     Code(Vec<(String, usize)>),
                                 }
 
                                 let mut segments: Vec<AdmonSegment> = Vec::new();
-                                let mut current_text: Vec<String> = Vec::new();
+                                let mut current_text = Vec::new();
                                 let mut current_code: Vec<(String, usize)> = Vec::new();
                                 let mut in_admon_code = false;
                                 // Track the opening fence character so closing fences
@@ -4458,7 +4974,7 @@ impl MD013LineLength {
                                 };
                                 let mut fence_len: usize = 3;
 
-                                for (content, orig_indent) in admon_lines {
+                                for (offset, (content, orig_indent)) in admon_lines.iter().enumerate() {
                                     if in_admon_code {
                                         // Closing fence must use the same character, be
                                         // at least as long, and have no info string
@@ -4485,7 +5001,7 @@ impl MD013LineLength {
                                             segments.push(AdmonSegment::Text(std::mem::take(&mut current_text)));
                                         }
                                     } else {
-                                        current_text.push(content.clone());
+                                        current_text.push((content.clone(), header_line + 1 + offset));
                                     }
                                 }
                                 if in_admon_code && !current_code.is_empty() {
@@ -4495,19 +5011,16 @@ impl MD013LineLength {
                                     segments.push(AdmonSegment::Text(std::mem::take(&mut current_text)));
                                 }
 
-                                // Build reflow options once for all text segments
-                                let admon_reflow_length = if config.line_length.is_unlimited() {
-                                    usize::MAX
-                                } else {
-                                    config.line_length.get().saturating_sub(body_indent).max(1)
-                                };
-
-                                let admon_reflow_options = Self::reflow_options(ctx, config, admon_reflow_length);
-
                                 // Output each segment
                                 for segment in &segments {
-                                    // Blank line before each segment (after the header or previous segment)
-                                    result.push(String::new());
+                                    // Keep a literal first line immediately below its
+                                    // header. A blank can move code out of the container.
+                                    let adjacent_literal = matches!(segment, AdmonSegment::Text(lines)
+                                        if lines.first().is_some_and(|(_, number)| *number == header_line + 1
+                                            && regions.literal[*number - 1]));
+                                    if !adjacent_literal {
+                                        result.push(String::new());
+                                    }
 
                                     match segment {
                                         AdmonSegment::Code(lines) => {
@@ -4516,42 +5029,61 @@ impl MD013LineLength {
                                                     // Preserve blank lines inside code blocks
                                                     result.push(String::new());
                                                 } else {
-                                                    // Reconstruct with body_indent + any extra
-                                                    // indentation the line had beyond body_indent
-                                                    let extra = orig_indent.saturating_sub(body_indent);
-                                                    let indent_str = " ".repeat(body_indent + extra);
+                                                    let indent_str = " ".repeat(*orig_indent);
                                                     result.push(format!("{indent_str}{line}"));
                                                 }
                                             }
                                         }
                                         AdmonSegment::Text(lines) => {
+                                            if let Some(source) = protected_source(lines) {
+                                                retained_lines.extend(lines.iter().map(|(_, number)| *number));
+                                                result.extend(source);
+                                                continue;
+                                            }
+                                            reflowable_lines.extend(lines.iter().map(|(_, number)| *number));
+                                            let text: Vec<_> = lines.iter().map(|(line, _)| line).collect();
                                             let paragraph_text = trim_breakable_whitespace(
-                                                &Self::join_paragraph_lines(ctx, lines, config, &defined_references),
+                                                &Self::join_paragraph_lines(ctx, &text, config, &defined_references),
                                             )
                                             .to_string();
                                             if paragraph_text.is_empty() {
                                                 continue;
                                             }
-                                            let reflowed =
-                                                Self::reflow_document_line(ctx, &paragraph_text, &admon_reflow_options);
+                                            // A preceding code block can start farther in than this paragraph.
+                                            let body_indent = ctx.lines[lines[0].1 - 1].visual_indent;
+                                            let body_indent_str = " ".repeat(body_indent);
+                                            let width = if config.line_length.is_unlimited() {
+                                                usize::MAX
+                                            } else {
+                                                config.line_length.get().saturating_sub(body_indent).max(1)
+                                            };
+                                            let options = Self::reflow_options(ctx, config, width);
+                                            let reflowed = Self::reflow_document_line(ctx, &paragraph_text, &options);
+                                            let first_output = result.len();
                                             for line in &reflowed {
                                                 result.push(format!("{body_indent_str}{line}"));
+                                            }
+                                            if let Some(selected) = &mut selection {
+                                                selected.record(lines, first_output..result.len());
                                             }
                                         }
                                     }
                                 }
 
                                 // Add blank line after admonition if there's a next block
-                                if blocks.get(block_idx + 1).is_some_and(Block::wants_preceding_blank)
-                                    && result.last().is_none_or(|s: &String| !s.is_empty())
-                                {
-                                    result.push(String::new());
-                                }
+                                separate_next(&mut result);
                             }
                         }
                     }
 
-                    let reflowed_text = result.join(line_ending);
+                    let reflowed_text = if let Some(selected) = selection {
+                        let Some(text) = selected.assemble(lines, list_start..i, &result, line_ending) else {
+                            continue;
+                        };
+                        text
+                    } else {
+                        result.join(line_ending)
+                    };
 
                     // Preserve trailing newline
                     let replacement = if end_line < lines.len() - 1 || ctx.content.ends_with('\n') {
@@ -4563,36 +5095,15 @@ impl MD013LineLength {
                     // Get the original text to compare
                     let original_text = &ctx.content[byte_range.clone()];
 
-                    // Physical-line-length scan, shared by the Normalize-mode gate and its
-                    // message. The list-item reflow preserves code blocks, HTML blocks,
-                    // admonition headers, fence markers, semantic markers, and snippet/div
-                    // markers verbatim; only paragraph content and admonition bodies are
-                    // restructured. Only those lines drive the length warning, so that
-                    // preserved-but-overlong content does not keep the paragraph-level
-                    // warning alive when the reflow would not fix that line.
-                    let should_count_for_length = |line_idx: usize| -> bool {
-                        let line = lines[line_idx];
-                        let trimmed = line.trim();
-                        if trimmed.is_empty() || is_exempt_line(line, line_idx + 1) {
-                            return false;
-                        }
-                        let info = &ctx.lines[line_idx];
-                        if info.in_code_block || info.in_html_block {
-                            return false;
-                        }
-                        if info.in_admonition && info.is_container_marker {
-                            return false;
-                        }
-                        if is_fence_marker(line) || is_semantic_line(line) {
-                            return false;
-                        }
-                        if is_snippet_block_delimiter(line) {
-                            return false;
-                        }
-                        if line.trim_start().starts_with(":::") {
-                            return false;
-                        }
-                        true
+                    // Use the collector's classification. A lazy continuation can
+                    // be prose even when it starts with a semantic marker.
+                    let has_retained_lines = retained_lines.len() != retained_before;
+                    let should_count_for_length = |line_idx: usize| {
+                        let number = line_idx + 1;
+                        reflowable_lines.contains(&number)
+                            && !retained_lines.contains(&number)
+                            && !lines[line_idx].trim().is_empty()
+                            && !is_exempt_line(lines[line_idx], number)
                     };
                     let max_physical_length = (list_start..i)
                         .filter(|&idx| should_count_for_length(idx))
@@ -4625,8 +5136,11 @@ impl MD013LineLength {
                     // and the reflow can change something (a true length violation,
                     // even if all that changes is the continuation indent). A line that
                     // is already optimal in both respects produces no warning.
+                    if config.reflow_mode == ReflowMode::Default && !any_paragraph_line_over {
+                        continue;
+                    }
                     let gate_ok = prose_changed || (any_paragraph_line_over && original_text != replacement);
-                    if gate_ok {
+                    if gate_ok && plan.preserves_line_meaning(ctx, byte_range.clone(), &replacement) {
                         // Generate an appropriate message based on why reflow is needed
                         let message = match config.reflow_mode {
                             ReflowMode::SentencePack => "List item should pack complete sentences".to_string(),
@@ -4674,29 +5188,30 @@ impl MD013LineLength {
                                     )
                                 }
                             }
-                            ReflowMode::Default => {
-                                // Report the actual longest non-exempt line, not the combined content
-                                let max_length = (list_start..i)
-                                    .filter(|&line_idx| {
-                                        let line = lines[line_idx];
-                                        let trimmed = line.trim();
-                                        !trimmed.is_empty() && !is_exempt_line(line, line_idx + 1)
-                                    })
-                                    .map(|line_idx| self.calculate_effective_length(lines[line_idx]))
-                                    .max()
-                                    .unwrap_or(0);
-                                format!(
-                                    "Line length {} exceeds {} characters",
-                                    max_length,
-                                    config.line_length.get()
-                                )
-                            }
+                            ReflowMode::Default => format!(
+                                "Line length {} exceeds {} characters",
+                                max_physical_length,
+                                config.line_length.get()
+                            ),
                         };
 
+                        let diagnostic_start = if has_retained_lines {
+                            let Some(idx) = (list_start..i).find(|&idx| {
+                                should_count_for_length(idx)
+                                    && (!any_paragraph_line_over
+                                        || self.calculate_effective_length(lines[idx]) > config.line_length.get())
+                            }) else {
+                                continue;
+                            };
+                            idx
+                        } else {
+                            list_start
+                        };
+                        targets.record(reflowable_lines);
                         warnings.push(LintWarning {
                             rule_name: Some(self.name().to_string()),
                             message,
-                            line: list_start + 1,
+                            line: diagnostic_start + 1,
                             column: 1,
                             end_line: end_line + 1,
                             end_column: lines[end_line].chars().count() + 1,
@@ -4728,6 +5243,10 @@ impl MD013LineLength {
                 let next_line = lines[i];
                 let next_line_num = i + 1;
                 let next_trimmed = next_line.trim();
+
+                if regions.literal[i] {
+                    break;
+                }
 
                 // The checks below read one line at a time, and some of what
                 // they stop at only looks like a block start. A code span still
@@ -4824,6 +5343,10 @@ impl MD013LineLength {
                 i += 1;
             }
 
+            if selected.is_some_and(|selection| !(paragraph_start + 1..=i).any(|line| selection.contains(&line))) {
+                continue;
+            }
+
             // After a bare marker, the first line's indent preserves whether
             // the paragraph belongs to the item. That indent is not necessarily
             // structural on later lines: inside a code span, parsers can retain
@@ -4836,15 +5359,14 @@ impl MD013LineLength {
                 continue;
             }
 
-            // Compute the common leading indent of all non-empty paragraph lines,
-            // but only when those lines are structurally inside a list block.
+            // Compute the structural indent of a continuation paragraph.
             // Indented continuation lines that follow a nested list arrive here
             // with their structural indentation intact (e.g. 2 spaces for a
             // top-level list item). Stripping the indent before reflow and
             // re-applying it afterward prevents the fixer from moving those
             // lines to column 0.
             //
-            // The list-block guard is essential: top-level paragraphs that happen
+            // The container guard is essential: top-level paragraphs that happen
             // to start with spaces (insignificant in Markdown) must NOT have those
             // spaces preserved or injected by the fixer.
             //
@@ -4858,11 +5380,12 @@ impl MD013LineLength {
             // indent taken from the other lines, which may be lazy or sit in
             // another item of a marker chain, could move the first line across
             // that boundary.
+            let footnote_continuation = ctx.lines[paragraph_start].in_footnote_definition && !in_list(paragraph_start);
             let common_indent: String = if paragraph_start > 0 && opens_bare_item(ctx, paragraph_start - 1) {
                 let first = paragraph_lines[0];
-                first[..first.len() - first.trim_start().len()].to_string()
+                first[..first.len() - first.trim_start_matches([' ', '\t']).len()].to_string()
             } else if in_list(paragraph_start) {
-                let indent_of = |l: &str| l.len() - l.trim_start().len();
+                let indent_of = |l: &str| l.len() - l.trim_start_matches([' ', '\t']).len();
                 let item_content_col = ctx.lines[..paragraph_start].iter().rev().find_map(|info| {
                     info.list_item
                         .as_ref()
@@ -4874,15 +5397,20 @@ impl MD013LineLength {
                 });
                 let min_len = paragraph_lines
                     .iter()
-                    .filter(|l| !l.trim().is_empty())
+                    .filter(|l| !trim_breakable_whitespace(l).is_empty())
                     .map(|l| indent_of(l))
                     .filter(|&indent| item_content_col.is_none_or(|col| indent >= col))
                     .min()
                     .unwrap_or(0);
                 paragraph_lines
                     .iter()
-                    .find(|l| !l.trim().is_empty())
+                    .find(|l| !trim_breakable_whitespace(l).is_empty())
                     .map_or_default(|l| l[..min_len].to_string())
+            } else if footnote_continuation {
+                // A fence on the marker line leaves later paragraphs to this
+                // path. Their first line's indentation keeps them in the note.
+                let first = paragraph_lines[0];
+                first[..first.len() - first.trim_start_matches([' ', '\t']).len()].to_string()
             } else {
                 String::new()
             };
@@ -4898,7 +5426,9 @@ impl MD013LineLength {
             let (first_prefix, rest_indent) = match &definition_text {
                 Some(text) => {
                     let indent_width = |line: &str| {
-                        crate::utils::calculate_indentation_width_default(&line[..line.len() - line.trim_start().len()])
+                        crate::utils::calculate_indentation_width_default(
+                            &line[..line.len() - line.trim_start_matches([' ', '\t']).len()],
+                        )
                     };
                     let text_lines = &lines[text.start_line - 1..text.end_line];
                     let marker_prefix = text.marker_prefix_len.map(|len| &text_lines[0][..len]);
@@ -4933,7 +5463,8 @@ impl MD013LineLength {
                         Some(prefix) => (prefix.to_string(), " ".repeat(continuation)),
                         None => {
                             let first_line = lines[paragraph_start];
-                            let indent = &first_line[..first_line.len() - first_line.trim_start().len()];
+                            let indent =
+                                &first_line[..first_line.len() - first_line.trim_start_matches([' ', '\t']).len()];
                             (indent.to_string(), indent.to_string())
                         }
                     }
@@ -4951,18 +5482,23 @@ impl MD013LineLength {
                         if idx == 0 {
                             &l[first_prefix.len()..]
                         } else {
-                            l.trim_start()
+                            l.trim_start_matches([' ', '\t'])
                         }
                     })
                     .collect()
             } else {
                 paragraph_lines
                     .iter()
-                    .map(|l| {
-                        if l.starts_with(common_indent.as_str()) {
-                            &l[common_indent.len()..]
+                    .enumerate()
+                    .map(|(idx, l)| {
+                        if footnote_continuation && idx > 0 {
+                            // Only four structural spaces belong to the note.
+                            // Extra or lazy indentation can be literal code.
+                            // The soft-break join trims prose indentation.
+                            l.strip_prefix("    ").unwrap_or(l)
                         } else {
-                            l.trim_start()
+                            l.strip_prefix(common_indent.as_str())
+                                .unwrap_or_else(|| l.trim_start_matches([' ', '\t']))
                         }
                     })
                     .collect()
@@ -5034,6 +5570,75 @@ impl MD013LineLength {
                 continue;
             }
 
+            if protected_paragraph(paragraph_start..paragraph_start + paragraph_lines.len())
+                || (protect_tabs && crate::utils::text_reflow::has_literal_tab(ctx, stripped.iter().copied()))
+            {
+                i = paragraph_start + paragraph_lines.len();
+                continue;
+            }
+
+            // Pandoc renders even a terminal space after an abbreviation
+            // as a nonbreaking space. It has no following word to carry it
+            // through gap normalization, so retain the original paragraph.
+            let pandoc = ctx.flavor.is_pandoc_compatible();
+            let footnote_layout = footnote_continuation
+                && pandoc
+                && semantic_layout
+                && first_prefix == rest_indent
+                && stripped
+                    .iter()
+                    .all(|line| crate::utils::text_reflow::is_plain_prose_line(line))
+                && stripped.iter().any(|line| {
+                    line.split_ascii_whitespace()
+                        .any(crate::utils::text_reflow::pandoc_abbreviation)
+                });
+            if (prose_only || footnote_layout)
+                && pandoc
+                && paragraph_lines.iter().any(|line| {
+                    let text = line.trim_end_matches([' ', '\t']);
+                    text.len() != line.len() && crate::utils::text_reflow::pandoc_abbreviation(text)
+                })
+            {
+                i = paragraph_start + paragraph_lines.len();
+                continue;
+            }
+
+            let layout = if footnote_layout {
+                let width = config
+                    .line_length
+                    .get()
+                    .saturating_sub(self.calculate_string_length(&rest_indent))
+                    .max(1);
+                crate::utils::text_reflow::plain_layout(
+                    &stripped,
+                    &Self::reflow_options(ctx, config, width),
+                    true,
+                    None,
+                    None,
+                )
+            } else {
+                prose_options.as_ref().and_then(|options| {
+                    crate::utils::text_reflow::plain_layout(
+                        &paragraph_lines,
+                        options,
+                        pandoc,
+                        None,
+                        plan.phrases.as_ref(),
+                    )
+                })
+            };
+            if let Some(layout) = &layout
+                && !crate::utils::text_reflow::preserves_content(&paragraph_text, &layout.lines)
+            {
+                i = paragraph_start + paragraph_lines.len();
+                continue;
+            }
+            let layout_count = layout.as_ref().map(|layout| layout.sentence_count);
+            let semantic_count = std::cell::LazyCell::new(|| {
+                layout_count
+                    .unwrap_or_else(|| Self::reflow_sentence_count(&paragraph_text, config, &defined_references))
+            });
+
             // Check if this paragraph needs reflowing
             let needs_reflow = match config.reflow_mode {
                 ReflowMode::SentencePack => true,
@@ -5073,7 +5678,7 @@ impl MD013LineLength {
                     }
                 }
                 ReflowMode::SemanticLineBreaks => {
-                    let sentences = Self::reflow_sentence_count(&paragraph_text, config, &defined_references);
+                    let sentences = *semantic_count;
                     // Reflow if multiple sentences, multiple lines, or any line exceeds limit
                     sentences > 1
                         || paragraph_lines.len() > 1
@@ -5118,26 +5723,56 @@ impl MD013LineLength {
                     }
                 });
 
-                // Reflow the paragraph
-                // When line_length = 0 (no limit), use a very large value for reflow
-                let reflow_line_length = if config.line_length.is_unlimited() {
-                    usize::MAX
+                let mut reflowed = if let Some(layout) = layout {
+                    layout.lines
                 } else {
-                    config.line_length.get().saturating_sub(rest_indent.len()).max(1)
+                    // Reflow the paragraph
+                    // When line_length = 0 (no limit), use a very large value for reflow
+                    let reflow_line_length = if config.line_length.is_unlimited() {
+                        usize::MAX
+                    } else {
+                        config.line_length.get().saturating_sub(rest_indent.len()).max(1)
+                    };
+                    let reflow_options =
+                        paragraph_options.get_or_insert_with(|| Self::reflow_options(ctx, config, reflow_line_length));
+                    reflow_options.line_length = reflow_line_length;
+                    reflow_options.first_line_length = None;
+                    reflow_options.wrap_code_spans =
+                        config.reflow_break_code_spans && first_prefix.is_empty() && rest_indent.is_empty();
+                    if config.reflow_mode == ReflowMode::SentencePack && !config.line_length.is_unlimited() {
+                        reflow_options.first_line_length = Some(
+                            config
+                                .line_length
+                                .effective_limit()
+                                .saturating_sub(self.calculate_string_length(&first_prefix))
+                                .max(1),
+                        );
+                    }
+                    let wrapped = Self::reflow_document_line(ctx, &paragraph_text, reflow_options);
+                    if pandoc_wrap
+                        && prose_only
+                        && !crate::utils::text_reflow::preserves_pandoc_abbreviations(
+                            &paragraph_lines.join("\n"),
+                            &wrapped.join("\n"),
+                        )
+                        && let Some(retry) =
+                            crate::utils::text_reflow::plain_layout(&stripped, reflow_options, true, None, None)
+                        && crate::utils::text_reflow::preserves_content(&paragraph_text, &retry.lines)
+                    {
+                        retry.lines
+                    } else {
+                        wrapped
+                    }
                 };
-                let mut reflow_options = Self::reflow_options(ctx, config, reflow_line_length);
-                reflow_options.wrap_code_spans =
-                    config.reflow_break_code_spans && first_prefix.is_empty() && rest_indent.is_empty();
-                if config.reflow_mode == ReflowMode::SentencePack && !config.line_length.is_unlimited() {
-                    reflow_options.first_line_length = Some(
-                        config
-                            .line_length
-                            .effective_limit()
-                            .saturating_sub(self.calculate_string_length(&first_prefix))
-                            .max(1),
-                    );
+
+                if regions.creates_table(
+                    paragraph_start + paragraph_lines.len(),
+                    paragraph_lines.len(),
+                    reflowed.len(),
+                ) || (footnote_continuation && unsafe_footnote_wrap(&stripped, &reflowed))
+                {
+                    continue;
                 }
-                let mut reflowed = Self::reflow_document_line(ctx, &paragraph_text, &reflow_options);
 
                 // Re-apply the prefix to each non-empty reflowed line so that the
                 // replacement preserves the original structural indentation.
@@ -5171,8 +5806,17 @@ impl MD013LineLength {
                 // Get the original text to compare
                 let original_text = &ctx.content[byte_range.clone()];
 
+                // A paragraph following a nested list still belongs to the outer item.
+                if (ctx.flavor.is_pandoc_compatible() || ctx.flavor == crate::config::MarkdownFlavor::MkDocs)
+                    && in_list(paragraph_start)
+                    && !layout::list_markers(ctx.flavor, original_text.lines())
+                        .eq(layout::list_markers(ctx.flavor, replacement.lines()))
+                {
+                    continue;
+                }
+
                 // Only generate a warning if the replacement is different from the original
-                if original_text != replacement {
+                if original_text != replacement && plan.preserves_line_meaning(ctx, byte_range.clone(), &replacement) {
                     // Determine which line ranges and messages to report based on the reflow mode.
                     let warnings_to_report: Vec<(usize, usize, String)> = match config.reflow_mode {
                         ReflowMode::SentencePack => vec![(
@@ -5234,8 +5878,7 @@ impl MD013LineLength {
                         }
                         ReflowMode::SemanticLineBreaks => {
                             // In semantic-line-breaks mode, highlight the entire paragraph.
-                            let num_sentences =
-                                Self::reflow_sentence_count(&paragraph_text, config, &defined_references);
+                            let num_sentences = *semantic_count;
                             vec![(
                                 paragraph_start + 1,
                                 paragraph_start + paragraph_lines.len(),
@@ -5246,7 +5889,15 @@ impl MD013LineLength {
 
                     // Generate the actual lint warnings. All warnings for this paragraph
                     // share the same paragraph-level fix.
-                    for (w_start, w_end, msg) in warnings_to_report {
+                    // The editor already has per-line diagnostics. It needs one
+                    // copy of the replacement regardless of the paragraph length.
+                    targets.record(paragraph_start + 1..=end_line + 1);
+                    let limit = if selected.is_some() {
+                        1
+                    } else {
+                        warnings_to_report.len()
+                    };
+                    for (w_start, w_end, msg) in warnings_to_report.into_iter().take(limit) {
                         warnings.push(LintWarning {
                             rule_name: Some(self.name().to_string()),
                             message: msg,

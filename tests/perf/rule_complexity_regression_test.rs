@@ -25,7 +25,7 @@
 //! make test-complexity
 //! ```
 
-use rumdl_lib::config::MarkdownFlavor;
+use rumdl_lib::config::{Config, MarkdownFlavor};
 use rumdl_lib::lint_context::LintContext;
 use rumdl_lib::rule::{Fix, LintWarning, Rule, Severity};
 use rumdl_lib::rules::CodeBlockStyle;
@@ -331,6 +331,34 @@ fn test_md037_warning_filter_linear_complexity() {
             })
             .collect();
         assert_linear_complexity(&format!("MD037 filter {unit:?}"), &times, 3.0);
+    }
+}
+
+/// Each tag must look only at the emphasis next to it, not at all of the file's.
+#[test]
+fn test_md033_tags_beside_emphasis_linear_complexity() {
+    let config: Config = toml::from_str("[MD033]\nfix = true\nfix-mode = \"relaxed\"\n").unwrap();
+    let rule = MD033NoInlineHtml::from_config(&config);
+    for (line, expected) in [
+        ("*a* **b** <em>b</em> <strong>q</strong>\n\n", 2),
+        ("*a*<strong>q</strong> **b**<em>b</em>\n\n", 2),
+        ("*a*<p>q</p>*b*\n\n", 1),
+        // One paragraph that never ends.
+        ("*a*<strong>q</strong> **b**<em>b</em> *a*<p>q</p>*b* ", 3),
+        ("*a*<br>b <code>c</code> ", 2),
+        ("b<br>c <em>[d]</em>\n| a |\n| - |\n| b<br>c |\n\n", 2),
+    ] {
+        let times: Vec<_> = [1024, 2048, 4096]
+            .into_iter()
+            .map(|count| {
+                let content = line.repeat(count);
+                let ctx = LintContext::new(&content, MarkdownFlavor::Standard, None);
+                let warnings = rule.check(&ctx).unwrap();
+                assert_eq!(warnings.iter().filter(|w| w.fix.is_some()).count(), count * expected);
+                measure_rule_time(rule.as_ref(), &content, 5)
+            })
+            .collect();
+        assert_linear_complexity(&format!("MD033 {line:?}"), &times, 3.0);
     }
 }
 
@@ -2898,6 +2926,198 @@ fn test_md013_sentence_per_line_linear_complexity() {
     // doubling, which the shared threshold lets through; the linear path
     // costs about twice, and three separates the two with room for noise.
     assert_linear_complexity("MD013 sentence per line", &durations, 3.0);
+}
+
+/// A tab in one paragraph cannot require normalizing every nested
+/// reference label in the rest of the document.
+#[test]
+fn test_md013_mkdocs_tab_and_nested_references_linear_complexity() {
+    let rule = MD013LineLength::from_config_struct(MD013Config {
+        line_length: LineLength::new(80),
+        reflow: true,
+        reflow_mode: ReflowMode::SemanticLineBreaks,
+        ..Default::default()
+    });
+    let times: Vec<_> = [500, 1000, 2000]
+        .into_iter()
+        .map(|size| {
+            let input = format!(
+                "One\t\t\ntwo.\n\n{}hello{}\n\n[some]: url\n",
+                "[a][".repeat(size),
+                "]".repeat(size)
+            );
+            let ctx = LintContext::new(&input, MarkdownFlavor::MkDocs, None);
+            assert!(rule.check(&ctx).unwrap().is_empty());
+            measure_rule_time_with_context(&rule, &ctx, 3)
+        })
+        .collect();
+    assert_linear_complexity("MD013 nested MkDocs references", &times, 3.0);
+}
+
+/// An unclosed destination must leave a later link available without
+/// rescanning the entire paragraph for every unmatched opener.
+#[test]
+fn test_md013_pandoc_unclosed_destinations_linear_complexity() {
+    let rule = MD013LineLength::from_config_struct(MD013Config {
+        line_length: LineLength::new(80),
+        reflow: true,
+        reflow_mode: ReflowMode::SemanticLineBreaks,
+        ..Default::default()
+    });
+    let times: Vec<_> = [250, 500, 1000]
+        .into_iter()
+        .map(|size| {
+            let input = format!("{}[b](y\n\"title\") z\n", "[a](x ".repeat(size));
+            let ctx = LintContext::new(&input, MarkdownFlavor::Pandoc, None);
+            assert!(rule.check(&ctx).unwrap().iter().any(|w| {
+                w.fix
+                    .as_ref()
+                    .is_some_and(|fix| fix.replacement.contains("[b](y \"title\")"))
+            }));
+            measure_rule_time_with_context(&rule, &ctx, 3)
+        })
+        .collect();
+    assert_linear_complexity("MD013 unclosed Pandoc destinations", &times, 3.0);
+}
+
+/// Every overlong source line gets a diagnostic with the same edit.
+/// The abbreviation check applies to the whole edit once.
+#[test]
+fn test_md013_pandoc_shared_fix_linear_complexity() {
+    let rule = MD013LineLength::from_config_struct(MD013Config {
+        line_length: LineLength::new(80),
+        reflow: true,
+        reflow_mode: ReflowMode::Default,
+        ..Default::default()
+    });
+    let times: Vec<_> = [32, 64, 128]
+        .into_iter()
+        .map(|size| {
+            let input = "An ordinary paragraph with words around the world. The sky is blue. And this additional sentence is long enough.\n".repeat(size);
+            let ctx = LintContext::new(&input, MarkdownFlavor::Pandoc, None);
+            let warnings = rule.check(&ctx).unwrap();
+            assert_eq!(warnings.len(), size);
+            assert!(warnings.iter().all(|w| w.fix.is_some()));
+            measure_rule_time_with_context(&rule, &ctx, 3)
+        })
+        .collect();
+    assert_linear_complexity("MD013 shared Pandoc paragraph fix", &times, 3.0);
+}
+
+/// A run of dashes deep in the block cannot start a table after a heading.
+/// Rechecking the initial heading candidate for every rule is quadratic.
+#[test]
+fn test_md013_pandoc_footnote_rules_linear_complexity() {
+    let rule = MD013LineLength::from_config_struct(MD013Config {
+        line_length: LineLength::new(20),
+        reflow: true,
+        reflow_mode: ReflowMode::Default,
+        ..Default::default()
+    });
+    let times: Vec<_> = [250, 500, 1000]
+        .into_iter()
+        .map(|size| {
+            let prefix = "#".repeat(40 * size);
+            let rules = "\n    --\n    h".repeat(size);
+            let input =
+                format!("Text[^x]\n\n[^x]: Hello.\n\n    {prefix}\n    xx\n    zz{rules}\n\n    This is quite long\n");
+            let ctx = LintContext::new(&input, MarkdownFlavor::Pandoc, None);
+            assert!(rule.check(&ctx).unwrap().iter().any(|w| w.fix.is_some()));
+            measure_rule_time_with_context(&rule, &ctx, 3)
+        })
+        .collect();
+    assert_linear_complexity("MD013 Pandoc footnote table rules", &times, 3.0);
+}
+
+/// Overlapping option lists share both the closing bracket and the
+/// whitespace before a missing language. Neither suffix needs a second scan.
+#[test]
+fn test_md013_pandoc_footnote_options_linear_complexity() {
+    let rule = MD013LineLength::from_config_struct(MD013Config {
+        line_length: LineLength::new(20),
+        reflow: true,
+        reflow_mode: ReflowMode::Default,
+        ..Default::default()
+    });
+    let times: Vec<_> = [200, 400, 800]
+        .into_iter()
+        .map(|size| {
+            let open = "\\begin{minted}[".repeat(size);
+            let gap = " ".repeat(40 * size);
+            let input = format!("Text[^x]\n\n[^x]: {open}]{gap}text\\end{{minted}}\n\n    This is quite long\n");
+            let ctx = LintContext::new(&input, MarkdownFlavor::Pandoc, None);
+            assert!(rule.check(&ctx).unwrap().iter().any(|w| w.fix.is_some()));
+            measure_rule_time_with_context(&rule, &ctx, 3)
+        })
+        .collect();
+    assert_linear_complexity("MD013 Pandoc footnote options", &times, 3.0);
+}
+
+/// Unmatched arguments must not each scan the rest of the note.
+#[test]
+fn test_md013_pandoc_unmatched_groups_linear_complexity() {
+    let rule = MD013LineLength::from_config_struct(MD013Config {
+        line_length: LineLength::new(20),
+        reflow: true,
+        reflow_mode: ReflowMode::Default,
+        ..Default::default()
+    });
+    let times: Vec<_> = [200, 400, 800]
+        .into_iter()
+        .map(|size| {
+            let open = "\\foo[\\bar{".repeat(size);
+            let input = format!("Text[^x]\n\n[^x]: {open}\n\n    This is quite long\n");
+            let ctx = LintContext::new(&input, MarkdownFlavor::Pandoc, None);
+            assert!(rule.check(&ctx).unwrap().iter().any(|w| w.fix.is_some()));
+            measure_rule_time_with_context(&rule, &ctx, 3)
+        })
+        .collect();
+    assert_linear_complexity("MD013 Pandoc unmatched groups", &times, 3.0);
+}
+
+/// Escape parity in a footnote depends only on the current run.
+#[test]
+fn test_md013_pandoc_footnote_escapes_linear_complexity() {
+    let rule = MD013LineLength::from_config_struct(MD013Config {
+        line_length: LineLength::new(30),
+        reflow: true,
+        reflow_mode: ReflowMode::Default,
+        ..Default::default()
+    });
+    let times: Vec<_> = [1000, 2000, 4000]
+        .into_iter()
+        .map(|size| {
+            let input = format!("Text[^x]\n\n[^x]: {} here.\n", "\\".repeat(size));
+            let ctx = LintContext::new(&input, MarkdownFlavor::Pandoc, None);
+            assert!(!rule.check(&ctx).unwrap().is_empty());
+            measure_rule_time_with_context(&rule, &ctx, 3)
+        })
+        .collect();
+    assert_linear_complexity("MD013 Pandoc footnote escapes", &times, 3.0);
+}
+
+/// A short line in display columns can contain many combining marks. Looking
+/// for a clause after a forced wrap must not rescan the prefix of this word
+/// for each mark.
+#[test]
+fn test_md013_combining_marks_after_wrap_linear_complexity() {
+    let rule = MD013LineLength::from_config_struct(MD013Config {
+        line_length: LineLength::new(20),
+        reflow: true,
+        reflow_mode: ReflowMode::SemanticLineBreaks,
+        ..Default::default()
+    });
+    let times: Vec<_> = [1500, 3000, 6000]
+        .into_iter()
+        .map(|size| {
+            let marks = "\u{05b0}".repeat(size);
+            let input = format!("Alpha bravo charlie delta{marks} echo and more abcdefghijk.\n");
+            let ctx = LintContext::new(&input, MarkdownFlavor::Standard, None);
+            assert!(!rule.check(&ctx).unwrap().is_empty());
+            measure_rule_time_with_context(&rule, &ctx, 3)
+        })
+        .collect();
+    assert_linear_complexity("MD013 combining marks after a word wrap", &times, 3.0);
 }
 
 /// One line of `num_sentences` strong CJK sentences written with nothing between

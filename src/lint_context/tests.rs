@@ -1585,6 +1585,59 @@ fn parsed_list_block_items_keep_source_order_and_container_depth() {
 }
 
 #[test]
+fn list_item_depths_count_enclosing_lists_not_indent_columns() {
+    let depths = |content: &str| -> Vec<(usize, usize)> {
+        let ctx = LintContext::new(content, MarkdownFlavor::Standard, None);
+        let mut depths = ctx.list_item_depths();
+        depths.sort_unstable();
+        depths
+    };
+    // Two, three and four columns per level give the same depths.
+    for content in [
+        "- a\n  - b\n    - c\n",
+        "- a\n   - b\n      - c\n",
+        "- a\n    - b\n        - c\n",
+    ] {
+        assert_eq!(depths(content), vec![(1, 0), (2, 1), (3, 2)], "{content:?}");
+    }
+    // An ordered parent counts, and siblings at odd indents share a depth.
+    assert_eq!(depths("10. a\n    - b\n"), vec![(1, 0), (2, 1)]);
+    assert_eq!(
+        depths(" - a\n- b\n    - c\n  - d\n"),
+        vec![(1, 0), (2, 0), (3, 1), (4, 1)]
+    );
+    // A list in a quote nested in an item is inside that item's list.
+    assert_eq!(depths("- a\n  > - b\n"), vec![(1, 0), (2, 1)]);
+    // A line indented four or more columns from its container opens no block,
+    // so an HTML comment there continues the paragraph and the nested list
+    // stays inside the item.
+    assert_eq!(
+        depths(" 10. item\n    <!-- c -->\n      + item\n"),
+        vec![(1, 0), (3, 1)]
+    );
+    // The block tracker may end a block before an item's own nested list; the
+    // depth still counts the lists around it.
+    assert_eq!(
+        depths("  10. a\n> 1. b\n     + x\n1. c\n   + d\n"),
+        vec![(1, 0), (2, 0), (4, 0), (5, 1)]
+    );
+    // A tab-indented quote line between the item and its nested list does not
+    // detach the nested list from the item.
+    assert_eq!(depths("  10. a\n\t> q\n        + c\n"), vec![(1, 0), (3, 1)]);
+    // An HTML block the line parser keeps open across a later item does not
+    // make the text after that item an HTML line.
+    assert_eq!(
+        depths("1. item\n   <div>\n* item\nlazy text\n   + item\n"),
+        vec![(1, 0), (3, 0), (5, 1)]
+    );
+    // A closing raw-text tag after a paragraph is lazy text, not a block.
+    assert_eq!(depths("* a\n</pre>\n  + c\n"), vec![(1, 0), (3, 1)]);
+    assert_eq!(depths("* a\n</pre>\nfoo\n  + c\n"), vec![(1, 0), (4, 1)]);
+    // Separate lists restart.
+    assert_eq!(depths("- a\n    - b\n\ntext\n\n- c\n"), vec![(1, 0), (2, 1), (6, 0)]);
+}
+
+#[test]
 fn list_block_item_groups_split_a_block_into_its_lists() {
     // One block holds every level; the groups are the lists inside it, one
     // per run of items at a level, closed by the next shallower item, so the
@@ -8346,4 +8399,74 @@ mod definition_reading {
             );
         }
     }
+}
+
+#[test]
+fn test_mdx_list_in_jsx_reads_every_item_including_the_first() {
+    // MDX has no indented code, so the items of a list inside a component are
+    // items at any indentation; the first one must not depend on whether
+    // CommonMark reads its line as code.
+    let item_lines = |content: &str| list_and_break_lines(content, MarkdownFlavor::MDX).0;
+    for indent in [2, 3, 4, 6, 8] {
+        let pad = " ".repeat(indent);
+        for (before, first) in [
+            // Directly under a blank line after the tag, one paragraph, two paragraphs.
+            ("<Note>\n\n", 3),
+            ("<Note>\n  Choose one:\n\n", 4),
+            ("<Note>\n  First.\n\n  Second.\n\n", 6),
+        ] {
+            for markers in [["-", "-", "-"], ["*", "*", "*"], ["1.", "2.", "3."]] {
+                let mut items = String::new();
+                for m in markers {
+                    items.push_str(&format!("{pad}{m} item\n"));
+                }
+                let content = format!("{before}{items}</Note>\n");
+                assert_eq!(
+                    item_lines(&content),
+                    vec![first, first + 1, first + 2],
+                    "indent {indent}: {content:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn test_mdx_list_in_jsx_controls() {
+    let item_lines = |content: &str, flavor| list_and_break_lines(content, flavor).0;
+    // The same text outside a component keeps its CommonMark reading: four
+    // columns after a blank line is indented code, in a flavor with code.
+    assert!(item_lines("Text.\n\n    - a\n    - b\n", MarkdownFlavor::Standard).is_empty());
+    // Directly under the opening tag the lines belong to the HTML block
+    // CommonMark opens, and stay unread (deliberate, unchanged).
+    assert!(item_lines("<Note>\n    - a\n    - b\n</Note>\n", MarkdownFlavor::MDX).is_empty());
+    // Nested components, and a list after a component's closing tag.
+    assert_eq!(
+        item_lines(
+            "<A>\n  <B>\n\n    - a\n    - b\n  </B>\n</A>\n\n    - c\n",
+            MarkdownFlavor::MDX
+        ),
+        vec![4, 5, 9]
+    );
+}
+
+#[test]
+fn test_mdx_indented_break_in_jsx_is_a_horizontal_rule() {
+    // MDX has no indented code, so a break indented four or more columns inside
+    // a component is a break, as it is outside one.
+    for (content, line) in [
+        ("<Note>\n\n    ***\n</Note>\n", 3),
+        ("<Note>\n\n  Para.\n\n    ---\n</Note>\n", 5),
+        ("<Note>\n\n        ___\n</Note>\n", 3),
+        ("<Note>\n\n  ***\n</Note>\n", 3),
+        ("Text.\n\n    ***\n", 3),
+    ] {
+        let ctx = LintContext::new(content, MarkdownFlavor::MDX, None);
+        assert_eq!(horizontal_rule_line(&ctx), Some(line), "{content:?}");
+    }
+    // Controls: the same lines in Standard are code, and text is not a break.
+    let ctx = LintContext::new("<Note>\n\n    ***\n</Note>\n", MarkdownFlavor::Standard, None);
+    assert_eq!(horizontal_rule_line(&ctx), None);
+    let ctx = LintContext::new("<Note>\n\n    ***x\n</Note>\n", MarkdownFlavor::MDX, None);
+    assert_eq!(horizontal_rule_line(&ctx), None);
 }

@@ -477,6 +477,19 @@ impl MdxContext {
             .collect()
     }
 
+    /// Where the marker of a list item the MDX tree starts at `start` stands.
+    /// The tree starts an item at the beginning of its line's indentation, and
+    /// of its quote markers, while the CommonMark code ranges start at the
+    /// marker. A position test has to read the marker, or the first item of an
+    /// indented block is placed differently from the items after it.
+    fn marker_offset(content: &str, start: usize) -> usize {
+        start
+            + content[start..]
+                .bytes()
+                .take_while(|b| matches!(b, b' ' | b'\t' | b'>'))
+                .count()
+    }
+
     /// Whether a node starting here may change what the line-level scans read:
     /// the start is in code the CommonMark parse reads past its end, or outside
     /// every JSX element.
@@ -502,7 +515,7 @@ impl MdxContext {
                 .is_none()
         }));
         for &start in &self.thematic_break_starts {
-            if !self.applies_at(commonmark_code, start) {
+            if !self.applies_at(commonmark_code, Self::marker_offset(content, start)) {
                 continue;
             }
             let idx = lines.partition_point(|line| line.byte_offset <= start) - 1;
@@ -539,7 +552,7 @@ impl MdxContext {
         let outermost = Self::merge_ranges(self.lists.iter().copied());
         let mut tainted: Vec<usize> = Vec::new();
         for &(start, _) in &self.list_items {
-            if super::LintContext::binary_search_ranges(commonmark_code, start) {
+            if super::LintContext::binary_search_ranges(commonmark_code, Self::marker_offset(content, start)) {
                 continue;
             }
             let line = &lines[lines.partition_point(|l| l.byte_offset <= start) - 1];
@@ -573,10 +586,11 @@ impl MdxContext {
         // of the lines around them.
         let tab_lists = self.tab_indented_lists(content, lines, commonmark_code);
         for &(start, _) in &self.list_items {
-            if !self.applies_at(commonmark_code, start) {
+            let marker_at = Self::marker_offset(content, start);
+            if !self.applies_at(commonmark_code, marker_at) {
                 continue;
             }
-            let in_code = super::LintContext::binary_search_ranges(commonmark_code, start);
+            let in_code = super::LintContext::binary_search_ranges(commonmark_code, marker_at);
             if !in_code && Self::range_containing(&tab_lists, start).is_some() {
                 continue;
             }

@@ -119,10 +119,8 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          if ! upd --dry-run --only-bump major --min-age 7d --no-color \
-            --format text Cargo.toml fuzz/Cargo.toml > /tmp/upd-major.txt 2>&1; then
-            echo "::warning::The incompatible-upgrade report failed; see the step summary for details."
-            echo "Report incomplete: upd returned an error." >> /tmp/upd-major.txt
+          if ! make report-deps-major > /tmp/upd-major.txt 2>&1; then
+            echo "::warning::The incompatible-upgrade report is incomplete; see the step summary for details."
           fi
           {
             echo "### Incompatible dependency upgrades (not applied)"
@@ -140,7 +138,7 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          set -uo pipefail
+          set -euo pipefail
           # `annotated` covers the mise version each workflow passes to
           # jdx/mise-action, carrying an annotation that names
           # `github-releases jdx/mise`. It is needed alongside `actions`, not
@@ -148,8 +146,9 @@ jobs:
           # nothing else, so each half reports lines the other leaves alone.
           # Spelling the marker itself here would make this comment an
           # annotation and put upd to work on the documentation.
-          upd --dry-run --max-bump minor --min-age 7d --no-color \
-            --format text -l actions,pre-commit,mise,annotated > /tmp/upd-actions.txt 2>&1 || true
+          if ! make report-deps-tooling > /tmp/upd-actions.txt 2>&1; then
+            echo "::warning::The action, hook and toolchain report is incomplete; see the step summary for details."
+          fi
           {
             echo "### Action, hook and toolchain updates (not applied)"
             echo '```'
