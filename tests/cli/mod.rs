@@ -56,6 +56,7 @@ mod cli_md027_quoted_list_test;
 mod cli_md029_zero_test;
 mod cli_md030_paragraph_text_test;
 mod cli_md031_bare_marker_fix_test;
+mod cli_md034_template_url_test;
 mod cli_md035_setext_test;
 mod cli_md039_code_span_test;
 mod cli_md046_style_detection_test;
