@@ -248,6 +248,24 @@ update-deps:
 	# The fuzz workspace resolves Oxc through its path dependency on rumdl.
 	cargo update --workspace --manifest-path fuzz/Cargo.toml
 
+# Reports of the updates the weekly refresh leaves for a human. upd --dry-run
+# exits 1 when it found updates, which is what these reports exist to list,
+# and 2 when a dependency could not be checked. Only the latter makes a report
+# incomplete, so only the latter fails the target.
+.PHONY: report-deps-major report-deps-tooling
+report-deps-major:
+	@status=0; \
+	upd --dry-run --only-bump major --min-age 7d --no-color --format text Cargo.toml fuzz/Cargo.toml || status=$$?; \
+	if [ $$status -gt 1 ]; then echo "Report incomplete: upd exited with status $$status."; exit $$status; fi
+
+# The kinds cover workflow `uses:` refs, hooks, mise tools, and the mise
+# version passed to each mise-action step; .github/workflows/dependencies.yml
+# explains why both `actions` and `annotated` are needed.
+report-deps-tooling:
+	@status=0; \
+	upd --dry-run --max-bump minor --min-age 7d --no-color --format text -l actions,pre-commit,mise,annotated || status=$$?; \
+	if [ $$status -gt 1 ]; then echo "Report incomplete: upd exited with status $$status."; exit $$status; fi
+
 test:
 	cargo nextest run --profile dev
 
