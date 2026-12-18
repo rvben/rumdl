@@ -165,18 +165,39 @@ pub const DEFAULT_CACHE_DIR: &str = ".rumdl_cache";
 /// an explicit CLI flag, `RUMDL_CACHE_DIR`, the config `cache-dir`, then
 /// [`DEFAULT_CACHE_DIR`].
 ///
-/// A leading `~/` expands to the home directory, and a path that is still
-/// relative resolves against the project root. Both `check` and `clean` resolve
-/// through here: a divergence between them would leave `rumdl clean` wiping a
-/// different directory than the one `check` filled.
-pub fn resolve_cache_dir(cli: Option<&str>, config: Option<&str>, project_root: Option<&Path>) -> PathBuf {
-    let configured = cli
-        .map(str::to_string)
-        .or_else(|| std::env::var("RUMDL_CACHE_DIR").ok())
-        .or_else(|| config.map(str::to_string))
-        .unwrap_or_else(|| DEFAULT_CACHE_DIR.to_string());
+/// A leading `~/` expands to the home directory. A path that is still relative
+/// resolves against `project_root`, except for [`DEFAULT_CACHE_DIR`] when an
+/// explicit `--config` path was passed (in which case it stays relative to the
+/// current working directory rather than the external config's directory). Both
+/// `check` and `clean` resolve through here: a divergence between them would
+/// leave `rumdl clean` wiping a different directory than the one `check` filled.
+pub fn resolve_cache_dir(
+    cli: Option<&str>,
+    config: Option<&str>,
+    project_root: Option<&Path>,
+    explicit_config: bool,
+) -> PathBuf {
+    let env = std::env::var("RUMDL_CACHE_DIR").ok();
+    resolve_cache_dir_with_env(cli, env.as_deref(), config, project_root, explicit_config)
+}
 
-    let cache_dir = PathBuf::from(rumdl_lib::discovery::expand_home_prefix(&configured).as_ref());
+fn resolve_cache_dir_with_env(
+    cli: Option<&str>,
+    env: Option<&str>,
+    config: Option<&str>,
+    project_root: Option<&Path>,
+    explicit_config: bool,
+) -> PathBuf {
+    let (configured, is_default) = match cli.or(env).or(config) {
+        Some(value) => (value, false),
+        None => (DEFAULT_CACHE_DIR, true),
+    };
+
+    let cache_dir = PathBuf::from(rumdl_lib::discovery::expand_home_prefix(configured).as_ref());
+
+    if is_default && explicit_config {
+        return cache_dir;
+    }
 
     match project_root {
         Some(root) if cache_dir.is_relative() => root.join(cache_dir),
@@ -1167,6 +1188,127 @@ enabled = true
             payloads.iter().any(|p| p == &final_bytes),
             "final cache file must equal exactly one writer's full payload, got {} bytes",
             final_bytes.len()
+        );
+    }
+
+    #[test]
+    fn test_resolve_cache_dir_default() {
+        let root = Path::new("/project");
+
+        // Auto-discovered config: default resolves against project_root
+        assert_eq!(
+            resolve_cache_dir_with_env(None, None, None, Some(root), false),
+            root.join(DEFAULT_CACHE_DIR)
+        );
+
+        // Explicit --config: default stays relative to CWD
+        assert_eq!(
+            resolve_cache_dir_with_env(None, None, None, Some(root), true),
+            PathBuf::from(DEFAULT_CACHE_DIR)
+        );
+
+        // No config / no project_root: default stays relative to CWD
+        assert_eq!(
+            resolve_cache_dir_with_env(None, None, None, None, false),
+            PathBuf::from(DEFAULT_CACHE_DIR)
+        );
+    }
+
+    #[test]
+    fn test_resolve_cache_dir_config_value() {
+        let root = Path::new("/project");
+
+        // Relative config cache-dir resolves against project_root even with explicit --config
+        assert_eq!(
+            resolve_cache_dir_with_env(None, None, Some(".custom_cache"), Some(root), false),
+            root.join(".custom_cache")
+        );
+        assert_eq!(
+            resolve_cache_dir_with_env(None, None, Some(".custom_cache"), Some(root), true),
+            root.join(".custom_cache")
+        );
+
+        // Absolute config cache-dir is preserved
+        let abs = if cfg!(windows) {
+            r"C:\tmp\rumdl-cache"
+        } else {
+            "/tmp/rumdl-cache"
+        };
+        assert_eq!(
+            resolve_cache_dir_with_env(None, None, Some(abs), Some(root), true),
+            PathBuf::from(abs)
+        );
+    }
+
+    #[test]
+    fn test_resolve_cache_dir_env_var() {
+        let root = Path::new("/project");
+
+        // Relative RUMDL_CACHE_DIR resolves against project_root when present
+        assert_eq!(
+            resolve_cache_dir_with_env(None, Some("env_cache"), Some("cfg_cache"), Some(root), false),
+            root.join("env_cache")
+        );
+        assert_eq!(
+            resolve_cache_dir_with_env(None, Some("env_cache"), Some("cfg_cache"), Some(root), true),
+            root.join("env_cache")
+        );
+        assert_eq!(
+            resolve_cache_dir_with_env(None, Some("env_cache"), None, None, false),
+            PathBuf::from("env_cache")
+        );
+
+        // Absolute RUMDL_CACHE_DIR is preserved
+        let abs = if cfg!(windows) {
+            r"C:\tmp\env-cache"
+        } else {
+            "/tmp/env-cache"
+        };
+        assert_eq!(
+            resolve_cache_dir_with_env(None, Some(abs), Some("cfg_cache"), Some(root), true),
+            PathBuf::from(abs)
+        );
+    }
+
+    #[test]
+    fn test_resolve_cache_dir_cli_flag_and_precedence() {
+        let root = Path::new("/project");
+
+        // CLI flag takes precedence over env var and config
+        assert_eq!(
+            resolve_cache_dir_with_env(
+                Some("cli_cache"),
+                Some("env_cache"),
+                Some("cfg_cache"),
+                Some(root),
+                false
+            ),
+            root.join("cli_cache")
+        );
+        assert_eq!(
+            resolve_cache_dir_with_env(
+                Some("cli_cache"),
+                Some("env_cache"),
+                Some("cfg_cache"),
+                Some(root),
+                true
+            ),
+            root.join("cli_cache")
+        );
+        assert_eq!(
+            resolve_cache_dir_with_env(Some("cli_cache"), Some("env_cache"), Some("cfg_cache"), None, false),
+            PathBuf::from("cli_cache")
+        );
+
+        // Absolute CLI flag is preserved
+        let abs = if cfg!(windows) {
+            r"C:\tmp\cli-cache"
+        } else {
+            "/tmp/cli-cache"
+        };
+        assert_eq!(
+            resolve_cache_dir_with_env(Some(abs), Some("env_cache"), Some("cfg_cache"), Some(root), true),
+            PathBuf::from(abs)
         );
     }
 }

@@ -84,6 +84,7 @@ fn resolve_cache_directory(config_path: Option<&str>, no_config: bool, isolated:
         None,
         sourced.global.cache_dir.as_ref().map(|sv| sv.value.as_str()),
         sourced.project_root.as_deref(),
+        config_path.is_some(),
     )
 }
 
