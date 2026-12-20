@@ -1085,6 +1085,7 @@ fn setext_heading_info(
     marker_column: usize,
     content_column: usize,
     attribute_id: Option<String>,
+    flavor: MarkdownFlavor,
 ) -> HeadingInfo {
     let underline = trim_setext_underline_start(underline);
     let (level, style) = if underline.starts_with('=') {
@@ -1092,7 +1093,7 @@ fn setext_heading_info(
     } else {
         (2, HeadingStyle::Setext2)
     };
-    let heading_text = crate::utils::header_id_utils::extract_heading_text(raw_text);
+    let heading_text = crate::utils::header_id_utils::extract_heading_text_with_flavor(raw_text, flavor);
     HeadingInfo {
         level,
         style,
@@ -1117,6 +1118,7 @@ fn atx_heading_info(
     content_lines: &[&str],
     lines: &[LineInfo],
     i: usize,
+    flavor: MarkdownFlavor,
 ) -> HeadingInfo {
     let AtxMarker {
         indent,
@@ -1135,7 +1137,7 @@ fn atx_heading_info(
     let raw_text = text.trim_matches([' ', '\t']).to_string();
     // The display fields read the text a reader sees, without the invisible
     // Unicode whitespace around it that `raw_text` keeps.
-    let heading_text = crate::utils::header_id_utils::extract_heading_text(raw_text.trim());
+    let heading_text = crate::utils::header_id_utils::extract_heading_text_with_flavor(raw_text.trim(), flavor);
     let mut custom_id = heading_text.custom_id;
 
     if custom_id.is_none() && i + 1 < content_lines.len() && i + 1 < lines.len() {
@@ -1347,7 +1349,7 @@ pub(super) fn detect_headings_and_blockquotes(
             if in_html_comment_or_link {
                 continue;
             }
-            let heading = atx_heading_info(&caps, 0, content_lines, lines, i);
+            let heading = atx_heading_info(&caps, 0, content_lines, lines, i, flavor);
             let marker_column = heading.marker_column;
 
             // An ATX heading cannot be a lazy continuation line, so one written
@@ -1410,7 +1412,7 @@ pub(super) fn detect_headings_and_blockquotes(
                 && !link_regions.contains_interior(line_offset)
                 && let Some(AtxOpening::Heading(caps)) = atx_opening(state.text)
             {
-                let heading = atx_heading_info(&caps, state.text_start, content_lines, lines, i);
+                let heading = atx_heading_info(&caps, state.text_start, content_lines, lines, i, flavor);
                 if state.quote_depth == 0 {
                     lines[i].heading_container = Some(heading_container_of(pass.containers[i + 1], &lines[i..=i]));
                     lines[i].heading = Some(Box::new(heading));
@@ -1483,6 +1485,7 @@ pub(super) fn detect_headings_and_blockquotes(
                         lines[first].indent
                     },
                     attribute_id,
+                    flavor,
                 );
                 // The paragraph's container is the one open when the underline is
                 // read, the same for every text line however lazy, and for the
@@ -1646,6 +1649,7 @@ pub(super) fn detect_headings_and_blockquotes(
             underline_column,
             content_column,
             None,
+            flavor,
         )));
     }
 
@@ -1822,7 +1826,7 @@ fn detect_blockquote_atx_heading(
     let rest = &after_marker[spaces_len..];
     let (text, has_closing_sequence, closing_sequence) = parse_atx_remainder(rest);
     let raw_text = text.trim_matches([' ', '\t']).to_string();
-    let heading_text = crate::utils::header_id_utils::extract_heading_text(raw_text.trim());
+    let heading_text = crate::utils::header_id_utils::extract_heading_text_with_flavor(raw_text.trim(), flavor);
     Some(Box::new(HeadingInfo {
         level: marker_len as u8,
         style: HeadingStyle::ATX,
