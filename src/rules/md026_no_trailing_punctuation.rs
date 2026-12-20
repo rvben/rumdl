@@ -241,6 +241,7 @@ fn without_trailing_comments<'a>(
     range: Range<usize>,
     text_line_start: usize,
     comments: &[Range<usize>],
+    flavor: crate::config::MarkdownFlavor,
 ) -> (&'a str, Range<usize>) {
     let tail_start = range.start.max(text_line_start);
     let mut end = range.end;
@@ -260,7 +261,7 @@ fn without_trailing_comments<'a>(
         return (text, range);
     }
     // An existing invisible anchor may separate the punctuation and comment.
-    end = tail_start + crate::utils::header_id_utils::heading_text_end(&source[tail_start..end]);
+    end = tail_start + crate::utils::header_id_utils::heading_text_end_with_flavor(&source[tail_start..end], flavor);
     if end == tail_start && tail_start > range.start {
         // A Setext continuation can be made entirely of a comment. A
         // container prefix on that line is not the previous line's suffix.
@@ -619,7 +620,7 @@ impl Rule for MD026NoTrailingPunctuation {
             let mut range = None;
             let mut text_to_check = text;
             if Self::has_possible_trailing_comment(text) {
-                let source_range = parsed.text_byte_range(content);
+                let source_range = parsed.text_byte_range_with_flavor(content, ctx.flavor);
                 if let Some(line) = parsed
                     .text_line_infos
                     .iter()
@@ -635,6 +636,7 @@ impl Rule for MD026NoTrailingPunctuation {
                         source_range,
                         text_line_start,
                         comments.get_or_insert_with(|| heading_comment_ranges(ctx)),
+                        ctx.flavor,
                     );
                     text_to_check = without_comments;
                     range = Some(source_range);
@@ -649,7 +651,7 @@ impl Rule for MD026NoTrailingPunctuation {
             // Setext heading that ends on, unless an anchor element written
             // inside the run keeps the two apart. Then the whole text is
             // reported, and the punctuation is left in place.
-            let range = range.unwrap_or_else(|| parsed.text_byte_range(content));
+            let range = range.unwrap_or_else(|| parsed.text_byte_range_with_flavor(content, ctx.flavor));
             let run_text = &text_to_check[run.clone()];
             let run_start = range
                 .end

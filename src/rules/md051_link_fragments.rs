@@ -1005,6 +1005,26 @@ mod tests {
         }
     }
 
+    #[test]
+    fn mdx_escaped_custom_header_id_is_recognized() {
+        let content = "## Config \\{#config\\}\n\n[link](#config)\n\n## Pipe ||pipe||\n\n[link](#pipe)\n";
+        let rule = MD051LinkFragments::new();
+        let ctx = LintContext::new(content, crate::config::MarkdownFlavor::MDX, None);
+        let warnings = rule.check(&ctx).unwrap();
+        assert_eq!(warnings.len(), 0, "{warnings:?}");
+    }
+
+    #[test]
+    fn escaped_and_pipe_custom_ids_stay_literal_in_standard_flavor() {
+        let content = "## Config \\{#config\\}\n\n[link](#config)\n\n## Pipe ||pipe||\n\n[link](#pipe)\n";
+        let rule = MD051LinkFragments::new();
+        let ctx = LintContext::new(content, crate::config::MarkdownFlavor::Standard, None);
+        let warnings = rule.check(&ctx).unwrap();
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(warnings[0].message.contains("#config"));
+        assert!(warnings[1].message.contains("#pipe"));
+    }
+
     /// A directory holding `files`, spelled canonically as a lint run keys
     /// the workspace index. A fragment is checked only in a file the link
     /// resolves to, so a target has to exist on disk, not only in the index.

@@ -604,7 +604,13 @@ impl<'a> ParsedHeading<'a> {
     /// on its last, across the line breaks and container prefixes between them.
     #[must_use]
     pub fn text_byte_range(&self, source: &str) -> Range<usize> {
-        text_byte_range(self.heading, self.text_line_infos, source)
+        self.text_byte_range_with_flavor(source, crate::config::MarkdownFlavor::Standard)
+    }
+
+    /// Byte range of the heading text, recognizing flavor-specific marker forms.
+    #[must_use]
+    pub fn text_byte_range_with_flavor(&self, source: &str, flavor: crate::config::MarkdownFlavor) -> Range<usize> {
+        text_byte_range(self.heading, self.text_line_infos, source, flavor)
     }
 
     /// Position of the heading text as `(line, column, end_line, end_column)`,
@@ -614,7 +620,7 @@ impl<'a> ParsedHeading<'a> {
     /// of a setext heading whose paragraph spans more than one.
     #[must_use]
     pub fn text_position_range(&self, ctx: &super::LintContext) -> (usize, usize, usize, usize) {
-        let range = self.text_byte_range(ctx.content);
+        let range = self.text_byte_range_with_flavor(ctx.content, ctx.flavor);
         let (line, column) = ctx.offset_to_line_col(range.start);
         let (end_line, end_column) = ctx.offset_to_line_col(range.end);
         (line, column, end_line, end_column)
@@ -622,7 +628,12 @@ impl<'a> ParsedHeading<'a> {
 }
 
 /// See [`ParsedHeading::text_byte_range`].
-fn text_byte_range(heading: &HeadingInfo, text_lines: &[LineInfo], source: &str) -> Range<usize> {
+fn text_byte_range(
+    heading: &HeadingInfo,
+    text_lines: &[LineInfo],
+    source: &str,
+    flavor: crate::config::MarkdownFlavor,
+) -> Range<usize> {
     let first_line = &text_lines[0];
     let first = first_line.content(source);
     let content_start = heading.content_column.min(first.len());
@@ -634,11 +645,11 @@ fn text_byte_range(heading: &HeadingInfo, text_lines: &[LineInfo], source: &str)
     // boundary whatever that markup holds.
     if matches!(heading.style, HeadingStyle::ATX) {
         let region = &first[content_start..];
-        let mut end = crate::utils::header_id_utils::heading_text_end(region);
+        let mut end = crate::utils::header_id_utils::heading_text_end_with_flavor(region, flavor);
         if heading.has_closing_sequence
             && let Some(text) = region[..end].trim_end().strip_suffix(heading.closing_sequence.as_str())
         {
-            end = crate::utils::header_id_utils::heading_text_end(text);
+            end = crate::utils::header_id_utils::heading_text_end_with_flavor(text, flavor);
         }
         let start = region[..end].find(&heading.text).unwrap_or(0);
         let offset = first_line.byte_offset + content_start;
@@ -659,7 +670,7 @@ fn text_byte_range(heading: &HeadingInfo, text_lines: &[LineInfo], source: &str)
                 Some(quote) => (quote.prefix.len().min(content.len()), quote.content.as_str()),
                 None => (line.indent, &content[line.indent..]),
             };
-            let text_end = crate::utils::header_id_utils::heading_text_end(text);
+            let text_end = crate::utils::header_id_utils::heading_text_end_with_flavor(text, flavor);
             (text_end > 0).then(|| line.byte_offset + text_start + text_end)
         })
         .unwrap_or(start);
