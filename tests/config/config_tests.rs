@@ -3779,3 +3779,53 @@ fn discovered_markdownlint_frontmatter_aliases_override_user_config() {
         }
     }
 }
+
+/// Load a `.rumdl.toml` body from a temp dir and return the resolved config.
+fn load_config_str(body: &str) -> Result<Config, String> {
+    let dir = tempdir().expect("temp dir");
+    let path = dir.path().join(".rumdl.toml");
+    fs::write(&path, body).expect("write config");
+    SourcedConfig::load_with_discovery(path.to_str(), None, true)
+        .map(|s| s.into_validated_unchecked().into())
+        .map_err(|e| format!("{e:?}"))
+}
+
+/// MD013's `fix` output for a paragraph that only fits if "$5 to $10" may wrap.
+fn md013_currency_fix(config: &Config) -> String {
+    use rumdl_lib::config::MarkdownFlavor;
+    use rumdl_lib::lint_context::LintContext;
+    use rumdl_lib::rule::Rule;
+
+    let rule = MD013LineLength::from_config(config);
+    let content = "The price ranges from $5 to $10 depending on the plan chosen here.\n";
+    let ctx = LintContext::new(content, MarkdownFlavor::Standard, None);
+    rule.fix(&ctx).expect("MD013 must fix")
+}
+
+const CURRENCY_MD013: &str = "[MD013]\nline-length = 8\nreflow = true\n";
+
+#[test]
+fn dollar_math_unset_keeps_any_pair_behavior_end_to_end() {
+    let config = load_config_str(&format!("[global]\n\n{CURRENCY_MD013}")).expect("config loads");
+    assert!(config.global.dollar_math.is_none());
+    // "$5 to $10" stays one unbreakable span, exactly as before this option existed.
+    assert!(md013_currency_fix(&config).contains("$5 to $10"));
+}
+
+#[test]
+fn dollar_math_pandoc_lets_currency_wrap_end_to_end() {
+    let config = load_config_str(&format!("[global]\ndollar-math = \"pandoc\"\n\n{CURRENCY_MD013}")).expect("loads");
+    assert_eq!(config.global.dollar_math, Some(rumdl_lib::config::DollarMath::Pandoc));
+    let fixed = md013_currency_fix(&config);
+    assert!(
+        !fixed.contains("$5 to $10"),
+        "currency must be allowed to wrap: {fixed:?}"
+    );
+}
+
+#[test]
+fn dollar_math_unknown_value_is_ignored_like_other_global_keys() {
+    // Invalid global values are reported as warnings and not applied (same as `flavor`).
+    let config = load_config_str("[global]\ndollar-math = \"lenient\"\n").expect("loads with a warning");
+    assert!(config.global.dollar_math.is_none());
+}

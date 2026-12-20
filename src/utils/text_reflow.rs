@@ -3,12 +3,12 @@
 //! This module implements text wrapping/reflow functionality that preserves
 //! Markdown elements like links, emphasis, code spans, etc.
 
+use crate::config::flavor::DollarMath;
 use crate::utils::calculate_indentation_width_default;
 use crate::utils::mkdocs_attr_list::{ATTR_LIST_PATTERN, is_standalone_attr_list};
 use crate::utils::mkdocs_snippets::is_snippet_block_delimiter;
 use crate::utils::regex_cache::{
-    DISPLAY_MATH_REGEX, EMAIL_PATTERN, EMOJI_SHORTCODE_REGEX, HTML_ENTITY_REGEX, HTML_TAG_PATTERN, INLINE_MATH_REGEX,
-    WIKI_LINK_REGEX,
+    DISPLAY_MATH_REGEX, EMAIL_PATTERN, EMOJI_SHORTCODE_REGEX, HTML_ENTITY_REGEX, HTML_TAG_PATTERN, WIKI_LINK_REGEX,
 };
 use crate::utils::sentence_utils::{
     Abbreviations, SentenceEmphasis, ends_with_latin_sentence_punctuation, get_abbreviations, is_cjk_char,
@@ -309,7 +309,7 @@ fn merge_ranges(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
 /// Complete code, link and image spans in paragraph text, without
 /// interpreting reference-like text on a continuation as a definition.
 pub(crate) fn inline_literal_ranges(text: &str) -> Vec<(usize, usize)> {
-    let mut structure = nested_structure(text, None, false);
+    let mut structure = nested_structure(text, None, false, DollarMath::default());
     structure.links.extend(structure.code_spans);
     if text.contains('$') {
         // Parse math with the inline grammar so escapes and code delimiters
@@ -328,7 +328,12 @@ pub(crate) fn inline_literal_ranges(text: &str) -> Vec<(usize, usize)> {
 }
 
 /// Classify the inline constructs nested inside a span's content.
-fn nested_structure(content: &str, defined_references: Option<&HashSet<String>>, attr_lists: bool) -> NestedStructure {
+fn nested_structure(
+    content: &str,
+    defined_references: Option<&HashSet<String>>,
+    attr_lists: bool,
+    dollar_math: DollarMath,
+) -> NestedStructure {
     let mut options = Options::empty();
     options.insert(Options::ENABLE_STRIKETHROUGH);
 
@@ -450,7 +455,7 @@ fn nested_structure(content: &str, defined_references: Option<&HashSet<String>>,
         atomic.push((found.start(), found.end()));
     }
     let mut from = 0;
-    while let Ok(Some(found)) = INLINE_MATH_REGEX.find_from_pos(&masked, from) {
+    while let Ok(Some(found)) = dollar_math.inline_math_regex().find_from_pos(&masked, from) {
         atomic.push((found.start(), found.end()));
         from = found.end();
     }
@@ -514,6 +519,7 @@ fn breakable_units<'a>(
     content: &'a str,
     defined_references: Option<&HashSet<String>>,
     attr_lists: bool,
+    dollar_math: DollarMath,
 ) -> Option<Vec<&'a str>> {
     // Plain prose cannot hold a nested construct, so every whitespace run is a
     // break point and the parse below can be skipped.
@@ -521,7 +527,8 @@ fn breakable_units<'a>(
         return Some(split_breakable_words(content).collect());
     }
 
-    let NestedStructure { atomic, markers, .. } = nested_structure(content, defined_references, attr_lists);
+    let NestedStructure { atomic, markers, .. } =
+        nested_structure(content, defined_references, attr_lists, dollar_math);
 
     let mut units = Vec::new();
     let mut unit_start = None;
@@ -585,11 +592,12 @@ pub(crate) fn link_text_break_units<'a>(
     mode: ReflowLengthMode,
     defined_references: Option<&HashSet<String>>,
     attr_lists: bool,
+    dollar_math: DollarMath,
 ) -> Option<Vec<&'a str>> {
     if display_len(suffix, mode) > budget && display_len(inner, mode) + 2 <= budget {
         return None;
     }
-    let units = breakable_units(inner, defined_references, attr_lists)?;
+    let units = breakable_units(inner, defined_references, attr_lists, dollar_math)?;
     if units.len() < 2 {
         return None;
     }
@@ -644,6 +652,8 @@ pub struct ReflowOptions {
     /// Whether to treat {#id .class key="value"} as atomic (unsplittable) elements.
     /// Enabled for MkDocs and Kramdown flavors.
     pub attr_lists: bool,
+    /// Rule for deciding when `$...$` is inline math (see `DollarMath`).
+    pub dollar_math: DollarMath,
     /// Whether to treat MyST inline roles (`` {role}`content` ``) as atomic
     /// (unsplittable) elements. Enabled for the MyST flavor so the colon inside
     /// `{domain:role}` is never used as a clause-break point.
@@ -742,6 +752,7 @@ impl Default for ReflowOptions {
             break_words: Vec::new(),
             length_mode: ReflowLengthMode::default(),
             attr_lists: false,
+            dollar_math: DollarMath::default(),
             myst_roles: false,
             require_sentence_capital: true,
             link_text_punctuation: LinkTextPunctuation::default(),
@@ -2054,7 +2065,7 @@ fn sentence_structure(text: &str, defined_references: Option<&HashSet<String>>) 
             code_spans: Vec::new(),
         };
     }
-    nested_structure(text, defined_references, false)
+    nested_structure(text, defined_references, false, DollarMath::default())
 }
 
 /// Semantic reflow treats a balanced prose aside as one unit during sentence
@@ -2284,7 +2295,7 @@ pub(crate) fn lines_ending_in_code_span(lines: &[&str]) -> Vec<bool> {
         return vec![false; lines.len()];
     }
     let text = lines.join("\n");
-    let code_spans = nested_structure(&text, None, false).code_spans;
+    let code_spans = nested_structure(&text, None, false, DollarMath::default()).code_spans;
     let mut spans = code_spans.iter().copied().peekable();
     let mut line_end = 0;
     lines
@@ -2384,7 +2395,7 @@ impl SoftBreakJoin {
             }
         }
         let code_spans = if !joins.is_empty() && joined.contains('`') {
-            nested_structure(&joined, None, false).code_spans
+            nested_structure(&joined, None, false, DollarMath::default()).code_spans
         } else {
             Vec::new()
         };
@@ -2693,6 +2704,7 @@ fn parse_elements(text: &str, options: &ReflowOptions) -> Vec<Element> {
         options.attr_lists,
         options.myst_roles,
         options.defined_references.as_ref(),
+        options.dollar_math,
     )
 }
 
@@ -3395,18 +3407,32 @@ fn myst_role_len_at(text: &str, absolute_pos: usize, code_spans: &[CodeSpan]) ->
 /// Mirrors INLINE_MATH_REGEX (`(?<!\$)\$(?!\$)([^\$]+)\$(?!\$)`) with the
 /// leading lookbehind dropped: callers probe only at a slice start, where
 /// the lookbehind passes vacuously.
-fn inline_math_len_at_start(s: &str) -> Option<usize> {
+fn inline_math_len_at_start(s: &str, dollar_math: DollarMath) -> Option<usize> {
     let bytes = s.as_bytes();
-    // Opening `$` not followed by another `$` (that would be display math).
+    // Opening `$` must not be followed by another `$` (that is display math).
     if bytes.first() != Some(&b'$') || bytes.get(1) == Some(&b'$') {
         return None;
     }
-    // Content is `[^$]+`: everything up to the closing `$`. It is non-empty
-    // whenever a closing `$` exists, because the byte at index 1 is not `$`.
+    let strict = dollar_math != DollarMath::AnyPairOfDollarSigns;
+    // Pandoc and arithmatex: the opening `$` must be followed by a non-space.
+    if strict && s[1..].chars().next().is_none_or(char::is_whitespace) {
+        return None;
+    }
+    // Content is `[^$]+`: everything up to the closing `$`.
     let close = 1 + s[1..].find('$')?;
-    // Closing `$` not followed by another `$`.
+    // Closing `$` must not be followed by another `$`.
     if bytes.get(close + 1) == Some(&b'$') {
         return None;
+    }
+    if strict {
+        // The closing `$` must not be preceded by whitespace.
+        if s[..close].chars().next_back().is_some_and(char::is_whitespace) {
+            return None;
+        }
+        // Pandoc: the closing `$` must not be followed by a digit.
+        if dollar_math == DollarMath::Pandoc && bytes.get(close + 1).is_some_and(u8::is_ascii_digit) {
+            return None;
+        }
     }
     Some(close + 1)
 }
@@ -3502,6 +3528,7 @@ fn parse_markdown_elements_inner(
     attr_lists: bool,
     myst_roles: bool,
     defined_references: Option<&HashSet<String>>,
+    dollar_math: DollarMath,
 ) -> Vec<Element> {
     let mut elements = Vec::new();
     let mut remaining = text;
@@ -3585,13 +3612,14 @@ fn parse_markdown_elements_inner(
         // quadratic on math-heavy inputs: each consumed span would trigger a
         // fresh scan of everything that follows.)
         let inline_math_probe = if current_offset > 0 && text.as_bytes()[current_offset - 1] == b'$' {
-            inline_math_len_at_start(remaining).map(|len| (0, len))
+            inline_math_len_at_start(remaining, dollar_math).map(|len| (0, len))
         } else {
             None
         };
         if let Some((start, end)) = inline_math_probe.or_else(|| {
             cached_inline_math.earliest_in(remaining, current_offset, |suffix| {
-                INLINE_MATH_REGEX
+                dollar_math
+                    .inline_math_regex()
                     .find(suffix)
                     .ok()
                     .flatten()
@@ -3819,7 +3847,7 @@ fn parse_markdown_elements_inner(
                     }
                 }
                 "inline_math" => {
-                    if let Ok(Some(caps)) = INLINE_MATH_REGEX.captures(remaining) {
+                    if let Ok(Some(caps)) = dollar_math.inline_math_regex().captures(remaining) {
                         let math = caps.get(1).map_or("", |m| m.as_str());
                         elements.push(Element::InlineMath(math.to_string()));
                         remaining = &remaining[match_end..];
@@ -4975,6 +5003,7 @@ fn line_width_components(line: &str, options: &ReflowOptions) -> LineWidth {
         options.attr_lists,
         options.myst_roles,
         options.defined_references.as_ref(),
+        options.dollar_math,
     );
     let spans = compute_element_spans(
         &elements,
@@ -5688,7 +5717,7 @@ fn cascade_split_line(text: &str, options: &ReflowOptions, footnotes: Option<&Ha
         return vec![text.to_string()];
     }
 
-    let elements = parse_markdown_elements_inner(text, attr_lists, myst_roles, defined_references);
+    let elements = parse_markdown_elements_inner(text, attr_lists, myst_roles, defined_references, options.dollar_math);
     let element_spans = compute_element_spans(
         &elements,
         length_mode,
@@ -5786,7 +5815,13 @@ fn cascade_split_line(text: &str, options: &ReflowOptions, footnotes: Option<&Ha
     let tail_elements = if start == 0 {
         elements
     } else {
-        parse_markdown_elements_inner(remaining, attr_lists, myst_roles, defined_references)
+        parse_markdown_elements_inner(
+            remaining,
+            attr_lists,
+            myst_roles,
+            defined_references,
+            options.dollar_math,
+        )
     };
     result.extend(reflow_elements(&tail_elements, &fallback_options, footnotes));
     result
@@ -6265,12 +6300,20 @@ fn reflow_elements(elements: &[Element], options: &ReflowOptions, footnotes: Opt
                                     length_mode,
                                     options.defined_references.as_ref(),
                                     options.attr_lists,
+                                    options.dollar_math,
                                 )
                             })
                             .flatten()
                     } else {
                         (!options.atomic_spans || element_len > options.line_length)
-                            .then(|| breakable_units(content, options.defined_references.as_ref(), options.attr_lists))
+                            .then(|| {
+                                breakable_units(
+                                    content,
+                                    options.defined_references.as_ref(),
+                                    options.attr_lists,
+                                    options.dollar_math,
+                                )
+                            })
                             .flatten()
                     }
                 }
@@ -7798,7 +7841,7 @@ mod tests {
             let start = text.find('`').unwrap();
             let end = text.rfind('`').unwrap() + 1;
             assert_eq!(
-                nested_structure(&text, None, false).code_spans,
+                nested_structure(&text, None, false, DollarMath::default()).code_spans,
                 vec![(start, end)],
                 "{text:?}"
             );
@@ -9007,34 +9050,35 @@ mod tests {
     #[test]
     fn test_code_span_parsing() {
         // 1. Single backtick
-        let elements = parse_markdown_elements_inner("`code`", false, false, None);
+        let elements = parse_markdown_elements_inner("`code`", false, false, None, DollarMath::default());
         assert_eq!(elements.len(), 1);
         assert!(matches!(&elements[0], Element::Code { content, marker } if content == "code" && marker == "`"));
 
         // 2. Double backtick
-        let elements = parse_markdown_elements_inner("``code``", false, false, None);
+        let elements = parse_markdown_elements_inner("``code``", false, false, None, DollarMath::default());
         assert_eq!(elements.len(), 1);
         assert!(matches!(&elements[0], Element::Code { content, marker } if content == "code" && marker == "``"));
 
         // 3. Double backtick with single backtick inside
-        let elements = parse_markdown_elements_inner("``code`inside``", false, false, None);
+        let elements = parse_markdown_elements_inner("``code`inside``", false, false, None, DollarMath::default());
         assert_eq!(elements.len(), 1);
         assert!(
             matches!(&elements[0], Element::Code { content, marker } if content == "code`inside" && marker == "``")
         );
 
         // 4. Spaces inside
-        let elements = parse_markdown_elements_inner("`` code ``", false, false, None);
+        let elements = parse_markdown_elements_inner("`` code ``", false, false, None, DollarMath::default());
         assert_eq!(elements.len(), 1);
         assert!(matches!(&elements[0], Element::Code { content, marker } if content == " code " && marker == "``"));
 
         // 5. Unclosed backtick (should be parsed as Text)
-        let elements = parse_markdown_elements_inner("`unclosed", false, false, None);
+        let elements = parse_markdown_elements_inner("`unclosed", false, false, None, DollarMath::default());
         assert_eq!(elements.len(), 1);
         assert!(matches!(&elements[0], Element::Text(s) if s == "`unclosed"));
 
         // 6. Unclosed backtick followed by a link (the link should be parsed as Link, not Text)
-        let elements = parse_markdown_elements_inner("`unclosed [link](url)", false, false, None);
+        let elements =
+            parse_markdown_elements_inner("`unclosed [link](url)", false, false, None, DollarMath::default());
         // We expect: Text("`unclosed "), Link("[link](url)")
         assert_eq!(elements.len(), 2);
         assert!(matches!(&elements[0], Element::Text(s) if s == "`unclosed "));
@@ -9053,7 +9097,7 @@ mod tests {
         }
 
         let start = std::time::Instant::now();
-        let elements = parse_markdown_elements_inner(&text, false, false, None);
+        let elements = parse_markdown_elements_inner(&text, false, false, None, DollarMath::default());
         let duration = start.elapsed();
 
         // Ensure it completes in under 100ms.
@@ -9070,7 +9114,7 @@ mod tests {
         let text = "$$a$$".repeat(4000);
 
         let start = std::time::Instant::now();
-        let elements = parse_markdown_elements_inner(&text, false, false, None);
+        let elements = parse_markdown_elements_inner(&text, false, false, None, DollarMath::default());
         let duration = start.elapsed();
 
         assert!(duration.as_millis() < 100, "Parsing took too long: {duration:?}");
@@ -9083,7 +9127,7 @@ mod tests {
         // strings: the helper must equal "regex match starting at position 0"
         // exactly, since the regex's leading lookbehind is vacuous at a slice
         // start. Any drift silently changes which math spans stay atomic.
-        let alphabet = ['$', 'a', ' '];
+        let alphabet = ['$', 'a', ' ', '5'];
         let mut inputs: Vec<String> = vec![String::new()];
         let mut frontier: Vec<String> = vec![String::new()];
         for _ in 0..6 {
@@ -9102,14 +9146,124 @@ mod tests {
         inputs.push("$αβ$x".to_string());
         inputs.push("$α$$".to_string());
 
-        for s in &inputs {
-            let expected = INLINE_MATH_REGEX
-                .find(s)
-                .ok()
-                .flatten()
-                .filter(|m| m.start() == 0)
-                .map(|m| m.end());
-            assert_eq!(inline_math_len_at_start(s), expected, "input: {s:?}");
+        for dm in [
+            DollarMath::AnyPairOfDollarSigns,
+            DollarMath::Pandoc,
+            DollarMath::Arithmatex,
+        ] {
+            for s in &inputs {
+                let expected = dm
+                    .inline_math_regex()
+                    .find(s)
+                    .ok()
+                    .flatten()
+                    .filter(|m| m.start() == 0)
+                    .map(|m| m.end());
+                assert_eq!(inline_math_len_at_start(s, dm), expected, "rule {dm}, input: {s:?}");
+            }
+        }
+    }
+
+    // ---- dollar-math option (issue: currency "$5 to $10" read as inline math) ----
+
+    use crate::config::flavor::DollarMath;
+
+    const CURRENCY: &str =
+        "Plans cost $5 to $10 per seat and the team agreed that the cheaper one wins every time here.";
+
+    fn reflow_with(text: &str, dm: Option<DollarMath>) -> Vec<String> {
+        let mut opts = ReflowOptions {
+            line_length: 18,
+            ..Default::default()
+        };
+        if let Some(dm) = dm {
+            opts.dollar_math = dm;
+        }
+        reflow_line(text, &opts)
+    }
+
+    #[test]
+    fn dollar_math_default_keeps_current_behavior_any_pair() {
+        // No option set: "$5 to $10" stays one unbreakable span (today's behavior).
+        let lines = reflow_with(CURRENCY, None);
+        assert!(lines.iter().any(|l| l.contains("$5 to $10")), "{lines:?}");
+    }
+
+    #[test]
+    fn dollar_math_pandoc_wraps_currency() {
+        let lines = reflow_with(CURRENCY, Some(DollarMath::Pandoc));
+        assert!(lines.iter().all(|l| !l.contains("$5 to $10")), "{lines:?}");
+        assert!(lines.iter().all(|l| l.chars().count() <= 18), "{lines:?}");
+    }
+
+    #[test]
+    fn dollar_math_arithmatex_wraps_currency() {
+        // smart_dollar: closing `$` preceded by whitespace is not a closer.
+        let lines = reflow_with(CURRENCY, Some(DollarMath::Arithmatex));
+        assert!(lines.iter().all(|l| !l.contains("$5 to $10")), "{lines:?}");
+        assert!(lines.iter().all(|l| l.chars().count() <= 18), "{lines:?}");
+    }
+
+    #[test]
+    fn dollar_math_real_math_stays_atomic_in_every_rule() {
+        let text = "The identity $E=mc^2$ holds for every body at rest in the chosen frame of reference.";
+        for dm in [
+            DollarMath::AnyPairOfDollarSigns,
+            DollarMath::Pandoc,
+            DollarMath::Arithmatex,
+        ] {
+            let lines = reflow_with(text, Some(dm));
+            assert!(lines.iter().any(|l| l.contains("$E=mc^2$")), "{dm:?}: {lines:?}");
+        }
+    }
+
+    #[test]
+    fn inline_math_len_at_start_per_rule() {
+        use DollarMath::*;
+        // (input, any-pair, pandoc, arithmatex)
+        type Case = (&'static str, Option<usize>, Option<usize>, Option<usize>);
+        let cases: &[Case] = &[
+            ("$E=mc^2$ x", Some(8), Some(8), Some(8)),
+            ("$5 to $10", Some(7), None, None), // any-pair matches "$5 to $"; others: closer preceded by space
+            ("$x$5", Some(3), None, Some(3)),   // pandoc: closer followed by digit
+            ("$ x$", Some(4), None, None),      // opener followed by space
+            ("$$x$$", None, None, None),        // display math is never inline
+        ];
+        for (s, any, pandoc, arith) in cases {
+            assert_eq!(inline_math_len_at_start(s, AnyPairOfDollarSigns), *any, "any {s:?}");
+            assert_eq!(inline_math_len_at_start(s, Pandoc), *pandoc, "pandoc {s:?}");
+            assert_eq!(inline_math_len_at_start(s, Arithmatex), *arith, "arithmatex {s:?}");
+        }
+    }
+
+    #[test]
+    fn inline_math_len_at_start_matches_regex_for_every_rule() {
+        // Parity per rule over `$`, digit, space, letter soup (alphabet extended with '5').
+        let alphabet = ['$', 'a', ' ', '5'];
+        let mut inputs = vec![String::new()];
+        let mut frontier = vec![String::new()];
+        for _ in 0..6 {
+            let mut longer = Vec::new();
+            for prefix in &frontier {
+                for ch in alphabet {
+                    let mut s = prefix.clone();
+                    s.push(ch);
+                    longer.push(s);
+                }
+            }
+            inputs.extend(longer.iter().cloned());
+            frontier = longer;
+        }
+        for dm in [
+            DollarMath::AnyPairOfDollarSigns,
+            DollarMath::Pandoc,
+            DollarMath::Arithmatex,
+        ] {
+            let re = dm.inline_math_regex();
+            for s in &inputs {
+                let expected = re.find(s).ok().flatten().filter(|m| m.start() == 0).map(|m| m.end());
+                assert_eq!(inline_math_len_at_start(s, dm), expected, "{dm:?} input: {s:?}");
+            }
         }
     }
 
@@ -9141,7 +9295,7 @@ mod tests {
             ),
         ];
         for (input, expected) in cases {
-            let elements = parse_markdown_elements_inner(input, false, false, None);
+            let elements = parse_markdown_elements_inner(input, false, false, None, DollarMath::default());
             assert_eq!(format!("{elements:?}"), expected, "input: {input:?}");
         }
     }

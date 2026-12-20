@@ -9,7 +9,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
-use super::flavor::{MarkdownFlavor, normalize_key};
+use super::flavor::{DollarMath, MarkdownFlavor, normalize_key};
 
 /// Represents a rule-specific configuration
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, schemars::JsonSchema)]
@@ -884,6 +884,12 @@ pub struct GlobalConfig {
     #[serde(default)]
     pub flavor: MarkdownFlavor,
 
+    /// How `$...$` inline math is recognized where a rule must keep a math span unbroken
+    /// (for example MD013 reflow): `any-pair-of-dollar-signs`, `pandoc` or `arithmatex`.
+    /// When unset, every flavor uses `any-pair-of-dollar-signs`, the long-standing behavior.
+    #[serde(default, alias = "dollar_math", skip_serializing_if = "Option::is_none")]
+    pub dollar_math: Option<DollarMath>,
+
     /// \[DEPRECATED\] Whether to enforce exclude patterns for explicitly passed paths.
     /// This option is deprecated as of v0.0.156 and has no effect.
     /// Exclude patterns are now always respected, even for explicitly provided files.
@@ -957,6 +963,7 @@ impl Default for GlobalConfig {
             fixable: Vec::new(),
             unfixable: Vec::new(),
             flavor: MarkdownFlavor::default(),
+            dollar_math: None,
             force_exclude: false,
             cache_dir: None,
             cache: true,

@@ -14,7 +14,7 @@
 
 use std::str::FromStr;
 
-use super::flavor::{MarkdownFlavor, normalize_key};
+use super::flavor::{DollarMath, MarkdownFlavor, normalize_key};
 use super::registry::RuleRegistry;
 use super::source_tracking::{ConfigSource, SourcedGlobalConfig, SourcedValue};
 use super::types::GlobalConfig;
@@ -27,6 +27,7 @@ pub const GLOBAL_VALUE_KEYS: &[&str] = &[
     "include",
     "exclude",
     "extend-enable",
+    "dollar-math",
     "extend-disable",
     "respect-gitignore",
     "force-exclude",
@@ -116,6 +117,10 @@ pub fn read_global_key(
         "output-format" => optional_string(&effective.output_format, &sourced.output_format),
         "cache-dir" => optional_string(&effective.cache_dir, &sourced.cache_dir),
         "flavor" => GlobalKeyValue::Set(toml::Value::String(effective.flavor.to_string()), sourced.flavor.source),
+        "dollar-math" => match effective.dollar_math {
+            Some(mode) => GlobalKeyValue::Set(toml::Value::String(mode.to_string()), sourced.dollar_math.source),
+            None => GlobalKeyValue::Unset,
+        },
         _ => return None,
     })
 }
@@ -240,6 +245,22 @@ pub fn apply_global_key(
                 }
                 Err(_) => ApplyOutcome::InvalidValue {
                     message: format!("unknown markdown flavor '{s}'"),
+                },
+            }
+        }
+        "dollar-math" => {
+            let Some(s) = value.as_str() else {
+                return ApplyOutcome::TypeMismatch { expected: "string" };
+            };
+            match DollarMath::from_str(s) {
+                Ok(mode) => {
+                    global.dollar_math.push_override(Some(mode), source, origin);
+                    ApplyOutcome::Applied
+                }
+                Err(_) => ApplyOutcome::InvalidValue {
+                    message: format!(
+                        "unknown dollar-math value '{s}' (expected any-pair-of-dollar-signs, pandoc or arithmatex)"
+                    ),
                 },
             }
         }

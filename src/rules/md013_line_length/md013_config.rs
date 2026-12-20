@@ -270,6 +270,13 @@ pub struct MD013Config {
     #[serde(default)]
     pub reflow_length_exemptions: bool,
 
+    /// Inline `$...$` math rule, taken from `[global] dollar-math`. Not an MD013
+    /// option: `from_document_config` copies it in so the rule has one place to
+    /// read it. `None` means unset, and the flavor default applies.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub dollar_math: Option<crate::config::flavor::DollarMath>,
+
     /// How reflow joins a soft line break between CJK characters (default:
     /// "space").
     ///
@@ -360,6 +367,7 @@ impl Default for MD013Config {
             reflow_sentence_double_space: false,
             reflow_break_code_spans: default_reflow_break_code_spans(),
             reflow_length_exemptions: false,
+            dollar_math: None,
             cjk_soft_break: CjkSoftBreak::default(),
         }
     }
@@ -385,6 +393,7 @@ impl MD013Config {
         if loaded.line_length_is_default() {
             loaded.line_length = config.global.line_length;
         }
+        loaded.dollar_math = config.global.dollar_math;
         loaded
     }
 
@@ -491,6 +500,7 @@ impl MD013Config {
             sentence_double_space: self.reflow_sentence_double_space,
             length_exemptions: self.length_exemptions_for_reflow(),
             cjk_soft_break: self.cjk_soft_break,
+            dollar_math: self.dollar_math.unwrap_or_default(),
         }
     }
 }

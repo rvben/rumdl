@@ -383,6 +383,7 @@ impl MD013LineLength {
                 reflow_break_code_spans: true,
                 reflow_length_exemptions: false,
                 cjk_soft_break: CjkSoftBreak::default(),
+                dollar_math: None,
             },
             list_spacing: MD030Config::default(),
         }
@@ -439,6 +440,7 @@ impl MD013LineLength {
             break_words: config.break_words.clone(),
             length_mode: config.reflow_length_mode(),
             attr_lists: ctx.flavor.supports_attr_lists(),
+            dollar_math: config.dollar_math.unwrap_or_else(|| ctx.flavor.default_dollar_math()),
             myst_roles: ctx.flavor.supports_myst_roles(),
             require_sentence_capital: config.require_sentence_capital,
             link_text_punctuation: config.link_text_punctuation,
