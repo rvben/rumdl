@@ -119,8 +119,8 @@ fn file_uri(path: &Path) -> Url {
 async fn reports_what_the_cli_reports_from_the_workspace_and_from_its_parent() {
     let config_for = |ws: &Path| {
         format!(
-            "[global]\nextend-enable = [\"MD102\"]\n{BOUNDARY}\n[MD057]\nsearch-paths = [\"{}\"]\n",
-            ws.join("specs/searched").display()
+            "[global]\nextend-enable = [\"MD102\"]\n{BOUNDARY}\n[MD057]\nsearch-paths = [{}]\n",
+            toml::Value::String(ws.join("specs").join("searched").display().to_string())
         )
     };
     let workspace = Workspace::new("");

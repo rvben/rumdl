@@ -188,8 +188,8 @@ fn gives_the_same_result_from_the_workspace_and_from_its_parent() {
     let temp = tempfile::tempdir().unwrap();
     let ws = temp.path().canonicalize().unwrap().join("ws");
     let config = format!(
-        "{ENABLE}{BOUNDARY}\n[MD057]\nsearch-paths = [\"{}\"]\n",
-        ws.join("specs/searched").display()
+        "{ENABLE}{BOUNDARY}\n[MD057]\nsearch-paths = [{}]\n",
+        toml::Value::String(ws.join("specs").join("searched").display().to_string())
     );
     fs::create_dir_all(ws.join(".git")).unwrap();
     write(
@@ -511,7 +511,7 @@ fn cached_check(ws: &Path) -> Run {
 /// The cache result of each file in a verbose run, sorted: `hit <path>` or
 /// `miss <path>: <reason>`, with the workspace prefix `ws/` removed.
 fn cache_results(run: &Run, ws: &Path) -> Vec<String> {
-    let prefix = format!("{}/", ws.display());
+    let prefix = format!("{}{}", ws.display(), std::path::MAIN_SEPARATOR);
     let mut results: Vec<String> = run
         .stdout
         .lines()
@@ -520,7 +520,7 @@ fn cache_results(run: &Run, ws: &Path) -> Vec<String> {
                 .map(|rest| format!("hit {rest}"))
                 .or_else(|| line.strip_prefix("Cache miss for ").map(|rest| format!("miss {rest}")))
         })
-        .map(|line| line.replace(&prefix, ""))
+        .map(|line| line.replacen(&prefix, "", 1).replace(std::path::MAIN_SEPARATOR, "/"))
         .collect();
     results.sort();
     results

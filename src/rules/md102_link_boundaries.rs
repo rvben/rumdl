@@ -863,8 +863,8 @@ mod tests {
     fn checks_a_root_relative_link_that_mdzerofiveseven_resolves() {
         let project = Project::new(&["specs/s.md"]);
         let config = project.config(&format!(
-            "{USER_DOCS_TO_SPECS}\n[MD057]\nabsolute-links = \"relative-to-roots\"\nroots = [\"{}\"]\n",
-            project.root.display()
+            "{USER_DOCS_TO_SPECS}\n[MD057]\nabsolute-links = \"relative-to-roots\"\nroots = [{}]\n",
+            toml::Value::String(project.root.display().to_string())
         ));
 
         assert_eq!(project.check(&config, "docs/user/a.md", "[s](/specs/s.md)").len(), 1);
@@ -874,8 +874,8 @@ mod tests {
     fn matches_a_target_in_a_search_path_by_its_canonical_path() {
         let project = Project::new(&["specs/s.md"]);
         let config = project.config(&format!(
-            "{USER_DOCS_TO_SPECS}\n[MD057]\nsearch-paths = [\"{}\"]\n",
-            project.root.join("specs").display()
+            "{USER_DOCS_TO_SPECS}\n[MD057]\nsearch-paths = [{}]\n",
+            toml::Value::String(project.root.join("specs").display().to_string())
         ));
 
         assert_eq!(
