@@ -164,7 +164,7 @@ pub fn extract_heading_text(line: &str) -> HeadingText {
 pub fn extract_heading_text_with_flavor(line: &str, flavor: MarkdownFlavor) -> HeadingText {
     // An empty anchor element beside the text (`## <a name="foo"></a>Heading`) is
     // markup, not heading text.
-    let (line, seams) = strip_html_anchor_elements(line);
+    let (line, seams) = strip_html_anchor_elements(line, &empty_anchor_elements(line));
     let line = line.as_ref();
 
     let (slug_text, custom_id) = match custom_id_at_end_with_flavor(line, flavor) {
@@ -183,9 +183,9 @@ pub fn extract_heading_text_with_flavor(line: &str, flavor: MarkdownFlavor) -> H
 /// declares nothing and stays heading text.
 fn custom_id_at_end_with_flavor(line: &str, flavor: MarkdownFlavor) -> Option<(usize, String)> {
     if flavor == MarkdownFlavor::MDX
-        && let Some(found) = mdx_custom_id_at_end(line)
+        && let Some((start, id)) = mdx_custom_id_at_end(line)
     {
-        return Some(found);
+        return Some((start, id.to_string()));
     }
     if !line.contains('{') {
         return None;
@@ -212,18 +212,42 @@ fn custom_id_at_end_with_flavor(line: &str, flavor: MarkdownFlavor) -> Option<(u
     is_valid_custom_id(potential_id).then(|| (attr_list_start, potential_id.to_string()))
 }
 
-fn mdx_custom_id_at_end(line: &str) -> Option<(usize, String)> {
-    if let Some(captures) = MDX_ESCAPED_ID_PATTERN.captures(line) {
-        let start = captures.get(0)?.start();
-        let id = captures.get(1)?.as_str();
-        return Some((start, id.to_string()));
+fn mdx_custom_id_at_end(line: &str) -> Option<(usize, &str)> {
+    let captures = MDX_ESCAPED_ID_PATTERN
+        .captures(line)
+        .or_else(|| MDX_PIPE_ID_PATTERN.captures(line))?;
+    Some((captures.get(0)?.start(), captures.get(1)?.as_str()))
+}
+
+/// Only MDX markers can be split off before MD063 protects code and JSX.
+/// A brace in a code span can look like the start of an attribute list.
+pub(crate) fn mdx_id_source_start(line: &str) -> Option<usize> {
+    id_source_start(line, |text| mdx_custom_id_at_end(text).map(|(start, _)| start))
+}
+
+/// A heading in MDX can contain an MDX marker or a regular attribute list.
+pub(crate) fn mdx_heading_id_source_start(line: &str) -> Option<usize> {
+    id_source_start(line, |text| {
+        custom_id_at_end_with_flavor(text, MarkdownFlavor::MDX).map(|(start, _)| start)
+    })
+}
+
+/// IDs are parsed after empty anchors are removed. Map the marker's start
+/// back to the original heading so edits keep the whole suffix intact.
+fn id_source_start(line: &str, find: impl FnOnce(&str) -> Option<usize>) -> Option<usize> {
+    if !line.contains(['|', '{']) {
+        return None;
     }
-    if let Some(captures) = MDX_PIPE_ID_PATTERN.captures(line) {
-        let start = captures.get(0)?.start();
-        let id = captures.get(1)?.as_str();
-        return Some((start, id.to_string()));
-    }
-    None
+    let anchors = empty_anchor_elements(line);
+    let (stripped, seams) = strip_html_anchor_elements(line, &anchors);
+    let start = find(&stripped)?;
+    let removed: usize = anchors
+        .iter()
+        .zip(seams)
+        .take_while(|(_, seam)| *seam < start)
+        .map(|((range, _), _)| range.len())
+        .sum();
+    Some(start + removed)
 }
 
 /// Where the display text of `line` ends: before its trailing whitespace, the
@@ -236,6 +260,12 @@ pub fn heading_text_end(line: &str) -> usize {
 
 /// Where the display text of `line` ends, recognizing flavor-specific marker forms.
 pub fn heading_text_end_with_flavor(line: &str, flavor: MarkdownFlavor) -> usize {
+    // Only the final marker declares an ID. A preceding pipe pair is text.
+    if flavor == MarkdownFlavor::MDX
+        && let Some(start) = mdx_heading_id_source_start(line)
+    {
+        return start;
+    }
     let mut end = line.len();
     let mut anchors = None;
     loop {
@@ -254,18 +284,6 @@ pub fn heading_text_end_with_flavor(line: &str, flavor: MarkdownFlavor) -> usize
                 anchors = None;
             }
             end = attr_list_start;
-        } else if flavor == MarkdownFlavor::MDX
-            && line[..end].ends_with('|')
-            && let Some((marker_start, _)) = mdx_custom_id_at_end(&line[..end])
-        {
-            if anchors.is_some()
-                && line.as_bytes()[marker_start..end]
-                    .iter()
-                    .any(|byte| matches!(byte, b'`' | b'>' | b']' | b')'))
-            {
-                anchors = None;
-            }
-            end = marker_start;
         } else if let Some((range, _)) = anchors.get_or_insert_with(|| empty_anchor_elements(&line[..end])).pop()
             && range.end == end
         {
@@ -286,8 +304,10 @@ pub fn heading_text_end_with_flavor(line: &str, flavor: MarkdownFlavor) -> usize
 /// either end stays for the slug, since GitHub and kramdown slug
 /// `Alpha <a id="x"></a>` as `#alpha-`. The offsets returned beside the text
 /// are where each element sat, for [`display_text`].
-fn strip_html_anchor_elements(text: &str) -> (Cow<'_, str>, Vec<usize>) {
-    let anchors = empty_anchor_elements(text);
+fn strip_html_anchor_elements<'a>(
+    text: &'a str,
+    anchors: &[(std::ops::Range<usize>, &str)],
+) -> (Cow<'a, str>, Vec<usize>) {
     if anchors.is_empty() {
         return (Cow::Borrowed(text), Vec::new());
     }

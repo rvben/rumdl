@@ -5033,6 +5033,55 @@ fn closing_fence_indent_fix_preserves_rendering_and_never_edits_the_opener() {
 }
 
 #[test]
+fn mdx_setext_punctuation_fix_keeps_indented_text_and_custom_id() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("guide.mdx");
+    fs::write(&path, "Values\n    > 10\nonly. ||id||\n===\n").unwrap();
+    cargo_bin_cmd!("rumdl")
+        .current_dir(dir.path())
+        .args(["fmt", "--isolated", "--no-cache", "--enable", "MD026", "guide.mdx"])
+        .assert()
+        .success();
+    assert_eq!(
+        fs::read_to_string(path).unwrap(),
+        "Values\n    > 10\nonly ||id||\n===\n"
+    );
+}
+
+#[test]
+fn mdx_heading_capitalization_preserves_case_sensitive_links() {
+    let dir = tempdir().unwrap();
+    create_config(
+        dir.path(),
+        "[MD051]\nignore-case = false\n[MD063]\nstyle = \"title-case\"\n",
+    );
+    let path = dir.path().join("guide.mdx");
+    let run = |command: &str, rule: &str| {
+        cargo_bin_cmd!("rumdl")
+            .current_dir(dir.path())
+            .args([command, "--no-cache", "--enable", rule, "guide.mdx"])
+            .assert()
+            .success();
+    };
+    for suffix in [
+        "||custom-id||",
+        r"\{#custom-id\}",
+        r#"||custom-id|| <a id="alias"></a>"#,
+        r#"||custom<a id="alias"></a>-id||"#,
+    ] {
+        let source = format!("## my heading {suffix}\n\n[link](#custom-id)\n");
+        fs::write(&path, &source).unwrap();
+        run("check", "MD051");
+        run("fmt", "MD063");
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            source.replace("my heading", "My Heading")
+        );
+        run("check", "MD051,MD063");
+    }
+}
+
+#[test]
 fn closing_fence_indent_checks_standalone_myst_directives() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("test.md");

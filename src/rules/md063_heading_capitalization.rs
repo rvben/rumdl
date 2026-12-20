@@ -1178,8 +1178,12 @@ impl MD063HeadingCapitalization {
         if ctx.flavor != crate::config::MarkdownFlavor::MDX {
             return self.apply_capitalization(&heading.raw_text, ctx.flavor, style);
         }
+        // Split before masking JSX, which can hide an anchor beside the ID.
+        let raw = heading.raw_text.as_str();
+        let (text, suffix) =
+            crate::utils::header_id_utils::mdx_id_source_start(raw).map_or((raw, ""), |start| raw.split_at(start));
         let line_info = &ctx.lines[line_index];
-        if heading.text_lines > 1 {
+        let mut result = if heading.text_lines > 1 {
             // Joined Setext text has a different byte map. Keep code-bearing
             // headings intact rather than applying source offsets to that map.
             let first = line_index.saturating_sub(heading.text_lines - 1);
@@ -1189,26 +1193,29 @@ impl MD063HeadingCapitalization {
             if ctx.overlaps_mdx_inline_code(start, end) || requires_source_map {
                 return heading.raw_text.clone();
             }
-            return self.apply_capitalization(&heading.raw_text, ctx.flavor, style);
-        }
-        let line = line_info.content(ctx.content);
-        let Some(relative_start) = line.find(&heading.raw_text) else {
-            return heading.raw_text.clone();
+            self.apply_capitalization_with_ranges(text, ctx.flavor, Vec::new(), style, suffix.is_empty())
+        } else {
+            let line = line_info.content(ctx.content);
+            let Some(relative_start) = line.find(raw) else {
+                return heading.raw_text.clone();
+            };
+            let start = line_info.byte_offset + relative_start;
+            let end = start + text.len();
+            let (mut ranges, _) = Self::mdx_html_regions(ctx, start, end);
+            ranges.extend(ctx.mdx_inline_code_ranges(start, end));
+            let ranges = ranges
+                .into_iter()
+                .map(|(range_start, range_end)| (range_start.max(start) - start, range_end.min(end) - start))
+                .collect();
+            self.apply_capitalization_with_ranges(text, ctx.flavor, ranges, style, suffix.is_empty())
         };
-        let start = line_info.byte_offset + relative_start;
-        let end = start + heading.raw_text.len();
-        let (mut ranges, _) = Self::mdx_html_regions(ctx, start, end);
-        ranges.extend(ctx.mdx_inline_code_ranges(start, end));
-        let ranges = ranges
-            .into_iter()
-            .map(|(range_start, range_end)| (range_start.max(start) - start, range_end.min(end) - start))
-            .collect();
-        self.apply_capitalization_with_ranges(&heading.raw_text, ctx.flavor, ranges, style)
+        result.push_str(suffix);
+        result
     }
 
     /// Preserve template identifiers and string values while recasing prose.
     fn apply_capitalization(&self, text: &str, flavor: crate::config::MarkdownFlavor, style: ResolvedStyle) -> String {
-        self.apply_capitalization_with_ranges(text, flavor, Vec::new(), style)
+        self.apply_capitalization_with_ranges(text, flavor, Vec::new(), style, true)
     }
 
     fn apply_capitalization_with_ranges(
@@ -1217,12 +1224,13 @@ impl MD063HeadingCapitalization {
         flavor: crate::config::MarkdownFlavor,
         mut ranges: Vec<(usize, usize)>,
         style: ResolvedStyle,
+        check_attribute_id: bool,
     ) -> String {
         ranges.extend(crate::utils::jinja_utils::find_jinja_ranges(text));
         ranges.extend(crate::utils::shortcode_utils::shortcode_ranges(text));
         ranges.sort_unstable();
         if ranges.is_empty() {
-            return self.apply_capitalization_to_segments(text, flavor, style);
+            return self.apply_capitalization_to_segments(text, flavor, style, check_attribute_id);
         }
 
         // Recovery ranges for malformed markup can overlap. Protect their union
@@ -1276,7 +1284,7 @@ impl MD063HeadingCapitalization {
         }
         masked.push_str(&text[last_end..]);
 
-        let capitalized = self.apply_capitalization_to_segments(&masked, flavor, style);
+        let capitalized = self.apply_capitalization_to_segments(&masked, flavor, style, check_attribute_id);
         let mut result = String::with_capacity(capitalized.len());
         let mut cursor = 0;
         // Casing preserves token order. Walk forward so restoration does not
@@ -1302,9 +1310,10 @@ impl MD063HeadingCapitalization {
         text: &str,
         flavor: crate::config::MarkdownFlavor,
         style: ResolvedStyle,
+        check_attribute_id: bool,
     ) -> String {
-        // Strip custom ID if present and re-add later
-        let (main_text, custom_id) = if let Some(mat) = CUSTOM_ID_REGEX.find(text) {
+        // Once an MDX marker is split off, any preceding braces are content.
+        let (main_text, custom_id) = if check_attribute_id && let Some(mat) = CUSTOM_ID_REGEX.find(text) {
             (&text[..mat.start()], Some(mat.as_str()))
         } else {
             (text, None)
@@ -1884,6 +1893,25 @@ mod tests {
             let ctx = LintContext::new(source, crate::config::MarkdownFlavor::MDX, None);
             assert_eq!(rule.fix(&ctx).unwrap(), expected);
         }
+    }
+
+    #[test]
+    fn mdx_heading_capitalization_removes_only_one_id() {
+        let rule = create_rule_with_style(HeadingCapStyle::AllCaps);
+        let source = "## use `if ready {#` here \\} ||id||\n";
+        let ctx = LintContext::new(source, crate::config::MarkdownFlavor::MDX, None);
+        assert_eq!(rule.fix(&ctx).unwrap(), "## USE `if ready {#` HERE \\} ||id||\n");
+    }
+
+    #[test]
+    fn mdx_heading_ids_do_not_split_code_before_an_expression() {
+        let rule = create_rule_with_style(HeadingCapStyle::AllCaps);
+        let source = "## use `if ready {` here {\"#literal text\"}\n";
+        let ctx = LintContext::new(source, crate::config::MarkdownFlavor::MDX, None);
+        assert_eq!(
+            rule.fix(&ctx).unwrap(),
+            "## USE `if ready {` HERE {\"#literal text\"}\n"
+        );
     }
 
     #[test]
