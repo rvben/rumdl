@@ -1,5 +1,6 @@
-"""Check CI test partitions and the Windows bootstrap without unzip."""
+"""Check CI test partitions, Windows bootstrap and Windows npm packaging."""
 
+import json
 import subprocess
 import unittest
 from pathlib import Path
@@ -74,6 +75,18 @@ class WindowsBootstrap(unittest.TestCase):
             if step.get("with", {}).get("tool") == "cargo-binstall"
         ]
         self.assertEqual([step.get("if") for step in installers], ["runner.os == 'Linux'"])
+
+
+class WindowsNpmPackage(unittest.TestCase):
+    def test_windows_package_is_installable_on_both_launcher_architectures(self):
+        npm = Path(__file__).resolve().parents[1] / "npm"
+        launcher = json.loads((npm / "rumdl/package.json").read_text(encoding="utf-8"))
+        binary = json.loads((npm / "cli-win32-x64/package.json").read_text(encoding="utf-8"))
+        # npm filters optional dependencies before the launcher can select
+        # the x64 binary for emulation on Windows 11 on Arm.
+        self.assertEqual(launcher["optionalDependencies"][binary["name"]], binary["version"])
+        self.assertEqual(binary["os"], ["win32"])
+        self.assertCountEqual(binary["cpu"], ["x64", "arm64"])
 
 
 if __name__ == "__main__":

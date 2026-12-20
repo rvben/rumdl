@@ -104,6 +104,11 @@ enabled = true
 | Linux    | x64 (musl/Alpine)     | `@rumdl/cli-linux-x64-musl`   |
 | Linux    | ARM64 (musl/Alpine)   | `@rumdl/cli-linux-arm64-musl` |
 | Windows  | x64                   | `@rumdl/cli-win32-x64`        |
+| Windows  | ARM64 (x64 emulation) | `@rumdl/cli-win32-x64`        |
+
+With ARM64 Node.js on Windows 11 on Arm, npm installs the x64 binary.
+It runs through [Windows x64 emulation](https://learn.microsoft.com/en-us/windows/arm/apps-on-arm-x86-emulation).
+Windows 10 on Arm lacks x64 emulation.
 
 ## Troubleshooting
 
