@@ -44,8 +44,8 @@ impl AzureFormatter {
 
     /// Escape message data for Azure Pipelines logging commands.
     ///
-    /// Encodes `%`, `\r`, and `\n` (`%AZP25`, `%0D`, `%0A`). `;` and `]` are left
-    /// unescaped because the agent only unescapes them in command properties.
+    /// Encodes `%`, `\r`, and `\n` (`%AZP25`, `%0D`, `%0A`). The agent parses the
+    /// property list before reading the message, so literal `;` and `]` are safe here.
     fn escape_message(value: &str) -> Cow<'_, str> {
         if !value.bytes().any(|b| matches!(b, b'%' | b'\r' | b'\n')) {
             return Cow::Borrowed(value);
