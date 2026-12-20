@@ -292,6 +292,13 @@ impl LinkTargetPolicy {
         None
     }
 
+    /// Whether `path` is a directory that the supplied set implies or
+    /// declares, and not a supplied file.
+    pub(crate) fn is_supplied_directory(&self, path: &Path) -> bool {
+        let normalized = crate::workspace_index::normalize_relative_path(path);
+        self.supplied_dirs.contains(&normalized) && !self.supplied_paths.contains(&normalized)
+    }
+
     pub fn contains_with_markdown_extension(&self, path: &Path) -> bool {
         self.resolve_supplied(path).is_some()
     }

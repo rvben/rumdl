@@ -272,7 +272,9 @@ impl LintCache {
         let start = std::time::Instant::now();
         // Serialize config to JSON and hash it
         // If serialization fails, return a default hash
-        let config_json = serde_json::to_string(config).unwrap_or_default();
+        // `withheld_rule_values` is not serialized, but it decides whether a
+        // warning may quote a rule's settings, so the warnings depend on it.
+        let config_json = serde_json::to_string(&(config, &config.withheld_rule_values)).unwrap_or_default();
         let hash = blake3::hash(config_json.as_bytes()).to_hex().to_string();
         #[cfg(feature = "profiling")]
         rumdl_lib::profiling::record_duration("cache: hash config", start.elapsed());
