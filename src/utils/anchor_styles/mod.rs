@@ -90,18 +90,16 @@ mod tests {
 
     #[test]
     fn test_the_whitespace_an_anchor_element_leaves_is_slugged_per_style() {
-        // Slug text arrives with the whitespace an anchor element left at either
-        // end (`## Alpha <a id="x"></a>` gives `Alpha `). GitHub and kramdown-GFM
-        // slug every space to a hyphen and never trim; Python-Markdown and
-        // Forgejo trim and collapse. Columns verified against GitHub.com,
-        // kramdown 2.5.2, Python-Markdown 3.10.3 and Forgejo's `CleanValue`.
+        // GitHub and kramdown-GFM turn every space into a hyphen.
+        // Python-Markdown and Forgejo trim and collapse separators.
+        // Forgejo also includes words from HTML comments in the ID.
         let cases = [
             ("Alpha ", "alpha-", "alpha-", "alpha", "alpha"),
             (" Beta", "-beta", "-beta", "beta", "beta"),
             ("Foo  Bar", "foo--bar", "foo--bar", "foo-bar", "foo-bar"),
             ("Foo Bar", "foo-bar", "foo-bar", "foo-bar", "foo-bar"),
-            ("Gamma <!-- note -->", "gamma-", "gamma-", "gamma", "gamma"),
-            ("<!-- hidden --> Title", "-title", "-title", "title", "title"),
+            ("Gamma <!-- note -->", "gamma-", "gamma-", "gamma", "gamma-note"),
+            ("<!-- hidden --> Title", "-title", "-title", "title", "hidden-title"),
         ];
         for (slug_text, github, kramdown_gfm, python_markdown, forgejo) in cases {
             assert_eq!(
