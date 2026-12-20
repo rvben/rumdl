@@ -61,6 +61,17 @@ impl AnchorStyle {
         }
     }
 
+    /// Forgejo reads the heading source, including inline HTML anchors.
+    pub(crate) fn heading_fragment(self, parsed: &crate::lint_context::ParsedHeading<'_>, source: &str) -> String {
+        let heading = parsed.heading;
+        self.generate_fragment(match self {
+            // Goldmark passes the last content line of a Setext heading to its ID generator.
+            Self::Forgejo if heading.text_lines > 1 => parsed.line_info.content(source),
+            Self::Forgejo => &heading.raw_text,
+            _ => &heading.slug_text,
+        })
+    }
+
     /// Generate an anchor fragment using the specified style
     pub fn generate_fragment(&self, heading: &str) -> String {
         match self {

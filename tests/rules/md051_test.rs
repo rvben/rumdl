@@ -4360,10 +4360,10 @@ mod forgejo_anchor_style {
     }
 
     #[test]
-    fn inline_markup_keeps_only_rendered_text() {
+    fn inline_markup_contributes_to_ids() {
         let content = "# Using `foo_bar` and **bold**\n\n## See [the docs](https://example.com)\n\n\
                        ### ![alt](img.png) Caption\n\n\
-                       [a](#using-foo_bar-and-bold) [b](#see-the-docs) [c](#alt-caption)\n";
+                       [a](#using-foo_bar-and-bold) [b](#see-the-docs-https-example-com) [c](#alt-img-png-caption)\n";
         let found = messages(content);
         assert!(found.is_empty(), "{found:?}");
     }
@@ -4377,16 +4377,37 @@ mod forgejo_anchor_style {
     }
 
     #[test]
-    fn punctuation_only_heading_has_no_fragment() {
-        let found = messages("# !!!\n\n[a](#-)\n");
-        assert_eq!(found, ["Link anchor '#-' does not exist in document headings"]);
+    fn empty_slugs_share_the_heading_namespace() {
+        assert!(messages("# !!!\n\n# ???\n\n# Heading\n\n[a](#heading) [b](#heading-1) [c](#heading-2)\n").is_empty());
     }
 
     #[test]
-    fn leading_and_trailing_whitespace_around_markup_is_dropped() {
+    fn setext_ids_use_the_last_content_line() {
+        let found =
+            messages("First line\nsecond line\n===========\n\n[a](#second-line) [bad](#first-line-second-line)\n");
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].contains("#first-line-second-line"), "{found:?}");
+    }
+
+    #[test]
+    fn prefixed_and_unprefixed_ids_share_one_namespace() {
+        let content = "# Foo\n\n# User content foo\n\n[a](#foo) [b](#foo-1) [c](#user-content-foo-1)\n";
+        assert!(messages(content).is_empty());
+    }
+
+    #[test]
+    fn literal_and_generated_suffixes_are_reserved() {
+        let content = "# A-1\n\n# A\n\n# A\n\n# B\n\n# B\n\n# B-1\n\n[a](#a-2) [b](#b-1-1) [missing](#b-2)\n";
+        let found = messages(content);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].contains("#b-2"), "{found:?}");
+    }
+
+    #[test]
+    fn html_markup_contributes_to_ids() {
         let content = "# Alpha <a id=\"x\"></a>\n\n# Beta <!-- note -->\n\n\
                        # <!-- hidden --> Gamma <a id=\"y\"></a>\n\n\
-                       [a](#alpha) [b](#beta) [c](#gamma)\n";
+                       [a](#alpha-a-id-x-a) [b](#beta-note) [c](#hidden-gamma-a-id-y-a)\n";
         let found = messages(content);
         assert!(found.is_empty(), "{found:?}");
     }
@@ -4402,12 +4423,12 @@ mod forgejo_anchor_style {
 
     #[test]
     fn did_you_mean_points_at_the_forgejo_anchor() {
-        let content = "## Purpose <!-- note -->\n\n[Purpose](#purpose-)\n";
+        let content = "## Purpose <!-- note -->\n\n[Purpose](#purpose-not)\n";
         assert_eq!(
             messages(content),
-            ["Link anchor '#purpose-' does not exist in document headings (did you mean '#purpose'?)"]
+            ["Link anchor '#purpose-not' does not exist in document headings (did you mean '#purpose-note'?)"]
         );
-        assert!(messages("## Purpose <!-- note -->\n\n[Purpose](#purpose)\n").is_empty());
+        assert!(messages("## Purpose <!-- note -->\n\n[Purpose](#purpose-note)\n").is_empty());
     }
 
     #[test]

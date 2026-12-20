@@ -2,7 +2,7 @@
 
 use super::{LineInfo, LintContext};
 use crate::config::MarkdownFlavor;
-use crate::utils::anchor_styles::AnchorStyle;
+use crate::utils::anchor_styles::{AnchorStyle, forgejo};
 use crate::utils::header_id_utils::{HTML_BLOCK_OPEN_TAG, HTML_OPEN_TAG, html_tag_attribute, is_backslash_escaped};
 use regex::Regex;
 use std::cell::LazyCell;
@@ -103,9 +103,13 @@ impl DocumentAnchors {
             self.heading_lines
                 .iter()
                 .map(|&line| {
-                    let heading = ctx.heading_on_line(line).expect("recorded heading").heading;
-                    let fragment = style.generate_fragment(&heading.slug_text);
-                    let (primary, alias) = if fragment.is_empty() {
+                    let parsed = ctx.heading_on_line(line).expect("recorded heading");
+                    let fragment = style.heading_fragment(&parsed, ctx.content);
+                    let (primary, alias) = if style == AnchorStyle::Forgejo {
+                        let primary = forgejo::unique_fragment(fragment, &mut counts);
+                        let alias = format!("user-content-{primary}");
+                        (Some(primary), Some(alias))
+                    } else if fragment.is_empty() {
                         if python {
                             let count = counts.entry(fragment).or_insert(0);
                             *count += 1;
@@ -386,7 +390,7 @@ mod tests {
     }
 
     #[test]
-    fn forgejo_headings_share_github_duplicate_and_empty_slug_rules() {
+    fn forgejo_headings_use_numeric_suffixes_and_heading_fallback() {
         let content = "# Repeat\n\n# Repeat\n\n# Repeat\n\n# !!!\n\n# 日本語\n\n# 日本語\n";
         let ctx = LintContext::new(content, MarkdownFlavor::Standard, None);
         let anchors = DocumentAnchors::new(&ctx);
@@ -398,12 +402,12 @@ mod tests {
         assert_eq!(
             headings,
             [
-                (1, Some("repeat"), None),
-                (3, Some("repeat-1"), None),
-                (5, Some("repeat-2"), None),
-                (7, None, None),
-                (9, Some("日本語"), None),
-                (11, Some("日本語-1"), None),
+                (1, Some("repeat"), Some("user-content-repeat")),
+                (3, Some("repeat-1"), Some("user-content-repeat-1")),
+                (5, Some("repeat-2"), Some("user-content-repeat-2")),
+                (7, Some("heading"), Some("user-content-heading")),
+                (9, Some("日本語"), Some("user-content-日本語")),
+                (11, Some("日本語-1"), Some("user-content-日本語-1")),
             ]
         );
     }

@@ -1,37 +1,13 @@
-//! Forgejo heading anchor generation
-//!
-//! This implements `CleanValue` from Forgejo's
-//! `modules/markup/common/footnote.go`, the function Forgejo applies to the
-//! rendered text of a heading to build its `id`.
-//!
-//! Algorithm:
-//! 1. Strip markup that never reaches the rendered heading text (HTML comments
-//!    and tags, code span markers, image and link syntax), keeping the text a
-//!    reader sees.
-//! 2. Keep `_` and Unicode General Category `L` (letters) and `N` (numbers),
-//!    which are exactly Go's `unicode.IsLetter` and `unicode.IsNumber`, and
-//!    fold each run of every other character (spaces, punctuation, emoji...)
-//!    into one `-`, dropping leading and trailing separators.
-//! 3. Lowercase each kept rune with a simple case mapping, like Go's
-//!    `unicode.ToLower`.
-//!
-//! The issue #1109 cases are `1.2 Foo bar` -> `1-2-foo-bar`,
-//! `CI/CD Migration` -> `ci-cd-migration`, and `The End - yay` ->
-//! `the-end-yay`.
+//! Forgejo uses the Markdown source of each heading for its ID. Its
+//! `CleanValue` keeps Unicode letters, numbers and underscores, folding
+//! runs of other characters into a single separator.
 
-use regex::Regex;
+use std::collections::HashMap;
 use std::sync::LazyLock;
 
-use super::common::{MAX_INPUT_LENGTH, truncate_at_char_boundary};
+use regex::Regex;
 
-// Markup a renderer never puts into the heading's text. These mirror the
-// patterns the other styles use, without their symbol and arrow replacements.
-static HTML_COMMENT_PATTERN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<!--.*?-->").unwrap());
-static HTML_TAG_PATTERN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)</?[a-z][^>]*>").unwrap());
-static CODE_PATTERN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"`+([^`]*?)`+").unwrap());
-static IMAGE_PATTERN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"!\[([^\]]*)\]\([^)]*\)").unwrap());
-static LINK_PATTERN: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\[([^\[\]]*(?:\[[^\[\]]*\][^\[\]]*)*)\](?:\([^)]*\)|\[[^\]]*\])").unwrap());
+use super::common::{MAX_INPUT_LENGTH, truncate_at_char_boundary};
 
 // Go's `unicode.IsLetter` is General Category L and `unicode.IsNumber` is N.
 // The regex crate's Unicode classes are those categories exactly; unlike them,
@@ -51,45 +27,38 @@ static SEPARATOR_RUN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[^\p{L}\p{
 /// ```
 pub fn heading_to_fragment(heading: &str) -> String {
     let input = truncate_at_char_boundary(heading, MAX_INPUT_LENGTH);
-    let text = rendered_text(input);
-    // Classify before lowercasing, as `CleanValue` does: a mark with a lower-
-    // case mapping is still a mark, not a letter. `CleanValue` emits a
-    // separator only once the output is non-empty and trims the trailing one;
-    // trimming both ends here is equivalent, since none of the kept characters
-    // is a hyphen.
-    let slugged = SEPARATOR_RUN.replace_all(&text, "-");
+    let slugged = SEPARATOR_RUN.replace_all(input, "-");
     let trimmed = slugged.trim_matches('-');
+    if trimmed.is_empty() {
+        return "heading".to_owned();
+    }
     // Go lowercases each kept rune with `unicode.ToLower`, a simple mapping.
     // Rust's `char::to_lowercase()` can expand one char (e.g. `İ` -> `i` +
     // combining dot), so take its first char to keep a one-rune mapping.
-    trimmed.chars().map(|c| c.to_lowercase().next().unwrap_or(c)).collect()
+    let slug: String = trimmed.chars().map(|c| c.to_lowercase().next().unwrap_or(c)).collect();
+    // Forgejo prefixes the HTML ID exactly once before checking uniqueness.
+    match slug.strip_prefix("user-content-") {
+        Some(fragment) => fragment.to_owned(),
+        None => slug,
+    }
 }
 
-/// The heading text a renderer gives `CleanValue`: markup removed, its content
-/// kept. Code span content is held aside so stripping tags cannot eat angle
-/// brackets that were literal text inside the span.
-fn rendered_text(heading: &str) -> String {
-    let mut code_extracts: Vec<String> = Vec::new();
-    let held = CODE_PATTERN
-        .replace_all(heading, |caps: &regex::Captures| {
-            let idx = code_extracts.len();
-            code_extracts.push(caps.get(1).map_or("", |m| m.as_str()).to_string());
-            format!("\x00CODE{idx}\x00")
-        })
-        .into_owned();
-    let stripped = if held.contains("<!--") {
-        HTML_COMMENT_PATTERN.replace_all(&held, "").into_owned()
-    } else {
-        held
+/// Reserve every emitted ID, including those with generated suffixes.
+/// Each base remembers the next suffix to try for repeated headings.
+pub(crate) fn unique_fragment(base: String, counts: &mut HashMap<String, usize>) -> String {
+    let Some(mut next) = counts.get(&base).copied() else {
+        counts.insert(base.clone(), 1);
+        return base;
     };
-    let stripped = HTML_TAG_PATTERN.replace_all(&stripped, "");
-    let mut text = stripped.to_string();
-    for (idx, content) in code_extracts.into_iter().enumerate() {
-        text = text.replace(&format!("\x00CODE{idx}\x00"), &content);
+    loop {
+        let candidate = format!("{base}-{next}");
+        next += 1;
+        if !counts.contains_key(&candidate) {
+            counts.insert(base, next);
+            counts.insert(candidate.clone(), 1);
+            return candidate;
+        }
     }
-    let text = IMAGE_PATTERN.replace_all(&text, "$1");
-    let text = LINK_PATTERN.replace_all(&text, "$1");
-    text.into_owned()
 }
 
 #[cfg(test)]
@@ -133,9 +102,9 @@ mod tests {
     }
 
     #[test]
-    fn punctuation_only_headings_have_no_fragment() {
+    fn empty_slugs_use_heading() {
         for heading in ["", "   ", "!!!", "---", "-.-", "🎉"] {
-            assert_eq!(heading_to_fragment(heading), "", "{heading:?}");
+            assert_eq!(heading_to_fragment(heading), "heading", "{heading:?}");
         }
     }
 
@@ -165,7 +134,7 @@ mod tests {
     }
 
     #[test]
-    fn markup_that_never_renders_does_not_enter_the_fragment() {
+    fn inline_markup_contributes_to_the_fragment() {
         assert_eq!(heading_to_fragment("**Bold** and *italic*"), "bold-and-italic");
         assert_eq!(
             heading_to_fragment("Using `foo_bar` and **bold**"),
@@ -173,14 +142,14 @@ mod tests {
         );
         assert_eq!(
             heading_to_fragment("See [the docs](https://example.com)"),
-            "see-the-docs"
+            "see-the-docs-https-example-com"
         );
-        assert_eq!(heading_to_fragment("![alt](img.png) Caption"), "alt-caption");
-        assert_eq!(heading_to_fragment("Foo <span>bar</span>"), "foo-bar");
+        assert_eq!(heading_to_fragment("![alt](img.png) Caption"), "alt-img-png-caption");
+        assert_eq!(heading_to_fragment("Foo <span>bar</span>"), "foo-span-bar-span");
         assert_eq!(heading_to_fragment("`import <FILE>`"), "import-file");
-        assert_eq!(heading_to_fragment("Hello <!-- world -->"), "hello");
-        assert_eq!(heading_to_fragment("<!-- hidden --> Title"), "title");
-        assert_eq!(heading_to_fragment("Gamma <!-- note -->"), "gamma");
+        assert_eq!(heading_to_fragment("Hello <!-- world -->"), "hello-world");
+        assert_eq!(heading_to_fragment("<!-- hidden --> Title"), "hidden-title");
+        assert_eq!(heading_to_fragment("Gamma <!-- note -->"), "gamma-note");
     }
 
     #[test]

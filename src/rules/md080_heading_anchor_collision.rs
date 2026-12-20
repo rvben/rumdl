@@ -96,22 +96,9 @@ impl MD080HeadingAnchorCollision {
         }
     }
 
-    /// The anchor a heading actually resolves to. An explicit `{#custom-id}`
-    /// wins over the generated slug (it is what platforms emit) and is
-    /// compared in its emitted case: HTML `id` matching is case-sensitive, so
-    /// `{#API}` and `{#api}` are distinct anchors. Generated slugs are already
-    /// case-normalized by the anchor style.
-    fn effective_anchor(&self, text: &str, custom_id: Option<&str>, anchor_style: AnchorStyle) -> String {
-        match custom_id {
-            Some(id) => id.to_string(),
-            None => anchor_style.generate_fragment(text),
-        }
-    }
-
     /// Resolve a heading's anchor and either record it as the first occurrence
     /// or, if some earlier heading already produced the same anchor, emit a
-    /// collision warning pointing back at that first heading. The anchor comes
-    /// from `slug_text`; the warning covers the heading text, which the
+    /// collision warning pointing back at that first heading. The warning covers the heading text, which the
     /// underline of a Setext heading can stretch across several lines.
     fn record(
         &self,
@@ -126,7 +113,11 @@ impl MD080HeadingAnchorCollision {
             return;
         }
 
-        let anchor = self.effective_anchor(&heading.slug_text, heading.custom_id.as_deref(), anchor_style);
+        // Explicit IDs retain their case for case-sensitive HTML matching.
+        let anchor = heading
+            .custom_id
+            .clone()
+            .unwrap_or_else(|| anchor_style.heading_fragment(parsed, ctx.content));
         if anchor.is_empty() {
             return;
         }
@@ -429,6 +420,28 @@ mod tests {
             check_with(github, content).is_empty(),
             "GitHub keeps the slugs distinct"
         );
+    }
+
+    #[test]
+    fn forgejo_fallback_and_source_markup_affect_collisions() {
+        let cfg = MD080Config {
+            anchor_style: AnchorStyle::Forgejo,
+            ..Default::default()
+        };
+        let content = "# !!!\n\n# ???\n\n# See [docs](a)\n\n# See [docs](b)\n\n# Title\n\n# Title <a id=\"x\"></a>\n";
+        let warnings = check_with(cfg, content);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert_eq!(warnings[0].line, 3);
+    }
+
+    #[test]
+    fn forgejo_prefixed_and_setext_headings_collide_with_their_base() {
+        let cfg = MD080Config {
+            anchor_style: AnchorStyle::Forgejo,
+            ..Default::default()
+        };
+        let warnings = check_with(cfg, "# Foo\n\n# User content foo\n\nFirst line\nFoo\n===\n");
+        assert_eq!(warnings.iter().map(|w| w.line).collect::<Vec<_>>(), [3, 5]);
     }
 
     #[test]
