@@ -3170,6 +3170,17 @@ impl<'a> LintContext<'a> {
             .unwrap_or(HeadingContainer::Unknown)
     }
 
+    /// MyST blocks can interrupt a list paragraph where CommonMark sees
+    /// lazy text. Only a line reaching the item's content column belongs
+    /// to the item. With at most three spaces, only the outer item can fit.
+    fn myst_item_at(&self, line: &LineInfo) -> Option<usize> {
+        let start = line.byte_offset + line.indent;
+        let item = self.parser_blocks().outer_item_overlapping(start..start + 1)?;
+        let marker = self.line_offsets.partition_point(|&offset| offset <= item.start) - 1;
+        let column = self.lines[marker].list_item.as_deref()?.content_column;
+        (line.visual_indent >= column).then_some(item.start)
+    }
+
     /// First line of a table or fence together with any MyST targets attached to it.
     /// A target in a list cannot label a block outside that item, or vice versa.
     pub(crate) fn myst_block_start(&self, opening: usize) -> usize {
@@ -3181,20 +3192,9 @@ impl<'a> LintContext<'a> {
         if block.blockquote.is_some() || block.list_item.is_some() {
             return opening;
         }
-        // A target has at most three leading spaces, so it can continue a
-        // top-level list item but cannot be nested two items deep. CommonMark
-        // can read an outdented target as lazy paragraph text; MyST targets
-        // are blocks and must reach the item's content column to belong to it.
-        let item_at = |line: &LineInfo| {
-            let start = line.byte_offset + line.indent;
-            let item = self.parser_blocks().outer_item_overlapping(start..start + 1)?;
-            let marker = self.line_offsets.partition_point(|&offset| offset <= item.start) - 1;
-            let column = self.lines[marker].list_item.as_deref()?.content_column;
-            (line.visual_indent >= column).then_some(item.start)
-        };
-        let container = item_at(block);
+        let container = self.myst_item_at(block);
         let mut anchor = opening;
-        while anchor > 0 && lines[anchor - 1].is_myst_target && item_at(&lines[anchor - 1]) == container {
+        while anchor > 0 && lines[anchor - 1].is_myst_target && self.myst_item_at(&lines[anchor - 1]) == container {
             anchor -= 1;
         }
         anchor

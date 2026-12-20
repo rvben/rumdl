@@ -5033,6 +5033,44 @@ fn closing_fence_indent_fix_preserves_rendering_and_never_edits_the_opener() {
 }
 
 #[test]
+fn closing_fence_indent_checks_standalone_myst_directives() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("test.md");
+    let source = "# Title\n\n:::{note}\ntext\n  :::\n";
+    let expected = "# Title\n\n:::{note}\ntext\n:::\n";
+    fs::write(&path, source).unwrap();
+    let run = |command: &str| {
+        cargo_bin_cmd!("rumdl")
+            .current_dir(dir.path())
+            .args([
+                command,
+                "--isolated",
+                "--no-cache",
+                "--flavor",
+                "myst",
+                "--enable",
+                "MD101",
+                "test.md",
+            ])
+            .assert()
+    };
+    run("check")
+        .code(1)
+        .stdout(predicate::str::contains("test.md:5:1: [MD101]"));
+    for _ in 0..2 {
+        run("fmt").success();
+        assert_eq!(fs::read_to_string(&path).unwrap(), expected);
+    }
+    run("check").success();
+    let render = |markdown: &str| {
+        let mut html = String::new();
+        pulldown_cmark::html::push_html(&mut html, pulldown_cmark::Parser::new(markdown));
+        html
+    };
+    assert_eq!(render(source), render(expected));
+}
+
+#[test]
 fn closing_fence_left_of_list_content_is_reported_but_not_fixed() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("test.md");

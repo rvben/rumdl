@@ -1355,6 +1355,99 @@ pub(super) fn myst_colon_directive_opener(line: &str) -> Option<(usize, &str)> {
     None
 }
 
+impl super::LintContext<'_> {
+    /// Only matched directives can be realigned. The broader directive ranges
+    /// include unclosed blocks and can also cover examples inside literal text.
+    pub(crate) fn myst_fence_pairs(&self) -> Vec<(usize, usize)> {
+        struct Fence {
+            line: usize,
+            width: usize,
+            directive: bool,
+            allows_nested: bool,
+        }
+
+        let mut pairs = Vec::new();
+        let mut stack: Vec<Fence> = Vec::new();
+        // Backtick directives can expose Markdown for prose rules. Their
+        // original fences still bound the colon scan, including CSV data.
+        let mut fenced = self
+            .code_block_details
+            .iter()
+            .filter(|block| block.is_fenced)
+            .peekable();
+        let mut options_end = 0;
+        for (index, info) in self.lines.iter().enumerate() {
+            let text = info.content(self.content);
+            let indent = count_leading_spaces(text);
+            if indent > 3 || !text[indent..].starts_with(":::") {
+                continue;
+            }
+            let rest = &text[indent..];
+            let width = rest.bytes().take_while(|&b| b == b':').count();
+            while fenced.next_if(|block| block.end <= info.byte_offset).is_some() {}
+            let excluded = info.in_front_matter
+                || info.in_code_block
+                || fenced.peek().is_some_and(|block| block.start <= info.byte_offset)
+                || info.in_html_block
+                || info.in_html_comment
+                || (info.in_list_block && self.myst_item_at(info).is_some())
+                || info.list_item.is_some()
+                || info.blockquote.is_some()
+                || self.line_holds_html_block(index);
+
+            // MyST finds the outer closer before parsing its body. A wide
+            // enough bare run therefore ends the outermost matching fence.
+            let pos = stack.partition_point(|f| f.width > width);
+            if rest[width..].trim_matches([' ', '\t', '\r']).is_empty()
+                && let Some(open) = stack.get(pos)
+            {
+                if excluded {
+                    // The Markdown parse spans a MyST boundary. Even later
+                    // lines can now be on the wrong side of a code fence.
+                    break;
+                }
+                if open.directive {
+                    pairs.push((open.line, index));
+                }
+                stack.truncate(pos);
+                // Even unterminated options end with their directive.
+                options_end = 0;
+                continue;
+            }
+            if excluded || info.byte_offset < options_end {
+                continue;
+            }
+            if let Some(conflict) = stack.get_mut(pos) {
+                // This child cannot close independently. Keep the outer
+                // boundary but leave its ambiguous indentation untouched.
+                conflict.directive = false;
+                conflict.allows_nested = false;
+                stack.truncate(pos + 1);
+                continue;
+            }
+            if stack.last().is_some_and(|parent| !parent.allows_nested) {
+                continue;
+            }
+            let name = myst_colon_directive_opener(text).map(|(_, name)| name);
+            let has_content = name.is_some_and(|name| name != "csv-table" && is_myst_content_directive(name));
+            if has_content {
+                // YAML and indented option values can contain examples.
+                // Never scan the same option region again for nested fences.
+                options_end = myst_body_start(self.content, info.byte_offset, self.content.len());
+            }
+            stack.push(Fence {
+                line: index,
+                width,
+                directive: name.is_some(),
+                // MyST strips the parent's indent before reading the body.
+                // Only an unindented parent preserves source columns.
+                allows_nested: has_content && indent == 0,
+            });
+        }
+        pairs
+    }
+}
+
 /// Detect MyST colon fence directives (`:::{name} ... :::`) and mark their
 /// lines as `in_myst_directive`. Returns byte ranges for each detected directive.
 ///
