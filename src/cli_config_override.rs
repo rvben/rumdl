@@ -414,6 +414,9 @@ fn apply_per_file_flavor_override(sourced: &mut SourcedConfig, opts: &toml::Tabl
 }
 
 fn apply_rule_override(sourced: &mut SourcedConfig, canonical_rule: &str, opts: &toml::Table) {
+    use rumdl_lib::rule::Severity;
+    use serde::Deserialize;
+
     let entry = sourced
         .rules
         .entry(canonical_rule.to_string())
@@ -421,6 +424,17 @@ fn apply_rule_override(sourced: &mut SourcedConfig, canonical_rule: &str, opts: 
 
     for (opt_key, opt_value) in opts {
         let canonical_opt = canonical_option_key(canonical_rule, opt_key);
+        // Severity belongs to the rule itself. Its option map is flattened
+        // beside this field during serialization.
+        if canonical_opt.eq_ignore_ascii_case("severity") {
+            match Severity::deserialize(opt_value.clone()) {
+                Ok(severity) => entry.severity = Some(SourcedValue::new(severity, ConfigSource::Cli)),
+                Err(_) => sourced.discovery_warnings.push(format!(
+                    "--config: expected error, warning or info for {canonical_rule}.severity. The setting was left as configured."
+                )),
+            }
+            continue;
+        }
 
         // Remove any other variants of this option that might already be
         // present (e.g. `line-length` when overriding `line_length`).

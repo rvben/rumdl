@@ -629,6 +629,74 @@ fn toml_rule_queries_do_not_disable_a_globally_selected_rule() {
 }
 
 #[test]
+fn config_get_warns_when_an_inline_override_was_rejected() {
+    let output = Command::new(env!("CARGO_BIN_EXE_rumdl"))
+        .args([
+            "config",
+            "--isolated",
+            "--config",
+            "MD012.severity='error'",
+            "--config",
+            "MD012.severity='bad'",
+            "--output",
+            "json",
+            "get",
+            "MD012.severity",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!(serde_json::from_slice::<String>(&output.stdout).unwrap(), "error");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("MD012.severity"));
+}
+
+#[test]
+fn inline_severity_reaches_queries_and_overrides_a_file_on_export() {
+    let dir = tempfile::tempdir().unwrap();
+    let flags = ["--config", "MD012.severity='error'", "--no-defaults"];
+    let get = |args: &[&str]| run_config(dir.path(), &[&flags[..], args].concat());
+    assert_eq!(get(&["--output", "json", "get", "MD012.severity"]), "\"error\"\n");
+    std::fs::write(dir.path().join(".rumdl.toml"), "[MD012]\nseverity = 'info'\n").unwrap();
+    assert_eq!(
+        get(&["get", "MD012.severity"]),
+        "MD012.severity = \"error\" [from CLI]\n"
+    );
+    let section: serde_json::Value = serde_json::from_str(&get(&["--output", "json", "get", "MD012"])).unwrap();
+    assert_eq!(section, serde_json::json!({"severity":"error"}));
+    let config: toml::Table = toml::from_str(&get(&["--output", "toml"])).unwrap();
+    assert_eq!(config["MD012"]["severity"].as_str(), Some("error"));
+}
+
+#[test]
+fn inline_severity_changes_the_diagnostic_and_invalid_values_keep_the_file_setting() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join(".rumdl.toml"), "[MD012]\nseverity = 'info'\n").unwrap();
+    std::fs::write(dir.path().join("input.md"), "# Title\n\n\nText.\n").unwrap();
+    for (value, expected) in [("error", "error"), ("bogus", "info")] {
+        let output = Command::new(env!("CARGO_BIN_EXE_rumdl"))
+            .current_dir(dir.path())
+            .args([
+                "check",
+                "--no-cache",
+                "--config",
+                &format!("MD012.severity='{value}'"),
+                "--output-format",
+                "json",
+                "input.md",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        let diagnostics: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(diagnostics[0]["rule"], "MD012");
+        assert_eq!(diagnostics[0]["severity"], expected);
+        if value == "bogus" {
+            assert!(String::from_utf8_lossy(&output.stderr).contains("MD012.severity"));
+        }
+    }
+}
+
+#[test]
 fn config_get_no_defaults_shows_the_explicit_settings_before_inheritance() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
