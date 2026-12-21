@@ -1903,6 +1903,33 @@ impl SourcedConfig<ConfigLoaded> {
     }
 }
 
+/// Extract the global settings before applying per-rule overrides.
+impl From<SourcedGlobalConfig> for GlobalConfig {
+    #[allow(deprecated)]
+    fn from(sourced: SourcedGlobalConfig) -> Self {
+        Self {
+            enable: sourced.enable.value,
+            disable: sourced.disable.value,
+            exclude: sourced.exclude.value,
+            include: sourced.include.value,
+            respect_gitignore: sourced.respect_gitignore.value,
+            line_length: sourced.line_length.value,
+            output_format: sourced.output_format.map(|v| v.value),
+            fixable: sourced.fixable.value,
+            unfixable: sourced.unfixable.value,
+            flavor: sourced.flavor.value,
+            force_exclude: sourced.force_exclude.value,
+            cache_dir: sourced.cache_dir.map(|v| v.value),
+            cache: sourced.cache.value,
+            extend_enable: sourced.extend_enable.value,
+            extend_disable: sourced.extend_disable.value,
+            editorconfig: sourced.editorconfig.value,
+            enable_is_explicit: sourced.enable.source != ConfigSource::Default,
+            include_withheld: sourced.include_withheld,
+        }
+    }
+}
+
 /// Convert a validated configuration to the final Config type.
 ///
 /// This implementation only exists for `SourcedConfig<ConfigValidated>`,
@@ -1924,8 +1951,6 @@ impl From<SourcedConfig<ConfigValidated>> for Config {
             }
             rules.insert(normalized_rule_name, RuleConfig { severity, values });
         }
-        // Enable is "explicit" if it was set by something other than the Default source
-        let enable_is_explicit = sourced.global.enable.source != ConfigSource::Default;
         // A site decides the flavor of its pages only when nothing else was asked
         // for: a `flavor` set anywhere, even to `standard`, is the user's choice.
         // Sites are read from the filesystem, so only the builds that have one
@@ -1935,31 +1960,9 @@ impl From<SourcedConfig<ConfigValidated>> for Config {
             && sourced.global.flavor.source == ConfigSource::Default)
             .then(Arc::default);
 
-        #[allow(deprecated)]
-        let global = GlobalConfig {
-            enable: sourced.global.enable.value,
-            disable: sourced.global.disable.value,
-            exclude: sourced.global.exclude.value,
-            include: sourced.global.include.value,
-            respect_gitignore: sourced.global.respect_gitignore.value,
-            line_length: sourced.global.line_length.value,
-            output_format: sourced.global.output_format.as_ref().map(|v| v.value.clone()),
-            fixable: sourced.global.fixable.value,
-            unfixable: sourced.global.unfixable.value,
-            flavor: sourced.global.flavor.value,
-            force_exclude: sourced.global.force_exclude.value,
-            cache_dir: sourced.global.cache_dir.as_ref().map(|v| v.value.clone()),
-            cache: sourced.global.cache.value,
-            extend_enable: sourced.global.extend_enable.value,
-            extend_disable: sourced.global.extend_disable.value,
-            editorconfig: sourced.global.editorconfig.value,
-            enable_is_explicit,
-            include_withheld: sourced.global.include_withheld,
-        };
-
         let mut config = Config {
             extends: None,
-            global,
+            global: sourced.global.into(),
             cli2_ignores: sourced.cli2_ignores,
             per_file_ignores: sourced.per_file_ignores.value,
             per_file_flavor: sourced.per_file_flavor.value,

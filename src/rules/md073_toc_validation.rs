@@ -317,6 +317,11 @@ impl MD073TocValidation {
         Self::default()
     }
 
+    /// TOC bounds are limited to the six Markdown heading levels.
+    pub fn heading_level(level: i64) -> u8 {
+        level.clamp(1, 6) as u8
+    }
+
     /// Returns the effective TOC indent and the rule supplying it.
     pub fn effective_indent(config: &crate::config::Config) -> (i64, Option<&'static str>) {
         for name in ["MD073", "MD007"] {
@@ -866,12 +871,12 @@ indent = 2
 
             // Parse min-level
             if let Some(min_level) = rule_config.values.get("min-level").and_then(toml::Value::as_integer) {
-                rule.min_level = (min_level.clamp(1, 6)) as u8;
+                rule.min_level = Self::heading_level(min_level);
             }
 
             // Parse max-level
             if let Some(max_level) = rule_config.values.get("max-level").and_then(toml::Value::as_integer) {
-                rule.max_level = (max_level.clamp(1, 6)) as u8;
+                rule.max_level = Self::heading_level(max_level);
             }
 
             // Parse enforce-order

@@ -24,6 +24,11 @@ pub struct MD003HeadingStyle {
 }
 
 impl MD003HeadingStyle {
+    /// Style required by the flavor before any document-specific detection.
+    pub fn required_style(flavor: crate::config::MarkdownFlavor) -> Option<HeadingStyle> {
+        (flavor == crate::config::MarkdownFlavor::MDG).then_some(HeadingStyle::Atx)
+    }
+
     pub fn new(style: HeadingStyle) -> Self {
         Self {
             config: MD003Config { style },
@@ -109,9 +114,9 @@ impl MD003HeadingStyle {
     fn get_target_style(&self, ctx: &crate::lint_context::LintContext) -> HeadingStyle {
         // MDG recognizes `#{1,6} ` headings only, so plain ATX is the single
         // style a Gherkin document can be steered to.
-        if ctx.flavor == crate::config::MarkdownFlavor::MDG {
+        if let Some(style) = Self::required_style(ctx.flavor) {
             self.warn_once_about_overridden_style();
-            return HeadingStyle::Atx;
+            return style;
         }
 
         if !self.is_consistent_mode() {
@@ -258,11 +263,7 @@ impl Rule for MD003HeadingStyle {
             // node's name (`# Feature: F #` is named "F #"). Steering every
             // heading to plain ATX keeps MD003 enforcing a style while never
             // emitting a form Gherkin cannot parse.
-            let expected_style = if ctx.flavor == crate::config::MarkdownFlavor::MDG {
-                HeadingStyle::Atx
-            } else {
-                expected_style
-            };
+            let expected_style = Self::required_style(ctx.flavor).unwrap_or(expected_style);
 
             if current_style != expected_style {
                 // The heading is recorded on the last line of its text, and a

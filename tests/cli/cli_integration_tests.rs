@@ -1488,6 +1488,59 @@ fn rule_explain_json_lines_includes_every_rule_page() {
 }
 
 #[test]
+fn rule_and_explain_require_a_valid_rule_identifier() {
+    for command in ["rule", "explain"] {
+        for query in ["md007", "007", "UL_INDENT"] {
+            cargo_bin_cmd!("rumdl")
+                .args([command, query])
+                .assert()
+                .success()
+                .stdout(predicate::str::starts_with("MD007 - "));
+        }
+        for query in ["MDMD007", "0MD07", "007md"] {
+            cargo_bin_cmd!("rumdl")
+                .args([command, query])
+                .assert()
+                .code(2)
+                .stdout("")
+                .stderr(predicate::str::contains(format!("Rule '{query}' not found")));
+        }
+    }
+}
+
+#[test]
+fn rule_reports_when_filters_exclude_a_named_rule() {
+    for format in ["text", "json", "json-lines"] {
+        cargo_bin_cmd!("rumdl")
+            .args([
+                "rule",
+                "MD007",
+                "--fixable",
+                "--category",
+                "list",
+                "--output-format",
+                format,
+            ])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("MD007"));
+        for (query, filter, description) in [
+            ("MD007", &["--category", "heading"][..], "category=heading"),
+            ("MD024", &["--fixable"][..], "fixable"),
+        ] {
+            cargo_bin_cmd!("rumdl")
+                .args(["rule", query, "--output-format", format])
+                .args(filter)
+                .assert()
+                .code(2)
+                .stdout("")
+                .stderr(predicate::str::contains(query))
+                .stderr(predicate::str::contains(description));
+        }
+    }
+}
+
+#[test]
 fn test_rule_command_text_output_with_filters() {
     let rumdl_exe = env!("CARGO_BIN_EXE_rumdl");
     let output = Command::new(rumdl_exe)

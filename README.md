@@ -786,7 +786,7 @@ Show information about a rule or list all rules
 - `--list-categories`: List available rule categories and exit
 - `--category <name>`: Filter rules by category when listing
 - `--output-format <format>`: Emit structured output such as `json` or `json-lines`
-- `--explain`: Include full documentation in `json` and `json-lines` output
+- `--explain`: Include the Markdown page for a single rule or for each result in `json` and `json-lines` output
 
 #### `config [OPTIONS] [COMMAND]`
 
@@ -894,6 +894,9 @@ rumdl rule
 
 # Query a specific config key
 rumdl config get global.exclude
+
+# Read the built-in line length as a JSON number
+rumdl config --defaults --output json get MD013.line-length
 
 # Show the path of the loaded configuration file
 rumdl config file
@@ -1284,8 +1287,10 @@ code-blocks = true
 
 ### Non-Defaults Only (`rumdl config --no-defaults`)
 
-The `rumdl config --no-defaults` command shows only configuration values that differ from defaults, making it easy to see what you've customized. This is particularly useful when you want to see only
-your project-specific or user-specific overrides without the noise of default values.
+`rumdl config --no-defaults` shows explicitly configured settings. This includes
+values set to their built-in defaults, such as `flavor = "standard"`. Use
+`--output toml` or `--output json` to export those settings without the source
+annotations. The `code-block-tools` section is tracked and exported as a unit.
 
 **Example:**
 

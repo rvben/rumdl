@@ -113,3 +113,41 @@ fn test_explain_command_different_rules() {
         cmd.assert().success().stdout(predicate::str::contains(rule));
     }
 }
+
+#[test]
+fn explain_preserves_heading_markers_inside_examples() {
+    cargo_bin_cmd!("rumdl")
+        .args(["explain", "MD001", "--color", "never"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("\nExamples\n"))
+        .stdout(predicate::str::contains("# Title\n## Chapter 1\n### Section 1.1\n"));
+}
+
+#[test]
+fn explain_preserves_nested_fences_and_indentation() {
+    cargo_bin_cmd!("rumdl")
+        .args(["explain", "MD031", "--color", "never"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "````markdown\nHere's some text explaining the code.\n```python\ndef hello():\n    print(\"Hello, world!\")\n```\nAnd here's more text after the code.\n````\n",
+        ));
+}
+
+#[test]
+fn explain_nests_default_tables_under_the_rule() {
+    let result = cargo_bin_cmd!("rumdl")
+        .args(["explain", "MD040", "--color", "never"])
+        .assert()
+        .success();
+    let output = std::str::from_utf8(&result.get_output().stdout).unwrap();
+    let (_, defaults) = output.rsplit_once("Default Configuration:\n").unwrap();
+    let config: toml::Table = toml::from_str(defaults).unwrap();
+    assert!(
+        config["MD040"]
+            .get("preferred-aliases")
+            .is_some_and(toml::Value::is_table)
+    );
+    assert_eq!(config.len(), 1);
+}

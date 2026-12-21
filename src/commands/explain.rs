@@ -4,6 +4,7 @@ use colored::*;
 
 use rumdl_lib::config as rumdl_config;
 use rumdl_lib::exit_codes::exit;
+use rumdl_lib::utils::code_block_utils::CodeBlockUtils;
 
 /// Both CLI commands use the rule pages shipped with this binary.
 pub(super) fn documentation(code: &str) -> &'static str {
@@ -34,16 +35,7 @@ pub fn handle_explain(rule_query: &str) {
     let default_config = rumdl_config::Config::default();
     let all_rules = rumdl_lib::rules::all_rules(&default_config);
 
-    // Find the rule
-    let rule_query_upper = rule_query.to_ascii_uppercase();
-    let resolved_rule_query = rumdl_config::resolve_rule_name(rule_query);
-    let found = all_rules.iter().find(|r| {
-        r.name().eq_ignore_ascii_case(&resolved_rule_query)
-            || r.name().eq_ignore_ascii_case(&rule_query_upper)
-            || r.name().replace("MD", "") == rule_query_upper.replace("MD", "")
-    });
-
-    let Some(rule) = found else {
+    let Some(rule) = super::rule::find_rule(&all_rules, rule_query) else {
         eprintln!("{}: Rule '{}' not found.", "Error".red().bold(), rule_query);
         eprintln!("\nUse 'rumdl rule' to see all available rules.");
         exit::tool_error();
@@ -54,38 +46,34 @@ pub fn handle_explain(rule_query: &str) {
     println!("{}", format!("{} - {}", rule_name, rule.description()).bold());
     println!();
 
-    // The heading above replaces the Markdown title.
-    let mut in_example = false;
-    for line in page.lines().skip(1) {
-        if line.starts_with("## ") {
-            println!("\n{}", line.trim_start_matches("## ").bold().underline());
-        } else if line.starts_with("### ") {
-            println!("\n{}", line.trim_start_matches("### ").bold());
-        } else if line.starts_with("```") {
-            println!("{}", line.dimmed());
-            in_example = !in_example;
-        } else if in_example {
-            if line.contains("<!-- Good -->") {
-                println!("{}", "Good:".green());
-            } else if line.contains("<!-- Bad -->") {
-                println!("{}", "Bad:".red());
-            } else {
-                println!("  {line}");
-            }
-        } else if !line.trim().is_empty() {
+    // Replace the page title with the rule summary and leave examples verbatim.
+    let blocks = CodeBlockUtils::detect_code_blocks(page);
+    let mut lines = page.split_inclusive('\n');
+    let mut offset = lines.next().map_or(0, str::len);
+    for raw in lines {
+        let line = raw.trim_end_matches(['\r', '\n']);
+        if CodeBlockUtils::is_in_code_block(&blocks, offset) {
             println!("{line}");
+        } else if let Some(heading) = line.strip_prefix("## ") {
+            println!("\n{}", heading.bold().underline());
+        } else if let Some(heading) = line.strip_prefix("### ") {
+            println!("\n{}", heading.bold());
         } else {
-            println!();
+            println!("{line}");
         }
+        offset += raw.len();
     }
 
     if let Some((_, config_section)) = rule.default_config_section() {
+        let mut defaults = toml::Table::new();
+        defaults.insert(rule_name.to_string(), config_section);
+        let config_str = toml::to_string_pretty(&defaults).unwrap_or_else(|e| {
+            eprintln!("Failed to serialize default configuration for {rule_name}: {e}");
+            exit::tool_error();
+        });
         println!("\n{}", "Default Configuration:".bold());
-        println!("{}", format!("[{rule_name}]").dimmed());
-        if let Ok(config_str) = toml::to_string_pretty(&config_section) {
-            for line in config_str.lines() {
-                println!("{}", line.dimmed());
-            }
+        for line in config_str.lines() {
+            println!("{}", line.dimmed());
         }
     }
 }

@@ -20,11 +20,19 @@ pub enum ListItemSpacingStyle {
 impl ListItemSpacingStyle {
     /// Reads the spelling a config uses. A value the rule does not recognise keeps the
     /// default, which is what `[MD076] style` has always done.
-    pub(super) fn from_spelling(spelling: &str) -> Self {
+    pub fn from_spelling(spelling: &str) -> Self {
         match spelling {
             "loose" => Self::Loose,
             "tight" => Self::Tight,
             _ => Self::Consistent,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Consistent => "consistent",
+            Self::Loose => "loose",
+            Self::Tight => "tight",
         }
     }
 }
@@ -716,11 +724,7 @@ impl Rule for MD076ListItemSpacing {
 
     fn default_config_section(&self) -> Option<(String, toml::Value)> {
         let mut map = toml::map::Map::new();
-        let style_str = match self.config.style {
-            ListItemSpacingStyle::Consistent => "consistent",
-            ListItemSpacingStyle::Loose => "loose",
-            ListItemSpacingStyle::Tight => "tight",
-        };
+        let style_str = self.config.style.as_str();
         map.insert("style".to_string(), toml::Value::String(style_str.to_string()));
         map.insert(
             "allow-loose-continuation".to_string(),

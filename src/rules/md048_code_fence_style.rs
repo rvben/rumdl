@@ -115,6 +115,11 @@ pub struct MD048CodeFenceStyle {
 }
 
 impl MD048CodeFenceStyle {
+    /// Style required by the flavor before any document-specific detection.
+    pub fn required_style(flavor: MarkdownFlavor) -> Option<CodeFenceStyle> {
+        (flavor == MarkdownFlavor::MDG).then_some(CodeFenceStyle::Backtick)
+    }
+
     pub fn new(style: CodeFenceStyle) -> Self {
         Self {
             config: MD048Config { style },
@@ -137,9 +142,9 @@ impl MD048CodeFenceStyle {
     /// `consistent` resolves to backtick rather than to whichever marker
     /// happens to be more common, and an explicit `tilde` is not adopted.
     fn effective_target_style(&self, ctx: &crate::lint_context::LintContext) -> CodeFenceStyle {
-        if ctx.flavor == MarkdownFlavor::MDG {
+        if let Some(style) = Self::required_style(ctx.flavor) {
             self.warn_once_about_overridden_style();
-            return CodeFenceStyle::Backtick;
+            return style;
         }
 
         match self.config.style {

@@ -92,6 +92,11 @@ pub struct MD055TablePipeStyle {
 }
 
 impl MD055TablePipeStyle {
+    /// Style required by the flavor before any document-specific detection.
+    pub fn required_style(flavor: MarkdownFlavor) -> Option<&'static str> {
+        (flavor == MarkdownFlavor::MDG).then_some("leading_and_trailing")
+    }
+
     pub fn new(style: String) -> Self {
         Self {
             config: MD055Config { style },
@@ -115,9 +120,9 @@ impl MD055TablePipeStyle {
     /// to it rather than to whichever form happens to be more prevalent, and an
     /// explicit style that drops the leading pipe is not adopted.
     fn effective_configured_style(&self, ctx: &crate::lint_context::LintContext) -> &str {
-        if ctx.flavor == MarkdownFlavor::MDG {
+        if let Some(style) = Self::required_style(ctx.flavor) {
             self.warn_once_about_overridden_style();
-            return "leading_and_trailing";
+            return style;
         }
 
         match self.config.style.as_str() {

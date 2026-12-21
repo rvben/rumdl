@@ -44,6 +44,18 @@ pub struct MD102Config {
 
 impl RuleConfig for MD102Config {
     const RULE_NAME: &'static str = "MD102";
+
+    fn for_query(config: &Config, _field: Option<&str>) -> Option<Self> {
+        let parsed = crate::rule_config_serde::try_load_rule_config::<Self>(config)?;
+        let mut valid = true;
+        for (index, boundary) in parsed.boundaries.iter().enumerate() {
+            if let Err(errors) = Boundary::compile(boundary, true) {
+                eprintln!("MD102 boundary {} is not applied: {}", index + 1, errors.join(", "));
+                valid = false;
+            }
+        }
+        valid.then_some(parsed)
+    }
 }
 
 /// A deny pattern as written, with its matcher.

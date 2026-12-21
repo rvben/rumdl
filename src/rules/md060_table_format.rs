@@ -192,6 +192,33 @@ pub struct MD060TableFormat {
 }
 
 impl MD060TableFormat {
+    /// Resolve table options and the MD013 settings that control automatic compaction.
+    pub fn from_document_config(config: &crate::config::Config) -> Self {
+        let rule_config = crate::rule_config_serde::load_rule_config::<MD060Config>(config);
+        let md013_config = MD013Config::from_document_config(config);
+        Self::from_config_struct(rule_config, md013_config, Self::md013_disabled(config))
+    }
+
+    /// A disabled line length rule cannot supply a table width.
+    pub fn md013_disabled(config: &crate::config::Config) -> bool {
+        // Under disable=all, explicitly enabled rules survive unless removed
+        // by extend-disable. Use the same filtering path for that case.
+        if super::contains_all_keyword(&config.global.disable) {
+            let md013 = <super::MD013LineLength as Rule>::from_config(config);
+            super::filter_rules(&[md013], &config.global).is_empty()
+        } else {
+            config
+                .global
+                .disable
+                .iter()
+                .chain(config.global.extend_disable.iter())
+                .any(|rule| {
+                    let name = crate::config::resolve_rule_name(rule.trim());
+                    name == "MD013" || name.eq_ignore_ascii_case("all")
+                })
+        }
+    }
+
     pub fn new(enabled: bool, style: String) -> Self {
         use crate::types::LineLength;
         Self {
@@ -222,7 +249,7 @@ impl MD060TableFormat {
     /// The padding a style puts on each side of a cell's content when `pad-width`
     /// is left unset: one space everywhere except `tight`, which is defined by
     /// having no padding at all.
-    fn default_pad_width(style: &str) -> usize {
+    pub fn default_pad_width(style: &str) -> usize {
         usize::from(style != "tight")
     }
 
@@ -249,7 +276,7 @@ impl MD060TableFormat {
     ///    - If `MD013.tables = false` → unlimited
     ///    - If `MD013.line_length = 0` → unlimited
     ///    - Otherwise → inherit MD013's line_length
-    fn effective_max_width(&self) -> usize {
+    pub fn effective_max_width(&self) -> usize {
         // Explicit max_width always takes precedence
         if !self.config.max_width.is_unlimited() {
             return self.config.max_width.get();
@@ -1341,27 +1368,7 @@ impl Rule for MD060TableFormat {
     where
         Self: Sized,
     {
-        let rule_config = crate::rule_config_serde::load_rule_config::<MD060Config>(config);
-        let md013_config = MD013Config::from_document_config(config);
-
-        // Under disable=all, explicitly enabled rules survive unless removed
-        // by extend-disable. Use the same filtering path for that case.
-        let md013_disabled = if super::contains_all_keyword(&config.global.disable) {
-            let md013 = <super::MD013LineLength as Rule>::from_config(config);
-            super::filter_rules(&[md013], &config.global).is_empty()
-        } else {
-            config
-                .global
-                .disable
-                .iter()
-                .chain(config.global.extend_disable.iter())
-                .any(|rule| {
-                    let name = crate::config::resolve_rule_name(rule.trim());
-                    name == "MD013" || name.eq_ignore_ascii_case("all")
-                })
-        };
-
-        Box::new(Self::from_config_struct(rule_config, md013_config, md013_disabled))
+        Box::new(Self::from_document_config(config))
     }
 }
 

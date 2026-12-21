@@ -606,13 +606,5 @@ fn test_config_no_defaults_json_all_defaults() {
     // Should be valid JSON
     let json: Value = serde_json::from_str(&stdout).expect("Output should be valid JSON");
 
-    // When all configs are defaults, JSON output should be minimal
-    // It might be {} or have empty/default structures
-    // The key is that it's valid JSON and doesn't contain unexpected non-default values
-    // We just verify it parses correctly - the actual content depends on serde serialization
-    // which might include default structures
-    assert!(
-        json.is_object() || json.is_null(),
-        "JSON should be an object or null when all configs are defaults"
-    );
+    assert_eq!(json, serde_json::json!({}), "no explicit settings were supplied");
 }

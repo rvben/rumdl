@@ -61,7 +61,7 @@ impl MD007ULIndent {
 
     /// The config a MkDocs file is checked with: Python-Markdown nests list content
     /// only at 4-space steps, so the indent is at least 4 and the style is fixed.
-    fn mkdocs_config(mut config: MD007Config) -> MD007Config {
+    pub fn mkdocs_config(mut config: MD007Config) -> MD007Config {
         if config.indent.get() < 4 {
             config.indent = crate::types::IndentSize::from_const(4);
         }

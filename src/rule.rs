@@ -340,6 +340,12 @@ pub trait Rule: DynClone + Send + Sync {
         self.default_config_section()
     }
 
+    /// Parsed fields for configuration queries. Rules without a typed section
+    /// have no fields to supply. A rejected section returns None.
+    fn parsed_config(&self, _config: &crate::config::Config, _field: Option<&str>) -> Option<toml::Table> {
+        Some(toml::Table::new())
+    }
+
     /// Returns the rule name and a JSON Schema for its config section.
     ///
     /// This is what `rumdl.schema.json` publishes for `[MD###]`, so an editor can

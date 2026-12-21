@@ -198,6 +198,11 @@ impl MD033NoInlineHtml {
         }
     }
 
+    /// An explicit table allowlist takes precedence over container allowances.
+    pub fn table_uses_allowed_inside(&self) -> bool {
+        self.config.table_allowed_elements.is_none() && !self.allowed_inside.is_empty() && !self.is_disallowed_mode()
+    }
+
     /// Extract the lowercase tag name from a raw tag string like `<br/>` or
     /// `</div >`. Strips angle brackets, leading slash, and stops at the first
     /// whitespace, `>`, or `/`. Returns an empty string if no name is present.
@@ -1891,6 +1896,7 @@ impl Rule for MD033NoInlineHtml {
         let html_tags = ctx.html_tags();
 
         // Disallowed-only mode is a denylist, which the allowlists take no part in.
+        let table_uses_allowed_inside = self.table_uses_allowed_inside();
         let allowed_inside = AllowedInsideIndex::new(if self.is_disallowed_mode() {
             Vec::new()
         } else {
@@ -1978,8 +1984,7 @@ impl Rule for MD033NoInlineHtml {
             } else if ctx.is_in_table_block(line_num) {
                 // An explicit table allowlist is the whole answer for a table cell,
                 // so it decides there instead of the surrounding element.
-                let inside_allowed_element =
-                    self.config.table_allowed_elements.is_none() && allowed_inside.contains(tag_byte_start);
+                let inside_allowed_element = table_uses_allowed_inside && allowed_inside.contains(tag_byte_start);
                 if self.is_tag_allowed_in_table(tag, ctx.flavor) || inside_allowed_element {
                     continue;
                 }

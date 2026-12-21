@@ -10,6 +10,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 pub trait RuleConfig: Serialize + DeserializeOwned + Default + Clone {
     /// The rule name (e.g., "MD009")
     const RULE_NAME: &'static str;
+
+    /// Read settings as linting does, including any field-level fallbacks.
+    fn for_query(config: &crate::config::Config, _field: Option<&str>) -> Option<Self> {
+        try_load_rule_config(config)
+    }
 }
 
 /// Helper to load rule configuration from the global config
@@ -17,43 +22,45 @@ pub trait RuleConfig: Serialize + DeserializeOwned + Default + Clone {
 /// This function will emit warnings to stderr if the configuration is invalid,
 /// helping users identify and fix configuration errors.
 pub fn load_rule_config<T: RuleConfig>(config: &crate::config::Config) -> T {
-    config
-        .rules
-        .get(T::RULE_NAME)
-        .and_then(|rule_config| {
-            // Build the TOML table with backwards compatibility mappings
-            let mut table = toml::map::Map::new();
+    try_load_rule_config(config).unwrap_or_default()
+}
 
-            for (k, v) in &rule_config.values {
-                // No manual mapping needed - serde aliases handle this
-                table.insert(k.clone(), v.clone());
-            }
+/// Return None when linting has to discard a malformed rule section.
+pub fn try_load_rule_config<T: RuleConfig>(config: &crate::config::Config) -> Option<T> {
+    let Some(rule_config) = config.rules.get(T::RULE_NAME) else {
+        return Some(T::default());
+    };
+    // Build the TOML table with backwards compatibility mappings
+    let mut table = toml::map::Map::new();
 
-            let toml_table = toml::Value::Table(table);
+    for (k, v) in &rule_config.values {
+        // No manual mapping needed - serde aliases handle this
+        table.insert(k.clone(), v.clone());
+    }
 
-            // Deserialize directly from TOML, which preserves serde attributes
-            match toml_table.try_into::<T>() {
-                Ok(config) => Some(config),
-                Err(e) => {
-                    // Emit a warning about the invalid configuration. The error quotes
-                    // the value it could not read, which is text out of whichever file
-                    // supplied it; a file reached through `extends` is one this project
-                    // only pointed at, so its text is left out. The rule name and the
-                    // advice are rumdl's own.
-                    let detail: &dyn std::fmt::Display = if config.withheld_rule_values.contains(T::RULE_NAME) {
-                        &crate::config::WITHHELD
-                    } else {
-                        &e
-                    };
-                    eprintln!("Warning: Invalid configuration for rule {}: {detail}", T::RULE_NAME);
-                    eprintln!("Using default values for rule {}.", T::RULE_NAME);
-                    eprintln!("Hint: Check the documentation for valid configuration values.");
+    let toml_table = toml::Value::Table(table);
 
-                    None
-                }
-            }
-        })
-        .unwrap_or_default()
+    // Deserialize directly from TOML, which preserves serde attributes
+    match toml_table.try_into::<T>() {
+        Ok(config) => Some(config),
+        Err(e) => {
+            // Emit a warning about the invalid configuration. The error quotes
+            // the value it could not read, which is text out of whichever file
+            // supplied it; a file reached through `extends` is one this project
+            // only pointed at, so its text is left out. The rule name and the
+            // advice are rumdl's own.
+            let detail: &dyn std::fmt::Display = if config.withheld_rule_values.contains(T::RULE_NAME) {
+                &crate::config::WITHHELD
+            } else {
+                &e
+            };
+            eprintln!("Warning: Invalid configuration for rule {}: {detail}", T::RULE_NAME);
+            eprintln!("Using default values for rule {}.", T::RULE_NAME);
+            eprintln!("Hint: Check the documentation for valid configuration values.");
+
+            None
+        }
+    }
 }
 
 /// Compile a regex a rule read out of its own configuration, reporting a failure
@@ -355,6 +362,11 @@ fn strip_nonstandard_formats(value: &mut serde_json::Value) {
 #[macro_export]
 macro_rules! impl_rule_config_schema {
     ($config_ty:ty) => {
+        fn parsed_config(&self, config: &$crate::config::Config, field: Option<&str>) -> Option<toml::Table> {
+            let parsed = <$config_ty as $crate::rule_config_serde::RuleConfig>::for_query(config, field)?;
+            toml::Table::try_from(parsed).ok()
+        }
+
         fn config_schema(&self) -> Option<(String, toml::Value)> {
             $crate::rule_config_serde::config_schema_for::<$config_ty>()
         }

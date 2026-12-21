@@ -76,6 +76,19 @@ pub struct MD004UnorderedListStyle {
 }
 
 impl MD004UnorderedListStyle {
+    fn from_document_config(config: &crate::config::Config) -> Self {
+        let style = crate::config::get_rule_config_value::<String>(config, "MD004", "style")
+            .unwrap_or_else(|| "consistent".to_string());
+        let style = match style.as_str() {
+            "asterisk" => UnorderedListStyle::Asterisk,
+            "dash" => UnorderedListStyle::Dash,
+            "plus" => UnorderedListStyle::Plus,
+            "sublist" => UnorderedListStyle::Sublist,
+            _ => UnorderedListStyle::Consistent,
+        };
+        Self::new(style)
+    }
+
     pub fn new(style: UnorderedListStyle) -> Self {
         Self {
             config: MD004Config { style },
@@ -325,16 +338,7 @@ impl Rule for MD004UnorderedListStyle {
     where
         Self: Sized,
     {
-        let style = crate::config::get_rule_config_value::<String>(config, "MD004", "style")
-            .unwrap_or_else(|| "consistent".to_string());
-        let style = match style.as_str() {
-            "asterisk" => UnorderedListStyle::Asterisk,
-            "dash" => UnorderedListStyle::Dash,
-            "plus" => UnorderedListStyle::Plus,
-            "sublist" => UnorderedListStyle::Sublist,
-            _ => UnorderedListStyle::Consistent,
-        };
-        Box::new(MD004UnorderedListStyle::new(style))
+        Box::new(Self::from_document_config(config))
     }
 }
 

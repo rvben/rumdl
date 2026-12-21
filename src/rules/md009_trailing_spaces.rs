@@ -94,6 +94,10 @@ pub struct MD009TrailingSpaces {
 }
 
 impl MD009TrailingSpaces {
+    pub fn supports_backslash(flavor: MarkdownFlavor) -> bool {
+        flavor == MarkdownFlavor::Standard
+    }
+
     pub fn new(br_spaces: usize, strict: bool) -> Self {
         Self {
             config: MD009Config {
@@ -182,7 +186,7 @@ impl Rule for MD009TrailingSpaces {
 
         let mut warnings = Vec::new();
         let backslash_breaks = if self.config.hard_break_style == HardBreakStyle::Backslash {
-            if ctx.flavor == MarkdownFlavor::Standard {
+            if Self::supports_backslash(ctx.flavor) {
                 Some(BackslashBreaks::parse(ctx))
             } else {
                 warnings.push(LintWarning {

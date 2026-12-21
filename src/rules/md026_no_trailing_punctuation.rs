@@ -86,7 +86,7 @@ impl MD026NoTrailingPunctuation {
 
     /// The punctuation set the flavor actually enforces.
     #[inline]
-    fn effective_punctuation(&self, flavor: crate::config::MarkdownFlavor) -> &str {
+    pub fn effective_punctuation(&self, flavor: crate::config::MarkdownFlavor) -> &str {
         if flavor == crate::config::MarkdownFlavor::MDG {
             &self.mdg_punctuation
         } else {
