@@ -86,15 +86,85 @@ impl<N: Clone + Eq + Hash> OpenElements<N> {
     }
 }
 
-// Regex to match inline code spans (backticks)
-static INLINE_CODE_REGEX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"`+[^`]+`+").unwrap());
+// What follows the label of something written like a link, when it is not a
+// destination CommonMark accepts: `(any text)` with one level of nested
+// parentheses.
+static LINK_TARGET_REGEX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\((?:[^()]|\([^()]*\))*\)").unwrap());
 
-// Regex to match markdown links [text](url) or [text][ref].
-// The inline-URL part allows one level of nested parentheses so URLs like
-// `https://example.com/docs/v(2)beta` are matched in full; otherwise the URL
-// would be truncated at the first ')' and its tail title-cased as prose.
-static LINK_REGEX: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\[([^\]]*)\]\((?:[^()]|\([^()]*\))*\)|\[([^\]]*)\]\[[^\]]*\]").unwrap());
+/// The end of the text in `bytes` from `at` that `close` closes, reading backslash
+/// escapes. Another `open` before it is invalid, unless the two are the same
+/// character.
+fn closed_by(bytes: &[u8], mut at: usize, open: u8, close: u8) -> Option<usize> {
+    loop {
+        match *bytes.get(at)? {
+            byte if byte == close => return Some(at + 1),
+            byte if byte == open => return None,
+            b'\\' => at += 2,
+            _ => at += 1,
+        }
+    }
+}
+
+/// The length of the link target at the start of `text`, which follows a label:
+/// an inline destination `(url "title")` or a reference `[ref]`. Whether brackets
+/// with a destination of their own are a reference or the label of the next link
+/// depends on a definition elsewhere, so the target covers both. A reference holds
+/// no brackets, so a label that does is a link.
+fn link_target_len(text: &str) -> Option<usize> {
+    if text.starts_with('[') {
+        let end = closed_by(text.as_bytes(), 1, b'[', b']')?;
+        return Some(end + inline_destination_len(&text[end..]).unwrap_or(0));
+    }
+    inline_destination_len(text).or_else(|| Some(LINK_TARGET_REGEX.find(text)?.end()))
+}
+
+/// How deep the parentheses of a bare destination nest, the limit of the
+/// CommonMark reference parsers.
+const MAX_DESTINATION_PARENS: usize = 32;
+
+/// The length of the CommonMark inline destination at the start of `text`, its
+/// parentheses and title included. A destination left open ends where the next
+/// one opens, so looking for one after each label stays linear.
+fn inline_destination_len(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let skip_space = |mut at: usize| {
+        while bytes.get(at).is_some_and(u8::is_ascii_whitespace) {
+            at += 1;
+        }
+        at
+    };
+    if bytes.first() != Some(&b'(') {
+        return None;
+    }
+    let mut at = skip_space(1);
+    if bytes.get(at) == Some(&b'<') {
+        at = closed_by(bytes, at + 1, b'<', b'>')?;
+    } else {
+        let mut depth = 0usize;
+        loop {
+            match bytes.get(at)? {
+                b'\\' if bytes.get(at + 1).is_some_and(u8::is_ascii_punctuation) => at += 1,
+                b'(' if depth == MAX_DESTINATION_PARENS => return None,
+                b'(' => depth += 1,
+                b')' if depth == 0 => break,
+                b')' => depth -= 1,
+                byte if byte.is_ascii_whitespace() && depth > 0 => return None,
+                byte if byte.is_ascii_whitespace() => break,
+                _ => {}
+            }
+            at += 1;
+        }
+    }
+    let title = skip_space(at);
+    if title > at {
+        at = match bytes.get(title)? {
+            &quote @ (b'"' | b'\'') => skip_space(closed_by(bytes, title + 1, quote, quote)?),
+            b'(' => skip_space(closed_by(bytes, title + 1, b'(', b')')?),
+            _ => title,
+        };
+    }
+    (bytes.get(at) == Some(&b')')).then_some(at + 1)
+}
 
 // One inline HTML token: a comment, a closing tag (name in group 1), or an open
 // tag (name in group 2). `<!-->` and `<!--->` are complete comments, so a later
@@ -132,11 +202,14 @@ enum HeadingSegment {
         full: String,
         text_start: usize,
         text_end: usize,
+        /// Code and HTML in the text, as ranges of it, that are preserved
+        literals: Vec<(usize, usize)>,
     },
     /// Inline HTML tag that should be preserved as-is
     Html(String),
-    /// Image `![alt](url)` preserved as-is, including alt text. Unlike link
-    /// text, image alt text is not recased.
+    /// Image `![alt](url)` preserved as-is, including alt text, or a link whose
+    /// label holds an image or link of its own. Unlike link text, image alt text
+    /// is not recased.
     Image(String),
 }
 
@@ -978,52 +1051,25 @@ impl MD063HeadingCapitalization {
         let mut special_regions: Vec<(usize, usize, HeadingSegment)> = Vec::new();
 
         // Find inline code spans
-        for mat in INLINE_CODE_REGEX.find_iter(text) {
-            special_regions.push((mat.start(), mat.end(), HeadingSegment::Code(mat.as_str().to_string())));
-        }
-
-        // Find links
-        for caps in LINK_REGEX.captures_iter(text) {
-            let full_match = caps.get(0).unwrap();
-
-            // A '!' immediately before the match makes this an image. Preserve
-            // the whole image (including the leading '!' and its alt text)
-            // rather than recasing the alt text as if it were link text.
-            if full_match.start() >= 1 && text.as_bytes()[full_match.start() - 1] == b'!' {
-                let region_start = full_match.start() - 1;
-                special_regions.push((
-                    region_start,
-                    full_match.end(),
-                    HeadingSegment::Image(text[region_start..full_match.end()].to_string()),
-                ));
-                continue;
-            }
-
-            let text_match = caps.get(1).or_else(|| caps.get(2));
-
-            if let Some(text_m) = text_match {
-                special_regions.push((
-                    full_match.start(),
-                    full_match.end(),
-                    HeadingSegment::Link {
-                        full: full_match.as_str().to_string(),
-                        text_start: text_m.start() - full_match.start(),
-                        text_end: text_m.end() - full_match.start(),
-                    },
-                ));
-            }
+        for (start, end) in crate::utils::parser_options::inline_code_span_ranges(text) {
+            special_regions.push((start, end, HeadingSegment::Code(text[start..end].to_string())));
         }
 
         // Find inline HTML: a tag token is never prose, and neither is the content
-        // of an element closed on the same line. A tag inside a code span is code.
-        let code_ranges: Vec<(usize, usize)> = special_regions
-            .iter()
-            .filter(|(_, _, segment)| matches!(segment, HeadingSegment::Code(_)))
-            .map(|(start, end, _)| (*start, *end))
-            .collect();
-        for (start, end) in Self::html_regions(text, &code_ranges) {
+        // of an element closed on the same line. A tag inside a code span is code,
+        // and one in a link's destination or title is part of that.
+        let mut literals: Vec<(usize, usize)> = special_regions.iter().map(|&(start, end, _)| (start, end)).collect();
+        let mut opaque = Self::inline_destinations(text, &literals);
+        opaque.extend_from_slice(&literals);
+        opaque.sort_unstable();
+        for (start, end) in Self::html_regions(text, &opaque) {
             special_regions.push((start, end, HeadingSegment::Html(text[start..end].to_string())));
+            literals.push((start, end));
         }
+        literals.sort_unstable();
+
+        // Find links and images
+        special_regions.extend(Self::link_regions(text, &literals));
 
         // Sort by start position
         special_regions.sort_by_key(|(start, _, _)| *start);
@@ -1068,6 +1114,192 @@ impl MD063HeadingCapitalization {
         segments
     }
 
+    /// `label` recased by `recase`, with the code and HTML in `literals` as they
+    /// are. Each stands in for one word without letters meanwhile, delimited by a
+    /// character absent from the label.
+    fn recase_label(label: &str, literals: &[(usize, usize)], recase: impl Fn(&str) -> String) -> String {
+        if literals.is_empty() {
+            return recase(label);
+        }
+        let mut delimiter = String::from("\u{e000}");
+        while label.contains(&delimiter) {
+            delimiter.push('\u{e000}');
+        }
+        let mut masked = String::with_capacity(label.len());
+        let mut tokens: Vec<(String, &str)> = Vec::with_capacity(literals.len());
+        let mut last_end = 0;
+        for &(start, end) in literals {
+            // Code inside an element is part of it.
+            if start < last_end {
+                continue;
+            }
+            let token = format!("{delimiter}{}{delimiter}", tokens.len());
+            masked.push_str(&label[last_end..start]);
+            masked.push_str(&token);
+            tokens.push((token, &label[start..end]));
+            last_end = end;
+        }
+        masked.push_str(&label[last_end..]);
+
+        let recased = recase(&masked);
+        let mut result = String::with_capacity(recased.len());
+        let mut cursor = 0;
+        for (token, literal) in tokens {
+            let Some(offset) = recased[cursor..].find(&token) else {
+                return label.to_string();
+            };
+            result.push_str(&recased[cursor..cursor + offset]);
+            result.push_str(literal);
+            cursor += offset + token.len();
+        }
+        result.push_str(&recased[cursor..]);
+        result
+    }
+
+    /// The links and images of `text`, with brackets paired as CommonMark pairs
+    /// them, so a label can hold brackets or an image of its own. An image is
+    /// preserved whole, alt text included, and so is a link whose label holds
+    /// an image or a link with a destination of its own. The id of a reference in
+    /// a label is one of that label's literals. A bracket in one of the `literals`,
+    /// the code and HTML of `text`, pairs with nothing.
+    fn link_regions(text: &str, literals: &[(usize, usize)]) -> Vec<(usize, usize, HeadingSegment)> {
+        let bytes = text.as_bytes();
+        struct Region {
+            start: usize,
+            end: usize,
+            /// The brackets around the label, when that can be recased.
+            label: Option<(usize, usize)>,
+            /// Whether a label around this region holds text that must stay as written.
+            holds_destination: bool,
+        }
+        // The text is copied once the outermost links are known.
+        let mut regions: Vec<Region> = Vec::new();
+        // The `[id]` of each reference, in document order.
+        let mut references: Vec<(usize, usize)> = Vec::new();
+        let mut open: Vec<usize> = Vec::new();
+        let mut skipped = literals.iter().peekable();
+        let mut pos = 0;
+        while pos < bytes.len() {
+            while skipped.next_if(|&&(_, end)| end <= pos).is_some() {}
+            if let Some(&&(start, end)) = skipped.peek()
+                && start <= pos
+            {
+                pos = end;
+                continue;
+            }
+            match bytes[pos] {
+                b'\\' => pos += 1,
+                b'[' => open.push(pos),
+                b']' => {
+                    if let Some(label) = open.pop()
+                        && let Some(target_len) = link_target_len(&text[pos + 1..])
+                    {
+                        let end = pos + 1 + target_len;
+                        let is_image = label > 0 && bytes[label - 1] == b'!';
+                        let start = if is_image { label - 1 } else { label };
+                        // Regions close in order, so the nested ones are last.
+                        let mut nested = false;
+                        while let Some(inner) = regions.pop_if(|inner| inner.start > label) {
+                            nested |= inner.holds_destination;
+                        }
+                        let holds_destination = is_image || nested || bytes[end - 1] == b')';
+                        if !holds_destination {
+                            references.push((pos + 1, end));
+                        }
+                        regions.push(Region {
+                            start,
+                            end,
+                            label: (!is_image && !nested).then_some((label, pos)),
+                            holds_destination,
+                        });
+                        pos = end;
+                        continue;
+                    }
+                }
+                _ => {}
+            }
+            pos += 1;
+        }
+        regions
+            .into_iter()
+            .map(|Region { start, end, label, .. }| {
+                let full = text[start..end].to_string();
+                let Some((label, label_end)) = label else {
+                    return (start, end, HeadingSegment::Image(full));
+                };
+                let inside = |ranges: &[(usize, usize)]| {
+                    let first = ranges.partition_point(|&(from, _)| from <= label);
+                    let last = ranges.partition_point(|&(from, _)| from < label_end);
+                    ranges[first..last]
+                        .iter()
+                        .map(|&(from, to)| (from - label - 1, to - label - 1))
+                        .collect()
+                };
+                let mut label_literals: Vec<(usize, usize)> = inside(literals);
+                let ids: Vec<(usize, usize)> = inside(&references);
+                if !ids.is_empty() {
+                    label_literals.extend(ids);
+                    label_literals.sort_unstable();
+                }
+                let segment = HeadingSegment::Link {
+                    full,
+                    text_start: 1,
+                    text_end: label_end - label,
+                    literals: label_literals,
+                };
+                (start, end, segment)
+            })
+            .collect()
+    }
+
+    /// The inline destinations of the links and images of `text`, parentheses and
+    /// titles included. A bracket in one of the `code_ranges` or in an HTML tag
+    /// pairs with nothing.
+    fn inline_destinations(text: &str, code_ranges: &[(usize, usize)]) -> Vec<(usize, usize)> {
+        let bytes = text.as_bytes();
+        let mut destinations = Vec::new();
+        if !text.contains("](") || !text.contains('<') {
+            return destinations;
+        }
+        let mut code = code_ranges.iter().peekable();
+        let mut open = 0usize;
+        // The next tag at or after `pos`, found again only once `pos` is past it.
+        let mut tag = HTML_TOKEN_REGEX.find(text);
+        let mut pos = 0;
+        while pos < bytes.len() {
+            while code.next_if(|&&(_, end)| end <= pos).is_some() {}
+            if let Some(&&(start, end)) = code.peek()
+                && start <= pos
+            {
+                pos = end;
+                continue;
+            }
+            match bytes[pos] {
+                b'\\' => pos += 1,
+                b'<' => {
+                    if tag.is_some_and(|tag| tag.start() < pos) {
+                        tag = HTML_TOKEN_REGEX.find_at(text, pos);
+                    }
+                    if let Some(tag) = tag.filter(|tag| tag.start() == pos) {
+                        pos = tag.end();
+                        continue;
+                    }
+                }
+                b'[' => open += 1,
+                b']' if open > 0 => {
+                    open -= 1;
+                    if let Some(len) = inline_destination_len(&text[pos + 1..]) {
+                        destinations.push((pos + 1, pos + 1 + len));
+                        pos += len;
+                    }
+                }
+                _ => {}
+            }
+            pos += 1;
+        }
+        destinations
+    }
+
     /// Byte ranges of `text` that are HTML and therefore never recased.
     ///
     /// Every tag token and comment is one region. When a closing tag pairs with
@@ -1079,13 +1311,15 @@ impl MD063HeadingCapitalization {
     /// enclosing one. A token that starts inside a code span is code, and one
     /// whose `<` is backslash-escaped is text, so neither is markup; the scan
     /// resumes just past its `<`, since that text may hold a real tag of its
-    /// own. Tokens are read one after another as a browser tokenizes them, so a
-    /// tag written inside another tag's attribute value is part of that value.
+    /// own. The same goes for a token in the destination of a link, which
+    /// `code_ranges` holds too. Tokens are read one after another as a browser
+    /// tokenizes them, so a tag written inside another tag's attribute value is
+    /// part of that value.
     fn html_regions(text: &str, code_ranges: &[(usize, usize)]) -> Vec<(usize, usize)> {
         let mut regions: Vec<(usize, usize)> = Vec::new();
         let mut open_elements = OpenElements::new();
 
-        // Both regex streams advance in source order; code ranges are disjoint.
+        // Both streams advance in source order; `code_ranges` are sorted by start.
         let mut code_index = 0;
         let mut pos = 0;
         while let Some(token) = HTML_TOKEN_REGEX.captures_at(text, pos) {
@@ -1394,16 +1628,17 @@ impl MD063HeadingCapitalization {
                     full,
                     text_start,
                     text_end,
+                    literals,
                 } => {
                     // Apply capitalization to link text only
                     let link_text = &full[*text_start..*text_end];
-                    let capitalized_text = match style {
-                        ResolvedStyle::TitleCase => self.apply_title_case(link_text),
+                    let capitalized_text = Self::recase_label(link_text, literals, |label| match style {
+                        ResolvedStyle::TitleCase => self.apply_title_case(label),
                         // For sentence case, apply same preservation logic as text
                         // This preserves acronyms (API), brand names (iPhone), etc.
-                        ResolvedStyle::SentenceCase => self.apply_sentence_case_from(link_text, at_sentence_start),
-                        ResolvedStyle::AllCaps => self.apply_all_caps(link_text),
-                    };
+                        ResolvedStyle::SentenceCase => self.apply_sentence_case_from(label, at_sentence_start),
+                        ResolvedStyle::AllCaps => self.apply_all_caps(label),
+                    });
                     // The link's own text ends the sentence, not its destination: a reader
                     // sees `[see:](url)` as `see:`, so the boundary is where they read it.
                     let ends_sentence = self.ends_sentence(capitalized_text.trim_end());
@@ -5017,5 +5252,28 @@ mod crlf_fix_tests {
         let content = "# hello world\r\n\r\nbody\r\n";
         let ctx = LintContext::new(content, crate::config::MarkdownFlavor::Standard, None);
         assert_eq!(rule.fix(&ctx).unwrap(), "# Hello World\r\n\r\nbody\r\n");
+    }
+
+    #[test]
+    fn inline_destinations_pair_brackets_of_prose_only() {
+        for (text, expected) in [
+            ("[a](<b>) c", vec!["(<b>)"]),
+            ("[![a](<b>)](c)", vec!["(<b>)", "(c)"]),
+            ("[a](b \"<i>\")", vec!["(b \"<i>\")"]),
+            // A closing bracket needs an open one that is not escaped.
+            ("a](<b>)", vec![]),
+            ("\\[a](<b>)", vec![]),
+            // A bracket in a tag is part of it, in a later tag too.
+            ("<b title=\"[\"> a](<b>)", vec![]),
+            ("<i>a</i> <b title=\"[\"> a](<b>)", vec![]),
+            // A bracket in a destination opens nothing.
+            ("[a](<[b>) c](<d>)", vec!["(<[b>)"]),
+        ] {
+            let found: Vec<&str> = MD063HeadingCapitalization::inline_destinations(text, &[])
+                .into_iter()
+                .map(|(start, end)| &text[start..end])
+                .collect();
+            assert_eq!(found, expected, "{text}");
+        }
     }
 }

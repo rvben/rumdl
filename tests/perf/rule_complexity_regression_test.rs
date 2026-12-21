@@ -1235,6 +1235,10 @@ fn test_md063_heading_regions_linear_complexity() {
         ("formatting", "é日本🙂 **strong** *emphasis* `code` ", 1),
         ("html-code", "<span>word</span> `code` ", 0),
         ("links", "[word](target) `code` ", 1),
+        ("titled links", "[word](target \"<b>\") ", 1),
+        ("unclosed destinations", "[word](", 1),
+        ("unclosed bracketed destinations", "[word](<", 1),
+        ("unclosed titles", "[word](target (", 1),
     ] {
         let times: Vec<_> = [2048, 4096, 8192]
             .into_iter()
@@ -1248,6 +1252,23 @@ fn test_md063_heading_regions_linear_complexity() {
             .collect();
         assert_linear_complexity(&format!("MD063 heading regions {name}"), &times, 3.0);
     }
+}
+
+/// The text of an image inside another is copied once, with the outermost.
+#[test]
+fn test_md063_nested_images_linear_complexity() {
+    let rule = MD063HeadingCapitalization::default();
+    let times: Vec<_> = [16384, 32768, 65536]
+        .into_iter()
+        .map(|count| {
+            let content = format!("# {}a b{}\n", "![".repeat(count), "](u)".repeat(count));
+            let ctx = LintContext::new(&content, MarkdownFlavor::Standard, None);
+            assert!(!rule.should_skip(&ctx));
+            assert!(rule.check(&ctx).unwrap().is_empty());
+            measure_rule_time_with_context(&rule, &ctx, 3)
+        })
+        .collect();
+    assert_linear_complexity("MD063 nested images", &times, 3.0);
 }
 
 /// Dense code blocks inside one list item must not rescan all earlier lines

@@ -163,6 +163,20 @@ pub fn code_span_ranges_without_math(content: &str) -> Vec<(usize, usize)> {
         .collect()
 }
 
+/// The byte ranges of the code spans in `text`, a run of inline content such as
+/// a heading's, sorted by start and read without math.
+pub(crate) fn inline_code_span_ranges(text: &str) -> Vec<(usize, usize)> {
+    if !text.contains('`') {
+        return Vec::new();
+    }
+    // Text before it keeps the run from opening a block of its own.
+    const LEAD: &str = "x ";
+    code_span_ranges_without_math(&format!("{LEAD}{text}"))
+        .into_iter()
+        .map(|(start, end)| (start - LEAD.len(), end - LEAD.len()))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
