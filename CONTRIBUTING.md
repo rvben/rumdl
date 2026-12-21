@@ -163,7 +163,8 @@ documentation, and tests.
 
 3. Create `docs/mdNNN.md` using an existing rule page as a template. Include
    the rule's purpose, rationale, correct and incorrect examples,
-   configuration, and flavor-specific behavior when relevant.
+   configuration, and flavor-specific behavior when relevant. Add the three
+   digits to `pages!` in `src/commands/explain.rs` so the CLI embeds the page.
 
 4. Add exactly one row for the rule to the appropriate category table in
    `docs/rules.md`. If the rule is opt-in, also add it to the opt-in overview.

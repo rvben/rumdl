@@ -36,7 +36,7 @@ struct RuleInfo {
     url: String,
     /// Full explanation/documentation for the rule (from docs/*.md)
     #[serde(skip_serializing_if = "Option::is_none")]
-    explanation: Option<String>,
+    explanation: Option<&'static str>,
 }
 
 /// Handle the rule command: show info about a rule or list all rules.
@@ -86,16 +86,11 @@ pub fn handle_rule(
     let aliases_map = build_rule_aliases_map();
 
     // Helper to build RuleInfo from a rule
-    let build_rule_info = |r: &dyn Rule, include_explanation: bool| -> RuleInfo {
+    let build_rule_info = |r: &dyn Rule| -> RuleInfo {
         let code = r.name().to_string();
         let all_aliases = aliases_map.get(&code).cloned().unwrap_or_default();
         let (primary_name, remaining_aliases) = get_primary_and_remaining_aliases(&code, &all_aliases);
         let (fix_desc, fix_avail) = fix_capability_to_strings(r.fix_capability());
-        let explanation = if include_explanation {
-            read_rule_explanation(&code)
-        } else {
-            None
-        };
         RuleInfo {
             name: primary_name,
             aliases: remaining_aliases,
@@ -109,7 +104,7 @@ pub fn handle_rule(
             },
             fix_availability: fix_avail.to_string(),
             url: format!("https://rumdl.dev/{}/", code.to_lowercase()),
-            explanation,
+            explanation: explain.then(|| super::explain::documentation(&code)),
         }
     };
 
@@ -123,13 +118,13 @@ pub fn handle_rule(
                 || r.name().replace("MD", "") == rule_query_upper.replace("MD", "")
         });
         if let Some(r) = found {
-            vec![build_rule_info(r.as_ref(), explain)]
+            vec![build_rule_info(r.as_ref())]
         } else {
             eprintln!("Rule '{rule_query}' not found.");
             exit::tool_error();
         }
     } else {
-        all_rules.iter().map(|r| build_rule_info(r.as_ref(), explain)).collect()
+        all_rules.iter().map(|r| build_rule_info(r.as_ref())).collect()
     };
 
     // Apply filters
@@ -196,7 +191,7 @@ pub fn handle_rule(
                     println!("Category: {}", info.category);
                     println!("Fix: {}", info.fix);
                     println!("Documentation: {}", info.url);
-                    if let Some(ref explanation) = info.explanation {
+                    if let Some(explanation) = info.explanation {
                         println!();
                         println!("{explanation}");
                     }
@@ -225,20 +220,6 @@ pub fn handle_rule(
             }
         }
     }
-}
-
-/// Read rule documentation from the docs directory
-fn read_rule_explanation(code: &str) -> Option<String> {
-    // Try to find the docs file in common locations
-    let code_lower = code.to_lowercase();
-    let possible_paths = [format!("docs/{code_lower}.md"), format!("../docs/{code_lower}.md")];
-
-    for path in &possible_paths {
-        if let Ok(content) = std::fs::read_to_string(path) {
-            return Some(content);
-        }
-    }
-    None
 }
 
 /// Build a map from canonical rule IDs to their aliases

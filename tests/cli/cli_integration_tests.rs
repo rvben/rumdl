@@ -1429,34 +1429,62 @@ fn test_rule_command_json_lines_format() {
 
 #[test]
 fn test_rule_command_explain_flag() {
-    let rumdl_exe = env!("CARGO_BIN_EXE_rumdl");
-    let output = Command::new(rumdl_exe)
-        .args(["rule", "MD001", "--output-format", "json", "--explain"])
-        .output()
-        .expect("Failed to execute 'rumdl rule MD001 --explain'");
-    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-    let rule: serde_json::Value = serde_json::from_str(&stdout).expect("Failed to parse JSON");
+    let dir = tempdir().unwrap();
+    let json = |args: &[&str]| {
+        let result = cargo_bin_cmd!("rumdl")
+            .current_dir(dir.path())
+            .args(args)
+            .assert()
+            .success();
+        serde_json::from_slice::<serde_json::Value>(&result.get_output().stdout).unwrap()
+    };
 
-    // Should have explanation field
-    let explanation = rule.get("explanation").and_then(|e| e.as_str());
-    assert!(explanation.is_some(), "Should have explanation field with --explain");
-    assert!(
-        explanation.unwrap().contains("heading"),
-        "Explanation should contain 'heading'"
-    );
+    let summary = json(&["rule", "--output-format", "json", "MD007"]);
+    assert_eq!(summary["code"], "MD007");
+    assert!(summary.get("explanation").is_none());
 
-    // Without --explain, should not have explanation field
-    let output_no_explain = Command::new(rumdl_exe)
-        .args(["rule", "MD001", "--output-format", "json"])
-        .output()
-        .expect("Failed to execute 'rumdl rule MD001'");
-    let stdout_no_explain = String::from_utf8_lossy(&output_no_explain.stdout).to_string();
-    let rule_no_explain: serde_json::Value = serde_json::from_str(&stdout_no_explain).expect("Failed to parse JSON");
+    let mut full = json(&["rule", "--output-format", "json", "--explain", "MD007"]);
+    let explanation = full
+        .as_object_mut()
+        .unwrap()
+        .remove("explanation")
+        .expect("missing MD007 explanation");
+    assert_eq!(explanation, include_str!("../../docs/md007.md"));
+    assert_eq!(full, summary);
+}
 
-    assert!(
-        rule_no_explain.get("explanation").is_none(),
-        "Should not have explanation field without --explain"
-    );
+#[test]
+fn rule_explain_ignores_local_docs() {
+    let dir = tempdir().unwrap();
+    fs::create_dir(dir.path().join("docs")).unwrap();
+    fs::write(dir.path().join("docs/md007.md"), "# Local page\n\nUnrelated text").unwrap();
+
+    cargo_bin_cmd!("rumdl")
+        .current_dir(dir.path())
+        .args(["rule", "--explain", "ul-indent"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(include_str!("../../docs/md007.md")));
+}
+
+#[test]
+fn rule_explain_json_lines_includes_every_rule_page() {
+    let dir = tempdir().unwrap();
+    let result = cargo_bin_cmd!("rumdl")
+        .current_dir(dir.path())
+        .args(["rule", "--output-format", "json-lines", "--explain"])
+        .assert()
+        .success();
+    let output = std::str::from_utf8(&result.get_output().stdout).unwrap();
+    let rules = rumdl_lib::rules::all_rules(&rumdl_lib::config::Config::default());
+    assert_eq!(output.lines().count(), rules.len());
+    for (line, expected) in output.lines().zip(rules) {
+        let rule: serde_json::Value = serde_json::from_str(line).unwrap();
+        let code = rule["code"].as_str().unwrap();
+        assert_eq!(code, expected.name());
+        let page = fs::read_to_string(format!("docs/{}.md", code.to_ascii_lowercase())).unwrap();
+        assert_eq!(rule["explanation"], page, "wrong explanation for {code}");
+    }
 }
 
 #[test]

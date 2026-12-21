@@ -2,9 +2,10 @@ use assert_cmd::cargo::cargo_bin_cmd;
 use predicates::prelude::*;
 
 #[test]
-fn test_explain_command_with_valid_rule() {
+fn test_explain_command_with_valid_rule_outside_checkout() {
+    let dir = tempfile::tempdir().unwrap();
     let mut cmd = cargo_bin_cmd!("rumdl");
-    cmd.arg("explain").arg("MD045");
+    cmd.current_dir(dir.path()).arg("explain").arg("MD045");
 
     cmd.assert()
         .success()

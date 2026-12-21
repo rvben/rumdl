@@ -153,7 +153,7 @@ enum Commands {
         /// Filter by category (use --list-categories to see options)
         #[arg(long, value_name = "CATEGORY")]
         category: Option<String>,
-        /// Include full documentation in output (for json/json-lines)
+        /// Include full Markdown documentation for one rule or each JSON/JSON Lines result
         #[arg(long)]
         explain: bool,
         /// List available categories and exit

@@ -303,12 +303,16 @@ rumdl import --format json .markdownlint.yaml --output rumdl-config.json
 
 ### `rule [<RULE>]`
 
-Show rule documentation.
+List rules or show details for one rule. With `--explain`, a single rule's
+text output includes its full Markdown page. In `json` and `json-lines`
+output, each result gets an `explanation` field containing that Markdown.
+The pages ship with the CLI and work offline in any directory.
 
 ```bash
 rumdl rule                       # List all rules
 rumdl rule MD013                 # Show details for specific rule
 rumdl rule line-length           # Use rule alias
+rumdl rule MD007 --explain       # Include the Markdown page
 rumdl rule --list-categories     # Discover rule categories
 rumdl rule MD013 --output-format json
 rumdl rule MD013 --output-format json --explain
@@ -322,7 +326,17 @@ rumdl rule MD013 --output-format json --explain
 | `--category <NAME>`     | Filter listed rules by category                  |
 | `--fixable`             | Show only fixable rules                          |
 | `--output-format <FMT>` | Structured output such as `json` or `json-lines` |
-| `--explain`             | Include full documentation in JSON-based output  |
+| `--explain`             | Include the full rule documentation              |
+
+### `explain <RULE>`
+
+Read a rule's documentation in the terminal, with formatted headings,
+examples, and default configuration when available.
+
+```bash
+rumdl explain MD007
+rumdl explain ul-indent
+```
 
 ### `config [OPTIONS]`
 
