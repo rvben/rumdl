@@ -16,6 +16,7 @@ mod cli_exit_codes_test;
 mod cli_explain_test;
 mod cli_fail_on_test;
 mod cli_fix_atomicity_test;
+mod cli_fix_keeps_content_test;
 mod cli_flag_precedence_test;
 mod cli_flavor_test;
 mod cli_formatter_container_regressions_test;

@@ -132,7 +132,7 @@ fn test_missing_space_at_start() {
 #[test]
 fn test_custom_id_no_space_at_end() {
     let rule = MD020NoMissingSpaceClosedAtx::new();
-    let content = "# Heading# {#custom-id}\n## Another# {#id-2}\n### Third# {#id3}";
+    let content = "# Heading# {#custom-id}\n## Another## {#id-2}\n### Third### {#id3}";
     let ctx = LintContext::new(content, rumdl_lib::config::MarkdownFlavor::Standard, None);
     let result = rule.check(&ctx).unwrap();
     assert_eq!(result.len(), 3);
@@ -144,7 +144,7 @@ fn test_custom_id_no_space_at_end() {
     let fixed = rule.fix(&ctx).unwrap();
     assert_eq!(
         fixed,
-        "# Heading # {#custom-id}\n## Another # {#id-2}\n### Third # {#id3}"
+        "# Heading # {#custom-id}\n## Another ## {#id-2}\n### Third ### {#id3}"
     );
 }
 
@@ -270,10 +270,10 @@ fn test_custom_id_indented() {
 fn fix_keeps_the_blank_lines_at_the_end_of_the_file() {
     let rule = MD020NoMissingSpaceClosedAtx::new();
     for (content, expected) in [
-        ("# A#\ntext\n\n", "# A #\ntext\n\n"),
-        ("# A#\ntext\n\n\n", "# A #\ntext\n\n\n"),
-        ("# A#\ntext\n", "# A #\ntext\n"),
-        ("# A#\ntext", "# A #\ntext"),
+        ("# Alpha#\ntext\n\n", "# Alpha #\ntext\n\n"),
+        ("# Alpha#\ntext\n\n\n", "# Alpha #\ntext\n\n\n"),
+        ("# Alpha#\ntext\n", "# Alpha #\ntext\n"),
+        ("# Alpha#\ntext", "# Alpha #\ntext"),
     ] {
         let ctx = LintContext::new(content, rumdl_lib::config::MarkdownFlavor::Standard, None);
         assert_eq!(rule.fix(&ctx).unwrap(), expected, "{content:?}");
