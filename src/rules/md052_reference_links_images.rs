@@ -843,7 +843,7 @@ fn continued_paragraph_definitions(
     let content = ctx.content;
     let mut found = HashMap::new();
     let mut depth = 0usize;
-    for (event, span) in Parser::new_ext(content, rumdl_parser_options_for(content)).into_offset_iter() {
+    for (event, span) in Parser::new_ext(ctx.parser_input(), rumdl_parser_options_for(content)).into_offset_iter() {
         match event {
             Event::Start(tag) => {
                 if depth == 0 && matches!(tag, Tag::Paragraph) {

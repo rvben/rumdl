@@ -33,6 +33,7 @@ use regex::Regex;
 use crate::lint_context::LintContext;
 use crate::lint_context::types::{LineInfo, ParsedImage, ParsedLink};
 use crate::utils::python_markdown_lists::expand_tabs;
+use crate::utils::shortcode_utils::has_highlight_tag;
 
 use super::label::{LabelChoice, LabelGenerator, label_collision_key, normalize_label};
 use super::md054_config::{MD054Config, PreferredStyle};
@@ -215,9 +216,12 @@ fn convert_to_first_readable(
     // Both pulldown-cmark and the MDX reader count bytes, including any suffix.
     const MAX_LABEL_BYTES: usize = 999;
 
+    // The parser drops the indentation of a title's lines, which can be part of
+    // the code of a `highlight` shortcode.
+    let title_has_code_lines = title.is_some_and(|t| t.contains('\n') && has_highlight_tag(t));
     // Tab expansion depends on the column of the value. A tab between the
     // URL and title is just a separator and belongs to neither value.
-    let preserve_target = ctx.flavor == crate::config::MarkdownFlavor::MkDocs
+    let mkdocs_reads_differently = ctx.flavor == crate::config::MarkdownFlavor::MkDocs
         && (url.contains('\t')
             || title.is_some_and(|t| t.contains('\t'))
             || if !source.is_reference() && written.contains('\\') {
@@ -227,6 +231,7 @@ fn convert_to_first_readable(
                 mkdocs_inline_markup(ctx, url, facts.is_image)
                     || title.is_some_and(|t| mkdocs_inline_markup(ctx, t, facts.is_image))
             });
+    let preserve_target = title_has_code_lines || mkdocs_reads_differently;
     for target in target_styles(source, facts, cfg) {
         if preserve_target && source.is_reference() != target.is_reference() {
             continue;
@@ -894,13 +899,16 @@ fn unreadable_as_definition(ctx: &LintContext, url: &str, title: Option<&str>) -
 }
 
 /// Whether writing this destination and title anew, in an inline link or a
-/// definition, needs a backslash escape the flavor's reader keeps: Python-Markdown
-/// and kramdown keep `\&` in both, where CommonMark and Pandoc drop it.
+/// definition, needs a backslash escape its reader keeps: Python-Markdown and
+/// kramdown keep `\&` in both, where CommonMark and Pandoc drop it, and Hugo keeps
+/// it in the code of a `highlight` shortcode.
 fn writes_kept_escape(ctx: &LintContext, url: &str, title: Option<&str>) -> bool {
-    matches!(
+    (matches!(
         ctx.flavor,
         crate::config::MarkdownFlavor::MkDocs | crate::config::MarkdownFlavor::Kramdown
-    ) && (format_url_destination(url).is_some_and(|dest| dest.contains('\\')) || format_title(title).contains('\\'))
+    ) || has_highlight_tag(url)
+        || title.is_some_and(has_highlight_tag))
+        && (format_url_destination(url).is_some_and(|dest| dest.contains('\\')) || format_title(title).contains('\\'))
 }
 
 /// The label of the definition written in `source`, between its brackets.

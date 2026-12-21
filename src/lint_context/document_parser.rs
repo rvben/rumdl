@@ -5,11 +5,15 @@
 //! analysis. Different dialect readings and masked input retain separate parses.
 //! Backend events stay private; callers receive facts rather than a full AST.
 
+use super::LintContext;
 use super::link_parser::{self, ParsedLinks};
 use super::types::{BrokenLinkInfo, LineInfo, SourceEmphasisSpan};
 use crate::config::MarkdownFlavor;
 use crate::utils::code_block_utils::{CodeBlockUtils, ParseResult};
 use crate::utils::parser_options::{MarkdownBody, rumdl_parser_options_for};
+use crate::utils::shortcode_utils::{
+    HighlightPair, active_highlights, likely_highlights, mask_highlight_bodies, unclosed_highlights,
+};
 use crate::utils::skip_context::ByteRange;
 use pulldown_cmark::{BrokenLink, CowStr, Event, LinkType, Parser, Tag, TagEnd};
 use std::cell::RefCell;
@@ -259,6 +263,55 @@ impl<'a> ParsedDocument<'a> {
         debug_assert_eq!(source.len(), masked.len());
         let body = MarkdownBody::new(masked, offsets, front_matter_end);
         ParsedDocument::parse_pulldown_observing_refs(body, offsets, |_, _| {}, None).on_source(source)
+    }
+
+    /// Read `input`, a byte-aligned view of `source`, again with the body of each
+    /// Hugo `highlight` shortcode masked. A fence left open in one body changes
+    /// which of the shortcodes after it look like code, so this starts from a line
+    /// scan that knows the bodies and corrects it with the parser's own reading,
+    /// in a bounded number of rounds, until the two agree.
+    pub(super) fn resolve_highlights(
+        self,
+        source: &'a str,
+        input: &str,
+        offsets: &[usize],
+    ) -> (Self, Vec<HighlightPair>) {
+        const MAX_ROUNDS: usize = 8;
+        let read = |front_matter_end, highlights: &[HighlightPair]| {
+            let masked = mask_highlight_bodies(input, highlights);
+            Self::parse_masked(source, &masked, offsets, front_matter_end)
+        };
+        let mut parsed = self;
+        if !input.contains("highlight") {
+            return (parsed, Vec::new());
+        }
+        let unclosed_in =
+            |parsed: &Self| unclosed_highlights(input, &parsed.structure.code_blocks, &parsed.structure.code_spans);
+        let unclosed = unclosed_in(&parsed);
+        let mut highlights = likely_highlights(input, |at| {
+            unclosed.binary_search(&at).is_ok() || LintContext::binary_search_ranges(&parsed.structure.code_spans, at)
+        });
+        if !highlights.is_empty() {
+            parsed = read(parsed.front_matter_end, &highlights);
+        }
+        // A fence in a body hides the code after it from the first reading, so the
+        // tags that nothing closes are found again in the one that masks the bodies.
+        let unclosed = unclosed_in(&parsed);
+        for _ in 0..MAX_ROUNDS {
+            let body_start = offsets.get(parsed.front_matter_end).copied().unwrap_or(source.len());
+            let found = active_highlights(input, |at| {
+                at < body_start
+                    || unclosed.binary_search(&at).is_ok()
+                    || LintContext::binary_search_ranges(&parsed.structure.code_blocks, at)
+                    || LintContext::binary_search_ranges(&parsed.structure.code_spans, at)
+            });
+            if found == highlights {
+                break;
+            }
+            parsed = read(parsed.front_matter_end, &found);
+            highlights = found;
+        }
+        (parsed, highlights)
     }
 
     fn on_source<'s>(self, source: &'s str) -> ParsedDocument<'s> {

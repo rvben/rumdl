@@ -115,7 +115,11 @@ impl Rule for MD096TableSort {
         let lines = ctx.raw_lines();
         let mut warnings = Vec::new();
 
-        for table in ctx.table_blocks.iter().filter(|table| table.parser_confirmed) {
+        for table in ctx
+            .table_blocks
+            .iter()
+            .filter(|table| table.parser_confirmed && !ctx.highlight_breaks_table(table))
+        {
             if table.content_lines.len() < 2 || table.content_lines.windows(2).any(|pair| pair[1] != pair[0] + 1) {
                 continue;
             }

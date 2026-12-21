@@ -208,7 +208,7 @@ fn heading_comment_ranges(ctx: &crate::lint_context::LintContext) -> Vec<Range<u
         .get(ctx.front_matter_end_line())
         .copied()
         .unwrap_or(ctx.content.len());
-    let body = &ctx.content[start..];
+    let body = &ctx.parser_input()[start..];
     let mut comments = Vec::new();
     let mut in_heading = false;
     let mut images = 0usize;

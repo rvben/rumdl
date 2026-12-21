@@ -9,7 +9,7 @@ pub(super) fn reference_ranges(ctx: &LintContext) -> Vec<Range<usize>> {
     let mut ranges: Vec<_> = ctx.broken_links().iter().map(|link| link.span.clone()).collect();
     if ctx.content.contains("[^") {
         ranges.extend(
-            Parser::new_ext(ctx.content, rumdl_parser_options_for(ctx.content))
+            Parser::new_ext(ctx.parser_input(), rumdl_parser_options_for(ctx.content))
                 .into_offset_iter()
                 .filter_map(|(event, span)| {
                     matches!(

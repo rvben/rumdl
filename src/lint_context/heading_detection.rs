@@ -1219,6 +1219,7 @@ pub(super) fn detect_headings_and_blockquotes(
     front_matter_end: usize,
     mdx_flow_lines: Option<&[bool]>,
     mdx_literal_ranges: Option<[&[(usize, usize)]; 2]>,
+    highlight_ends: &[usize],
 ) -> HeadingAnalysis {
     // Most documents need no link membership queries. Index only when an ATX
     // candidate asks, preserving strict endpoints and overlapping link ranges.
@@ -1462,7 +1463,7 @@ pub(super) fn detect_headings_and_blockquotes(
                 let Some(first) = states[i + 1].underlines else {
                     continue;
                 };
-                if states[first].carries_footnote {
+                if states[first].carries_footnote || ends_highlight(&lines[first..=i], highlight_ends) {
                     continue;
                 }
 
@@ -1588,7 +1589,7 @@ pub(super) fn detect_headings_and_blockquotes(
         let Some(first) = states[underline_index].underlines else {
             continue;
         };
-        if states[first].carries_footnote {
+        if states[first].carries_footnote || ends_highlight(&lines[first..=text_index], highlight_ends) {
             continue;
         }
         // A list item opened on the first line may hold the blockquote
@@ -1680,6 +1681,20 @@ pub(super) fn detect_headings_and_blockquotes(
         blockquote_headings,
         lazy_table_text: trailing.map(|pass| pass.lazy_table_text),
     }
+}
+
+/// Whether a Hugo `highlight` shortcode whose code spans lines ends in the paragraph
+/// on `lines`, given the sorted offsets where such code ends. The shortcode is part of
+/// the heading an underline makes of that paragraph, which no rule can write in
+/// another form, so it is not recorded as one.
+fn ends_highlight(lines: &[LineInfo], highlight_ends: &[usize]) -> bool {
+    let (Some(first), Some(last)) = (lines.first(), lines.last()) else {
+        return false;
+    };
+    let next = highlight_ends.partition_point(|&end| end < first.byte_offset);
+    highlight_ends
+        .get(next)
+        .is_some_and(|&end| end <= last.byte_offset + last.byte_len)
 }
 
 /// Parse the source after an ATX marker, preserving a trailing custom ID while

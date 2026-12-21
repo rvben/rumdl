@@ -1244,7 +1244,10 @@ impl Rule for MD060TableFormat {
         let lines = ctx.raw_lines();
         let table_blocks = &ctx.table_blocks;
 
-        for table_block in table_blocks.iter().filter(|block| block.parser_confirmed) {
+        for table_block in table_blocks
+            .iter()
+            .filter(|block| block.parser_confirmed && !ctx.highlight_breaks_table(block))
+        {
             let format_result = self.fix_table_block(lines, table_block, ctx);
 
             let table_line_indices: Vec<usize> = std::iter::once(table_block.header_line)
@@ -1324,7 +1327,10 @@ impl Rule for MD060TableFormat {
 
         let mut result_lines: Vec<String> = lines.iter().map(|&s| s.to_string()).collect();
 
-        for table_block in table_blocks.iter().filter(|block| block.parser_confirmed) {
+        for table_block in table_blocks
+            .iter()
+            .filter(|block| block.parser_confirmed && !ctx.highlight_breaks_table(block))
+        {
             let format_result = self.fix_table_block(lines, table_block, ctx);
 
             let table_line_indices: Vec<usize> = std::iter::once(table_block.header_line)

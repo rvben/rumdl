@@ -1461,7 +1461,7 @@ impl MD063HeadingCapitalization {
         check_attribute_id: bool,
     ) -> String {
         ranges.extend(crate::utils::jinja_utils::find_jinja_ranges(text));
-        ranges.extend(crate::utils::shortcode_utils::shortcode_ranges(text));
+        ranges.extend(crate::utils::shortcode_utils::inline_template_ranges(text));
         ranges.sort_unstable();
         if ranges.is_empty() {
             return self.apply_capitalization_to_segments(text, flavor, style, check_attribute_id);

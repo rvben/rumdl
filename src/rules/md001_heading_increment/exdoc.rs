@@ -39,7 +39,7 @@ impl Headings {
         let mut roles = Self::default();
         let mut stack = vec![Container::default()];
         let parser = Parser::new_ext(
-            ctx.content,
+            ctx.parser_input(),
             crate::utils::parser_options::rumdl_parser_options_for(ctx.content),
         );
         for (event, span) in parser.into_offset_iter() {

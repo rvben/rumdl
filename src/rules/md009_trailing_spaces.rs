@@ -27,7 +27,7 @@ impl BackslashBreaks {
         let mut literal_regions = Vec::new();
         let mut reference_labels = Vec::new();
         let options = crate::utils::parser_options::rumdl_parser_options_for(content);
-        let parser = Parser::new_ext(content, options);
+        let parser = Parser::new_ext(ctx.parser_input(), options);
         let definitions = parser.reference_definitions();
         let has_references = definitions.iter().next().is_some();
         for (_, definition) in definitions.iter() {

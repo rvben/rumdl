@@ -525,7 +525,10 @@ impl Rule for MD055TablePipeStyle {
         let table_blocks = &ctx.table_blocks;
 
         // Process each table block
-        for table_block in table_blocks.iter().filter(|block| block.parser_confirmed) {
+        for table_block in table_blocks
+            .iter()
+            .filter(|block| block.parser_confirmed && !ctx.highlight_breaks_table(block))
+        {
             // First pass: determine the table's style for "consistent" mode
             // Count all rows to determine most prevalent style (prevalence-based approach)
             let table_style = if configured_style == "consistent" {

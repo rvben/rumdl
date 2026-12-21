@@ -16,6 +16,8 @@ mod emphasis;
 pub(crate) use emphasis::EmphasisLine;
 mod flavor_detection;
 mod heading_detection;
+mod highlight_neighbors;
+use highlight_neighbors::HighlightNeighbors;
 mod line_computation;
 mod line_facts;
 pub(crate) use line_facts::LineContextMask;
@@ -41,6 +43,8 @@ use crate::config::MarkdownFlavor;
 use crate::inline_config::InlineConfig;
 use crate::utils::code_block_utils::{CodeBlockDetail, CodeBlockUtils};
 use crate::utils::range_utils::byte_to_char_count;
+use crate::utils::shortcode_utils::MaskedBodies;
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -409,6 +413,15 @@ pub struct LintContext<'a> {
     math_byte_ranges_cache: OnceLock<Vec<(usize, usize)>>, // Lazy-loaded math byte ranges for is_in_math_context
 
     parser_has_math: bool,
+    /// See [`Self::parser_input`]. `None` when it is the content itself.
+    highlight_mask: Option<String>,
+    /// The byte range between the tags of each `highlight` shortcode whose body
+    /// spans lines, sorted and without those inside another.
+    highlight_breaks: Vec<(usize, usize)>,
+    highlight_neighbors: OnceLock<HighlightNeighbors>,
+    /// The byte range between the tags of each other `highlight` shortcode, sorted
+    /// and without those inside another.
+    highlight_spans: Vec<(usize, usize)>,
     code_spans_without_math_cache: OnceLock<Vec<(usize, usize)>>, // Lazy-loaded, empty unless the readings can differ
     pub list_blocks: Vec<ListBlock>,                              // Pre-parsed list blocks
     pub char_frequency: CharFrequency,                            // Character frequency analysis
@@ -491,19 +504,19 @@ pub fn code_ranges(content: &str, flavor: MarkdownFlavor) -> CodeRanges {
 fn directive_spans<'s>(
     spans: &'s [(usize, usize)],
     comments: &'s [(usize, usize)],
+    highlights: &'s [(usize, usize)],
 ) -> std::borrow::Cow<'s, [(usize, usize)]> {
-    if comments.is_empty() {
+    if comments.is_empty() && highlights.is_empty() {
         std::borrow::Cow::Borrowed(spans)
-    } else if spans.is_empty() {
-        std::borrow::Cow::Borrowed(comments)
     } else {
-        std::borrow::Cow::Owned([spans, comments].concat())
+        std::borrow::Cow::Owned([spans, comments, highlights].concat())
     }
 }
 
 pub(crate) fn directive_ranges(content: &str, flavor: MarkdownFlavor) -> CodeRanges {
     let (mut structure, _) = LintContext::prepare_native_structure(content, flavor, None, None, None);
     structure.inline_code_ranges.extend(structure.obsidian.comments);
+    structure.inline_code_ranges.extend(structure.highlight_spans);
     CodeRanges {
         blocks: structure.code_blocks,
         spans: structure.inline_code_ranges,
@@ -568,10 +581,53 @@ impl<'a> LintContext<'a> {
             .as_ref()
     }
 
+    /// The document as a Markdown parser has to read it: the content, with the
+    /// body of each Hugo `highlight` shortcode masked, since that is code. Every
+    /// byte offset is the content's own.
+    pub(crate) fn parser_input(&self) -> &str {
+        self.highlight_mask.as_deref().unwrap_or(self.content)
+    }
+
+    /// Whether the line at `index` (0-based) ends inside the body of a Hugo
+    /// `highlight` shortcode. Text added at that line's end, or a line added
+    /// after it, would become part of the code.
+    pub(crate) fn line_ends_in_highlight(&self, index: usize) -> bool {
+        self.lines.get(index).is_some_and(|line| {
+            let end = line.byte_offset + line.byte_len;
+            let next = self.highlight_breaks.partition_point(|&(start, _)| start <= end);
+            next.checked_sub(1).is_some_and(|at| end < self.highlight_breaks[at].1)
+        })
+    }
+
+    /// What the lines that hold both text and the code of a `highlight` shortcode
+    /// spanning lines say to the rest of the document.
+    pub(crate) fn highlight_neighbors(&self) -> &HighlightNeighbors {
+        self.highlight_neighbors.get_or_init(|| HighlightNeighbors::read(self))
+    }
+
+    /// Whether `reference` is on a line of code, and not beside the code.
+    pub(crate) fn is_footnote_reference_in_code(&self, reference: &FootnoteRef) -> bool {
+        self.lines[reference.line - 1].in_code_block
+            && !self.highlight_neighbors().has_footnote_reference(reference.byte_offset)
+    }
+
+    /// Whether the line at `index` is code, and no footnote definition starts on it.
+    pub(crate) fn is_code_without_footnote_definition(&self, index: usize) -> bool {
+        self.lines[index].in_code_block && !self.highlight_neighbors().has_footnote_definition(index + 1)
+    }
+
+    /// Whether a row of `table` holds a `highlight` shortcode whose body spans
+    /// lines, or the end of one. Hugo reads the shortcode as part of one cell, so the lines are not
+    /// the table's rows.
+    pub(crate) fn highlight_breaks_table(&self, table: &crate::utils::table_utils::TableBlock) -> bool {
+        !self.highlight_breaks.is_empty()
+            && (table.start_line.saturating_sub(1)..=table.end_line).any(|index| self.line_ends_in_highlight(index))
+    }
+
     pub(crate) fn parser_blocks(&self) -> &document_parser::blocks::BlockFacts {
         self.parser_blocks.get_or_init(|| {
             let body = crate::utils::parser_options::MarkdownBody::new(
-                self.content,
+                self.parser_input(),
                 &self.line_offsets,
                 self.front_matter_end,
             );
@@ -773,21 +829,7 @@ impl<'a> LintContext<'a> {
 
         // Code structure, links and compatible line facts share one parse.
         // Links are resolved against line classifications later in construction.
-        let (
-            document_parser::ParsedDocument {
-                front_matter_end,
-                structure: parse_result,
-
-                has_math: parser_has_math,
-
-                parser_blocks,
-                pending_links,
-                pending_lines,
-                text_start_lines,
-                definitions: parser_definitions,
-            },
-            obsidian_fence_input,
-        ) = profile_section!("Shared Markdown parse", profile, {
+        let (parsed, obsidian_fence_input) = profile_section!("Shared Markdown parse", profile, {
             let parsed = proof_parsed.unwrap_or_else(|| {
                 handoff.map_or_else(
                     || document_parser::ParsedDocument::parse(content, &line_offsets),
@@ -800,6 +842,58 @@ impl<'a> LintContext<'a> {
                 (parsed, None)
             }
         });
+        // The body of a Hugo `highlight` shortcode is code, whatever the parser
+        // read in it, so the facts come from a reading that has the bodies masked.
+        let (parsed, highlights) = profile_section!(
+            "Highlight shortcodes",
+            profile,
+            parsed.resolve_highlights(
+                content,
+                obsidian_fence_input.as_deref().unwrap_or(footnote_input),
+                &line_offsets
+            )
+        );
+        let highlight_bodies = crate::utils::shortcode_utils::highlight_body_lines(content, &highlights);
+        let footnote_input = if highlights.is_empty() {
+            Cow::Borrowed(footnote_input)
+        } else {
+            Cow::Owned(crate::utils::shortcode_utils::mask_highlight_bodies(
+                footnote_input,
+                &highlights,
+            ))
+        };
+        let (highlight_breaks, highlight_spans) =
+            crate::utils::shortcode_utils::split_highlight_bodies(content, &highlights);
+        let mut highlight_ends: Vec<usize> = highlight_breaks.iter().map(|&(_, end)| end).collect();
+        highlight_ends.sort_unstable();
+        let highlight_mask = (!highlights.is_empty())
+            .then(|| crate::utils::shortcode_utils::mask_highlight_bodies(content, &highlights));
+        // Every pass that looks for syntax reads these, so that a delimiter in a
+        // highlighted body opens and closes nothing outside it.
+        let scanned = highlight_mask.as_deref().unwrap_or(content);
+        let scanned_lines = highlight_mask.as_deref().map_or(Cow::Borrowed(&content_lines), |mask| {
+            Cow::Owned(lines_at(mask, &line_offsets, &content_lines))
+        });
+        // A pass that keeps the text it finds reads this one. A shortcode on one line
+        // is part of the heading around it, and a rule rewrites that heading from the
+        // kept text. A body over several lines is code lines only, which nothing keeps.
+        let text_mask = (!highlight_bodies.is_empty())
+            .then(|| crate::utils::shortcode_utils::mask_multiline_highlight_bodies(content, &highlights));
+        let text_lines = text_mask.as_deref().map_or(Cow::Borrowed(&content_lines), |mask| {
+            Cow::Owned(lines_at(mask, &line_offsets, &content_lines))
+        });
+        let document_parser::ParsedDocument {
+            front_matter_end,
+            structure: parse_result,
+
+            has_math: parser_has_math,
+
+            parser_blocks,
+            pending_links,
+            pending_lines,
+            text_start_lines,
+            definitions: parser_definitions,
+        } = parsed;
         let body_start = line_offsets.get(front_matter_end).copied().unwrap_or(content.len());
         let mut code_blocks = parse_result.code_blocks;
         let parser_code_blocks = code_blocks.clone();
@@ -823,6 +917,18 @@ impl<'a> LintContext<'a> {
         } else {
             parse_result.code_block_details
         };
+        if !highlight_bodies.is_empty() {
+            crate::utils::shortcode_utils::own_code_ranges(&mut code_blocks, &highlight_bodies);
+            code_block_details.retain_mut(|detail| {
+                let body = highlight_bodies.partition_point(|&(_, end)| end <= detail.start);
+                if let Some(&(start, end)) = highlight_bodies.get(body)
+                    && start <= detail.start
+                {
+                    detail.start = crate::utils::shortcode_utils::code_start_after_highlight(content, end, detail.end);
+                }
+                detail.start < detail.end
+            });
+        }
         let strong_spans = parse_result.strong_spans;
         let list_start_values = parse_result.list_start_values;
         let html_blocks = parse_result.html_blocks;
@@ -851,14 +957,14 @@ impl<'a> LintContext<'a> {
         // without the container exemption here (the containers are what is being
         // computed), so a comment written in a container's indented body is not
         // seen as one; its tags are read as tags, as they always were.
-        let tag_hiding = if crate::utils::mkdocs_html_markdown::mentions_markdown(content) {
+        let tag_hiding = if crate::utils::mkdocs_html_markdown::mentions_markdown(scanned) {
             let comment_code_ranges: Vec<(usize, usize)> = code_block_details
                 .iter()
                 .map(|detail| (detail.start, detail.end))
                 .chain(mdx_context.iter().flat_map(mdx::MdxContext::javascript_ranges))
                 .collect();
             let comments = crate::utils::skip_context::scan_html_comments(
-                content,
+                scanned,
                 &code_span_ranges,
                 &comment_code_ranges,
                 body_start,
@@ -877,7 +983,7 @@ impl<'a> LintContext<'a> {
             };
             let mut text_resume: Vec<Option<usize>> = vec![None; content_lines.len()];
             let mut outside_elements = vec![false; content_lines.len()];
-            for (i, line) in content_lines.iter().enumerate() {
+            for (i, line) in scanned_lines.iter().enumerate() {
                 // Front matter is metadata: a tag written in it opens nothing.
                 if i < front_matter_end {
                     text_resume[i] = Some(line.len());
@@ -911,7 +1017,7 @@ impl<'a> LintContext<'a> {
         let containers = profile_section!(
             "Container lines",
             profile,
-            flavor_detection::detect_container_lines(&content_lines, &in_fenced_code, &tag_hiding, flavor)
+            flavor_detection::detect_container_lines(&scanned_lines, &in_fenced_code, &tag_hiding, flavor)
         );
 
         // Pre-compute HTML comment ranges ONCE for all operations.
@@ -961,7 +1067,7 @@ impl<'a> LintContext<'a> {
             "HTML comment ranges",
             profile,
             crate::utils::skip_context::scan_html_comments(
-                content,
+                scanned,
                 &code_span_ranges,
                 comment_code_block_ranges,
                 body_start
@@ -974,17 +1080,17 @@ impl<'a> LintContext<'a> {
         // Detected for all flavors except AzureDevOps, where `:::` denotes code fences
         // rather than autodoc directives.
         let autodoc_ranges = profile_section!("Autodoc block ranges", profile, {
-            if flavor.supports_colon_code_fences() || flavor.supports_myst_directives() || !content.contains(":::") {
+            if flavor.supports_colon_code_fences() || flavor.supports_myst_directives() || !scanned.contains(":::") {
                 Vec::new()
             } else {
-                crate::utils::mkdocstrings_refs::autodoc_block_ranges_in_lines(&content_lines, flavor)
+                crate::utils::mkdocstrings_refs::autodoc_block_ranges_in_lines(&scanned_lines, flavor)
             }
         });
 
         // Pre-compute Pandoc/Quarto div block ranges for Pandoc-compatible flavors
         let pandoc_div_ranges = profile_section!("Pandoc div ranges", profile, {
             if flavor.is_pandoc_compatible() {
-                crate::utils::pandoc::detect_div_block_ranges(content)
+                crate::utils::pandoc::detect_div_block_ranges(scanned)
             } else {
                 Vec::new()
             }
@@ -993,7 +1099,7 @@ impl<'a> LintContext<'a> {
         // Pre-compute PyMdown Blocks ranges for MkDocs flavor (/// ... ///)
         let pymdown_block_ranges = profile_section!("PyMdown block ranges", profile, {
             if flavor == MarkdownFlavor::MkDocs {
-                crate::utils::pymdown_blocks::detect_block_ranges(content)
+                crate::utils::pymdown_blocks::detect_block_ranges(scanned)
             } else {
                 Vec::new()
             }
@@ -1013,7 +1119,8 @@ impl<'a> LintContext<'a> {
             profile,
             line_computation::compute_basic_line_info(
                 content,
-                &content_lines,
+                scanned,
+                &scanned_lines,
                 &line_offsets,
                 &code_blocks,
                 flavor,
@@ -1026,28 +1133,28 @@ impl<'a> LintContext<'a> {
         profile_section!(
             "HTML blocks",
             profile,
-            heading_detection::detect_html_blocks(content, &mut lines)
+            heading_detection::detect_html_blocks(scanned, &mut lines)
         );
 
         // Detect ESM import/export blocks in MDX files BEFORE heading detection
         profile_section!(
             "ESM blocks",
             profile,
-            flavor_detection::detect_esm_blocks(content, &mut lines, flavor)
+            flavor_detection::detect_esm_blocks(scanned, &mut lines, flavor)
         );
 
         // Detect JSX component blocks in MDX files (e.g. <Tabs>...</Tabs>)
         profile_section!(
             "JSX block detection",
             profile,
-            flavor_detection::detect_jsx_blocks(content, &mut lines, flavor)
+            flavor_detection::detect_jsx_blocks(scanned, &mut lines, flavor)
         );
 
         // Detect JSX expressions and MDX comments in MDX files
         let (jsx_expression_ranges, mdx_comment_ranges) = profile_section!(
             "JSX/MDX detection",
             profile,
-            flavor_detection::detect_jsx_and_mdx_comments(content, &mut lines, flavor, &code_blocks, body_start)
+            flavor_detection::detect_jsx_and_mdx_comments(scanned, &mut lines, flavor, &code_blocks, body_start)
         );
 
         // Detect `<div markdown>`-style HTML blocks (grid cards, etc.) regardless of flavor.
@@ -1116,7 +1223,7 @@ impl<'a> LintContext<'a> {
         profile_section!(
             "MkDocs constructs",
             profile,
-            flavor_detection::detect_mkdocs_line_info(&content_lines, &mut lines, flavor, &containers)
+            flavor_detection::detect_mkdocs_line_info(&scanned_lines, &mut lines, flavor, &containers)
         );
 
         // Detect footnote definitions and correct false code block detection.
@@ -1130,13 +1237,17 @@ impl<'a> LintContext<'a> {
             "Footnote definitions",
             profile,
             detect_footnote_definitions(
-                footnote_input,
+                &footnote_input,
                 &mut lines,
                 &line_offsets,
                 &mut footnote_definition_labels,
                 &mut footnote_lines
             )
         );
+
+        // The passes above take indented text in a container for prose. What a
+        // `highlight` shortcode holds there is still code.
+        mark_code_lines(&mut lines, &line_offsets, &highlight_bodies);
 
         // Filter code_blocks to remove false positives from footnote continuation content.
         // Same pattern as MkDocs/JSX corrections below.
@@ -1273,7 +1384,7 @@ impl<'a> LintContext<'a> {
         let colon_fence_details = profile_section!(
             "Azure colon fence detection",
             profile,
-            flavor_detection::detect_azure_colon_fences(content, &mut lines, flavor)
+            flavor_detection::detect_azure_colon_fences(scanned, &mut lines, flavor)
         );
         if !colon_fence_details.is_empty() {
             code_blocks.extend(colon_fence_details.iter().map(|fence| (fence.start, fence.end)));
@@ -1286,14 +1397,14 @@ impl<'a> LintContext<'a> {
         let myst_directive_ranges = profile_section!(
             "MyST colon directives",
             profile,
-            flavor_detection::detect_myst_colon_directives(content, &mut lines, flavor, &mut myst_target_exclusions)
+            flavor_detection::detect_myst_colon_directives(scanned, &mut lines, flavor, &mut myst_target_exclusions)
         );
 
         // Detect MyST % comments
         let myst_comment_ranges = profile_section!(
             "MyST comments",
             profile,
-            flavor_detection::detect_myst_comments(content, &mut lines, flavor)
+            flavor_detection::detect_myst_comments(scanned, &mut lines, flavor)
         );
 
         // Detect MyST backtick directives (```{name}) and clear in_code_block for
@@ -1302,7 +1413,7 @@ impl<'a> LintContext<'a> {
             "MyST backtick directives",
             profile,
             flavor_detection::detect_myst_backtick_directives(
-                content,
+                scanned,
                 &mut lines,
                 flavor,
                 &code_block_details,
@@ -1347,7 +1458,7 @@ impl<'a> LintContext<'a> {
         profile_section!(
             "Kramdown constructs",
             profile,
-            flavor_detection::detect_kramdown_line_info(content, &mut lines, flavor)
+            flavor_detection::detect_kramdown_line_info(scanned, &mut lines, flavor)
         );
 
         // Layer 1: Sanitize content-derived fields inside kramdown extension blocks
@@ -1368,7 +1479,7 @@ impl<'a> LintContext<'a> {
             "Obsidian comments",
             profile,
             flavor_detection::detect_obsidian_comments(
-                content,
+                scanned,
                 &mut lines,
                 flavor,
                 &code_span_ranges,
@@ -1386,7 +1497,7 @@ impl<'a> LintContext<'a> {
         let unterminated_html_comment = crate::utils::skip_context::unterminated_html_comment_outside(
             unterminated_html_comment,
             &obsidian_comment_ranges,
-            content,
+            scanned,
             &code_span_ranges,
             comment_code_block_ranges,
             body_start,
@@ -1406,7 +1517,7 @@ impl<'a> LintContext<'a> {
         // rest of the note from every rule.
         if let Some(range) = unterminated_html_comment.and_then(|opener| {
             crate::utils::skip_context::unterminated_comment_range(opener, &html_blocks)
-                .or_else(|| container_comment_range(opener, &containers, &lines, content))
+                .or_else(|| container_comment_range(opener, &containers, &lines, scanned))
         }) {
             // Every complete comment starts before the unclosed opener, so this
             // keeps the ranges sorted for the binary searches over them.
@@ -1440,7 +1551,7 @@ impl<'a> LintContext<'a> {
             // pairing before the opener is what it already was, and the opener
             // resolved against it cannot change.
             let obsidian_rescan = flavor_detection::detect_obsidian_comments(
-                content,
+                scanned,
                 &mut lines,
                 flavor,
                 &code_span_ranges,
@@ -1477,7 +1588,7 @@ impl<'a> LintContext<'a> {
         let myst_role_ranges = profile_section!(
             "MyST roles",
             profile,
-            flavor_detection::detect_myst_role_ranges(content, &lines, flavor, &code_blocks)
+            flavor_detection::detect_myst_role_ranges(scanned, &lines, flavor, &code_blocks)
         );
 
         // Read links, images, and link byte ranges from the shared parse.
@@ -1493,7 +1604,7 @@ impl<'a> LintContext<'a> {
             }
         );
 
-        heading_detection::mark_parser_html_blocks(content, &mut lines, &html_blocks, flavor);
+        heading_detection::mark_parser_html_blocks(scanned, &mut lines, &html_blocks, flavor);
         let (html_block_ranges, html_block_lines) = heading_detection::parser_html_blocks(&lines, &html_blocks, flavor);
 
         // MyST targets and block breaks. The HTML blocks are known only now, and a
@@ -1502,7 +1613,7 @@ impl<'a> LintContext<'a> {
             "MyST targets",
             profile,
             flavor_detection::detect_myst_targets(
-                content,
+                scanned,
                 &mut lines,
                 flavor,
                 &html_block_lines,
@@ -1525,7 +1636,7 @@ impl<'a> LintContext<'a> {
             "Headings & blockquotes",
             profile,
             heading_detection::detect_headings_and_blockquotes(
-                &content_lines,
+                &text_lines,
                 &mut lines,
                 flavor,
                 &html_comment_ranges,
@@ -1538,6 +1649,7 @@ impl<'a> LintContext<'a> {
                 mdx_context
                     .as_ref()
                     .map(|_| [jsx_expression_ranges.as_slice(), mdx_comment_ranges.as_slice()]),
+                &highlight_ends,
             )
         );
 
@@ -1611,7 +1723,7 @@ impl<'a> LintContext<'a> {
             let extra = profile_section!(
                 "Container inline syntax",
                 profile,
-                element_parsers::container_inlines(flavor, content, &lines, &code_span_ranges)
+                element_parsers::container_inlines(flavor, scanned, &lines, &code_span_ranges)
             );
             container_targets = extra.link_targets;
             if !extra.code_spans.is_empty() {
@@ -1647,7 +1759,7 @@ impl<'a> LintContext<'a> {
         let inline_config = InlineConfig::from_content_with_code_blocks(
             content,
             &code_blocks,
-            &directive_spans(&inline_code_ranges, &obsidian_comment_ranges),
+            &directive_spans(&inline_code_ranges, &obsidian_comment_ranges, &highlight_spans),
         );
         let code_spans_without_math_cache = OnceLock::new();
         let structure = NativePreparedStructure {
@@ -1662,6 +1774,7 @@ impl<'a> LintContext<'a> {
             inline_code_ranges,
             code_span_ranges,
             inline_config,
+            highlight_spans,
             obsidian: ObsidianFenceInput {
                 masked: obsidian_fence_input,
                 comments: obsidian_comment_ranges,
@@ -1687,6 +1800,7 @@ impl<'a> LintContext<'a> {
                 inline_code_ranges,
                 code_span_ranges,
                 inline_config,
+                highlight_spans,
                 obsidian:
                     ObsidianFenceInput {
                         comments: obsidian_comment_ranges,
@@ -1697,6 +1811,10 @@ impl<'a> LintContext<'a> {
 
                 parser_has_math,
             } = structure;
+            let scanned = highlight_mask.as_deref().unwrap_or(content);
+            let scanned_lines = highlight_mask.as_deref().map_or(Cow::Borrowed(&content_lines), |mask| {
+                Cow::Owned(lines_at(mask, &line_offsets, &content_lines))
+            });
             // Finalize links and images: filter by code_spans and run regex fallbacks
             let mut parsed = profile_section!(
                 "Links & images finalize",
@@ -1706,6 +1824,7 @@ impl<'a> LintContext<'a> {
                     &lines,
                     flavor,
                     &link_parser::LinkExclusions {
+                        parser_input: scanned,
                         code_blocks: &code_blocks,
                         code_spans: &inline_code_ranges,
                         container_targets: &container_targets,
@@ -1720,7 +1839,7 @@ impl<'a> LintContext<'a> {
                 if let Some(mdx) = &mdx_context {
                     mdx.reference_defs(content)
                 } else {
-                    link_parser::parse_reference_defs(content, &lines, flavor, &parser_definitions)
+                    link_parser::parse_reference_defs(content, scanned, &lines, flavor, &parser_definitions)
                 }
             });
 
@@ -1739,7 +1858,7 @@ impl<'a> LintContext<'a> {
                 reference_defs.retain(|def| visible(def.byte_offset));
             }
             let link_parser::FinalizedLinks {
-                clipped_labels,
+                mut clipped_labels,
                 links,
                 images,
                 unresolved_links,
@@ -1751,7 +1870,7 @@ impl<'a> LintContext<'a> {
             // A row indented four or more columns past its container's edge, under a
             // running paragraph, is text and not a table row. Only a line with a pipe
             // written that far in can be one, and most documents hold none.
-            let mut lazy_text = if lines.iter().zip(&content_lines).any(|(line, text)| {
+            let mut lazy_text = if lines.iter().zip(scanned_lines.iter()).any(|(line, text)| {
                 text.contains('|')
                     && (line.visual_indent >= 4
                         || line
@@ -1790,7 +1909,7 @@ impl<'a> LintContext<'a> {
                     lazy_text
                 } else {
                     heading_detection::indented_text_lines(
-                        &content_lines,
+                        &scanned_lines,
                         &lines,
                         flavor,
                         &html_blocks,
@@ -1820,7 +1939,7 @@ impl<'a> LintContext<'a> {
             let flavor_row_lines: Vec<bool> = match flavor {
                 _ if char_frequency.pipe_count == 0 => Vec::new(),
                 MarkdownFlavor::MkDocs => lines.iter().map(LineInfo::in_mkdocs_container).collect(),
-                MarkdownFlavor::MDG => content_lines
+                MarkdownFlavor::MDG => scanned_lines
                     .iter()
                     .map(|line| crate::utils::mdg::is_table_row(line))
                     .collect(),
@@ -1837,7 +1956,7 @@ impl<'a> LintContext<'a> {
                     let mdx_table_lines = if flavor == MarkdownFlavor::MDX {
                         crate::utils::table_utils::TableUtils::mdx_table_lines(
                             content,
-                            &content_lines,
+                            &scanned_lines,
                             &lines,
                             &line_offsets,
                             &list_items,
@@ -1848,7 +1967,7 @@ impl<'a> LintContext<'a> {
                         Vec::new()
                     };
                     crate::utils::table_utils::TableUtils::find_table_blocks_with_layout(
-                        &content_lines,
+                        &scanned_lines,
                         &line_offsets,
                         &code_blocks,
                         &inline_code_ranges,
@@ -1908,19 +2027,19 @@ impl<'a> LintContext<'a> {
 
             // Layer 2: Filter pre-computed collections to exclude items inside kramdown extension blocks.
             // Rules that iterate these collections automatically skip kramdown content.
-            let links = links
+            let mut links = links
                 .into_iter()
                 .filter(|link| !lines.get(link.line - 1).is_some_and(|l| l.in_kramdown_extension_block))
                 .collect::<Vec<_>>();
-            let images = images
+            let mut images = images
                 .into_iter()
                 .filter(|img| !lines.get(img.line - 1).is_some_and(|l| l.in_kramdown_extension_block))
                 .collect::<Vec<_>>();
-            let unresolved_links = unresolved_links
+            let mut unresolved_links = unresolved_links
                 .into_iter()
                 .filter(|link| !lines.get(link.line - 1).is_some_and(|l| l.in_kramdown_extension_block))
                 .collect::<Vec<_>>();
-            let unresolved_images = unresolved_images
+            let mut unresolved_images = unresolved_images
                 .into_iter()
                 .filter(|img| !lines.get(img.line - 1).is_some_and(|l| l.in_kramdown_extension_block))
                 .collect::<Vec<_>>();
@@ -1934,11 +2053,11 @@ impl<'a> LintContext<'a> {
                     !lines.get(line_idx).is_some_and(|l| l.in_kramdown_extension_block)
                 })
                 .collect::<Vec<_>>();
-            let footnote_refs = footnote_refs
+            let mut footnote_refs = footnote_refs
                 .into_iter()
                 .filter(|fr| !lines.get(fr.line - 1).is_some_and(|l| l.in_kramdown_extension_block))
                 .collect::<Vec<_>>();
-            let reference_defs = reference_defs
+            let mut reference_defs = reference_defs
                 .into_iter()
                 .filter(|def| !lines.get(def.line - 1).is_some_and(|l| l.in_kramdown_extension_block))
                 .collect::<Vec<_>>();
@@ -1976,6 +2095,16 @@ impl<'a> LintContext<'a> {
                 }
             }
 
+            let masked_links = highlight_mask.as_deref().map(|mask| {
+                let bodies = highlight_breaks.iter().chain(&highlight_spans).copied();
+                link_parser::MaskedLinks::new(MaskedBodies::new(content, mask, bodies))
+            });
+            let mut parser_definitions = parser_definitions;
+            if let Some(masked_links) = &masked_links {
+                masked_links.restore_definitions(&mut parser_definitions, &mut reference_defs);
+                masked_links.restore_footnotes(&mut footnote_refs);
+            }
+
             // The definitions links may resolve to. MDX documents are read by
             // the MDX parser alone, whose definitions are all in
             // `reference_defs`.
@@ -1988,6 +2117,16 @@ impl<'a> LintContext<'a> {
                 },
                 &reference_defs,
             );
+            if let Some(masked_links) = &masked_links {
+                masked_links.restore_links(
+                    &definition_candidates,
+                    &mut links,
+                    &mut unresolved_links,
+                    &mut images,
+                    &mut unresolved_images,
+                    &mut clipped_labels,
+                );
+            }
 
             // Pre-compute sorted link title byte ranges for binary search
             let link_title_ranges: Vec<(usize, usize)> = reference_defs
@@ -2002,13 +2141,13 @@ impl<'a> LintContext<'a> {
             let jinja_ranges = profile_section!(
                 "Jinja ranges",
                 profile,
-                crate::utils::jinja_utils::find_jinja_ranges(content)
+                crate::utils::jinja_utils::find_jinja_ranges(scanned)
             );
 
             // Pre-compute Pandoc/Quarto citation ranges for Pandoc-compatible flavors
             let citation_ranges = profile_section!("Citation ranges", profile, {
                 if flavor.is_pandoc_compatible() {
-                    crate::utils::pandoc::find_citation_ranges(content)
+                    crate::utils::pandoc::find_citation_ranges(scanned)
                 } else {
                     Vec::new()
                 }
@@ -2017,7 +2156,7 @@ impl<'a> LintContext<'a> {
             // Pre-compute Pandoc inline footnote ranges for Pandoc-compatible flavors
             let inline_footnote_ranges = profile_section!("Inline footnote ranges", profile, {
                 if flavor.is_pandoc_compatible() {
-                    crate::utils::pandoc::detect_inline_footnote_ranges(content)
+                    crate::utils::pandoc::detect_inline_footnote_ranges(scanned)
                 } else {
                     Vec::new()
                 }
@@ -2026,7 +2165,7 @@ impl<'a> LintContext<'a> {
             // Pre-compute Pandoc implicit header reference slugs for Pandoc-compatible flavors
             let pandoc_header_slugs = profile_section!("Pandoc header slugs", profile, {
                 if flavor.is_pandoc_compatible() {
-                    crate::utils::pandoc::collect_pandoc_header_slugs(content)
+                    crate::utils::pandoc::collect_pandoc_header_slugs(text_mask.as_deref().unwrap_or(content))
                 } else {
                     std::collections::HashSet::new()
                 }
@@ -2035,7 +2174,7 @@ impl<'a> LintContext<'a> {
             // Pre-compute Pandoc example-list marker ranges for Pandoc-compatible flavors
             let example_list_marker_ranges = profile_section!("Example list markers", profile, {
                 if flavor.is_pandoc_compatible() {
-                    crate::utils::pandoc::detect_example_list_marker_ranges(content)
+                    crate::utils::pandoc::detect_example_list_marker_ranges(scanned)
                 } else {
                     Vec::new()
                 }
@@ -2044,7 +2183,7 @@ impl<'a> LintContext<'a> {
             // Pre-compute Pandoc example reference ranges for Pandoc-compatible flavors
             let example_reference_ranges = profile_section!("Example references", profile, {
                 if flavor.is_pandoc_compatible() {
-                    crate::utils::pandoc::detect_example_reference_ranges(content, &example_list_marker_ranges)
+                    crate::utils::pandoc::detect_example_reference_ranges(scanned, &example_list_marker_ranges)
                 } else {
                     Vec::new()
                 }
@@ -2053,7 +2192,7 @@ impl<'a> LintContext<'a> {
             // Pre-compute Pandoc subscript (~x~) and superscript (^x^) ranges
             let sub_super_ranges = profile_section!("Subscript/superscript ranges", profile, {
                 if flavor.is_pandoc_compatible() {
-                    crate::utils::pandoc::detect_subscript_superscript_ranges(content)
+                    crate::utils::pandoc::detect_subscript_superscript_ranges(scanned)
                 } else {
                     Vec::new()
                 }
@@ -2062,7 +2201,7 @@ impl<'a> LintContext<'a> {
             // Pre-compute Pandoc inline code attribute ranges (`code`{.lang}) for Pandoc-compatible flavors
             let inline_code_attr_ranges = profile_section!("Inline code attribute ranges", profile, {
                 if flavor.is_pandoc_compatible() {
-                    crate::utils::pandoc::detect_inline_code_attr_ranges(content)
+                    crate::utils::pandoc::detect_inline_code_attr_ranges(scanned)
                 } else {
                     Vec::new()
                 }
@@ -2071,7 +2210,7 @@ impl<'a> LintContext<'a> {
             // Pre-compute Pandoc bracketed span ranges ([text]{attrs}) for Pandoc-compatible flavors
             let bracketed_span_ranges = profile_section!("Bracketed span ranges", profile, {
                 if flavor.is_pandoc_compatible() {
-                    crate::utils::pandoc::detect_bracketed_span_ranges(content)
+                    crate::utils::pandoc::detect_bracketed_span_ranges(scanned)
                 } else {
                     Vec::new()
                 }
@@ -2080,7 +2219,7 @@ impl<'a> LintContext<'a> {
             // Pre-compute Pandoc line block ranges (| text) for Pandoc-compatible flavors
             let line_block_ranges = profile_section!("Line block ranges", profile, {
                 if flavor.is_pandoc_compatible() {
-                    crate::utils::pandoc::detect_line_block_ranges(content)
+                    crate::utils::pandoc::detect_line_block_ranges(scanned)
                 } else {
                     Vec::new()
                 }
@@ -2089,7 +2228,7 @@ impl<'a> LintContext<'a> {
             // Pre-compute Pandoc pipe-table caption ranges (: caption) for Pandoc-compatible flavors
             let pipe_table_caption_ranges = profile_section!("Pipe-table caption ranges", profile, {
                 if flavor.is_pandoc_compatible() {
-                    crate::utils::pandoc::detect_pipe_table_caption_ranges(content)
+                    crate::utils::pandoc::detect_pipe_table_caption_ranges(scanned)
                 } else {
                     Vec::new()
                 }
@@ -2098,7 +2237,7 @@ impl<'a> LintContext<'a> {
             // Pre-compute Pandoc YAML metadata block ranges (--- ... --- or ...) for Pandoc-compatible flavors
             let pandoc_metadata_ranges = profile_section!("Pandoc metadata ranges", profile, {
                 if flavor.is_pandoc_compatible() {
-                    crate::utils::pandoc::detect_yaml_metadata_block_ranges(content)
+                    crate::utils::pandoc::detect_yaml_metadata_block_ranges(scanned)
                 } else {
                     Vec::new()
                 }
@@ -2107,7 +2246,7 @@ impl<'a> LintContext<'a> {
             // Pre-compute Pandoc grid-table ranges (+---+---+) for Pandoc-compatible flavors
             let grid_table_ranges = profile_section!("Grid table ranges", profile, {
                 if flavor.is_pandoc_compatible() {
-                    crate::utils::pandoc::detect_grid_table_ranges(content)
+                    crate::utils::pandoc::detect_grid_table_ranges(scanned)
                 } else {
                     Vec::new()
                 }
@@ -2116,20 +2255,25 @@ impl<'a> LintContext<'a> {
             // Pre-compute Pandoc multi-line table ranges for Pandoc-compatible flavors
             let multi_line_table_ranges = profile_section!("Multi-line table ranges", profile, {
                 if flavor.is_pandoc_compatible() {
-                    crate::utils::pandoc::detect_multi_line_table_ranges(content)
+                    crate::utils::pandoc::detect_multi_line_table_ranges(scanned)
                 } else {
                     Vec::new()
                 }
             });
 
-            // Pre-compute Hugo/Quarto shortcode ranges ({{< ... >}} and {{% ... %}})
+            // Pre-compute Hugo/Quarto shortcode ranges ({{< ... >}} and {{% ... %}}).
+            // They are template code, like the body of a one-line `highlight`.
             let shortcode_ranges = profile_section!("Shortcode ranges", profile, {
-                crate::utils::shortcode_utils::shortcode_ranges(content).collect()
+                crate::utils::shortcode_utils::template_ranges(content, &highlights)
             });
 
             let ctx = Self {
                 content,
 
+                highlight_mask,
+                highlight_breaks,
+                highlight_neighbors: OnceLock::new(),
+                highlight_spans,
                 native_list_spacing_plan: OnceLock::new(),
 
                 list_guard_parse: OnceLock::new(),
@@ -2336,8 +2480,17 @@ impl<'a> LintContext<'a> {
         &self.inline_config
     }
 
+    /// The code of each Hugo `highlight` shortcode on one line, sorted and disjoint.
+    pub(crate) fn highlight_spans(&self) -> &[(usize, usize)] {
+        &self.highlight_spans
+    }
+
     pub(crate) fn directive_spans(&self) -> std::borrow::Cow<'_, [(usize, usize)]> {
-        directive_spans(self.inline_code_ranges(), &self.obsidian_comment_ranges)
+        directive_spans(
+            self.inline_code_ranges(),
+            &self.obsidian_comment_ranges,
+            &self.highlight_spans,
+        )
     }
 
     /// Azure DevOps colon code fences (`:::lang … :::`), each with its byte range
@@ -2353,6 +2506,16 @@ impl<'a> LintContext<'a> {
     /// Lines are 0-indexed (line 0 corresponds to line number 1 in the document).
     pub fn raw_lines(&self) -> &[&'a str] {
         &self.content_lines
+    }
+
+    /// [`Self::raw_lines`] of [`Self::parser_input`], for a rule that finds block
+    /// structure in the line text itself.
+    pub(crate) fn parser_lines(&self) -> Cow<'_, [&str]> {
+        self.highlight_mask
+            .as_deref()
+            .map_or(Cow::Borrowed(self.content_lines.as_slice()), |mask| {
+                Cow::Owned(lines_at(mask, &self.line_offsets, &self.content_lines))
+            })
     }
 
     /// Per zero-indexed line, whether Python-Markdown's HTML preprocessor keeps the
@@ -2382,7 +2545,7 @@ impl<'a> LintContext<'a> {
                 self.line_number_at_offset(block.start)..self.line_number_at_offset(block.end.saturating_sub(1))
             })
             .collect();
-        crate::utils::mkdocs_html_markdown::raw_block_lines(&self.content_lines, &fenced, reader)
+        crate::utils::mkdocs_html_markdown::raw_block_lines(&self.parser_lines(), &fenced, reader)
     }
 
     /// Zero-indexed source lines that can contain the requested syntax. The
@@ -2444,7 +2607,7 @@ impl<'a> LintContext<'a> {
     /// rescanned the whole document on every call.
     pub fn math_byte_ranges(&self) -> &[(usize, usize)] {
         self.math_byte_ranges_cache
-            .get_or_init(|| crate::utils::skip_context::math_byte_ranges(self.content))
+            .get_or_init(|| crate::utils::skip_context::math_byte_ranges(self.parser_input()))
     }
 
     /// Get math spans - computed lazily on first access
@@ -2453,8 +2616,19 @@ impl<'a> LintContext<'a> {
     }
 
     fn cached_math_spans(&self) -> &Arc<Vec<MathSpan>> {
-        self.math_spans_cache
-            .get_or_init(|| Arc::new(element_parsers::parse_math_spans(self.content, &self.lines)))
+        self.math_spans_cache.get_or_init(|| {
+            let mut spans = element_parsers::parse_math_spans(self.content, self.parser_input(), &self.lines);
+            if let Some(mask) = &self.highlight_mask {
+                let bodies = self.highlight_breaks.iter().chain(&self.highlight_spans).copied();
+                let bodies = MaskedBodies::new(self.content, mask, bodies);
+                for span in &mut spans {
+                    if let Some([content]) = bodies.restore(span.byte_offset..span.byte_end, [&span.content]) {
+                        span.content = content;
+                    }
+                }
+            }
+            Arc::new(spans)
+        })
     }
 
     /// Math events are disjoint and ordered, so both endpoints are
@@ -2468,8 +2642,14 @@ impl<'a> LintContext<'a> {
 
     /// Standalone TeX bracket display math, read only by MD013 when opted in.
     pub(crate) fn bracket_display_math_lines(&self) -> &bracket_math::BracketDisplayMathLines {
-        self.bracket_math_cache
-            .get_or_init(|| bracket_math::parse(self.content, &self.lines, self.source_code_spans(), &self.list_blocks))
+        self.bracket_math_cache.get_or_init(|| {
+            bracket_math::parse(
+                self.parser_input(),
+                &self.lines,
+                self.source_code_spans(),
+                &self.list_blocks,
+            )
+        })
     }
 
     /// Check if a byte position is within a math span (inline $...$ or display $$...$$)
@@ -2590,8 +2770,13 @@ impl<'a> LintContext<'a> {
 
     fn html_tags_shared(&self) -> &Arc<Vec<HtmlTag>> {
         self.html_tags_cache.get_or_init(|| {
-            let (html_tags, jsx_component_tags) =
-                element_parsers::parse_html_tags(self.content, &self.lines, &self.code_blocks, self.flavor);
+            let (html_tags, jsx_component_tags) = element_parsers::parse_html_tags(
+                self.content,
+                self.parser_input(),
+                &self.lines,
+                &self.code_blocks,
+                self.flavor,
+            );
             // Populate the JSX-component cache from the same parse so it is built once.
             let _ = self
                 .jsx_component_tags_cache
@@ -2696,7 +2881,7 @@ impl<'a> LintContext<'a> {
     pub fn lazy_continuation_lines(&self) -> Arc<Vec<LazyContLine>> {
         Arc::clone(self.lazy_cont_lines_cache.get_or_init(|| {
             Arc::new(element_parsers::detect_lazy_continuation_lines(
-                self.content,
+                self.parser_input(),
                 &self.lines,
                 &self.line_offsets,
             ))
@@ -3309,10 +3494,12 @@ impl<'a> LintContext<'a> {
         })
     }
 
-    /// Check if a byte offset is within a code span. O(log n).
+    /// Check if a byte offset is within a code span, or the code of a Hugo
+    /// `highlight` shortcode on one line. O(log n).
     #[inline]
     pub fn is_byte_offset_in_code_span(&self, byte_offset: usize) -> bool {
         Self::binary_search_ranges(&self.inline_code_ranges, byte_offset)
+            || Self::binary_search_ranges(&self.highlight_spans, byte_offset)
     }
 
     /// Check if a byte position is within a reference definition. O(log n).
@@ -4045,6 +4232,15 @@ impl<'a> LintContext<'a> {
     }
 }
 
+/// The lines of `text`, which has the line layout `lines` and `offsets` give.
+fn lines_at<'t>(text: &'t str, offsets: &[usize], lines: &[&str]) -> Vec<&'t str> {
+    lines
+        .iter()
+        .zip(offsets)
+        .map(|(line, &offset)| &text[offset..offset + line.len()])
+        .collect()
+}
+
 /// The range an unclosed `<!--` hides when it opens a block the parser missed.
 ///
 /// A MkDocs admonition or a `<div markdown>` body is rendered as markdown in its
@@ -4133,6 +4329,17 @@ impl DefinitionListLines {
             .collect();
 
         Self { outer, terms, texts }
+    }
+}
+
+/// Mark each line that starts in one of `ranges`, which are whole lines, as code.
+fn mark_code_lines(lines: &mut [LineInfo], line_offsets: &[usize], ranges: &[(usize, usize)]) {
+    for &(start, end) in ranges {
+        let first = line_offsets.partition_point(|&offset| offset < start);
+        let last = line_offsets.partition_point(|&offset| offset < end);
+        for line in lines.iter_mut().take(last).skip(first) {
+            line.in_code_block = true;
+        }
     }
 }
 

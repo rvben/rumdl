@@ -56,7 +56,7 @@ pub fn export(path: &str, source: &str) -> Result<Document, String> {
             .get(ctx.front_matter_end_line())
             .map_or(source.len(), |line| line.byte_offset)
     };
-    let body = &source[base..];
+    let body = &ctx.parser_input()[base..];
     let mut builder = Builder {
         nodes: Vec::new(),
         parent: None,

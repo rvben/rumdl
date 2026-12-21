@@ -423,7 +423,7 @@ fn nested_structure(content: &str, defined_references: Option<&HashSet<String>>,
         atomic.push((found.start(), found.end()));
         links.push((found.start(), found.end()));
     }
-    atomic.extend(crate::utils::shortcode_utils::shortcode_ranges(content));
+    atomic.extend(crate::utils::shortcode_utils::inline_template_ranges(content));
 
     // A `$` inside a code span, a link, an HTML tag or a shortcode neither
     // opens nor closes a math span: the code span wins in the renderer, and
@@ -3510,8 +3510,39 @@ fn parse_markdown_elements_inner(
     // Emphasis and code spans are extracted in a single shared parse to reduce cmark overhead.
     // Link spans must run as a separate parse because link resolution (the broken-link
     // callback) changes bracket collapses, which shifts delimiter range boundaries.
-    let (emphasis_spans, code_spans) = extract_emphasis_and_code_spans(text);
-    let link_spans = extract_link_spans(text, defined_references);
+    let (mut emphasis_spans, code_spans) = extract_emphasis_and_code_spans(text);
+    let mut link_spans = extract_link_spans(text, defined_references);
+
+    let mut templates = crate::utils::shortcode_utils::inline_template_ranges(text);
+    // The code of a highlight shortcode closes nothing opened before it.
+    let highlights = crate::utils::shortcode_utils::inline_highlight_ranges(text);
+    // The start of the shortcode whose code the range ends in, when it starts before it.
+    let cut_highlight = |start: usize, end: usize| {
+        let next = highlights.partition_point(|&(_, close)| close <= end);
+        highlights
+            .get(next)
+            .map(|&(open, _)| open)
+            .filter(|&open| start < open && open < end)
+    };
+    let cuts_highlight = |start: usize, end: usize| cut_highlight(start, end).is_some();
+    if !highlights.is_empty() {
+        emphasis_spans.retain(|span| !cuts_highlight(span.start, span.end));
+        link_spans.retain(|span| !cuts_highlight(span.start, span.end));
+    }
+    // The first match of `find` in a suffix of `text` that keeps to that. A match ends at
+    // the nearest closer, which every opener before the shortcode shares.
+    let find_uncut = |suffix: &str, find: &dyn Fn(&str) -> Option<(usize, usize)>| {
+        let offset = text.len() - suffix.len();
+        let mut from = 0;
+        loop {
+            let (start, end) = find(&suffix[from..])?;
+            let (start, end) = (from + start, from + end);
+            match cut_highlight(offset + start, offset + end) {
+                Some(open) => from = open - offset,
+                None => return Some((start, end)),
+            }
+        }
+    };
 
     // One cache per probed pattern to avoid an O(N^2) worst case on long
     // inputs; see PatternCache for the validity rules.
@@ -3520,7 +3551,6 @@ fn parse_markdown_elements_inner(
     let mut cached_inline_math = PatternCache::Unsearched;
     let mut cached_emoji = PatternCache::Unsearched;
     let mut cached_html_entity = PatternCache::Unsearched;
-    let mut cached_hugo_shortcode = PatternCache::Unsearched;
     let mut cached_html_tag = PatternCache::Unsearched;
     let mut cached_next_curly = PatternCache::Unsearched;
 
@@ -3530,6 +3560,7 @@ fn parse_markdown_elements_inner(
     let mut link_span_idx = 0usize;
     let mut emphasis_span_idx = 0usize;
     let mut code_span_idx = 0usize;
+    let mut template_idx = 0usize;
 
     while !remaining.is_empty() {
         // Calculate current byte offset in original text
@@ -3557,7 +3588,7 @@ fn parse_markdown_elements_inner(
 
         // Check for wiki-style links - [[wiki]]
         if let Some((start, end)) = cached_wiki_link.earliest_in(remaining, current_offset, |suffix| {
-            WIKI_LINK_REGEX.find(suffix).map(|m| (m.start(), m.end()))
+            find_uncut(suffix, &|text| WIKI_LINK_REGEX.find(text).map(|m| (m.start(), m.end())))
         }) && earliest_match.as_ref().is_none_or(|(s, _, _)| start < *s)
         {
             earliest_match = Some((start, end, "wiki_link"));
@@ -3565,7 +3596,9 @@ fn parse_markdown_elements_inner(
 
         // Check for display math first (before inline) - $$math$$
         if let Some((start, end)) = cached_display_math.earliest_in(remaining, current_offset, |suffix| {
-            DISPLAY_MATH_REGEX.find(suffix).map(|m| (m.start(), m.end()))
+            find_uncut(suffix, &|text| {
+                DISPLAY_MATH_REGEX.find(text).map(|m| (m.start(), m.end()))
+            })
         }) && earliest_match.as_ref().is_none_or(|(s, _, _)| start < *s)
         {
             earliest_match = Some((start, end, "display_math"));
@@ -3585,17 +3618,21 @@ fn parse_markdown_elements_inner(
         // quadratic on math-heavy inputs: each consumed span would trigger a
         // fresh scan of everything that follows.)
         let inline_math_probe = if current_offset > 0 && text.as_bytes()[current_offset - 1] == b'$' {
-            inline_math_len_at_start(remaining).map(|len| (0, len))
+            inline_math_len_at_start(remaining)
+                .filter(|len| !cuts_highlight(current_offset, current_offset + len))
+                .map(|len| (0, len))
         } else {
             None
         };
         if let Some((start, end)) = inline_math_probe.or_else(|| {
             cached_inline_math.earliest_in(remaining, current_offset, |suffix| {
-                INLINE_MATH_REGEX
-                    .find(suffix)
-                    .ok()
-                    .flatten()
-                    .map(|m| (m.start(), m.end()))
+                find_uncut(suffix, &|text| {
+                    INLINE_MATH_REGEX
+                        .find(text)
+                        .ok()
+                        .flatten()
+                        .map(|m| (m.start(), m.end()))
+                })
             })
         }) && earliest_match.as_ref().is_none_or(|(s, _, _)| start < *s)
         {
@@ -3620,9 +3657,26 @@ fn parse_markdown_elements_inner(
 
         // Check for Hugo shortcodes - {{< ... >}} or {{% ... %}}
         // Must be checked before other patterns to avoid false sentence breaks
-        if let Some((start, end)) = cached_hugo_shortcode.earliest_in(remaining, current_offset, |suffix| {
-            crate::utils::shortcode_utils::shortcode_ranges(suffix).next()
-        }) && earliest_match.as_ref().is_none_or(|(s, _, _)| start < *s)
+        while let Some(&(start, end)) = templates.get(template_idx)
+            && start < current_offset
+        {
+            template_idx += 1;
+            if end > current_offset {
+                // Another construct holds the `{{<` this range starts with, as in a
+                // code span that shows one, so what follows is read on its own,
+                // up to the next range.
+                let next = templates.get(template_idx).map_or(text.len(), |&(start, _)| start);
+                let shown = crate::utils::shortcode_utils::shortcode_ranges(remaining)
+                    .map(|(start, end)| (start + current_offset, end + current_offset))
+                    .take_while(|&(start, _)| start < next);
+                templates.splice(..template_idx, shown);
+                template_idx = 0;
+            }
+        }
+        if let Some((start, end)) = templates
+            .get(template_idx)
+            .map(|&(start, end)| (start - current_offset, end - current_offset))
+            && earliest_match.as_ref().is_none_or(|(s, _, _)| start < *s)
         {
             earliest_match = Some((start, end, "hugo_shortcode"));
         }
@@ -3635,33 +3689,35 @@ fn parse_markdown_elements_inner(
         // this scan from the same spot on every iteration.
         // A comment is captured the same way, so no break lands inside it.
         if let Some((start, end)) = cached_html_tag.earliest_in(remaining, current_offset, |suffix| {
-            let comment = inline_html_comment(suffix);
-            let mut from = 0;
-            while let Some(m) = HTML_TAG_PATTERN.find(&suffix[from..]) {
-                let (tag_start, tag_end) = (from + m.start(), from + m.end());
-                let tag = &suffix[tag_start..tag_end];
-                // Autolink starting with a protocol or mailto:?
-                let is_url_autolink = tag.starts_with("<http://")
-                    || tag.starts_with("<https://")
-                    || tag.starts_with("<mailto:")
-                    || tag.starts_with("<ftp://")
-                    || tag.starts_with("<ftps://");
-                // Email autolink (per CommonMark spec: <local@domain.tld>)?
-                // Use centralized EMAIL_PATTERN for consistency with MD034 and other rules
-                let is_email_autolink = {
-                    let content = tag.trim_start_matches('<').trim_end_matches('>');
-                    EMAIL_PATTERN.is_match(content)
-                };
-                if is_url_autolink || is_email_autolink {
-                    from = tag_end;
-                } else {
-                    return match comment {
-                        Some(comment) if comment.0 < tag_start => Some(comment),
-                        _ => Some((tag_start, tag_end)),
+            find_uncut(suffix, &|suffix| {
+                let comment = inline_html_comment(suffix);
+                let mut from = 0;
+                while let Some(m) = HTML_TAG_PATTERN.find(&suffix[from..]) {
+                    let (tag_start, tag_end) = (from + m.start(), from + m.end());
+                    let tag = &suffix[tag_start..tag_end];
+                    // Autolink starting with a protocol or mailto:?
+                    let is_url_autolink = tag.starts_with("<http://")
+                        || tag.starts_with("<https://")
+                        || tag.starts_with("<mailto:")
+                        || tag.starts_with("<ftp://")
+                        || tag.starts_with("<ftps://");
+                    // Email autolink (per CommonMark spec: <local@domain.tld>)?
+                    // Use centralized EMAIL_PATTERN for consistency with MD034 and other rules
+                    let is_email_autolink = {
+                        let content = tag.trim_start_matches('<').trim_end_matches('>');
+                        EMAIL_PATTERN.is_match(content)
                     };
+                    if is_url_autolink || is_email_autolink {
+                        from = tag_end;
+                    } else {
+                        return match comment {
+                            Some(comment) if comment.0 < tag_start => Some(comment),
+                            _ => Some((tag_start, tag_end)),
+                        };
+                    }
                 }
-            }
-            comment
+                comment
+            })
         }) && earliest_match.as_ref().is_none_or(|(s, _, _)| start < *s)
         {
             earliest_match = Some((start, end, "html_tag"));
@@ -3799,7 +3855,7 @@ fn parse_markdown_elements_inner(
                     remaining = &remaining[match_end..];
                 }
                 "wiki_link" => {
-                    if let Some(caps) = WIKI_LINK_REGEX.captures(remaining) {
+                    if let Some(caps) = WIKI_LINK_REGEX.captures(&remaining[pos..match_end]) {
                         let content = caps.get(1).map_or("", |m| m.as_str());
                         elements.push(Element::WikiLink(content.to_string()));
                         remaining = &remaining[match_end..];
@@ -3809,7 +3865,7 @@ fn parse_markdown_elements_inner(
                     }
                 }
                 "display_math" => {
-                    if let Some(caps) = DISPLAY_MATH_REGEX.captures(remaining) {
+                    if let Some(caps) = DISPLAY_MATH_REGEX.captures(&remaining[pos..match_end]) {
                         let math = caps.get(1).map_or("", |m| m.as_str());
                         elements.push(Element::DisplayMath(math.to_string()));
                         remaining = &remaining[match_end..];
@@ -3819,7 +3875,7 @@ fn parse_markdown_elements_inner(
                     }
                 }
                 "inline_math" => {
-                    if let Ok(Some(caps)) = INLINE_MATH_REGEX.captures(remaining) {
+                    if let Ok(Some(caps)) = INLINE_MATH_REGEX.captures(&remaining[pos..match_end]) {
                         let math = caps.get(1).map_or("", |m| m.as_str());
                         elements.push(Element::InlineMath(math.to_string()));
                         remaining = &remaining[match_end..];

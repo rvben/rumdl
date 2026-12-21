@@ -8470,3 +8470,646 @@ fn test_mdx_indented_break_in_jsx_is_a_horizontal_rule() {
     let ctx = LintContext::new("<Note>\n\n    ***x\n</Note>\n", MarkdownFlavor::MDX, None);
     assert_eq!(horizontal_rule_line(&ctx), None);
 }
+
+/// Every rule reads a document as if the body of a `highlight` shortcode were
+/// plain words, whatever is written in it.
+mod highlight_bodies {
+    use super::*;
+
+    const BODIES: [&str; 32] = [
+        "```",
+        "~~~md\n# a",
+        "<!-- a",
+        "<div>\n<pre>",
+        "$$\na",
+        "`a",
+        "[^1]: a\n\n[^2]: b",
+        "[ref]: https://example.com/a\n[other]: b",
+        "- a\n  - b",
+        "> a",
+        "# a\n\n### b",
+        "    a\n\n    b",
+        "a\n===",
+        "| a | b |\n| - | - |",
+        "$`a",
+        "[missing]: u",
+        "{% raw %}",
+        "text\n{% if a %}",
+        "<!-- rumdl-disable -->",
+        "%% a",
+        ":::",
+        "::: note",
+        "/// note",
+        "{::comment}",
+        "<div markdown=\"1\">",
+        "!!! note",
+        "---\na: b",
+        "+---+\n| a |",
+        "$a",
+        "<b title=\"",
+        "[a](<b",
+        "*a [b",
+    ];
+
+    const FLAVORS: [MarkdownFlavor; 12] = [
+        MarkdownFlavor::Standard,
+        MarkdownFlavor::Hugo,
+        MarkdownFlavor::Kramdown,
+        MarkdownFlavor::Obsidian,
+        MarkdownFlavor::MkDocs,
+        MarkdownFlavor::Pandoc,
+        MarkdownFlavor::Quarto,
+        MarkdownFlavor::MyST,
+        MarkdownFlavor::AzureDevOps,
+        MarkdownFlavor::MDX,
+        MarkdownFlavor::MDG,
+        MarkdownFlavor::GhAw,
+    ];
+
+    /// Text in one paragraph with the shortcode, on both sides of it.
+    const TOUCHING_BEFORE: &str = "# Title\n\nA “b” `c  d` and [e][f]  g:\n";
+    const TOUCHING_AFTER: &str = "\nThen `c  d`, $x  y$ and “b” $`c  d`$  [g][missing] in <b>h</b>, *i* and k* at https://example.com/x here… ](v)\n> quote [f]\n\n[^1]: a\n\n[f]: https://example.com/f\n";
+
+    /// Text whose reading a body could change, on both sides of it.
+    const BEFORE: &str = "# Title\n\nA [link][ref], a $x$ and a note[^2].\n\n";
+    const AFTER: &str = "\n\n## Next  part ##\n\nA line\\\nand [another][other] with $y$ , a note[^1] and `code`.\n\n#### Deeper\n\n* one\nlazy\n* two\n\n> quote\nlazy\n\n$$\nz  =  1\n$$\n\n    indented  code\n\n```c\nx\n```\n\n~~~\ny\n~~~\nA “quoted” [ref] and https://example.com/x here…\n\n### Ends. <!-- c -->\n\nA [b][missing] and [missing], cost $`c  d`$ \"x\".\n\nText\n{% if a %}\n[ref]: https://example.com/again\n{% endif %}\n\n[^1]: First  note\n    # Heading in note\n[^2]: Second.\n\n[ref]: https://example.com/ref\n[other]: <https://example.com/оther>\n";
+
+    #[test]
+    fn a_body_changes_no_warning_outside_it() {
+        assert_bodies_are_opaque(
+            &crate::config::Config::default(),
+            &[
+                "MD001", "MD003", "MD022", "MD034", "MD046", "MD048", "MD052", "MD064", "MD067", "MD095",
+            ],
+        );
+    }
+
+    #[test]
+    fn a_body_changes_no_warning_outside_it_with_explicit_styles() {
+        let styled = toml::from_str(
+            "[MD003]\nstyle = \"setext_with_atx\"\n[MD004]\nstyle = \"plus\"\n[MD035]\nstyle = \"***\"\n\
+             [MD046]\nstyle = \"fenced\"\n[MD048]\nstyle = \"backtick\"\n[MD063]\nstyle = \"title_case\"\n\
+             [MD013]\nreflow = true\nreflow-mode = \"normalize\"\n",
+        )
+        .unwrap();
+        assert_bodies_are_opaque(&styled, &["MD003", "MD004", "MD013", "MD046", "MD048", "MD063"]);
+    }
+
+    /// Runs every rule on each body and on plain words of the same shape. The body
+    /// stays as it is and the text around it gets the same warnings and fixes.
+    /// `reporting` names rules that must have something to report, as evidence that
+    /// the comparison covers them.
+    fn assert_bodies_are_opaque(config: &crate::config::Config, reporting: &[&str]) {
+        let rules = crate::rules::all_rules(config);
+        let mut seen = std::collections::BTreeSet::new();
+        let mut differ = Vec::new();
+        let edited = std::cell::RefCell::new(Vec::new());
+        for body in BODIES {
+            let plain: String = body.chars().map(|c| if c.is_whitespace() { c } else { 'x' }).collect();
+            for flavor in FLAVORS {
+                for (before, after) in [(BEFORE, AFTER), (TOUCHING_BEFORE, TOUCHING_AFTER)] {
+                    let read = |body: &str| {
+                        let source = format!("{before}{{{{< highlight c >}}}}\n{body}\n{{{{< /highlight >}}}}{after}");
+                        let first = before.lines().count() + 2;
+                        let last = first + body.lines().count() - 1;
+                        let ctx = LintContext::new(&source, flavor, None);
+                        rules
+                            .iter()
+                            .map(|rule| {
+                                // A rule without a fix reports that as an error.
+                                let fixed = rule.fix(&ctx).unwrap_or_else(|_| source.clone());
+                                let highlight = |body: &str| format!("\n{body}\n{{{{< /highlight >}}}}");
+                                if !fixed.contains(&highlight(body)) {
+                                    edited.borrow_mut().push(format!("{flavor:?} {body:?} {}", rule.name()));
+                                }
+                                let warnings = rule
+                                    .check(&ctx)
+                                    .unwrap()
+                                    .into_iter()
+                                    .filter(|warning| !(first..=last).contains(&warning.line))
+                                    .map(|warning| {
+                                        let fix = warning.fix.map(|fix| (fix.range, fix.replacement));
+                                        (rule.name(), warning.line, warning.column, warning.message, fix)
+                                    })
+                                    .collect::<Vec<_>>();
+                                (warnings, fixed.replacen(&highlight(body), "", 1))
+                            })
+                            .collect::<Vec<_>>()
+                    };
+                    for ((actual, expected), rule) in read(body).into_iter().zip(read(&plain)).zip(&rules) {
+                        seen.extend(expected.0.iter().map(|warning| warning.0));
+                        if actual != expected {
+                            let name = rule.name();
+                            differ.push(format!(
+                                "{name} {flavor:?} {body:?}\n  got  {actual:?}\n  want {expected:?}"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        let edited = edited.into_inner();
+        assert!(differ.is_empty(), "{}\nedited: {edited:#?}", differ.join("\n"));
+        assert!(edited.is_empty(), "{edited:#?}");
+        for rule in reporting {
+            assert!(seen.contains(rule), "{rule} reported nothing: {seen:?}");
+        }
+    }
+
+    /// Documents where code touches the Markdown around it, or opens something
+    /// that only a rule's own scan of the text would follow past the shortcode.
+    const TIGHT: [&str; 39] = [
+        "# T\n\n[a]: z\n\n| a |\n|---|\n{{< highlight c >}}1. a\n1. b\n{{< /highlight >}}\n",
+        "# T\n\n[a]: z\n\ntext\n{{< highlight c >}}\n<!-- a\n{{< /highlight >}}\n\n[a]: v\n[^1]: note\n",
+        "[^1]: d\n{{< highlight c >}}<A b={c}>\n{{< /highlight >}}\n",
+        "---\nt: a\n---\n\n$$\na\n{{< highlight c >}}$${{< /highlight >}} <b>bold</b>\n",
+        "<b title=\"{{< highlight c >}}{% raw %}{{< /highlight >}}\n\n{% if a %}\n[j]: http://e.com\n{% endif %}\n\n[j] and [t][j]\n",
+        "# T\n\n> a\n> {{< highlight c >}}\n> a\n> \n> <div>\n> {{< /highlight >}} text \"quoted\" -- and... so\n\nsee [^1] and [^2]\n\n# T\n",
+        "    code\n\n{{< highlight c >}}\n<?a\n{{< /highlight >}} para\n[x]: http://e.com\nand [x] or [t][x]\n",
+        "# T\n\n$$\na\n{{< highlight c >}}\n<script>\n{{< /highlight >}}\n\n# First\n\n[p](http://p\u{430}ypal.com) and <http://p\u{430}ypal.com>\n\n***\n",
+        "# T\n\na $b {{< highlight c >}}&eacute;{{< /highlight >}}\n-->\n",
+        // Code in a footnote, after a list, in a table and in a heading.
+        "# T\n\nsee [^1]\n\n[^1]: d\n\n    {{< highlight c >}}\n    # a\n\n\n    * b  c\n    #d e\n    {{< /highlight >}}\n",
+        "# T\n\n1. a\n{{< highlight c >}}\n```\n{{< /highlight >}}\n",
+        "# T\n\n- a {{< highlight c >}}\n#x\n{{< /highlight >}}\n- b\n",
+        "# T\n\n- a\n- b {{< highlight c >}}\n\n#x\n{{< /highlight >}}\n",
+        "# T\n\n| a | b |\n|---|---|\n| c | {{< highlight c >}}\n#x\n{{< /highlight >}} |\n| d | e |\n",
+        "# T\n\n| a | b |\n|---|---|\n| c | {{< highlight c >}}\n\n(x\n{{< /highlight >}}\n",
+        "# T\n\npara\n{{< highlight c >}}#x\n{{< /highlight >}} | a | b |\n|---|---|\n| c | d |\n",
+        "# T\n\npara\n{{< highlight c >}}#x\n{{< /highlight >}} | b |\n|---|---|\n| c | d |\n",
+        "# T {{< highlight c >}}\n#x\n{{< /highlight >}}\n\ntext\n",
+        "# T\n\ntext\n\n## U {{< highlight c >}}\n\n#x\n{{< /highlight >}}\n",
+        "# T\n\na {{< highlight c >}}\n#x\n{{< /highlight >}}\n---\n\ntext\n",
+        "# T\n\n> a {{< highlight c >}}\n> #x\n> {{< /highlight >}} b\n> c\n> ===\n\ntext\n",
+        // Code on the line of the text around it.
+        "# T\n\na {{< highlight c >}}x[^1]{{< /highlight >}} b\n",
+        "# T\n\na {{< highlight c >}}x[^1]{{< /highlight >}} b[^2]\n\n[^2]: c\n",
+        // Code that opens a tab set or an admonition.
+        "# T\n\n{{< highlight c >}}\n<!-- tabs-open -->\n{{< /highlight >}}\n\n### Tab\n",
+        "# T\n\n{{< highlight c >}}\n> #### a {: .info}\n{{< /highlight >}}\n\n#### Deep\n",
+        "[^a]: b\n\nx {{< highlight c >}}<!--{{< /highlight >}} &eacute; \u{2026} [^a] \"c\" -- d...\n",
+        "# T\n\n{{< highlight c >}}\n\n<!-- tabs-open -->\n{{< /highlight >}}\n\n### Tab\n\n<!-- tabs-close -->\n\n### Deep\n",
+        "# T\n\n| a | b |\n|---|---|\n| c | {{< highlight c >}}\n::: a\n{{< /highlight >}} <div>\nx\n</div>\n\n[[wiki page]]\n",
+        "# T\n\n[^1]: d\n    {{< highlight c >}}<pre>{{< /highlight >}} one \\! two \\- three\\\\\n\n    code\n",
+        "$$\na\n{{< highlight c >}}\n~~~\n{{< /highlight >}} -->\n\n{: .c}\n\npara\n[x]: http://e.com\nand [x] or [t][x]\n",
+        "# T\n\n[^1]: d\n    {{< highlight c >}}\n    a\n    \n    <div markdown>\n    {{< /highlight >}}\n&eacute; and &copy; here\n\n1. x\n3. y\n",
+        "<div>\n{{< highlight c >}}\n\n<?a\n\n{{< /highlight >}}\n\nline one\\\nline two  \nline three\n",
+        "# T\n\n{{< highlight c >}}\n$\n{{< /highlight >}}\n\na $x and\n\n- a\nb $5\n",
+        "- a\n\n{{< highlight c >}}\n- b\nc\n\n***\n{{< /highlight >}}\n\ntext\n",
+        "# T\n\n{{< highlight c >}}\n\n[a]: http://e.com\n[b c]: <\n{{< /highlight >}}\n\n<!-- a -->![][a]\n",
+        // Code on one line that holds pipes or directives.
+        "# T\n\n|{{< highlight c >}}a||`b{{< /highlight >}}|b|\n|---|---|\n|c|2|\n|*d {{< highlight c >}}a|b{{< /highlight >}} e*|1|\n",
+        "# T\n\n|a|b|\n|---|---|\n|c|3|\n|d|2 {{< highlight c >}}\n|x|1|\n{{< /highlight >}}|1|\n",
+        "# T\n\nx {{< highlight c >}}`<!-- rumdl-disable MD018 -->`{{< /highlight >}}  y\n\n##After\n",
+        "# T\n\nx {{< highlight c >}}<!-- rumdl-disable -->{{< /highlight >}} `<!-- rumdl-disable -->`\n\n##After\n",
+    ];
+
+    #[test]
+    fn code_that_touches_markdown_changes_no_report() {
+        let options: crate::config::Config = toml::from_str(
+            "[MD001]\nexdoc-headings = true\n[MD009]\nhard-break-style = \"backslash\"\n[MD099]\nnumeric = true\n\
+             [MD013]\nreflow = true\nreflow-mode = \"normalize\"\nline-length = 40\n\
+             [MD060]\nenabled = true\nstyle = \"aligned\"\n[MD096]\ncolumn = \"b\"\n",
+        )
+        .unwrap();
+        let mut rules = crate::rules::all_rules(&crate::config::Config::default());
+        rules.extend(crate::rules::all_rules(&options));
+        // A container can move with its indentation, so only the text counts.
+        let code = |text: &str| -> Vec<String> {
+            let start = text.find("{{< highlight c >}}").expect("an opening tag") + 19;
+            let end = start + text[start..].find("{{< /highlight >}}").expect("a closing tag");
+            text[start..end]
+                .split('\n')
+                .map(|line| line.trim_matches([' ', '>']).to_string())
+                .collect()
+        };
+        let mut wrong = Vec::new();
+        for source in TIGHT {
+            for flavor in FLAVORS {
+                let ctx = LintContext::new(source, flavor, None);
+                let plain = ctx.parser_input();
+                assert_ne!(plain, source, "{flavor:?} reads no code");
+                let plain_ctx = LintContext::new(plain, flavor, None);
+                for rule in &rules {
+                    let reports = |ctx: &LintContext| -> Vec<(usize, usize, usize, String)> {
+                        let warnings = rule.check(ctx).unwrap();
+                        let mut places: Vec<_> = warnings
+                            .iter()
+                            .map(|w| (w.line, w.column, w.end_column, w.message.clone()))
+                            .collect();
+                        places.sort_unstable();
+                        places
+                    };
+                    let (got, want) = (reports(&ctx), reports(&plain_ctx));
+                    if got != want {
+                        wrong.push(format!(
+                            "{} {flavor:?} {source:?}\n  got  {got:?}\n  want {want:?}",
+                            rule.name()
+                        ));
+                    }
+                    for fix in rule.check(&ctx).unwrap().into_iter().filter_map(|w| w.fix) {
+                        let mut text = source.to_string();
+                        text.replace_range(fix.range, &fix.replacement);
+                        if code(&text) != code(source) {
+                            wrong.push(format!(
+                                "{} {flavor:?} has a quick fix that edits the code of {source:?}\n  {text:?}",
+                                rule.name()
+                            ));
+                        }
+                    }
+                    let fixed = rule.fix(&ctx).unwrap_or_else(|_| source.to_string());
+                    if code(&fixed) != code(source) {
+                        wrong.push(format!(
+                            "{} {flavor:?} edits the code of {source:?}\n  {fixed:?}",
+                            rule.name()
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{} wrong\n{}", wrong.len(), wrong.join("\n"));
+    }
+
+    /// What the parser reads around the code is the same whatever the code is,
+    /// and each line of code is known to be code.
+    #[test]
+    fn code_changes_no_fact_about_the_document() {
+        for source in TIGHT {
+            for flavor in FLAVORS {
+                let ctx = LintContext::new(source, flavor, None);
+                let plain_ctx = LintContext::new(ctx.parser_input(), flavor, None);
+                let facts = |ctx: &LintContext| {
+                    format!(
+                        "{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{:?}",
+                        ctx.math_byte_ranges(),
+                        ctx.math_spans()
+                            .iter()
+                            .map(|m| (m.byte_offset, m.byte_end))
+                            .collect::<Vec<_>>(),
+                        ctx.lazy_continuation_lines(),
+                        ctx.parser_blocks().events,
+                        ctx.code_blocks,
+                        ctx.lines.iter().map(|line| line.in_code_block).collect::<Vec<_>>(),
+                    )
+                };
+                assert_eq!(facts(&ctx), facts(&plain_ctx), "{flavor:?} {source:?}");
+                for &(start, end) in &ctx.highlight_breaks {
+                    // The lines that hold nothing but code.
+                    let first = ctx.line_offsets.partition_point(|&offset| offset <= start);
+                    let last = ctx.line_offsets.partition_point(|&offset| offset <= end) - 1;
+                    for line in first..last {
+                        let at = ctx.line_offsets[line];
+                        assert!(ctx.lines[line].in_code_block, "{flavor:?} line {line} of {source:?}");
+                        assert!(
+                            ctx.code_blocks.iter().any(|&(start, end)| start <= at && at < end),
+                            "{flavor:?} line {line} of {source:?} is in no block"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Only the paragraph the shortcode is part of loses its underline.
+    #[test]
+    fn an_underline_makes_a_heading_of_text_beside_a_shortcode() {
+        let code = "{{< highlight c >}}\nx\n{{< /highlight >}}";
+        for quote in ["", "> "] {
+            let source = format!("One\n---\n\n{code}\n---\n\nTwo\n---\n\n{code}\n\nThree\n---\n")
+                .split_inclusive('\n')
+                .flat_map(|line| [quote, line])
+                .collect::<String>();
+            let ctx = LintContext::new(&source, MarkdownFlavor::Standard, None);
+            let found: Vec<_> = ctx.headings().map(|heading| heading.heading.text.clone()).collect();
+            assert_eq!(found, ["One", "Two", "Three"], "{source:?}");
+        }
+    }
+
+    /// Code is as wide as its characters, so text after it is reported where it is.
+    #[test]
+    fn text_after_code_is_reported_at_its_own_column() {
+        let rules = crate::rules::all_rules(&crate::config::Config::default());
+        let mut seen = 0;
+        for flavor in FLAVORS {
+            for text in [
+                "<b>foo</b> now.",
+                "<Foo bar=\"b\">foo</Foo> now.",
+                "$a$ [b]( c ) ![](d) http://e.com",
+                "\"q\" -- and... &eacute; [^1] *a * ` b `",
+            ] {
+                let reports = |code: &str| {
+                    let source = format!("# T\n\nExample {{{{< highlight c >}}}}{code}{{{{< /highlight >}}}} {text}\n");
+                    let ctx = LintContext::new(&source, flavor, None);
+                    let mut places = Vec::new();
+                    for rule in &rules {
+                        for w in rule.check(&ctx).unwrap() {
+                            places.push(format!("{} {} {} {}", rule.name(), w.line, w.column, w.end_column));
+                        }
+                    }
+                    places.sort_unstable();
+                    places
+                };
+                let want = reports("a");
+                seen += want.len();
+                assert_eq!(reports("\u{732b}"), want, "{flavor:?} {text:?}");
+            }
+        }
+        assert!(seen > 0);
+    }
+
+    #[test]
+    fn text_with_code_on_its_line_is_reported_as_written() {
+        let source = "# My {{< highlight c >}}foo{{< /highlight >}}\n\n$x {{< highlight c >}}y{{< /highlight >}} z$\n";
+        let ctx = LintContext::new(source, MarkdownFlavor::Pandoc, None);
+        assert_eq!(
+            ctx.math_spans()[0].content,
+            "x {{< highlight c >}}y{{< /highlight >}} z"
+        );
+        let slugs = |text: &str| crate::utils::pandoc::collect_pandoc_header_slugs(text);
+        assert_ne!(slugs(source), slugs(&source.replace("foo", "xxx")));
+        assert!(slugs(source).iter().all(|slug| ctx.has_pandoc_slug(slug)));
+    }
+
+    /// The text of a shortcode on one line belongs to the heading, link or cell
+    /// around it, so a rule that rewrites one writes the code back as it was.
+    #[test]
+    fn a_body_on_one_line_is_kept_by_every_fix() {
+        let styled = toml::from_str(
+            "[MD003]\nstyle = \"setext\"\n[MD004]\nstyle = \"plus\"\n[MD026]\npunctuation = \"!\"\n\
+             [MD054]\ninline = false\n[MD060]\nenabled = true\n[MD063]\nstyle = \"title_case\"\n\
+             [MD013]\nreflow = true\nreflow-mode = \"normalize\"\nline-length = 60\n",
+        )
+        .unwrap();
+        let mut rules = crate::rules::all_rules(&crate::config::Config::default());
+        rules.extend(crate::rules::all_rules(&styled));
+        let mut changed = Vec::new();
+        for body in [
+            "fmt.Println(\"hi\")",
+            "a  b... -- c",
+            "*a* _b_",
+            "`a",
+            "$a  $",
+            "<!-- a",
+            "https://example.com/x",
+            "# a #",
+            "[a] [b](c)",
+        ] {
+            let code = format!("{{{{< highlight go >}}}}{body}{{{{< /highlight >}}}}");
+            let source = format!(
+                "# my {code} title! ##\n\nthe {code} heading\n---\n\n##see {code}\n\n> # quoted {code} title #\n\n* # item {code} title #\n\n\
+                 * one  {code}\n* two\n\nsee [the {code}](https://example.com/a)  and [the {code}][ref] and ** {code} ** for $x  {code}$ more, `see  {code} and *see {code} and [see {code} for <b {code} here.\n\n\
+                 |a|b|\n|-|-|\n|x {code}|y|\n\n![the {code}](a.png) <b>{code}</b>\n\n[^n]: note  {code}\n\n[ref]: https://example.com/b \"the {code}\"\n"
+            );
+            let count = source.matches(&code).count();
+            for flavor in FLAVORS {
+                let ctx = LintContext::new(&source, flavor, None);
+                for rule in &rules {
+                    let fixed = rule.fix(&ctx).unwrap_or_else(|_| source.clone());
+                    let kept = fixed.matches(&code).count();
+                    if kept < count {
+                        changed.push(format!("{} {flavor:?} {body:?} {kept}/{count}\n{fixed}", rule.name()));
+                    }
+                    for warning in rule.check(&ctx).unwrap() {
+                        if warning.message.contains("xxx") {
+                            changed.push(format!("{} {flavor:?} {body:?}: {}", rule.name(), warning.message));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(changed.is_empty(), "{}", changed.join("\n"));
+    }
+
+    /// A parser reads code as a run of the letter `x`. The documents hold no such
+    /// letter, so one in a fixed document or a message comes from there.
+    #[test]
+    fn the_stand_in_for_code_reaches_no_output() {
+        let styled = [
+            "[MD003]\nstyle = \"setext\"\n[MD054]\nfull = false\ncollapsed = false\nshortcut = false\n\
+             [MD063]\nstyle = \"title_case\"\n[MD013]\nreflow = true\nline-length = 60\n",
+            "[MD003]\nstyle = \"atx_closed\"\n[MD054]\ninline = false\ncollapsed = false\n\
+             [MD013]\nreflow = true\nreflow-mode = \"sentence-per-line\"\n",
+        ];
+        let mut rules = crate::rules::all_rules(&crate::config::Config::default());
+        for options in styled {
+            rules.extend(crate::rules::all_rules(&toml::from_str(options).unwrap()));
+        }
+        let mut leaked = Vec::new();
+        for body in [
+            "foo",
+            "a \"b\" \\c",
+            "\u{732b}",
+            "  ",
+            "  \nfoo\n",
+            "\nfoo\n\n  bar  \n",
+        ] {
+            let code = format!("{{{{< highlight c >}}}}{body}{{{{< /highlight >}}}}");
+            let percent = format!(
+                "{{{{% highlight c %}}}}{}{{{{% /highlight %}}}}",
+                body.replace('\n', " ")
+            );
+            for source in [
+                format!("# my title {code}\n\n##see {code}\n\n> # quoted  {code}\n\n- # item {code}\n"),
+                format!("[a][r] and [r][] and [r] and ![b][r]\n\n[r]: http://e.com \"the {code}\"\n"),
+                format!("[a][r] and [r][] and [r] and ![b][r]\n\n[r]: <{percent}> 'the {code}'\n"),
+                format!("[a][r]\n\n> [r]: http://e.com\n>   \"the {code}\"\n"),
+                format!("[the {code}]( <{percent}>  \"the {code}\" ) ![{code}]( a.png  'the {code}' )\n"),
+                format!("[a][the {percent}] and [the {percent}]\n\n[the {percent}]: http://e.com\n"),
+                format!("$$\na {code} b\n$$\n\nor $a {code} b$\n"),
+            ] {
+                assert!(!source.contains('x'));
+                for flavor in FLAVORS {
+                    let ctx = LintContext::new(&source, flavor, None);
+                    for rule in &rules {
+                        let fixed = rule.fix(&ctx).unwrap_or_default();
+                        let messages = rule.check(&ctx).unwrap().into_iter().map(|warning| warning.message);
+                        for text in messages.chain([fixed]) {
+                            if text.contains("xx") || text.contains(">}}x") || text.contains("Xx") {
+                                leaked.push(format!("{} {flavor:?} {source:?}\n  {text:?}", rule.name()));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(leaked.is_empty(), "{} leaks\n{}", leaked.len(), leaked.join("\n"));
+    }
+
+    /// What a link and a definition point to is given as written, with each code in
+    /// its own place when several have the same length.
+    #[test]
+    fn code_in_a_destination_or_title_is_kept() {
+        let code = |text: &str| format!("{{{{% highlight c %}}}}{text}{{{{% /highlight %}}}}");
+        let (dest, title) = (code("two"), format!("t {} {} \u{e9}", code("thr"), code("fou")));
+        for (source, reference) in [
+            (format!("[a {}](<{dest}> \"{title}\")\n", code("one")), false),
+            (format!("![a {}](<{dest}> \"{title}\")\n", code("one")), false),
+            (format!("[a {}][r]\n\n[r]: <{dest}> \"{title}\"\n", code("one")), true),
+            (
+                format!("[a {}][r]\n\n> [r]:\n> <{dest}>\n> \"{title}\"\n", code("one")),
+                true,
+            ),
+            (format!("[a][{0}]\n\n[{0}]: <{dest}> \"{title}\"\n", code("one")), true),
+        ] {
+            let ctx = LintContext::new(&source, MarkdownFlavor::Standard, None);
+            let (url, text) = match ctx.links.first() {
+                Some(link) => (&link.url, &link.title),
+                None => (&ctx.images[0].url, &ctx.images[0].title),
+            };
+            assert_eq!(
+                (url.as_ref(), text.as_deref()),
+                (dest.as_str(), Some(title.as_str())),
+                "{source:?}"
+            );
+            assert_eq!(ctx.reference_defs.len(), usize::from(reference), "{source:?}");
+            for def in &ctx.reference_defs {
+                assert_eq!(
+                    (def.destination.as_str(), def.title.as_deref()),
+                    (dest.as_str(), Some(title.as_str())),
+                    "{source:?}"
+                );
+            }
+            for def in ctx.body_reference_definitions() {
+                assert_eq!(
+                    (def.url, def.verbatim_range().is_some()),
+                    (dest.as_str(), true),
+                    "{source:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_footnote_with_code_keeps_its_id() {
+        let id = |code: &str| format!("{{{{< highlight c >}}}}{code}{{{{< /highlight >}}}}");
+        let (foo, bar) = (id("foo"), id("bar"));
+        let source = format!("é[^{foo}] and [^{bar}] and [^1].\n\n[^{foo}]: A.\n[^{bar}]: B.\n[^1]: C.\n");
+        let ctx = LintContext::new(&source, MarkdownFlavor::Standard, None);
+        let ids: Vec<&str> = ctx
+            .footnote_references()
+            .iter()
+            .map(|found| found.id.as_str())
+            .collect();
+        assert_eq!(ids, [foo.as_str(), &bar, "1"]);
+    }
+
+    #[test]
+    fn labels_with_code_of_one_length_are_told_apart() {
+        let label = |text: &str| format!("{{{{< highlight c >}}}}{text}{{{{< /highlight >}}}}");
+        let (foo, bar) = (label("foo"), label("bar"));
+        for bang in ["", "!"] {
+            let text = format!("{bang}[a][{foo}] {bang}[b][{bar}] {bang}[{bar}][] {bang}[c][none]\n\n");
+            let none = "none".to_string();
+            for (definitions, resolved, unresolved) in [
+                (
+                    format!("[{foo}]: /foo 'f'\n[{bar}]: /bar 'b'\n"),
+                    vec![(&foo, "/foo", "f"), (&bar, "/bar", "b"), (&bar, "/bar", "b")],
+                    vec![&none],
+                ),
+                (
+                    format!("[{foo}]: /foo 'f'\n"),
+                    vec![(&foo, "/foo", "f")],
+                    vec![&bar, &bar, &none],
+                ),
+                (String::new(), vec![], vec![&foo, &bar, &bar, &none]),
+            ] {
+                let source = format!("{text}{definitions}");
+                let ctx = LintContext::new(&source, MarkdownFlavor::Standard, None);
+                let fields = |url: &str, title: Option<&str>, id: Option<&str>| {
+                    (
+                        id.unwrap().to_string(),
+                        url.to_string(),
+                        title.unwrap_or_default().to_string(),
+                    )
+                };
+                let (found, missing): (Vec<_>, Vec<_>) = if bang.is_empty() {
+                    let read =
+                        |link: &ParsedLink| fields(&link.url, link.title.as_deref(), link.reference_id.as_deref());
+                    (
+                        ctx.links().iter().map(read).collect(),
+                        ctx.unresolved_links().iter().map(read).collect(),
+                    )
+                } else {
+                    let read =
+                        |image: &ParsedImage| fields(&image.url, image.title.as_deref(), image.reference_id.as_deref());
+                    (
+                        ctx.images().iter().map(read).collect(),
+                        ctx.unresolved_images().iter().map(read).collect(),
+                    )
+                };
+                let resolved: Vec<_> = resolved
+                    .into_iter()
+                    .map(|(id, url, title)| (id.clone(), url.to_string(), title.to_string()))
+                    .collect();
+                let unresolved: Vec<_> = unresolved
+                    .into_iter()
+                    .map(|id| (id.clone(), String::new(), String::new()))
+                    .collect();
+                assert_eq!((found, missing), (resolved, unresolved), "{source:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn code_after_an_argument_with_braces_is_kept() {
+        for argument in ["\"a={{b}}\"", "\"{{< b\"", "\"{{< highlight c >}}\""] {
+            let title = format!("{{{{< highlight c {argument} >}}}}foo{{{{< /highlight >}}}}");
+            let source = format!("[a][r]\n\n[r]: /u '{title}'\n");
+            let ctx = LintContext::new(&source, MarkdownFlavor::Standard, None);
+            assert_eq!(ctx.links()[0].title.as_deref(), Some(title.as_str()));
+        }
+    }
+
+    #[test]
+    fn code_in_a_clipped_label_is_kept() {
+        let dest = "{{% highlight c %}}two{{% /highlight %}}";
+        let id = "{{% highlight c %}}one{{% /highlight %}}";
+        for source in [
+            format!("[[a ![b|c](<{dest}>)]]\n"),
+            format!("[[a ![b|c][{id}]]]\n\n[{id}]: <{dest}>\n"),
+        ] {
+            let ctx = LintContext::new(&source, MarkdownFlavor::Standard, None);
+            assert_eq!(ctx.clipped_labels.len(), 1, "{source:?}");
+            let label = &ctx.clipped_labels[0];
+            assert_eq!(label.image_url.as_deref(), Some(dest), "{source:?}");
+            let reference = source.contains("]: ").then_some(id);
+            assert_eq!(label.reference_id.as_deref(), reference, "{source:?}");
+        }
+    }
+
+    #[test]
+    fn math_around_code_is_read_from_the_source() {
+        let source = "$a$ {{< highlight c >}}\u{732b}{{< /highlight >}} $b$\n\n\
+                      > $$\n> {{< highlight c >}}one\n>   two{{< /highlight >}}\n> $$\n";
+        let ctx = LintContext::new(source, MarkdownFlavor::Standard, None);
+        let spans = ctx.math_spans();
+        let code = "{{< highlight c >}}\u{732b}{{< /highlight >}}".chars().count();
+        assert_eq!((spans[1].start_col, spans[1].end_col), (code + 5, code + 8));
+        assert_eq!(spans[2].content, "\n{{< highlight c >}}one\n  two{{< /highlight >}}\n");
+    }
+
+    #[test]
+    fn code_after_an_indented_body_is_a_block_of_its_own() {
+        let source = "{{< highlight c >}}\n\n    a\n    {{< /highlight >}}\n\n    b\n";
+        let ctx = LintContext::new(source, MarkdownFlavor::Standard, None);
+        let blocks: Vec<_> = ctx
+            .code_block_details
+            .iter()
+            .map(|block| &source[block.start..block.end])
+            .collect();
+        assert_eq!(blocks, ["    b\n"]);
+    }
+
+    #[test]
+    fn code_on_one_line_holds_no_links_or_images() {
+        for code in ["[a][ref]", "[ref][]", "[a][none]", "![a][ref]", "![a][none]", "[ref]"] {
+            let source =
+                format!("See {{{{< highlight md >}}}}{code}{{{{< /highlight >}}}} [b][ref] ![b][ref]\n\n[ref]: u\n");
+            let ctx = LintContext::new(&source, MarkdownFlavor::Standard, None);
+            assert_eq!(ctx.links().len(), 1, "{code}");
+            assert_eq!(ctx.images().len(), 1, "{code}");
+            assert!(ctx.unresolved_links().is_empty(), "{code}");
+            assert!(ctx.unresolved_images().is_empty(), "{code}");
+        }
+    }
+}

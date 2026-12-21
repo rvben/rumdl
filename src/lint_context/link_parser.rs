@@ -1,12 +1,13 @@
 use crate::config::MarkdownFlavor;
 use crate::utils::code_block_utils::CodeBlockUtils;
 use crate::utils::parser_options::rumdl_parser_options_for;
+use crate::utils::shortcode_utils::{MaskedBodies, body_prefix, has_highlight_tag, quote_depth};
 #[cfg(test)]
 use pulldown_cmark::BrokenLink;
 use pulldown_cmark::{CowStr, Event, LinkType, Tag, TagEnd};
 use regex::Regex;
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
 use super::document_parser::ParserDefinition;
@@ -536,6 +537,8 @@ fn is_literal_html_context(line_info: &LineInfo) -> bool {
 
 /// Contexts where a link-looking string must not enter the link index.
 pub(super) struct LinkExclusions<'a> {
+    /// See [`LintContext::parser_input`](super::LintContext::parser_input).
+    pub parser_input: &'a str,
     pub code_blocks: &'a [(usize, usize)],
     pub code_spans: &'a [(usize, usize)],
     pub container_targets: &'a [(usize, usize)],
@@ -661,6 +664,8 @@ pub(super) fn mkdocs_reference_label<'a>(line: &'a str, with_continuation: Optio
 /// empty URL and its references are links.
 struct ReferenceResolver<'c> {
     content: &'c str,
+    /// See [`LintContext::parser_input`](super::LintContext::parser_input).
+    parser_input: &'c str,
     lines: &'c [LineInfo],
     html_comment_ranges: &'c [crate::utils::skip_context::ByteRange],
     mdx: Option<&'c super::mdx::MdxContext>,
@@ -682,6 +687,7 @@ struct ReferenceResolver<'c> {
 impl<'c> ReferenceResolver<'c> {
     fn new(
         content: &'c str,
+        parser_input: &'c str,
         lines: &'c [LineInfo],
         html_comment_ranges: &'c [crate::utils::skip_context::ByteRange],
         mdx: Option<&'c super::mdx::MdxContext>,
@@ -689,6 +695,7 @@ impl<'c> ReferenceResolver<'c> {
     ) -> Self {
         Self {
             content,
+            parser_input,
             lines,
             html_comment_ranges,
             mdx,
@@ -774,9 +781,9 @@ impl<'c> ReferenceResolver<'c> {
         if parser_reported_missing || self.mdx.is_some() {
             return false;
         }
-        let parser = self
-            .parser
-            .get_or_init(|| pulldown_cmark::Parser::new_ext(self.content, rumdl_parser_options_for(self.content)));
+        let parser = self.parser.get_or_init(|| {
+            pulldown_cmark::Parser::new_ext(self.parser_input, rumdl_parser_options_for(self.parser_input))
+        });
         parser.reference_definitions().get(&collapse_label(label)).is_some()
     }
 }
@@ -795,6 +802,7 @@ pub(super) fn finalize_links_and_images<'a>(
     let mut positions = super::source_positions::SourcePositions::new(content, lines);
 
     let LinkExclusions {
+        parser_input,
         code_blocks,
         code_spans,
         container_targets,
@@ -802,7 +810,10 @@ pub(super) fn finalize_links_and_images<'a>(
         mdx,
     } = *exclusions;
 
-    let resolver = ReferenceResolver::new(content, lines, html_comment_ranges, mdx, flavor);
+    let resolver = ReferenceResolver::new(content, parser_input, lines, html_comment_ranges, mdx, flavor);
+    // The fallbacks below read the source, where the code of a `highlight`
+    // shortcode is not masked.
+    let is_highlighted = |start: usize| parser_input.as_bytes()[start] != content.as_bytes()[start];
     let mut unresolved_links: Vec<ParsedLink<'a>> = Vec::new();
     let mut unresolved_images: Vec<ParsedImage<'a>> = Vec::new();
 
@@ -942,7 +953,7 @@ pub(super) fn finalize_links_and_images<'a>(
             continue;
         }
 
-        if CodeBlockUtils::is_in_code_block(code_blocks, match_start) {
+        if CodeBlockUtils::is_in_code_block(code_blocks, match_start) || is_highlighted(match_start) {
             continue;
         }
 
@@ -1063,6 +1074,7 @@ pub(super) fn finalize_links_and_images<'a>(
         }
 
         if CodeBlockUtils::is_in_code_block(code_blocks, match_start)
+            || is_highlighted(match_start)
             || super::LintContext::binary_search_ranges(code_spans, match_start)
             || super::LintContext::binary_search_ranges(container_targets, match_start)
             || is_in_html_comment_ranges(html_comment_ranges, match_start)
@@ -1758,6 +1770,7 @@ fn mask_jinja_control_lines(content: &str, lines: &[LineInfo]) -> Option<String>
 /// before it.
 pub(super) fn parse_reference_defs(
     content: &str,
+    parser_input: &str,
     lines: &[LineInfo],
     flavor: MarkdownFlavor,
     parser_definitions: &[ParserDefinition],
@@ -1991,14 +2004,14 @@ pub(super) fn parse_reference_defs(
 
     if !unlisted.is_empty() {
         let starts: Vec<usize> = unlisted.iter().map(|&(_, start, _, _)| start).collect();
-        let mut definitions = parser_definitions_at(content, &starts);
+        let mut definitions = parser_definitions_at(parser_input, &starts);
         // Only a line outside a container is read once Jinja control lines are
         // masked: the parser has to read a deeper one as it is written.
         if unlisted
             .iter()
             .zip(&definitions)
             .any(|(&(_, _, _, deep), def)| def.is_none() && !deep)
-            && let Some(masked) = mask_jinja_control_lines(content, lines)
+            && let Some(masked) = mask_jinja_control_lines(parser_input, lines)
         {
             let missing: Vec<_> = unlisted
                 .iter()
@@ -2209,7 +2222,7 @@ pub(super) fn definition_candidates(
         .into_iter()
         .filter_map(|definition| {
             Some(DefinitionCandidate {
-                label: fold_label(written_label(content, definition.span.start)?),
+                label: fold_label(&written_label(content, definition.span.start)?),
                 definition,
             })
         })
@@ -2232,6 +2245,141 @@ pub(super) fn definition_candidates(
     candidates
 }
 
+/// Puts the code of `highlight` shortcodes back into the destinations, titles and
+/// labels the parser read from a document with that code masked.
+pub(super) struct MaskedLinks<'a> {
+    bodies: MaskedBodies<'a>,
+}
+
+impl<'a> MaskedLinks<'a> {
+    pub(super) fn new(bodies: MaskedBodies<'a>) -> Self {
+        Self { bodies }
+    }
+
+    fn target(
+        &self,
+        span: std::ops::Range<usize>,
+        dest: &str,
+        title: Option<&str>,
+    ) -> Option<(String, Option<String>)> {
+        let [dest, text] = self.bodies.restore(span, [dest, title.unwrap_or_default()])?;
+        Some((dest, title.map(|_| text)))
+    }
+
+    pub(super) fn restore_definitions(
+        &self,
+        definitions: &mut [ParserDefinition],
+        reference_defs: &mut [ReferenceDef],
+    ) {
+        for definition in definitions {
+            let title = definition.title.as_deref();
+            if let Some((dest, title)) = self.target(definition.span.clone(), &definition.dest, title) {
+                definition.dest = dest;
+                definition.title = title;
+            }
+        }
+        // The title of these is usually read from the source, unlike the destination,
+        // so each is looked for in its own part of the definition.
+        for def in reference_defs {
+            let title_start = def.title_byte_start.unwrap_or(def.byte_end);
+            if let Some([dest]) = self.bodies.restore(def.byte_offset..title_start, [&def.destination]) {
+                def.destination = dest;
+            }
+            if let Some(title) = &mut def.title
+                && let Some([text]) = self.bodies.restore(title_start..def.byte_end, [title])
+            {
+                *title = text;
+            }
+        }
+    }
+
+    /// Restore the IDs of footnote references, which are read as they are written.
+    pub(super) fn restore_footnotes(&self, references: &mut [FootnoteRef]) {
+        for reference in references {
+            let start = reference.byte_offset + "[^".len();
+            if let Some(id) = self.bodies.source_of(start, &reference.id) {
+                reference.id = id.to_string();
+            }
+        }
+    }
+
+    /// Restore links and images, whose `definitions` are restored already. Labels
+    /// with different code of the same length are one label to the parser, so a
+    /// label with code is resolved again, and a link without a definition of its own
+    /// moves to the unresolved ones.
+    pub(super) fn restore_links<'c>(
+        &self,
+        definitions: &[DefinitionCandidate],
+        links: &mut Vec<ParsedLink<'c>>,
+        unresolved_links: &mut Vec<ParsedLink<'c>>,
+        images: &mut Vec<ParsedImage<'c>>,
+        unresolved_images: &mut Vec<ParsedImage<'c>>,
+        clipped_labels: &mut [ClippedLabel<'_>],
+    ) {
+        let mut by_label: HashMap<&str, &ParserDefinition> = HashMap::new();
+        for DefinitionCandidate { label, definition } in definitions {
+            by_label.entry(label).or_insert(definition);
+        }
+        let restore_id = |span: std::ops::Range<usize>, id: &mut Option<Cow<'_, str>>| {
+            let restored = id.as_deref().and_then(|id| self.bodies.restore(span, [id]));
+            restored
+                .map(|[label]| *id = Some(Cow::Owned(label.to_lowercase())))
+                .is_some()
+        };
+        // Whether the link has a definition, if it needs one.
+        let restore = |mut span: std::ops::Range<usize>,
+                       url: &mut Cow<'_, str>,
+                       title: &mut Option<Cow<'_, str>>,
+                       id: &mut Option<Cow<'_, str>>| {
+            let has_code = restore_id(span.clone(), id);
+            if let Some(id) = id {
+                let definition = by_label.get(fold_label(id).as_str());
+                if has_code {
+                    let found = definition.map(|found| (found.dest.clone(), found.title.clone()));
+                    let (dest, text) = found.unwrap_or_default();
+                    *url = Cow::Owned(dest);
+                    *title = text.map(Cow::Owned);
+                    return definition.is_some();
+                }
+                let Some(definition) = definition else {
+                    // Without its definition, code in the target cannot be restored.
+                    return !has_highlight_tag(url) && !title.as_deref().is_some_and(has_highlight_tag);
+                };
+                span = definition.span.clone();
+            }
+            if let Some((dest, text)) = self.target(span, url, title.as_deref()) {
+                *url = Cow::Owned(dest);
+                *title = text.map(Cow::Owned);
+            }
+            true
+        };
+        for link in unresolved_links.iter_mut() {
+            restore_id(link.byte_offset..link.byte_end, &mut link.reference_id);
+        }
+        for image in unresolved_images.iter_mut() {
+            restore_id(image.byte_offset..image.byte_end, &mut image.reference_id);
+        }
+        unresolved_links.extend(links.extract_if(.., |link| {
+            let span = link.byte_offset..link.byte_end;
+            !restore(span, &mut link.url, &mut link.title, &mut link.reference_id)
+        }));
+        unresolved_links.sort_by_key(|link| link.byte_offset);
+        unresolved_images.extend(images.extract_if(.., |image| {
+            let span = image.byte_offset..image.byte_end;
+            !restore(span, &mut image.url, &mut image.title, &mut image.reference_id)
+        }));
+        unresolved_images.sort_by_key(|image| image.byte_offset);
+        for label in clipped_labels {
+            let is_image = label.image_url.is_some();
+            let mut url = label.image_url.take().unwrap_or_default();
+            let mut id = label.reference_id.take().map(Cow::Owned);
+            restore(label.span.clone(), &mut url, &mut None, &mut id);
+            label.image_url = is_image.then_some(url);
+            label.reference_id = id.map(Cow::into_owned);
+        }
+    }
+}
+
 /// Byte offset of the `[` opening the label of `def`.
 pub(super) fn definition_label_start(content: &str, def: &ReferenceDef) -> usize {
     let rest = &content[def.byte_offset..];
@@ -2239,15 +2387,27 @@ pub(super) fn definition_label_start(content: &str, def: &ReferenceDef) -> usize
 }
 
 /// The label of the definition whose `[` is at `start`, as written: up to
-/// the first unescaped `]`.
-fn written_label(content: &str, start: usize) -> Option<&str> {
+/// the first unescaped `]`, without the quote markers that hold its later lines.
+fn written_label(content: &str, start: usize) -> Option<Cow<'_, str>> {
     let rest = content.get(start..)?.strip_prefix('[')?;
     let mut escaped = false;
     for (i, c) in rest.char_indices() {
         match c {
             _ if escaped => escaped = false,
             '\\' => escaped = true,
-            ']' => return Some(&rest[..i]),
+            ']' => {
+                let label = &rest[..i];
+                if !label.contains('\n') {
+                    return Some(Cow::Borrowed(label));
+                }
+                let line_start = content[..start].rfind('\n').map_or(0, |newline| newline + 1);
+                let depth = quote_depth(&content[line_start..start]);
+                let lines = label.split('\n').enumerate().map(|(index, line)| match index {
+                    0 => line,
+                    _ => &line[body_prefix(line, depth)..],
+                });
+                return Some(Cow::Owned(lines.collect::<Vec<_>>().join("\n")));
+            }
             _ => {}
         }
     }

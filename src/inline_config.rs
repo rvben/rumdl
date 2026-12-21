@@ -3767,4 +3767,13 @@ Line 9\n";
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].rules, ["MD013"]);
     }
+
+    #[test]
+    fn a_directive_in_a_highlight_shortcode_on_one_line_is_not_validated() {
+        let directive = "<!-- rumdl-disable nonexistent-rule -->";
+        let shown = format!("# T\n\nWrite {{{{< highlight html >}}}}{directive}{{{{< /highlight >}}}} here.\n");
+        assert!(validate_inline_config_rules(&shown, MarkdownFlavor::Standard).is_empty());
+        let live = format!("# T\n\nWrite {directive} here.\n");
+        assert_eq!(validate_inline_config_rules(&live, MarkdownFlavor::Standard).len(), 1);
+    }
 }

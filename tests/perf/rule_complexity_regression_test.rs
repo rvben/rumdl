@@ -34,6 +34,7 @@ use rumdl_lib::rules::md013_line_length::md013_config::{MD013Config, ReflowMode}
 use rumdl_lib::rules::*;
 use rumdl_lib::types::LineLength;
 use rumdl_lib::utils::fix_utils::apply_warning_fixes;
+use rumdl_lib::utils::text_reflow::{ReflowOptions, reflow_line};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 #[cfg(not(unix))]
@@ -1269,6 +1270,82 @@ fn test_md063_nested_images_linear_complexity() {
         })
         .collect();
     assert_linear_complexity("MD063 nested images", &times, 3.0);
+}
+
+/// The body of a shortcode is masked once, however many others it holds, and a line
+/// is read once, however many shortcodes are on it.
+#[test]
+fn test_many_highlight_shortcodes_linear_complexity() {
+    let nested = |end: &str, count: usize| {
+        let opened = format!("{{{{< highlight c >}}}}{end}").repeat(count);
+        format!(
+            "# T\n\n{opened}{}",
+            format!("{{{{< /highlight >}}}}{end}").repeat(count)
+        )
+    };
+    let title = |count: usize| {
+        let codes = "{{< highlight c >}}a{{< /highlight >}} ".repeat(count);
+        format!("# T\n\n[a][r]\n\n[r]: http://e.com \"{codes}\"\n")
+    };
+    let side_by_side = |count: usize| {
+        let codes = "{{< highlight c >}}a{{< /highlight >}} ".repeat(count);
+        format!("# T\n\n{codes}\n")
+    };
+    assert_highlights_are_linear("nested on lines", |count| nested("\n", count));
+    assert_highlights_are_linear("nested on one line", |count| nested("", count));
+    assert_highlights_are_linear("nested around one line ending", |count| {
+        // Only this many make a scan for the line ending from each one stand out.
+        let count = 8 * count;
+        let opened = format!("{{{{< highlight c \"{}\" >}}}}", "o".repeat(100)).repeat(count);
+        let closed = "{{< /highlight >}}".repeat(count);
+        format!("# T\n\n{opened}\n{closed}\n")
+    });
+    let in_a_fence = |count: usize| {
+        let opened = "{{< highlight c >}}\n\n".repeat(count);
+        let closed = "{{< /highlight >}}\n".repeat(count);
+        format!("# T\n\n{opened}```text\n{closed}```\n")
+    };
+    let nested_in_a_fence = |count: usize| {
+        let opened = "{{< highlight c >}}\n".repeat(count);
+        let closed = "{{< /highlight >}}\n".repeat(count);
+        format!("# T\n\n```text\n{opened}{closed}```\n")
+    };
+    assert_highlights_are_linear("paired in an open fence", |count| {
+        let paired = "{{< highlight c >}}{{< /highlight >}} ".repeat(count);
+        format!("# T\n\n```text\n{paired}\n")
+    });
+    assert_highlights_are_linear("closed in a code span", |count| {
+        // Only this many make a scan of the span from each closing tag stand out.
+        let count = 8 * count;
+        let opened = "{{< highlight c >}}\n\n".repeat(count);
+        let closed = "{{< /highlight >}}".repeat(count);
+        format!("# T\n\n{opened}`{closed}`\n")
+    });
+    assert_highlights_are_linear("side by side", side_by_side);
+    assert_highlights_are_linear("closed in a fence", in_a_fence);
+    assert_highlights_are_linear("nested in a fence", nested_in_a_fence);
+    assert_highlights_are_linear("in a title", title);
+}
+
+fn assert_highlights_are_linear(name: &str, document: impl Fn(usize) -> String) {
+    let times: Vec<_> = [2000, 4000, 8000]
+        .into_iter()
+        .map(|count| {
+            let content = document(count);
+            let mut samples: Vec<_> = (0..5)
+                .map(|_| {
+                    let start = MeasurementClock::now();
+                    let ctx = LintContext::new(&content, MarkdownFlavor::Hugo, None);
+                    let elapsed = start.elapsed();
+                    std::hint::black_box(ctx);
+                    elapsed
+                })
+                .collect();
+            samples.sort();
+            samples[2]
+        })
+        .collect();
+    assert_linear_complexity(&format!("highlight shortcodes {name}"), &times, 3.0);
 }
 
 /// Dense code blocks inside one list item must not rescan all earlier lines

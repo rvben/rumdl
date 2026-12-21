@@ -760,7 +760,7 @@ impl Rule for MD095LinkConfusables {
         };
 
         let native = pulldown_cmark::Parser::new_ext(
-            ctx.content,
+            ctx.parser_input(),
             crate::utils::parser_options::rumdl_parser_options_for(ctx.content),
         );
         let native_definitions: Vec<_> = native

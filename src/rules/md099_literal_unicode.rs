@@ -120,7 +120,7 @@ impl Rule for MD099LiteralUnicode {
         }
         let mut in_code = false;
         let options = rumdl_parser_options_for(content);
-        for (event, span) in Parser::new_ext(content, options).into_offset_iter() {
+        for (event, span) in Parser::new_ext(ctx.parser_input(), options).into_offset_iter() {
             match event {
                 Event::Start(Tag::CodeBlock(_)) => in_code = true,
                 Event::End(TagEnd::CodeBlock) => in_code = false,

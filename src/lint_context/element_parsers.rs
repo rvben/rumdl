@@ -456,7 +456,10 @@ pub(super) fn build_code_spans_from_ranges(
 }
 
 /// Parse all math spans (inline $...$ and display $$...$$) using pulldown-cmark
-pub(super) fn parse_math_spans(content: &str, lines: &[LineInfo]) -> Vec<MathSpan> {
+///
+/// `content` is `source` with the code a parser must not read masked, at the same
+/// byte offsets. Columns count the characters of `source`.
+pub(super) fn parse_math_spans(source: &str, content: &str, lines: &[LineInfo]) -> Vec<MathSpan> {
     let mut math_spans = Vec::new();
 
     // Quick check - if no $ signs, no math spans
@@ -469,7 +472,7 @@ pub(super) fn parse_math_spans(content: &str, lines: &[LineInfo]) -> Vec<MathSpa
     options.insert(Options::ENABLE_MATH);
     let parser = Parser::new_ext(content, options).into_offset_iter();
 
-    let mut positions = SourcePositions::new(content, lines);
+    let mut positions = SourcePositions::new(source, lines);
     for (event, range) in parser {
         let (is_display, math_content) = match &event {
             Event::InlineMath(text) => (false, text.as_ref()),
@@ -518,7 +521,11 @@ pub(super) fn parse_math_spans(content: &str, lines: &[LineInfo]) -> Vec<MathSpa
 /// only under JSX-supporting flavors) are split out rather than dropped, so that
 /// HTML-specific rules keep ignoring them while rules that must look inside a
 /// component's opening tag (e.g. MD034 attribute URLs) can still consult them.
+///
+/// `content` is `source` with the code a parser must not read masked, at the same
+/// byte offsets. Columns count the characters of `source`.
 pub(super) fn parse_html_tags(
+    source: &str,
     content: &str,
     lines: &[LineInfo],
     code_blocks: &[(usize, usize)],
@@ -540,7 +547,7 @@ pub(super) fn parse_html_tags(
     let mut jsx_component_tags = Vec::new();
     let mut search_pos = 0;
     let mut next_gt = None;
-    let mut positions = SourcePositions::new(content, lines);
+    let mut positions = SourcePositions::new(source, lines);
 
     // Find each '<' and run the regex from that position instead of scanning full content
     while search_pos < content_len {
@@ -943,7 +950,7 @@ mod column_tests {
             let prefix = "é日本🙂\t".repeat(80);
             let content = format!("{prefix}$x + y$ {prefix}$z$\n\n$$\n{prefix}x + y\n$$\n").replace('\n', newline);
             let ctx = LintContext::new(&content, MarkdownFlavor::Standard, None);
-            let spans = parse_math_spans(&content, &ctx.lines);
+            let spans = parse_math_spans(&content, &content, &ctx.lines);
             assert_eq!(spans.len(), 3);
             assert_eq!(spans[0].content, "x + y");
             assert!(!spans[0].is_display);
@@ -970,7 +977,7 @@ mod column_tests {
                 .replace('\n', newline);
             for flavor in crate::format_proof::ALL_FLAVORS {
                 let ctx = LintContext::new(&content, flavor, None);
-                let (tags, jsx) = parse_html_tags(&content, &ctx.lines, &[], flavor);
+                let (tags, jsx) = parse_html_tags(&content, &content, &ctx.lines, &[], flavor);
                 assert_eq!(tags.len() + jsx.len(), 3, "{flavor:?}");
                 assert_eq!(jsx.len(), usize::from(flavor.supports_jsx()));
                 assert_eq!(tags[0].tag_name, "span");
