@@ -95,6 +95,18 @@ fn code_block_tools_parse_warning(display_path: &ConfigRef<'_>, error: &toml::de
     }
 }
 
+/// The error for an `extends` that is not a string.
+///
+/// Skipping the key would load the file without the settings it asked to inherit,
+/// which is what a missing target fails for as well. Only the TOML type is named,
+/// so the message is the same for a file whose contents may not be quoted back.
+fn extends_type_error(display_path: ConfigRef<'_>, found: &str) -> ConfigError {
+    ConfigError::ParseError(format!(
+        "{display_path}: `extends` takes the path of one config file as a string, found {found}. \
+         To inherit from several files, let each one extend the next."
+    ))
+}
+
 /// Parses pyproject.toml content and extracts the [tool.rumdl] section if present.
 pub(super) fn parse_pyproject_toml(
     content: &str,
@@ -118,9 +130,11 @@ pub(super) fn parse_pyproject_toml(
     if let Some(rumdl_config) = doc.get("tool").and_then(|t| t.get("rumdl"))
         && let Some(rumdl_table) = rumdl_config.as_table()
         && let Some(extends_val) = rumdl_table.get("extends")
-        && let Ok(extends_str) = String::deserialize(extends_val.clone())
     {
-        fragment.extends = Some(extends_str);
+        let extends_str = extends_val
+            .as_str()
+            .ok_or_else(|| extends_type_error(display_path, extends_val.type_str()))?;
+        fragment.extends = Some(extends_str.to_string());
     }
 
     // 1. Handle [tool.rumdl] and [tool.rumdl.global] sections
@@ -729,10 +743,10 @@ pub(super) fn parse_rumdl_toml(
     let file = Some(path.to_string());
 
     // Parse top-level `extends` key (not inside any section)
-    if let Some(extends_item) = doc.get("extends")
-        && let Some(extends_val) = extends_item.as_value()
-        && let Some(extends_str) = extends_val.as_str()
-    {
+    if let Some(extends_item) = doc.get("extends") {
+        let extends_str = extends_item
+            .as_str()
+            .ok_or_else(|| extends_type_error(display_path, extends_item.type_name()))?;
         fragment.extends = Some(extends_str.to_string());
     }
 

@@ -354,6 +354,8 @@ resolve and matches the path as written.
 
 Specifies a base configuration file to inherit settings from. The current config file's settings are merged on top of the base config.
 
+The value is the path of one file. Any other type, such as an array of paths, is an error. To inherit from several files, [chain them](#extends-chains).
+
 This is a **top-level key** (not inside `[global]`).
 
 **In `.rumdl.toml`:**
@@ -449,6 +451,8 @@ When config B extends config A:
 - **Union fields** (`extend-enable`, `extend-disable`): B's values accumulate with A's
 - **Unspecified fields**: A's values are kept
 - **Rule-specific settings**: B's `[MD007]` overrides A's `[MD007]` (per-key)
+
+<a id="extends-chains"></a>
 
 **Chains**:
 

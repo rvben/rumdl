@@ -4190,6 +4190,39 @@ disable = ["MD013"]
 }
 
 #[test]
+fn test_extends_that_is_not_a_string_is_an_error() {
+    let temp_dir = tempdir().unwrap();
+    fs::write(temp_dir.path().join("base.toml"), "[global]\ndisable = [\"MD013\"]\n").unwrap();
+
+    for (value, found) in [
+        (r#"["base.toml"]"#, "array"),
+        ("true", "boolean"),
+        (r#"{ path = "base.toml" }"#, "table"),
+    ] {
+        for (name, header) in [(".rumdl.toml", ""), ("pyproject.toml", "[tool.rumdl]\n")] {
+            let path = temp_dir.path().join(name);
+            fs::write(&path, format!("{header}extends = {value}\n")).unwrap();
+            let error = SourcedConfig::load_with_discovery(Some(path.to_str().unwrap()), None, true)
+                .expect_err("a config that cannot inherit what it asks for must not load")
+                .to_string();
+            assert!(
+                error.contains(name)
+                    && error.contains("`extends` takes the path of one config file")
+                    && error.contains(found),
+                "{name} with {value}: {error}"
+            );
+        }
+    }
+
+    // Control: the same target as a string is inherited.
+    let path = temp_dir.path().join(".rumdl.toml");
+    fs::write(&path, "extends = \"base.toml\"\n").unwrap();
+    let sourced = SourcedConfig::load_with_discovery(Some(path.to_str().unwrap()), None, true).unwrap();
+    let config: Config = sourced.into_validated_unchecked().into();
+    assert_eq!(config.global.disable, ["MD013"]);
+}
+
+#[test]
 fn test_extends_pyproject_toml() {
     // pyproject.toml with extends at [tool.rumdl] level
     let temp_dir = tempdir().unwrap();
