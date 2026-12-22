@@ -351,10 +351,12 @@ pub fn resolve_config_groups(
                     .unwrap_or(grouping_root);
                 match rumdl_config::SourcedConfig::load_sourced_for_path(&path, subconfig_root) {
                     Ok(mut sourced) => {
-                        // Layer inline `--config` overrides on top at CLI precedence
-                        // (as the global config does), then convert and apply the
-                        // flavor / gitignore overrides that take effect everywhere.
+                        // Layer inline `--config` overrides and the invocation-level
+                        // CLI overrides on top at CLI precedence (as the global config
+                        // does), then convert and apply the runtime overrides that take
+                        // effect everywhere.
                         crate::cli_config_override::apply_inline_overrides(&mut sourced, inline_overrides);
+                        crate::apply_cli_overrides(&mut sourced, args);
                         let validation =
                             rumdl_config::validate_config_sourced(&sourced, rumdl_config::default_registry());
                         let messages = sourced
