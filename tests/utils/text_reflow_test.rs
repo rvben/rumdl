@@ -2932,6 +2932,80 @@ mod issue_251_emphasis_continuation {
     }
 
     #[test]
+    fn semantic_merge_of_a_short_line_adds_no_space_between_cjk_characters() {
+        let options = |cjk_soft_break| ReflowOptions {
+            line_length: 40,
+            semantic_line_breaks: true,
+            cjk_soft_break,
+            ..Default::default()
+        };
+        let address = "https://example.com/docs/available-options";
+        for (start, cjk, expected) in [
+            (
+                "Available choices of options 甲、乙",
+                CjkSoftBreak::Join,
+                "Available choices of options 甲、乙",
+            ),
+            (
+                "Available choices (v1 only) 甲、乙",
+                CjkSoftBreak::Join,
+                "Available choices (v1 only) 甲、乙",
+            ),
+            // The author's own space stays.
+            (
+                "Available choices of options 甲、 乙",
+                CjkSoftBreak::Join,
+                "Available choices of options 甲、 乙",
+            ),
+            (
+                "Available choices of options 甲, b",
+                CjkSoftBreak::Join,
+                "Available choices of options 甲, b",
+            ),
+            (
+                "Available choices of options 甲、 乙",
+                CjkSoftBreak::Space,
+                "Available choices of options 甲、 乙",
+            ),
+        ] {
+            let lines = reflow_line(&format!("{start} {address}"), &options(cjk));
+            assert_eq!(
+                join_as_rendered(&lines, cjk),
+                format!("{expected} {address}"),
+                "{lines:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn semantic_merge_keeps_the_space_between_cjk_characters_in_a_code_span() {
+        let options = ReflowOptions {
+            line_length: 20,
+            semantic_line_breaks: true,
+            atomic_spans: false,
+            cjk_soft_break: CjkSoftBreak::Join,
+            ..Default::default()
+        };
+        assert_eq!(
+            reflow_line("Use `abcdefghijklmn甲 乙`", &options),
+            // With its space, the span is one column too wide to join again.
+            ["Use", "`abcdefghijklmn甲", "乙`"]
+        );
+    }
+
+    /// The text the lines render as, given how the renderer treats a soft break.
+    fn join_as_rendered(lines: &[String], cjk: CjkSoftBreak) -> String {
+        let is_cjk = |c: char| "甲乙、".contains(c);
+        lines.iter().fold(String::new(), |mut text, line| {
+            let joins = cjk == CjkSoftBreak::Join && text.ends_with(is_cjk) && line.starts_with(is_cjk);
+            if !text.is_empty() && !joins {
+                text.push(' ');
+            }
+            text + line
+        })
+    }
+
+    #[test]
     fn test_cjk_fullwidth_exclamation() {
         let options = ReflowOptions {
             line_length: 0,

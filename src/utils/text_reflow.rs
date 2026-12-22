@@ -6047,6 +6047,12 @@ fn reflow_elements_semantic(
     // Step 3: Merge very short trailing lines back into the previous line.
     // Word wrap can produce lines like "was" or "see" on their own, which reads poorly.
     let min_line_len = ((options.line_length as f64) * MIN_SPLIT_RATIO) as usize;
+    // A line break inside a code span renders as a space between any characters.
+    let breaks_in_code = if options.cjk_soft_break == CjkSoftBreak::Join {
+        lines_ending_in_code_span(&result.iter().map(String::as_str).collect::<Vec<_>>())
+    } else {
+        Vec::new()
+    };
     let mut merged: Vec<String> = Vec::with_capacity(result.len());
     for (index, line) in result.into_iter().enumerate() {
         // A label terminal ends at Markdown syntax rather than a punctuation
@@ -6068,7 +6074,15 @@ fn reflow_elements_semantic(
 
             if !prev_ends_at_sentence {
                 let prev = merged.last_mut().unwrap();
-                let combined = format!("{prev} {line}");
+                // The lines join as their break renders: with no space where a
+                // CJK-aware renderer shows none.
+                let in_code = breaks_in_code.get(index - 1).is_some_and(|&inside| inside);
+                let separator = if !in_code && soft_break_drops_cjk_space(prev, &line, options.cjk_soft_break) {
+                    ""
+                } else {
+                    " "
+                };
+                let combined = format!("{prev}{separator}{line}");
                 // Only merge if the combined line fits within the limit
                 if line_fits(&combined, options) {
                     *prev = combined;
