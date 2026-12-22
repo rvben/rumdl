@@ -473,7 +473,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 commands::completions::handle_completions(shell, list);
             }
             Commands::Clean => {
-                commands::clean::handle_clean(config_path.as_deref(), cli.no_config, cli.isolated);
+                commands::clean::handle_clean(config_path.as_deref(), cli.no_config || cli.isolated, &inline_overrides);
             }
             Commands::Version => {
                 commands::version::handle_version();

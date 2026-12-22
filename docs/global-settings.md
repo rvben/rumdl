@@ -1258,9 +1258,19 @@ Specifies the directory where rumdl stores cache files.
 [global]
 cache-dir = ".rumdl_cache"      # Default location
 # or
-cache-dir = "/tmp/rumdl-cache"  # Custom location
-# or
-cache-dir = "~/.cache/rumdl"    # Shared across projects
+cache-dir = "build/rumdl"       # Another directory in the project
+```
+
+A project's configuration can only place the cache inside the project. To keep
+it elsewhere, for example shared across projects, set `RUMDL_CACHE_DIR`, or pass
+`--cache-dir` to `rumdl check` or `rumdl fmt`. For projects without a rumdl
+configuration of their own, `cache-dir` in your
+[user configuration](configuration/index.md#user-level-configuration) works too:
+
+```toml
+# ~/.config/rumdl/rumdl.toml
+[global]
+cache-dir = "~/.cache/rumdl"
 ```
 
 See [Paths and the Home Directory](#paths-and-the-home-directory). A relative
@@ -1273,6 +1283,9 @@ current working directory instead of the config file's directory.
 
 - Cache files are stored in this directory
 - Directory is created automatically if it doesn't exist
+- A location outside the project is not used when the project's configuration names it or a symlink in the project leads to it
+- In that case `rumdl check` prints a configuration warning and runs without a cache, and `rumdl clean` exits with an error
+- Pruning after an upgrade and `rumdl clean` remove only files rumdl created, so other files in the directory are kept
 - Each file's cache entry is based on its content hash and the flavor it is linted as
 
 **Usage Notes**:

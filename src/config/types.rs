@@ -927,7 +927,8 @@ pub struct GlobalConfig {
 
     /// Directory to store cache files (default: .rumdl_cache).
     /// A leading `~/` expands to the home directory; a relative path resolves
-    /// against the project root.
+    /// against the project root. A project's configuration can only name a
+    /// directory inside the project; user configuration can name any.
     /// Can also be set via --cache-dir CLI flag or RUMDL_CACHE_DIR environment variable
     #[serde(default, alias = "cache_dir", skip_serializing_if = "Option::is_none")]
     pub cache_dir: Option<String>,

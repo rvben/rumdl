@@ -207,6 +207,14 @@ fn apply_top_level_entry(
             for (gk, gv) in globals {
                 apply_global_override(sourced, gk, gv);
             }
+        } else {
+            report_unusable_override(
+                sourced,
+                format!(
+                    "--config: expected a table for '{top_key}', got {}. The global settings were left as configured.",
+                    toml_value_kind(top_value)
+                ),
+            );
         }
         return;
     }

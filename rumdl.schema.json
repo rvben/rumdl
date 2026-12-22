@@ -195,14 +195,14 @@
       "default": "text"
     },
     "cache-dir": {
-      "description": "Directory to store cache files (default: .rumdl_cache).\nA leading `~/` expands to the home directory; a relative path resolves\nagainst the project root.\nCan also be set via --cache-dir CLI flag or RUMDL_CACHE_DIR environment variable",
+      "description": "Directory to store cache files (default: .rumdl_cache).\nA leading `~/` expands to the home directory; a relative path resolves\nagainst the project root. A project's configuration can only name a\ndirectory inside the project; user configuration can name any.\nCan also be set via --cache-dir CLI flag or RUMDL_CACHE_DIR environment variable",
       "type": [
         "string",
         "null"
       ]
     },
     "cache_dir": {
-      "description": "Directory to store cache files (default: .rumdl_cache).\nA leading `~/` expands to the home directory; a relative path resolves\nagainst the project root.\nCan also be set via --cache-dir CLI flag or RUMDL_CACHE_DIR environment variable",
+      "description": "Directory to store cache files (default: .rumdl_cache).\nA leading `~/` expands to the home directory; a relative path resolves\nagainst the project root. A project's configuration can only name a\ndirectory inside the project; user configuration can name any.\nCan also be set via --cache-dir CLI flag or RUMDL_CACHE_DIR environment variable",
       "type": [
         "string",
         "null"
@@ -1513,7 +1513,7 @@
           "default": false
         },
         "cache-dir": {
-          "description": "Directory to store cache files (default: .rumdl_cache).\nA leading `~/` expands to the home directory; a relative path resolves\nagainst the project root.\nCan also be set via --cache-dir CLI flag or RUMDL_CACHE_DIR environment variable",
+          "description": "Directory to store cache files (default: .rumdl_cache).\nA leading `~/` expands to the home directory; a relative path resolves\nagainst the project root. A project's configuration can only name a\ndirectory inside the project; user configuration can name any.\nCan also be set via --cache-dir CLI flag or RUMDL_CACHE_DIR environment variable",
           "type": [
             "string",
             "null"

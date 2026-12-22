@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- Repository configuration or symlinks could make rumdl delete or overwrite files outside the repository ([GHSA-295v-wm9h-qg3w](https://github.com/rvben/rumdl/security/advisories/GHSA-295v-wm9h-qg3w)). A project's `cache-dir` must now be inside the project. `--cache-dir`, `RUMDL_CACHE_DIR` and user configuration can still name any location. Reported privately by [lawswit](https://github.com/lawswit).
+
 ## [0.4.3](https://github.com/rvben/rumdl/compare/v0.4.2...v0.4.3) - 2026-12-20
 
 ### Added
