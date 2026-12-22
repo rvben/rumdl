@@ -2041,7 +2041,7 @@ fn sentence_structure(text: &str, defined_references: Option<&HashSet<String>>) 
     // opens with one of these. Emphasis needs the parse as well: its openers
     // identify step labels, and its closers determine CJK sentence boundaries.
     // Plain prose skips the parse entirely.
-    let holds_construct = text.contains(['`', '[', '<', '$']);
+    let holds_construct = text.contains(['`', '[', '<', '$']) || text.contains("{{%");
     let holds_emphasis = text.contains(['*', '_', '~']);
     if !holds_construct && !holds_emphasis {
         return NestedStructure {
@@ -8065,6 +8065,8 @@ mod tests {
             "Prefix $$x. Y$$ tail. Next sentence.",
             "Prefix <span title=\"A. B\">x</span> tail. Next sentence.",
             "Prefix `code. Still code` tail. Next sentence.",
+            "Prefix {{% note \"A. B\" %}} tail. Next sentence.",
+            "Prefix {{< note \"A. B\" >}} tail. Next sentence.",
         ];
         for text in cases {
             let sentences = split_into_sentences(text, None, true, CjkSoftBreak::Space);

@@ -625,6 +625,32 @@ fn write(dir: &tempfile::TempDir, content: &str) -> std::path::PathBuf {
 }
 
 #[test]
+fn a_shortcode_is_kept_whole_when_sentences_are_split() {
+    let dir = tempdir().unwrap();
+    let config = dir.path().join("rumdl.toml");
+    fs::write(&config, "[MD013]\nreflow = true\nreflow-mode = \"sentence-per-line\"\n").unwrap();
+    for shortcode in [
+        "{{% note \"A. B! C\" %}}",
+        "{{< note \"A. B! C\" >}}",
+        "{{% highlight c %}}a. B! C? D{{% /highlight %}}",
+        "{{< highlight c >}}a. B! C? D{{< /highlight >}}",
+    ] {
+        let path = write(&dir, &format!("# Title\n\nSee {shortcode} here. Next one.\n"));
+        let output = Command::new(env!("CARGO_BIN_EXE_rumdl"))
+            .args(["fmt", "--no-cache", "--config"])
+            .arg(&config)
+            .arg(&path)
+            .output()
+            .expect("run rumdl fmt");
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            format!("# Title\n\nSee {shortcode} here.\nNext one.\n")
+        );
+    }
+}
+
+#[test]
 fn an_indented_block_after_a_highlight_body_is_still_code() {
     let source =
         "# Title\n\n{{< highlight c >}}\n\n    a  b\n    {{< /highlight >}}\n\n    x  =  2;\n    #y\n\n##After\n";
