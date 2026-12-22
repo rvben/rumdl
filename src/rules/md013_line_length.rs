@@ -3536,12 +3536,12 @@ impl MD013LineLength {
                 enum LineType {
                     Content(String, usize),           // content and 1-indexed line number
                     CodeBlock(String, usize),         // content and original indent
-                    SemanticLine(String), // Lines starting with NOTE:, WARNING:, etc that should stay separate
-                    SnippetLine(String),  // MkDocs Snippets delimiters (-8<-) that must stay on their own line
-                    DivMarker(String),    // Quarto/Pandoc div markers (::: opening or closing)
+                    SemanticLine(String, usize), // NOTE:, WARNING:, etc that should stay separate, and original indent
+                    SnippetLine(String, usize), // MkDocs Snippets delimiter (-8<-) on its own line, and original indent
+                    DivMarker(String, usize),   // Quarto/Pandoc div marker (::: opening or closing) and original indent
                     AdmonitionHeader(String, usize), // header text (e.g. "!!! note") and original indent
                     AdmonitionContent(String, usize), // body content text and original indent
-                    Table(String, usize), // GFM table row, preserved verbatim with original indent
+                    Table(String, usize),       // GFM table row, preserved verbatim with original indent
                     Empty,
                 }
 
@@ -3816,7 +3816,7 @@ impl MD013LineLength {
                             // Check if this is a div marker (::: opening or closing)
                             // These must be preserved on their own line, not merged into paragraphs
                             else if line_info.is_div_marker {
-                                list_item_lines.push(LineType::DivMarker(content));
+                                list_item_lines.push(LineType::DivMarker(content, indent));
                             }
                             // A fence marker opens or closes a code block, a
                             // heading is a block of its own, its setext text lines
@@ -3841,12 +3841,12 @@ impl MD013LineLength {
                             }
                             // Check if this is a semantic line (NOTE:, WARNING:, etc.).
                             else if is_semantic_line(&content) {
-                                list_item_lines.push(LineType::SemanticLine(content));
+                                list_item_lines.push(LineType::SemanticLine(content, indent));
                             }
                             // Check if this is a snippet block delimiter (-8<- or --8<--)
                             // These must be preserved on their own lines for MkDocs Snippets extension
                             else if is_snippet_block_delimiter(&content) {
-                                list_item_lines.push(LineType::SnippetLine(content));
+                                list_item_lines.push(LineType::SnippetLine(content, indent));
                             }
                             // Check if this is a GFM table row. Tables nested inside list
                             // items must be preserved verbatim — joining them with prose
@@ -4057,9 +4057,9 @@ impl MD013LineLength {
                             builder.feed_content(content, ctx.lines[line_num - 1].indent)
                         }
                         LineType::CodeBlock(content, indent) => builder.feed_code_line(content, *indent),
-                        LineType::SemanticLine(content) => builder.feed_semantic_line(content),
-                        LineType::SnippetLine(content) => builder.feed_snippet_line(content),
-                        LineType::DivMarker(content) => builder.feed_div_marker(content),
+                        LineType::SemanticLine(content, indent) => builder.feed_semantic_line(content, *indent),
+                        LineType::SnippetLine(content, indent) => builder.feed_snippet_line(content, *indent),
+                        LineType::DivMarker(content, indent) => builder.feed_div_marker(content, *indent),
                         LineType::AdmonitionHeader(header_text, indent) => {
                             builder.feed_admonition_header(header_text, *indent)
                         }
@@ -4355,7 +4355,29 @@ impl MD013LineLength {
                     }
                     _ => indent_size,
                 };
-                let expected_indent = " ".repeat(indent_size);
+                // Python-Markdown keeps a block after a blank line in the item only
+                // at its four-column continuation indent, while the lines under the
+                // marker may sit at the marker's width. A later block written that
+                // deep therefore stays there when the first paragraph's lines set a
+                // shallower indentation.
+                let block_indent = |block: &Block| -> usize {
+                    let source_indent = match block {
+                        Block::Paragraph { lines, .. } => lines.first().map(|(_, number)| ctx.lines[number - 1].indent),
+                        Block::SemanticLine { indent, .. }
+                        | Block::SnippetLine { indent, .. }
+                        | Block::DivMarker { indent, .. } => Some(*indent),
+                        Block::Code { .. } | Block::Html { .. } | Block::Table { .. } | Block::Admonition { .. } => {
+                            None
+                        }
+                    };
+                    if ctx.flavor.requires_strict_list_indent()
+                        && source_indent.is_some_and(|indent| indent >= min_continuation_indent)
+                    {
+                        indent_size.max(min_continuation_indent)
+                    } else {
+                        indent_size
+                    }
+                };
 
                 // A colon-led line with a line of its paragraph before it opens a
                 // definition and makes the item a definition list. Joining the
@@ -4378,7 +4400,7 @@ impl MD013LineLength {
                 // the prefix and the hard break it is emitted with: the marker
                 // for the first run of the item, the continuation indent for the
                 // others.
-                let run_fits_on_one_line = |segment: &[(String, usize)], starts_item: bool| -> bool {
+                let run_fits_on_one_line = |segment: &[(String, usize)], prefix_width: usize| -> bool {
                     if config.line_length.is_unlimited() {
                         return true;
                     }
@@ -4410,11 +4432,6 @@ impl MD013LineLength {
                         &defined_references,
                     ))
                     .to_string();
-                    let prefix_width = if starts_item {
-                        self.calculate_string_length(&marker)
-                    } else {
-                        indent_size
-                    };
                     self.calculate_effective_length(&joined) + prefix_width + hard_break_width
                         <= config.line_length.get()
                 };
@@ -4560,18 +4577,23 @@ impl MD013LineLength {
 
                     // Reflow each block (paragraphs only, preserve code blocks)
                     // When line_length = 0 (no limit), use a very large value for reflow
-                    let reflow_line_length = if config.line_length.is_unlimited() {
-                        usize::MAX
-                    } else {
-                        config.line_length.get().saturating_sub(indent_size).max(1)
+                    let reflow_line_length = |indent: usize| {
+                        if config.line_length.is_unlimited() {
+                            usize::MAX
+                        } else {
+                            config.line_length.get().saturating_sub(indent).max(1)
+                        }
                     };
-                    let mut reflow_options = Self::reflow_options(ctx, config, reflow_line_length);
+                    let mut reflow_options = Self::reflow_options(ctx, config, reflow_line_length(indent_size));
 
                     let mut result: Vec<String> = Vec::new();
                     let mut selection = selected.map(|_| layout::ListSelection::default());
                     let mut is_first_block = true;
 
                     for (block_idx, block) in blocks.iter().enumerate() {
+                        let block_indent = block_indent(block);
+                        let expected_indent = " ".repeat(block_indent);
+                        reflow_options.line_length = reflow_line_length(block_indent);
                         let separate_next = |result: &mut Vec<String>| {
                             if blocks.get(block_idx + 1).is_some_and(Block::wants_preceding_blank)
                                 && result.last().is_none_or(|line| !line.is_empty())
@@ -4667,7 +4689,14 @@ impl MD013LineLength {
                                         if (segment_text.is_empty() && hard_break_type.is_some())
                                             || (config.reflow_mode == ReflowMode::SentencePerLine
                                                 && segment.len() > 1
-                                                && !run_fits_on_one_line(segment, starts_item)
+                                                && !run_fits_on_one_line(
+                                                    segment,
+                                                    if starts_item {
+                                                        self.calculate_string_length(&marker)
+                                                    } else {
+                                                        block_indent
+                                                    },
+                                                )
                                                 && split_into_sentences_with_link_text(
                                                     &segment_text,
                                                     Some(&defined_references),
@@ -4809,6 +4838,7 @@ impl MD013LineLength {
                                 content,
                                 has_preceding_blank,
                                 has_following_blank,
+                                ..
                             } => {
                                 // Preserve semantic lines (NOTE:, WARNING:, etc.) as-is on their own line.
                                 // Without a blank line around it the marker line continues the

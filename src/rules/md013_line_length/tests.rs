@@ -12695,3 +12695,137 @@ fn front_matter_non_finite_numbers_do_not_disable_wrapping() {
         assert_front_matter_idempotent(&rule, &fixed);
     }
 }
+
+/// Fix `input` in the MkDocs flavor, and require the result to be stable.
+fn mkdocs_reflow(input: &str, mode: ReflowMode, line_length: usize) -> String {
+    let rule = MD013LineLength::from_config_struct(MD013Config {
+        line_length: crate::types::LineLength::new(line_length),
+        reflow: true,
+        reflow_mode: mode,
+        ..Default::default()
+    });
+    let fix = |text: &str| {
+        let ctx = LintContext::new(text, MarkdownFlavor::MkDocs, None);
+        rule.fix(&ctx).unwrap()
+    };
+    let fixed = fix(input);
+    assert_eq!(fix(&fixed), fixed, "{mode:?} is not stable for {input:?}");
+    fixed
+}
+
+/// PyMdown reads this header, so the line stays whole and its body stays below it.
+#[test]
+fn a_details_header_with_only_a_title_keeps_its_body() {
+    for header in ["??? \"Title\"", "???+ \"Title\""] {
+        for mode in [ReflowMode::SemanticLineBreaks, ReflowMode::SentencePerLine] {
+            assert_eq!(
+                mkdocs_reflow(&format!("{header}\n    One. Two.\n"), mode, 80),
+                format!("{header}\n    One.\n    Two.\n"),
+                "{mode:?}"
+            );
+            let block = format!("{header}\n\n    /// html | pre\n    One. Two.\n    ///\n");
+            assert_eq!(mkdocs_reflow(&block, mode, 80), block, "{mode:?}");
+        }
+    }
+}
+
+/// The modes that keep the indentation the author gave the lines under the
+/// marker.
+const INDENT_KEEPING_MODES: [ReflowMode; 3] = [
+    ReflowMode::SemanticLineBreaks,
+    ReflowMode::SentencePerLine,
+    ReflowMode::SentencePack,
+];
+
+/// Python-Markdown ends an item at a paragraph after a blank line that is
+/// indented less than four columns, whatever the lines under the marker use.
+#[test]
+fn mkdocs_list_paragraph_after_a_blank_line_keeps_its_four_column_indent() {
+    for between in [
+        "",
+        "    | A |\n    | - |\n    | b |\n\n",
+        "    ```text\n    code\n    ```\n\n",
+    ] {
+        for (marker, indent) in [("- ", "  "), ("1. ", "   ")] {
+            let input = format!(
+                "{marker}First paragraph. It\n{indent}continues here.\n\n{between}    Second paragraph. It\n    goes on.\n"
+            );
+            for mode in [ReflowMode::SemanticLineBreaks, ReflowMode::SentencePerLine] {
+                assert_eq!(
+                    mkdocs_reflow(&input, mode, 80),
+                    format!(
+                        "{marker}First paragraph.\n{indent}It continues here.\n\n{between}    Second paragraph.\n    It goes on.\n"
+                    ),
+                    "{mode:?}"
+                );
+            }
+        }
+    }
+}
+
+/// A paragraph wraps, and is judged to fit, at the indentation it is written
+/// with.
+#[test]
+fn mkdocs_list_paragraph_wraps_at_the_indent_it_is_written_with() {
+    // Two sentences of 14 and 15 columns are 30 joined: they share a line of
+    // 32 columns at an indentation of two and not at four.
+    assert_eq!(
+        mkdocs_reflow(
+            "- One two\n  three.\n\n    Aaaa bbbb ccc. Dddd eeee ffff.\n",
+            ReflowMode::SentencePack,
+            32
+        ),
+        "- One two three.\n\n    Aaaa bbbb ccc.\n    Dddd eeee ffff.\n"
+    );
+    // A sentence of 30 columns that does not fit on a line keeps the author's
+    // lines, and one of 28 is joined.
+    assert_eq!(
+        mkdocs_reflow(
+            "- One two\n  three.\n\n    Aaaa bbbb cccc dddd eeee\n    ffff.\n",
+            ReflowMode::SentencePerLine,
+            32
+        ),
+        "- One two three.\n\n    Aaaa bbbb cccc dddd eeee\n    ffff.\n"
+    );
+    assert_eq!(
+        mkdocs_reflow(
+            "- One two\n  three.\n\n    Aaaa bbbb cccc dddd eeee\n    f.\n",
+            ReflowMode::SentencePerLine,
+            32
+        ),
+        "- One two three.\n\n    Aaaa bbbb cccc dddd eeee f.\n"
+    );
+}
+
+/// The lines kept on their own move with the block they open, not with the
+/// first paragraph.
+#[test]
+fn mkdocs_list_marker_lines_after_a_blank_line_keep_their_four_column_indent() {
+    for line in ["NOTE: read this.", "--8<-- \"part.md\"", "::: package.module"] {
+        for mode in INDENT_KEEPING_MODES {
+            let input = format!("- First paragraph\n  goes on.\n\n    {line}\n");
+            assert_eq!(
+                mkdocs_reflow(&input, mode, 80),
+                format!("- First paragraph goes on.\n\n    {line}\n"),
+                "{mode:?}"
+            );
+        }
+    }
+}
+
+/// Outside the strict flavors a later paragraph is written at the indentation
+/// of the first one's lines, where it is the item's as well.
+#[test]
+fn standard_list_paragraphs_share_the_first_paragraph_indent() {
+    let rule = MD013LineLength::from_config_struct(MD013Config {
+        reflow: true,
+        reflow_mode: ReflowMode::SemanticLineBreaks,
+        ..Default::default()
+    });
+    let input = "- First paragraph. It\n  continues here.\n\n    Second paragraph. More.\n";
+    let ctx = LintContext::new(input, MarkdownFlavor::Standard, None);
+    assert_eq!(
+        rule.fix(&ctx).unwrap(),
+        "- First paragraph.\n  It continues here.\n\n  Second paragraph.\n  More.\n"
+    );
+}
