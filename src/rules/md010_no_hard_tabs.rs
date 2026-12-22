@@ -22,6 +22,18 @@ struct CodeLine {
     prefix_end: Option<usize>,
 }
 
+/// The language of a labelled code block, for a line inside it.
+struct CodeLanguage {
+    /// As written in the info string, shared by every line of the block.
+    label: std::rc::Rc<str>,
+    /// Blockquote markers before the opening fence.
+    quotes: usize,
+    /// Column the block's containers indent the line to, counted from the text
+    /// of the innermost blockquote. `None` on the lines of the fences themselves,
+    /// where no leading whitespace is code.
+    fence_column: Option<usize>,
+}
+
 impl MD010NoHardTabs {
     pub fn new(spaces_per_tab: usize) -> Self {
         Self {
@@ -212,29 +224,119 @@ impl MD010NoHardTabs {
         std::borrow::Cow::Borrowed(info.split_whitespace().next().unwrap_or(""))
     }
 
-    /// Lines (1-indexed) belonging to a code block whose language is listed in
-    /// `ignore-code-languages`.
+    /// The language a message can name for a fence, or `None` when its info
+    /// string holds none, such as an attribute list without a class.
+    fn named_language(info_string: &str, flavor: crate::config::MarkdownFlavor) -> Option<std::borrow::Cow<'_, str>> {
+        use crate::utils::fence_language::{FenceLanguage, classify};
+        let label = match classify(info_string, flavor) {
+            FenceLanguage::Missing | FenceLanguage::Exempt => return None,
+            // A MyST code directive takes the language as its argument.
+            FenceLanguage::CodeSyntax if flavor.supports_myst_directives() => {
+                let (_, argument) = info_string.split_once('}')?;
+                std::borrow::Cow::Borrowed(argument.split_whitespace().next()?)
+            }
+            FenceLanguage::CodeSyntax | FenceLanguage::Language => Self::fence_language(info_string, flavor),
+        };
+        (!label.is_empty() && !label.starts_with('{')).then_some(label)
+    }
+
+    /// Column where the text of a line's innermost blockquote begins, given how
+    /// many markers the line opens with: past the last marker and the one column
+    /// of whitespace that may follow it. 0 without a blockquote.
+    fn quote_text_column(line: &str, quotes: usize) -> usize {
+        let Some((marker, _)) = quotes.checked_sub(1).and_then(|last| line.match_indices('>').nth(last)) else {
+            return 0;
+        };
+        let after = marker + 1;
+        Self::columns_spanned(line, 0, after) + usize::from(line[after..].starts_with([' ', '\t']))
+    }
+
+    /// The first of `lines` that closes the fence `opener` starts and has a tab
+    /// after its marker.
+    ///
+    /// CommonMark lets tabs follow a closing fence. The parser allows spaces only
+    /// and runs the block on past such a line, over prose and other blocks. The
+    /// lines after it are therefore not known to be in the opener's language. They
+    /// can still hold code of their own, which only the parser's range protects,
+    /// so this decides what a message names and never what is ignored.
+    fn tab_terminated_closer(
+        ctx: &crate::lint_context::LintContext,
+        lines: std::ops::RangeInclusive<usize>,
+        opener: &str,
+        enclosing: &[crate::utils::code_block_utils::Enclosure],
+    ) -> Option<usize> {
+        let marker = opener.chars().next().filter(|c| matches!(c, '`' | '~'))?;
+        let width = opener.len() - opener.trim_start_matches(marker).len();
+        lines.into_iter().find(|&line| {
+            let text = ctx.content[ctx.line_offsets[line]..].lines().next().unwrap_or("");
+            if !text.ends_with([' ', '\t']) {
+                return false;
+            }
+            let Some((indent, Some(fence_start))) =
+                crate::utils::code_block_utils::strip_enclosure(text, enclosing).map(|rest| rest.indent(text))
+            else {
+                return false;
+            };
+            let fence = &text[fence_start..];
+            let after = fence.trim_start_matches(marker);
+            // Four columns into its container, it is code.
+            indent < 4
+                && fence.len() - after.len() >= width
+                && after.contains('\t')
+                && after.trim_matches([' ', '\t']).is_empty()
+        })
+    }
+
+    /// A label as the message shows it. A fence can hold a label of any length,
+    /// and every tab in its block repeats it.
+    fn displayed_label(label: &str) -> std::borrow::Cow<'_, str> {
+        const MAX_CHARS: usize = 40;
+        match label.char_indices().nth(MAX_CHARS) {
+            Some((end, _)) => format!("{}...", &label[..end]).into(),
+            None => label.into(),
+        }
+    }
+
+    /// The key two labels of the same language share.
+    fn language_key(label: &str) -> String {
+        crate::linguist_data::resolve_canonical(label)
+            .unwrap_or(label)
+            .to_ascii_lowercase()
+    }
+
+    /// The language of each line (1-indexed) in a labelled code block, and the
+    /// lines in a block whose language is listed in `ignore-code-languages`.
     ///
     /// Covers CommonMark fences plus the Azure DevOps colon fences the parser
-    /// never sees. An indented code block has no info string and can never match.
-    fn ignored_language_lines(&self, ctx: &crate::lint_context::LintContext) -> std::collections::HashSet<usize> {
+    /// never sees. An indented code block has no info string and no entry. A
+    /// colon fence can hold a CommonMark fence: the inner language names the
+    /// line, and either one can ignore it.
+    fn code_languages(
+        &self,
+        ctx: &crate::lint_context::LintContext,
+    ) -> (
+        std::collections::HashMap<usize, CodeLanguage>,
+        std::collections::HashSet<usize>,
+    ) {
+        let mut languages = std::collections::HashMap::new();
         let mut ignored = std::collections::HashSet::new();
-
-        let language_key = |label: &str| {
-            crate::linguist_data::resolve_canonical(label)
-                .unwrap_or(label)
-                .to_ascii_lowercase()
-        };
         let ignored_languages: std::collections::HashSet<_> = self
             .config
             .ignore_code_languages
             .iter()
-            .map(|listed| language_key(listed))
+            .map(|listed| Self::language_key(listed))
             .collect();
 
         for detail in ctx.code_block_details.iter().chain(ctx.colon_fence_details()) {
-            let label = Self::fence_language(&detail.info_string, ctx.flavor);
-            if label.is_empty() || !ignored_languages.contains(&language_key(&label)) {
+            let word = Self::fence_language(&detail.info_string, ctx.flavor);
+            let label = Self::named_language(&detail.info_string, ctx.flavor);
+            // A name the message gives can always be listed.
+            let is_ignored = !ignored_languages.is_empty()
+                && [Some(&word), label.as_ref()]
+                    .into_iter()
+                    .flatten()
+                    .any(|name| !name.is_empty() && ignored_languages.contains(&Self::language_key(name)));
+            if label.is_none() && !is_ignored {
                 continue;
             }
 
@@ -247,12 +349,43 @@ impl MD010NoHardTabs {
                 .line_offsets
                 .partition_point(|&off| off <= end_byte)
                 .saturating_sub(1);
+            let opener_start = ctx.line_offsets[start_line];
+            let opener = ctx.content[opener_start..].lines().next().unwrap_or("");
+            // Only containers and indentation come before a fence. A footnote indents
+            // its later lines by four columns, however wide its label is.
+            let mut fence_start = detail.start - opener_start;
+            fence_start += opener[fence_start..].len() - opener[fence_start..].trim_start_matches([' ', '\t']).len();
+            let prefix = &opener[..fence_start];
+            let prefix = crate::utils::code_block_utils::continuation_of_footnote_labels(
+                prefix,
+                prefix.match_indices("[^").map(|(start, _)| start),
+            );
+            let quotes = prefix.matches('>').count();
+            let fence_column = Self::columns_spanned(&prefix, 0, prefix.len())
+                .saturating_sub(Self::quote_text_column(&prefix, quotes));
+            let closer = Self::tab_terminated_closer(
+                ctx,
+                start_line + 1..=end_line,
+                &opener[fence_start..],
+                &detail.enclosing,
+            );
+            let (named_end, closed) = closer.map_or((end_line, detail.closed), |line| (line, true));
+            let label: Option<std::rc::Rc<str>> = label.map(|label| Self::displayed_label(&label).into());
             for line in start_line..=end_line {
-                ignored.insert(line + 1);
+                if let Some(label) = label.as_ref().filter(|_| line <= named_end) {
+                    languages.entry(line + 1).or_insert_with(|| CodeLanguage {
+                        label: std::rc::Rc::clone(label),
+                        quotes,
+                        fence_column: (line > start_line && !(closed && line == named_end)).then_some(fence_column),
+                    });
+                }
+                if is_ignored {
+                    ignored.insert(line + 1);
+                }
             }
         }
 
-        ignored
+        (languages, ignored)
     }
 
     /// Runs of consecutive tabs as `(start, end)` byte offsets into `line`.
@@ -331,16 +464,17 @@ impl Rule for MD010NoHardTabs {
             std::collections::HashMap::new()
         };
 
-        let ignored_lines = if self.config.code_blocks && !self.config.ignore_code_languages.is_empty() {
-            self.ignored_language_lines(ctx)
+        let (code_languages, ignored_lines) = if self.config.code_blocks {
+            self.code_languages(ctx)
         } else {
-            std::collections::HashSet::new()
+            Default::default()
         };
 
         for filtered_line in filtered {
             if ignored_lines.contains(&filtered_line.line_num) {
                 continue;
             }
+            let language = code_languages.get(&filtered_line.line_num);
             let line_num = filtered_line.line_num - 1;
             let line = filtered_line.content;
 
@@ -442,31 +576,44 @@ impl Rule for MD010NoHardTabs {
                 let (start_line, start_col, end_line, end_col) =
                     calculate_match_range(line_num + 1, line, start_pos, end_pos - start_pos);
 
+                // Names the block, so a file holding several shows which one it is.
+                // A leading tab that ends at or before the fence's column is the
+                // indentation of the block's container, not of its code.
+                let place = language
+                    .filter(|language| {
+                        !(is_structural || line.trim().is_empty())
+                            || language.fence_column.is_some_and(|column| {
+                                Self::columns_spanned(line, 0, end_pos)
+                                    > Self::quote_text_column(line, language.quotes) + column
+                            })
+                    })
+                    .map_or_else(String::new, |language| format!(" in \"{}\" code block", language.label));
+
                 let message = if is_trailing_run {
                     "Found trailing tab, remove it".to_string()
                 } else if line.trim().is_empty() {
                     if tab_count == 1 {
-                        "Empty line contains tab".to_string()
+                        format!("Empty line contains tab{place}")
                     } else {
-                        format!("Empty line contains {tab_count} tabs")
+                        format!("Empty line contains {tab_count} tabs{place}")
                     }
                 } else if is_structural {
                     if tab_count == 1 {
                         format!(
-                            "Found leading tab, use {} spaces instead",
+                            "Found leading tab{place}, use {} spaces instead",
                             replacement.as_deref().map_or(0, str::len)
                         )
                     } else {
                         format!(
-                            "Found {} leading tabs, use {} spaces instead",
+                            "Found {} leading tabs{place}, use {} spaces instead",
                             tab_count,
                             replacement.as_deref().map_or(0, str::len)
                         )
                     }
                 } else if tab_count == 1 {
-                    "Found tab for alignment, use spaces instead".to_string()
+                    format!("Found tab for alignment{place}, use spaces instead")
                 } else {
-                    format!("Found {tab_count} tabs for alignment, use spaces instead")
+                    format!("Found {tab_count} tabs for alignment{place}, use spaces instead")
                 };
 
                 warnings.push(LintWarning {
@@ -1172,6 +1319,292 @@ mod tests {
             off.fix(&ctx).unwrap(),
             "Text    with    tab\n```makefile\ntarget:\n\tcommand\n```\nMore    tabs"
         );
+    }
+
+    #[test]
+    fn a_tab_in_a_labelled_code_block_is_reported_with_its_language() {
+        let rule = MD010NoHardTabs::from_config_struct(MD010Config {
+            code_blocks: true,
+            ..Default::default()
+        });
+        let content =
+            "a\tb\n\n```TOML title=\"x\"\na\tb\n\t\na\t\tb\n```\n\n```\na\tb\n```\n\n~~~team-dsl\na\tb\n~~~\n";
+        let ctx = LintContext::new(content, crate::config::MarkdownFlavor::Standard, None);
+        let found: Vec<_> = rule
+            .check(&ctx)
+            .unwrap()
+            .into_iter()
+            .map(|warning| (warning.line, warning.message))
+            .collect();
+        let expected = [
+            (1, "Found tab for alignment, use spaces instead"),
+            (4, "Found tab for alignment in \"TOML\" code block, use spaces instead"),
+            (5, "Empty line contains tab in \"TOML\" code block"),
+            (
+                6,
+                "Found 2 tabs for alignment in \"TOML\" code block, use spaces instead",
+            ),
+            (10, "Found tab for alignment, use spaces instead"),
+            (
+                14,
+                "Found tab for alignment in \"team-dsl\" code block, use spaces instead",
+            ),
+        ];
+        assert_eq!(found, expected.map(|(line, message)| (line, message.to_string())));
+    }
+
+    #[test]
+    fn a_long_language_is_shortened_in_the_message_only() {
+        let longest = "é".repeat(40);
+        let too_long = format!("{longest}x");
+        for (label, shown) in [(&longest, longest.clone()), (&too_long, format!("{longest}..."))] {
+            let content = format!("```{label}\na\tb\n```\n");
+            let ctx = LintContext::new(&content, crate::config::MarkdownFlavor::Standard, None);
+            let check = |ignored: &str| {
+                MD010NoHardTabs::from_config_struct(MD010Config {
+                    code_blocks: true,
+                    ignore_code_languages: vec![ignored.to_string()],
+                    ..Default::default()
+                })
+                .check(&ctx)
+                .unwrap()
+            };
+            assert!(check(label).is_empty(), "{label} is matched in full");
+            let found = check(&format!("{longest}y"));
+            assert_eq!(found.len(), 1);
+            assert_eq!(
+                found[0].message,
+                format!("Found tab for alignment in \"{shown}\" code block, use spaces instead")
+            );
+        }
+    }
+
+    #[test]
+    fn a_leading_tab_names_the_language_only_when_it_is_code() {
+        let rule = MD010NoHardTabs::from_config_struct(MD010Config {
+            code_blocks: true,
+            ..Default::default()
+        });
+        for (content, expected) in [
+            (
+                "```go\n\tx\n```\n",
+                vec![(2, "Found leading tab in \"go\" code block, use 4 spaces instead")],
+            ),
+            (
+                "```go\n\t\tx\n```\n",
+                vec![(2, "Found 2 leading tabs in \"go\" code block, use 8 spaces instead")],
+            ),
+            (
+                "> ```go\n> \tx\n> ```\n",
+                vec![(2, "Found leading tab in \"go\" code block, use 2 spaces instead")],
+            ),
+            // The quote markers of the fence and of the code need not line up.
+            (
+                "   > ```go\n> \tx\n> ```\n",
+                vec![(2, "Found leading tab in \"go\" code block, use 2 spaces instead")],
+            ),
+            (
+                "> ```go\n   >\tx\n> ```\n",
+                vec![(2, "Found leading tab in \"go\" code block, use 4 spaces instead")],
+            ),
+            // This tab indents the closing fence.
+            (
+                "> ```go\n> x\n> \t```\n",
+                vec![(3, "Found leading tab, use 2 spaces instead")],
+            ),
+            // This tab is the indentation of a list item inside the quote.
+            (
+                "   > - ```go\n> \tx\n>   ```\n",
+                vec![(2, "Found leading tab, use 2 spaces instead")],
+            ),
+            // A footnote's later lines are indented by four columns.
+            (
+                "[^long-label]: ```go\n    \tx\n    ```\n",
+                vec![(2, "Found leading tab in \"go\" code block, use 4 spaces instead")],
+            ),
+            (
+                "[^long-label]:\t```go\n\tx\n    ```\n",
+                vec![
+                    (1, "Found leading tab, use 2 spaces instead"),
+                    (2, "Found leading tab, use 4 spaces instead"),
+                ],
+            ),
+            (
+                "[^note]:```go\n\tx\n\t\ty\n    ```\n",
+                vec![
+                    (2, "Found leading tab, use 4 spaces instead"),
+                    (3, "Found 2 leading tabs in \"go\" code block, use 8 spaces instead"),
+                ],
+            ),
+            // A blank line has the same indentation.
+            (
+                "1.  ```go\n\t\n\t\t\n    ```\n",
+                vec![
+                    (2, "Empty line contains tab"),
+                    (3, "Empty line contains 2 tabs in \"go\" code block"),
+                ],
+            ),
+            // The first tab of each line is the list item's indentation.
+            (
+                "1.  ```go\n\tx\n\t\ty\n    ```\n",
+                vec![
+                    (2, "Found leading tab, use 4 spaces instead"),
+                    (3, "Found 2 leading tabs in \"go\" code block, use 8 spaces instead"),
+                ],
+            ),
+        ] {
+            let ctx = LintContext::new(content, crate::config::MarkdownFlavor::Standard, None);
+            let found: Vec<_> = rule
+                .check(&ctx)
+                .unwrap()
+                .into_iter()
+                .map(|warning| (warning.line, warning.message))
+                .collect();
+            let expected: Vec<_> = expected
+                .into_iter()
+                .map(|(line, message)| (line, message.to_string()))
+                .collect();
+            assert_eq!(found, expected, "{content:?}");
+        }
+    }
+
+    /// A fence followed by a tab still closes its block, so the lines after it are
+    /// not named after its language.
+    #[test]
+    fn a_closing_fence_followed_by_a_tab_ends_its_language() {
+        let rule = MD010NoHardTabs::from_config_struct(MD010Config {
+            code_blocks: true,
+            ..Default::default()
+        });
+        let named = |content: &str| -> Vec<(usize, bool)> {
+            let ctx = LintContext::new(content, crate::config::MarkdownFlavor::Standard, None);
+            rule.check(&ctx)
+                .unwrap()
+                .iter()
+                .map(|warning| (warning.line, warning.message.contains("\"go\"")))
+                .collect()
+        };
+        for (content, expected) in [
+            (
+                "```go\n\ta\n```\t\n\nprose\there\n\n```rust\n\tb\n```\n",
+                vec![(2, true), (3, true), (5, false), (8, false)],
+            ),
+            (
+                "> ~~~go\n> \ta\n> ~~~~ \t\n>\n> prose\there\n",
+                vec![(2, true), (3, true), (5, false)],
+            ),
+            (
+                "- ```go\n  \ta\n  ```\t\n\n  prose\there\n",
+                vec![(2, true), (3, true), (5, false)],
+            ),
+            (
+                "1. > ```go\n   > \ta\n   >    ```\t\n   >\n   > prose\there\n",
+                vec![(2, true), (3, true), (5, false)],
+            ),
+            // None of these lines closes the fence, so the block goes on.
+            ("````go\n```\t\n\ta\n````\n", vec![(2, true), (3, true)]),
+            ("```go\n~~~\t\n\ta\n```\n", vec![(2, true), (3, true)]),
+            ("```go\n    ```\t\n\ta\n```\n", vec![(2, true), (3, true)]),
+            (" ```go\n    ```\t\n\ta\n ```\n", vec![(2, true), (3, true)]),
+            ("- ```go\n      ```\t\n  \ta\n  ```\n", vec![(2, true), (3, true)]),
+            ("```go\n> ```\t\n\ta\n```\n", vec![(2, true), (3, true)]),
+            ("```go\n```\tx\n\ta\n```\n", vec![(2, true), (3, true)]),
+            ("```go\n```\t\u{a0}\n\ta\n```\n", vec![(2, true), (3, true)]),
+        ] {
+            assert_eq!(named(content), expected, "{content:?}");
+        }
+    }
+
+    /// The parser reads both blocks as one, so its range is all that keeps the
+    /// second recipe from being rewritten.
+    #[test]
+    fn a_closing_fence_followed_by_a_tab_exposes_no_ignored_code() {
+        let rule = MD010NoHardTabs::from_config_struct(MD010Config {
+            code_blocks: true,
+            ignore_code_languages: vec!["makefile".to_string()],
+            ..Default::default()
+        });
+        for (flavor, info) in [
+            (crate::config::MarkdownFlavor::Standard, "makefile"),
+            (crate::config::MarkdownFlavor::MyST, "{code-block} makefile"),
+        ] {
+            let content = format!("```{info}\nall:\n\ta\n```\t\n\nUse `x\ty` here.\n\n```{info}\nall:\n\tb\n```\n");
+            let ctx = LintContext::new(&content, flavor, None);
+            assert_eq!(rule.fix(&ctx).unwrap(), content, "{info}");
+        }
+    }
+
+    #[test]
+    fn a_message_names_only_a_language() {
+        use crate::config::MarkdownFlavor;
+        for (flavor, info, expected) in [
+            (MarkdownFlavor::Standard, "{#demo}", None),
+            (MarkdownFlavor::Standard, "{#demo .go", None),
+            (MarkdownFlavor::Pandoc, "{#demo}", None),
+            (MarkdownFlavor::Pandoc, "{#demo .go}", Some("go")),
+            (MarkdownFlavor::Pandoc, "{=html}", None),
+            (MarkdownFlavor::Quarto, "{r, echo=FALSE}", Some("r")),
+            (MarkdownFlavor::Quarto, "{{python}}", None),
+            (MarkdownFlavor::MkDocs, "title=\"a b\"", None),
+            (MarkdownFlavor::MyST, "go", Some("go")),
+            (MarkdownFlavor::MyST, "{code-block} go", Some("go")),
+            (MarkdownFlavor::MyST, "{code-block}", None),
+            (MarkdownFlavor::MyST, "{note}", None),
+        ] {
+            let content = format!("```{info}\na\tb\n```\n");
+            let ctx = LintContext::new(&content, flavor, None);
+            let messages = |ignored: &[&str]| -> Vec<String> {
+                MD010NoHardTabs::from_config_struct(MD010Config {
+                    code_blocks: true,
+                    ignore_code_languages: ignored.iter().map(ToString::to_string).collect(),
+                    ..Default::default()
+                })
+                .check(&ctx)
+                .unwrap()
+                .into_iter()
+                .map(|warning| warning.message)
+                .collect()
+            };
+            let place = expected.map_or_else(String::new, |name| format!(" in \"{name}\" code block"));
+            assert_eq!(
+                messages(&[]),
+                [format!("Found tab for alignment{place}, use spaces instead")],
+                "{flavor:?} {info}"
+            );
+            // The name a message gives is one the option accepts.
+            if let Some(name) = expected {
+                assert_eq!(messages(&[name]), Vec::<String>::new(), "{flavor:?} {info}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_fence_inside_a_colon_fence_keeps_both_languages() {
+        let content = "::: markdown\na\tb\n```makefile\nall:\n\tbuild\n```\n:::\n";
+        let ctx = LintContext::new(content, crate::config::MarkdownFlavor::AzureDevOps, None);
+        let lines = |ignored: &[&str]| -> Vec<(usize, String)> {
+            MD010NoHardTabs::from_config_struct(MD010Config {
+                code_blocks: true,
+                ignore_code_languages: ignored.iter().map(ToString::to_string).collect(),
+                ..Default::default()
+            })
+            .check(&ctx)
+            .unwrap()
+            .into_iter()
+            .map(|warning| (warning.line, warning.message))
+            .collect()
+        };
+        let outer = (
+            2,
+            "Found tab for alignment in \"markdown\" code block, use spaces instead".to_string(),
+        );
+        let inner = (
+            5,
+            "Found leading tab in \"makefile\" code block, use 4 spaces instead".to_string(),
+        );
+        assert_eq!(lines(&[]), [outer.clone(), inner]);
+        assert_eq!(lines(&["makefile"]), [outer]);
+        assert_eq!(lines(&["markdown"]), []);
     }
 
     #[test]
