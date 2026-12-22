@@ -180,6 +180,7 @@ pub enum HeadingBlankMode {
 pub struct MD022Config {
     /// Number of blank lines required above headings (default: 1 for all levels)
     /// Can be a single integer (applies to all levels) or an array of 6 integers (one per level 1-6)
+    /// `-1` allows any number of blank lines.
     #[serde(default = "default_lines_above", alias = "lines_above")]
     pub lines_above: HeadingLevelConfig,
 
@@ -200,6 +201,7 @@ pub struct MD022Config {
 
     /// Number of blank lines required below headings (default: 1 for all levels)
     /// Can be a single integer (applies to all levels) or an array of 6 integers (one per level 1-6)
+    /// `-1` allows any number of blank lines.
     #[serde(default = "default_lines_below", alias = "lines_below")]
     pub lines_below: HeadingLevelConfig,
 

@@ -101,7 +101,7 @@
       "default": []
     },
     "extend-enable": {
-      "description": "Additional rules to enable on top of the base set (additive)",
+      "description": "Additional rules to enable on top of the base set (additive).\nThe keyword \"ALL\" enables every rule, opt-in rules included.",
       "type": "array",
       "items": {
         "type": "string"
@@ -109,7 +109,7 @@
       "default": []
     },
     "extend_enable": {
-      "description": "Additional rules to enable on top of the base set (additive)",
+      "description": "Additional rules to enable on top of the base set (additive).\nThe keyword \"ALL\" enables every rule, opt-in rules included.",
       "type": "array",
       "items": {
         "type": "string"
@@ -117,7 +117,7 @@
       "default": []
     },
     "extend-disable": {
-      "description": "Additional rules to disable on top of the base set (additive)",
+      "description": "Additional rules to disable on top of the base set (additive).\nThe keyword \"ALL\" disables every rule.",
       "type": "array",
       "items": {
         "type": "string"
@@ -125,7 +125,7 @@
       "default": []
     },
     "extend_disable": {
-      "description": "Additional rules to disable on top of the base set (additive)",
+      "description": "Additional rules to disable on top of the base set (additive).\nThe keyword \"ALL\" disables every rule.",
       "type": "array",
       "items": {
         "type": "string"
@@ -183,14 +183,16 @@
       "type": [
         "string",
         "null"
-      ]
+      ],
+      "default": "text"
     },
     "output_format": {
       "description": "Output format for linting results (e.g., \"text\", \"json\", \"pylint\", etc.)",
       "type": [
         "string",
         "null"
-      ]
+      ],
+      "default": "text"
     },
     "cache-dir": {
       "description": "Directory to store cache files (default: .rumdl_cache).\nA leading `~/` expands to the home directory; a relative path resolves\nagainst the project root.\nCan also be set via --cache-dir CLI flag or RUMDL_CACHE_DIR environment variable",
@@ -1480,7 +1482,8 @@
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "default": "text"
         },
         "fixable": {
           "description": "Rules allowed to apply automatic fixes. An empty list allows all otherwise eligible fixes.\nA nonempty list limits fixes to the listed rules. Other enabled rules still report violations.",
@@ -1522,7 +1525,7 @@
           "default": true
         },
         "extend-enable": {
-          "description": "Additional rules to enable on top of the base set (additive)",
+          "description": "Additional rules to enable on top of the base set (additive).\nThe keyword \"ALL\" enables every rule, opt-in rules included.",
           "type": "array",
           "items": {
             "type": "string"
@@ -1530,7 +1533,7 @@
           "default": []
         },
         "extend-disable": {
-          "description": "Additional rules to disable on top of the base set (additive)",
+          "description": "Additional rules to disable on top of the base set (additive).\nThe keyword \"ALL\" disables every rule.",
           "type": "array",
           "items": {
             "type": "string"
@@ -1614,7 +1617,7 @@
           "default": "warn"
         },
         "binary-preferences": {
-          "description": "Select already-installed project/PATH executables per underlying binary.",
+          "description": "Select already-installed project/PATH executables per underlying binary.\nA binary that is not listed uses \"only-system\".",
           "type": "object",
           "additionalProperties": {
             "$ref": "#/$defs/BinaryPreference"
@@ -1883,7 +1886,8 @@
           "type": "array",
           "items": {
             "type": "string"
-          }
+          },
+          "minItems": 1
         },
         "stdin": {
           "description": "Whether the tool reads from stdin (default: true)",
@@ -2329,12 +2333,12 @@
           "default": true
         },
         "length-mode": {
-          "description": "Length calculation mode (default: \"chars\")\n- \"chars\": Count Unicode characters (emoji = 1, CJK = 1)\n- \"visual\": Count visual display width (emoji = 2, CJK = 2)\n- \"bytes\": Count raw bytes (not recommended for Unicode) One of `chars`, `visual`, `bytes`.",
+          "description": "Length calculation mode (default: \"visual\")\n- \"chars\": Count Unicode characters (emoji = 1, CJK = 1)\n- \"visual\": Count visual display width (emoji = 2, CJK = 2)\n- \"bytes\": Count raw bytes (not recommended for Unicode) One of `chars`, `visual`, `bytes`.",
           "default": "visual",
           "type": "string"
         },
         "length_mode": {
-          "description": "Length calculation mode (default: \"chars\")\n- \"chars\": Count Unicode characters (emoji = 1, CJK = 1)\n- \"visual\": Count visual display width (emoji = 2, CJK = 2)\n- \"bytes\": Count raw bytes (not recommended for Unicode) One of `chars`, `visual`, `bytes`.",
+          "description": "Length calculation mode (default: \"visual\")\n- \"chars\": Count Unicode characters (emoji = 1, CJK = 1)\n- \"visual\": Count visual display width (emoji = 2, CJK = 2)\n- \"bytes\": Count raw bytes (not recommended for Unicode) One of `chars`, `visual`, `bytes`.",
           "default": "visual",
           "type": "string"
         },
@@ -2417,12 +2421,12 @@
           "default": false
         },
         "reflow-mode": {
-          "description": "Reflow mode - how to handle reflowing (default: \"long-lines\") One of `default`, `normalize`, `sentence-per-line`, `sentence-pack`, `semantic-line-breaks`.",
+          "description": "Reflow mode - how to handle reflowing (default: \"default\") One of `default`, `normalize`, `sentence-per-line`, `sentence-pack`, `semantic-line-breaks`.",
           "default": "default",
           "type": "string"
         },
         "reflow_mode": {
-          "description": "Reflow mode - how to handle reflowing (default: \"long-lines\") One of `default`, `normalize`, `sentence-per-line`, `sentence-pack`, `semantic-line-breaks`.",
+          "description": "Reflow mode - how to handle reflowing (default: \"default\") One of `default`, `normalize`, `sentence-per-line`, `sentence-pack`, `semantic-line-breaks`.",
           "default": "default",
           "type": "string"
         },
@@ -2603,10 +2607,12 @@
           "default": true
         },
         "lines-above": {
-          "description": "Number of blank lines required above headings (default: 1 for all levels)\nCan be a single integer (applies to all levels) or an array of 6 integers (one per level 1-6)"
+          "description": "Number of blank lines required above headings (default: 1 for all levels)\nCan be a single integer (applies to all levels) or an array of 6 integers (one per level 1-6)\n`-1` allows any number of blank lines.",
+          "default": 1
         },
         "lines_above": {
-          "description": "Number of blank lines required above headings (default: 1 for all levels)\nCan be a single integer (applies to all levels) or an array of 6 integers (one per level 1-6)"
+          "description": "Number of blank lines required above headings (default: 1 for all levels)\nCan be a single integer (applies to all levels) or an array of 6 integers (one per level 1-6)\n`-1` allows any number of blank lines.",
+          "default": 1
         },
         "lines-above-mode": {
           "description": "Keep at least the configured spacing, or remove surplus blank lines above headings. One of `minimum`, `exact`.",
@@ -2619,10 +2625,12 @@
           "default": "minimum"
         },
         "lines-below": {
-          "description": "Number of blank lines required below headings (default: 1 for all levels)\nCan be a single integer (applies to all levels) or an array of 6 integers (one per level 1-6)"
+          "description": "Number of blank lines required below headings (default: 1 for all levels)\nCan be a single integer (applies to all levels) or an array of 6 integers (one per level 1-6)\n`-1` allows any number of blank lines.",
+          "default": 1
         },
         "lines_below": {
-          "description": "Number of blank lines required below headings (default: 1 for all levels)\nCan be a single integer (applies to all levels) or an array of 6 integers (one per level 1-6)"
+          "description": "Number of blank lines required below headings (default: 1 for all levels)\nCan be a single integer (applies to all levels) or an array of 6 integers (one per level 1-6)\n`-1` allows any number of blank lines.",
+          "default": 1
         },
         "nested-heading-lines-above": {
           "description": "Blank lines between a heading and a deeper heading that directly follows it\nwith no body in between (default: unset, which uses `lines_above` and\n`lines_below`). Replaces both for that gap. A single integer or an array of 6\nintegers indexed by the deeper heading's level."
@@ -2733,8 +2741,8 @@
           "description": "Heading level that counts as the document title: `1` (default) through `6`.",
           "type": "integer",
           "default": 1,
-          "minimum": 0,
-          "maximum": 255
+          "minimum": 1,
+          "maximum": 6
         },
         "front-matter-title-pattern": {
           "description": "Regex matching front matter title lines, or an exact field-name shorthand\nsuch as `title`. An empty string disables front matter title detection.",
@@ -3078,10 +3086,10 @@
           ]
         },
         "table-allowed-elements": {
-          "description": "HTML elements explicitly permitted inside GFM table cells.\n\nMirrors markdownlint's `table_allowed_elements`. The semantics\ndistinguish three states:\n- `None` (unset): in-table tags fall back to the `allowed` list.\n- `Some(vec![])`: no tags are permitted inside table cells, even\n  ones present in `allowed`.\n- `Some([...])`: only the listed tags are permitted inside table\n  cells; `allowed` is ignored for in-table contexts.\n\nTags outside GFM tables are never affected by this option."
+          "description": "HTML elements explicitly permitted inside GFM table cells.\n\nMirrors markdownlint's `table_allowed_elements`. The semantics\ndistinguish three states:\n- `None` (unset): in-table tags fall back to the `allowed` list.\n- `Some(vec![])`: no tags are permitted inside table cells, even\n  ones present in `allowed`.\n- `Some([...])`: only the listed tags are permitted inside table\n  cells; `allowed` is ignored for in-table contexts.\n\nThe keyword `\"no-markdown-equivalent\"` permits the elements Markdown has no\nsyntax for.\n\nTags outside GFM tables are never affected by this option."
         },
         "table_allowed_elements": {
-          "description": "HTML elements explicitly permitted inside GFM table cells.\n\nMirrors markdownlint's `table_allowed_elements`. The semantics\ndistinguish three states:\n- `None` (unset): in-table tags fall back to the `allowed` list.\n- `Some(vec![])`: no tags are permitted inside table cells, even\n  ones present in `allowed`.\n- `Some([...])`: only the listed tags are permitted inside table\n  cells; `allowed` is ignored for in-table contexts.\n\nTags outside GFM tables are never affected by this option."
+          "description": "HTML elements explicitly permitted inside GFM table cells.\n\nMirrors markdownlint's `table_allowed_elements`. The semantics\ndistinguish three states:\n- `None` (unset): in-table tags fall back to the `allowed` list.\n- `Some(vec![])`: no tags are permitted inside table cells, even\n  ones present in `allowed`.\n- `Some([...])`: only the listed tags are permitted inside table\n  cells; `allowed` is ignored for in-table contexts.\n\nThe keyword `\"no-markdown-equivalent\"` permits the elements Markdown has no\nsyntax for.\n\nTags outside GFM tables are never affected by this option."
         },
         "allowed": {
           "description": "HTML elements allowed to stay in the document, e.g. `[\"details\", \"summary\"]`.\n\nAnything not listed here is reported, unless it is named in `allowed-inside`\nor filtered out by `disallowed`. Use `\"no-markdown-equivalent\"` to allow every\nelement Markdown has no syntax for. Also accepted as `allowed-elements`.",
@@ -3100,10 +3108,10 @@
           "default": []
         },
         "table-allowed": {
-          "description": "HTML elements explicitly permitted inside GFM table cells.\n\nMirrors markdownlint's `table_allowed_elements`. The semantics\ndistinguish three states:\n- `None` (unset): in-table tags fall back to the `allowed` list.\n- `Some(vec![])`: no tags are permitted inside table cells, even\n  ones present in `allowed`.\n- `Some([...])`: only the listed tags are permitted inside table\n  cells; `allowed` is ignored for in-table contexts.\n\nTags outside GFM tables are never affected by this option."
+          "description": "HTML elements explicitly permitted inside GFM table cells.\n\nMirrors markdownlint's `table_allowed_elements`. The semantics\ndistinguish three states:\n- `None` (unset): in-table tags fall back to the `allowed` list.\n- `Some(vec![])`: no tags are permitted inside table cells, even\n  ones present in `allowed`.\n- `Some([...])`: only the listed tags are permitted inside table\n  cells; `allowed` is ignored for in-table contexts.\n\nThe keyword `\"no-markdown-equivalent\"` permits the elements Markdown has no\nsyntax for.\n\nTags outside GFM tables are never affected by this option."
         },
         "table_allowed": {
-          "description": "HTML elements explicitly permitted inside GFM table cells.\n\nMirrors markdownlint's `table_allowed_elements`. The semantics\ndistinguish three states:\n- `None` (unset): in-table tags fall back to the `allowed` list.\n- `Some(vec![])`: no tags are permitted inside table cells, even\n  ones present in `allowed`.\n- `Some([...])`: only the listed tags are permitted inside table\n  cells; `allowed` is ignored for in-table contexts.\n\nTags outside GFM tables are never affected by this option."
+          "description": "HTML elements explicitly permitted inside GFM table cells.\n\nMirrors markdownlint's `table_allowed_elements`. The semantics\ndistinguish three states:\n- `None` (unset): in-table tags fall back to the `allowed` list.\n- `Some(vec![])`: no tags are permitted inside table cells, even\n  ones present in `allowed`.\n- `Some([...])`: only the listed tags are permitted inside table\n  cells; `allowed` is ignored for in-table contexts.\n\nThe keyword `\"no-markdown-equivalent\"` permits the elements Markdown has no\nsyntax for.\n\nTags outside GFM tables are never affected by this option."
         },
         "severity": {
           "$ref": "#/$defs/Severity"
@@ -3168,15 +3176,15 @@
           "description": "Heading level (1-6) to use when auto-fixing.\nDefault: 2 (## Heading)\nInvalid values (0 or >6) produce a config validation error.",
           "type": "integer",
           "default": 2,
-          "minimum": 0,
-          "maximum": 255
+          "minimum": 1,
+          "maximum": 6
         },
         "heading_level": {
           "description": "Heading level (1-6) to use when auto-fixing.\nDefault: 2 (## Heading)\nInvalid values (0 or >6) produce a config validation error.",
           "type": "integer",
           "default": 2,
-          "minimum": 0,
-          "maximum": 255
+          "minimum": 1,
+          "maximum": 6
         },
         "heading-style": {
           "description": "Heading style to use when auto-fixing.\nDefault: \"atx\" (## Heading) One of `atx`.",
@@ -3372,8 +3380,8 @@
           "description": "The required heading level (default: 1)",
           "type": "integer",
           "default": 1,
-          "minimum": 0,
-          "maximum": 255
+          "minimum": 1,
+          "maximum": 6
         },
         "severity": {
           "$ref": "#/$defs/Severity"
@@ -3763,10 +3771,12 @@
           "default": true
         },
         "preferred-style": {
-          "description": "Ordered preference for the auto-fix target style. Accepts a scalar (one\nstyle) or a list (priority order). The default `auto` selects the\nbest-fitting style for the source. See `PreferredStyles` docs for the\nlist semantics, including `auto` as a wildcard fallback entry."
+          "description": "Ordered preference for the auto-fix target style. Accepts a scalar (one\nstyle) or a list (priority order). The default `auto` selects the\nbest-fitting style for the source. See `PreferredStyles` docs for the\nlist semantics, including `auto` as a wildcard fallback entry.",
+          "default": "auto"
         },
         "preferred_style": {
-          "description": "Ordered preference for the auto-fix target style. Accepts a scalar (one\nstyle) or a list (priority order). The default `auto` selects the\nbest-fitting style for the source. See `PreferredStyles` docs for the\nlist semantics, including `auto` as a wildcard fallback entry."
+          "description": "Ordered preference for the auto-fix target style. Accepts a scalar (one\nstyle) or a list (priority order). The default `auto` selects the\nbest-fitting style for the source. See `PreferredStyles` docs for the\nlist semantics, including `auto` as a wildcard fallback entry.",
+          "default": "auto"
         },
         "shortcut": {
           "description": "Allows shortcut references, where the text is the label: `[text]`.",
@@ -4260,29 +4270,29 @@
           "description": "Maximum heading level to check (1-6)",
           "type": "integer",
           "default": 6,
-          "minimum": 0,
-          "maximum": 255
+          "minimum": 1,
+          "maximum": 6
         },
         "max_level": {
           "description": "Maximum heading level to check (1-6)",
           "type": "integer",
           "default": 6,
-          "minimum": 0,
-          "maximum": 255
+          "minimum": 1,
+          "maximum": 6
         },
         "min-level": {
           "description": "Minimum heading level to check (1-6)",
           "type": "integer",
           "default": 1,
-          "minimum": 0,
-          "maximum": 255
+          "minimum": 1,
+          "maximum": 6
         },
         "min_level": {
           "description": "Minimum heading level to check (1-6)",
           "type": "integer",
           "default": 1,
-          "minimum": 0,
-          "maximum": 255
+          "minimum": 1,
+          "maximum": 6
         },
         "preserve-cased-words": {
           "description": "Preserve existing mixed-case words even if not in ignore_words",
@@ -4658,8 +4668,8 @@
           "type": "array",
           "items": {
             "type": "integer",
-            "maximum": 255,
-            "minimum": 0
+            "maximum": 6,
+            "minimum": 1
           },
           "default": [
             1,
@@ -4727,8 +4737,8 @@
           "description": "Minimum heading level (1-6) that must be followed by content. A heading\nwhose level is at least this value is flagged when it is immediately\nfollowed by another heading with no body in between. Default 1 checks\nevery heading; set to 2 to exempt H1 (so `# Title` straight into\n`## Section` is allowed) while still requiring content under H2 and below.",
           "type": "integer",
           "default": 1,
-          "minimum": 0,
-          "maximum": 255
+          "minimum": 1,
+          "maximum": 6
         },
         "severity": {
           "$ref": "#/$defs/Severity"

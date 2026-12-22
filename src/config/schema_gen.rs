@@ -29,7 +29,7 @@
 //!   list would reject input rumdl takes. The spellings move into the
 //!   description, where an editor still shows them.
 //! * Polymorphic options and nullable options without a concrete TOML schema
-//!   keep their descriptions without a type constraint. A nullable field can
+//!   keep their descriptions and defaults without a type constraint. A nullable field can
 //!   declare a concrete schema for its value when present.
 //! * MD073 is the one rule without a config struct: it builds its section by
 //!   hand, so its options stay typed from the rule's validation schema and stay
@@ -54,6 +54,10 @@
 //!   one spelling — `[MD013] enabled = false`, or `disable = ["MD013"]` in
 //!   `[global]`. The open-set argument above is about *names* the schema cannot
 //!   rule in or out; this is the *shape* of a name it does model.
+//! * Heading levels are bounded to 1-6 for every rule, and a tool's `command` to
+//!   at least one element. MD063, MD080 and MD082 load a level outside that range
+//!   and an empty command only fails when the tool runs, but no heading or
+//!   program can match either value.
 //! * `global.enable`/`disable`/`fixable`/`unfixable` and `per-file-ignores` keep
 //!   `{"type": "string"}` for rule names. A case-insensitive `pattern` naming
 //!   the 90 IDs and their 95 name aliases is buildable — `relax_severity`
@@ -215,10 +219,16 @@ fn rule_section_definition(
             .is_some_and(Value::is_string);
         let typed_nullable = is_nullable_sentinel(value) && has_concrete_type;
         if is_sentinel(value) && !typed_nullable {
-            return match derived.and_then(|derived| derived.get("description")) {
-                Some(description) => json!({ "description": description.clone() }),
-                None => json!({}),
-            };
+            // Without a type, the description and the default are still true of
+            // every form the option takes. A null default is an unset option.
+            return derived
+                .and_then(Value::as_object)
+                .into_iter()
+                .flatten()
+                .filter(|(key, value)| matches!(key.as_str(), "description" | "default") && !value.is_null())
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect::<Map<_, _>>()
+                .into();
         }
 
         match derived {

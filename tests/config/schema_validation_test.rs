@@ -497,3 +497,88 @@ Another paragraph.
     // (MD013 with line_length=100) doesn't trigger on a line under 100 chars
     // but the test file content is intentionally short so this is implicitly tested
 }
+
+#[test]
+fn test_schema_bounds_heading_levels() {
+    let configs = |level: u8| {
+        [
+            format!("[MD025]\nlevel = {level}\n"),
+            format!("[MD036]\nheading-level = {level}\n"),
+            format!("[MD041]\nlevel = {level}\n"),
+            format!("[MD063]\nmin-level = {level}\n"),
+            format!("[MD063]\nmax-level = {level}\n"),
+            format!("[MD080]\nlevels = [2, {level}]\n"),
+            format!("[MD082]\nlevel = {level}\n"),
+        ]
+    };
+    for config in [1, 6].into_iter().flat_map(configs) {
+        assert_eq!(validate_toml_config(&config), Ok(()), "{config}");
+    }
+    for config in [0, 7].into_iter().flat_map(configs) {
+        assert!(validate_toml_config(&config).is_err(), "{config}");
+    }
+    // MD007 counts spaces, not heading levels.
+    assert_eq!(validate_toml_config("[MD007]\nindent = 8\n"), Ok(()));
+}
+
+#[test]
+fn test_schema_requires_a_tool_command() {
+    let config = |command: &str| format!("[code-block-tools.tools.example]\ncommand = {command}\n");
+    assert_eq!(validate_toml_config(&config(r#"["example"]"#)), Ok(()));
+    assert!(validate_toml_config(&config("[]")).is_err());
+}
+
+/// The first property named `name` found anywhere in the schema whose
+/// description contains `text`.
+fn property_described<'a>(value: &'a serde_json::Value, name: &str, text: &str) -> Option<&'a serde_json::Value> {
+    let children: Vec<&serde_json::Value> = match value {
+        serde_json::Value::Object(map) => map.values().collect(),
+        serde_json::Value::Array(items) => items.iter().collect(),
+        _ => return None,
+    };
+    value
+        .get("properties")
+        .and_then(|properties| properties.get(name))
+        .filter(|property| {
+            property
+                .get("description")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|description| description.contains(text))
+        })
+        .or_else(|| {
+            children
+                .into_iter()
+                .find_map(|child| property_described(child, name, text))
+        })
+}
+
+#[test]
+fn test_schema_states_defaults_and_keywords() {
+    let schema = load_schema();
+    for (name, text, default) in [
+        ("output-format", "Output format", Some(serde_json::json!("text"))),
+        ("binary-preferences", "uses \"only-system\"", None),
+        ("extend-enable", "\"ALL\"", None),
+        ("extend-disable", "\"ALL\"", None),
+        (
+            "length-mode",
+            "(default: \"visual\")",
+            Some(serde_json::json!("visual")),
+        ),
+        (
+            "reflow-mode",
+            "(default: \"default\")",
+            Some(serde_json::json!("default")),
+        ),
+        ("lines-above", "`-1` allows any number", Some(serde_json::json!(1))),
+        ("lines-below", "`-1` allows any number", Some(serde_json::json!(1))),
+        ("table-allowed-elements", "no-markdown-equivalent", None),
+        ("preferred-style", "", Some(serde_json::json!("auto"))),
+    ] {
+        let property = property_described(&schema, name, text)
+            .unwrap_or_else(|| panic!("no `{name}` property is described with {text:?}"));
+        if let Some(default) = default {
+            assert_eq!(property.get("default"), Some(&default), "{name}: {property}");
+        }
+    }
+}

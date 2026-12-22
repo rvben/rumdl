@@ -884,6 +884,7 @@ pub struct GlobalConfig {
 
     /// Output format for linting results (e.g., "text", "json", "pylint", etc.)
     #[serde(skip_serializing_if = "Option::is_none", alias = "output_format")]
+    #[schemars(extend("default" = "text"))]
     pub output_format: Option<String>,
 
     /// Rules allowed to apply automatic fixes. An empty list allows all otherwise eligible fixes.
@@ -921,11 +922,13 @@ pub struct GlobalConfig {
     #[serde(default = "default_true")]
     pub cache: bool,
 
-    /// Additional rules to enable on top of the base set (additive)
+    /// Additional rules to enable on top of the base set (additive).
+    /// The keyword "ALL" enables every rule, opt-in rules included.
     #[serde(default, alias = "extend_enable")]
     pub extend_enable: Vec<String>,
 
-    /// Additional rules to disable on top of the base set (additive)
+    /// Additional rules to disable on top of the base set (additive).
+    /// The keyword "ALL" disables every rule.
     #[serde(default, alias = "extend_disable")]
     pub extend_disable: Vec<String>,
 
