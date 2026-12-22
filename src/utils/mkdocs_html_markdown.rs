@@ -113,7 +113,7 @@ pub(crate) fn raw_block_lines(
     reader: HtmlBlockReader,
 ) -> Vec<bool> {
     use super::header_id_utils::{HTML_TAG_ATTRIBUTES_PATTERN, HTML_TAG_NAME_PATTERN};
-    use pulldown_cmark::{Event, Parser, Tag};
+    use pulldown_cmark::{Event, Tag};
     use std::sync::LazyLock;
 
     // kramdown ends an element only at a bare end tag. Python's HTMLParser reads
@@ -141,8 +141,7 @@ pub(crate) fn raw_block_lines(
         .chain(source.match_indices('\n').map(|(at, _)| at + 1))
         .collect();
     let line_at = |offset| starts.partition_point(|&start| start <= offset) - 1;
-    let blocks: Vec<_> = Parser::new(&source)
-        .into_offset_iter()
+    let blocks: Vec<_> = super::parser_options::document_events(&source, pulldown_cmark::Options::empty())
         .filter_map(|(event, range)| {
             matches!(event, Event::Start(Tag::HtmlBlock) | Event::InlineHtml(_)).then_some(range)
         })

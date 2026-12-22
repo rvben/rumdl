@@ -7502,7 +7502,7 @@ impl<'a> ReflowSource<'a> {
         let mut options = crate::utils::parser_options::rumdl_parser_options_for(&input);
         // Read backticks even where math delimiters could hide them.
         options.remove(Options::ENABLE_MATH);
-        for (event, range) in Parser::new_ext(&input, options).into_offset_iter() {
+        for (event, range) in crate::utils::parser_options::document_events(&input, options) {
             match event {
                 Event::Start(Tag::CodeBlock(_) | Tag::Heading { .. } | Tag::HtmlBlock) => {
                     context[line_at(range.start)..=line_at(range.end.saturating_sub(1))].fill(ReflowLine::Protected);

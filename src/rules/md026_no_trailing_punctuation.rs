@@ -201,7 +201,7 @@ impl MD026NoTrailingPunctuation {
 /// Inline HTML comments the Markdown parser recognizes in headings. Literal
 /// lookalikes in code, escaped text, or HTML attributes do not produce events.
 fn heading_comment_ranges(ctx: &crate::lint_context::LintContext) -> Vec<Range<usize>> {
-    use pulldown_cmark::{Event, Parser, Tag, TagEnd};
+    use pulldown_cmark::{Event, Tag, TagEnd};
 
     let start = ctx
         .line_offsets
@@ -212,9 +212,10 @@ fn heading_comment_ranges(ctx: &crate::lint_context::LintContext) -> Vec<Range<u
     let mut comments = Vec::new();
     let mut in_heading = false;
     let mut images = 0usize;
-    for (event, range) in
-        Parser::new_ext(body, crate::utils::parser_options::rumdl_parser_options_for(body)).into_offset_iter()
-    {
+    for (event, range) in crate::utils::parser_options::document_events(
+        body,
+        crate::utils::parser_options::rumdl_parser_options_for(body),
+    ) {
         match event {
             Event::Start(Tag::Heading { .. }) => in_heading = true,
             Event::End(TagEnd::Heading(_)) => in_heading = false,
@@ -323,29 +324,32 @@ fn ends_the_heading_text(rest: &str) -> bool {
 
 /// The block structure of a document: its block-level start events in order.
 fn block_skeleton(content: &str) -> Vec<String> {
-    use pulldown_cmark::{Event, Parser, Tag};
-    Parser::new_ext(content, crate::utils::parser_options::rumdl_parser_options_for(content))
-        .filter_map(|event| match event {
-            Event::Start(Tag::Heading { level, .. }) => Some(format!("h{}", level as u8)),
-            Event::Start(
-                tag @ (Tag::List(_)
-                | Tag::Item
-                | Tag::BlockQuote(_)
-                | Tag::Paragraph
-                | Tag::CodeBlock(_)
-                | Tag::HtmlBlock
-                | Tag::Table(_)),
-            ) => Some(
-                format!("{tag:?}")
-                    .split(['(', ' ', '{'])
-                    .next()
-                    .unwrap_or("")
-                    .to_string(),
-            ),
-            Event::Rule => Some("rule".to_string()),
-            _ => None,
-        })
-        .collect()
+    use pulldown_cmark::{Event, Tag};
+    crate::utils::parser_options::document_events(
+        content,
+        crate::utils::parser_options::rumdl_parser_options_for(content),
+    )
+    .filter_map(|(event, _)| match event {
+        Event::Start(Tag::Heading { level, .. }) => Some(format!("h{}", level as u8)),
+        Event::Start(
+            tag @ (Tag::List(_)
+            | Tag::Item
+            | Tag::BlockQuote(_)
+            | Tag::Paragraph
+            | Tag::CodeBlock(_)
+            | Tag::HtmlBlock
+            | Tag::Table(_)),
+        ) => Some(
+            format!("{tag:?}")
+                .split(['(', ' ', '{'])
+                .next()
+                .unwrap_or("")
+                .to_string(),
+        ),
+        Event::Rule => Some("rule".to_string()),
+        _ => None,
+    })
+    .collect()
 }
 
 /// Whether a line that reads `line` once an edit is made cannot open a block of
@@ -423,8 +427,11 @@ struct BlockWindow {
 /// The leaf blocks of a document, in order: every block that is not itself a
 /// list, list item or blockquote, however deeply those nest.
 fn block_windows(content: &str) -> Vec<BlockWindow> {
-    use pulldown_cmark::{Event, Parser, Tag};
-    let parser = Parser::new_ext(content, crate::utils::parser_options::rumdl_parser_options_for(content));
+    use pulldown_cmark::{Event, Tag};
+    let parser = crate::utils::parser_options::document_events(
+        content,
+        crate::utils::parser_options::rumdl_parser_options_for(content),
+    );
     let mut windows = Vec::new();
     // Nesting depth of the block being walked, and the depth at which a leaf block opened
     let mut depth = 0usize;
@@ -436,7 +443,7 @@ fn block_windows(content: &str) -> Vec<BlockWindow> {
             prefix_width: range.start - start,
         });
     };
-    for (event, range) in parser.into_offset_iter() {
+    for (event, range) in parser {
         match event {
             Event::Start(tag) => {
                 if leaf_depth.is_none() && !matches!(tag, Tag::List(_) | Tag::Item | Tag::BlockQuote(_)) {

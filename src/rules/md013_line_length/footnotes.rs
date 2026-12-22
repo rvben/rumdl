@@ -96,12 +96,10 @@ impl Regions {
         if ctx.flavor == MarkdownFlavor::Standard || !ctx.footnote_lines.is_empty() || ctx.likely_has_blockquotes() {
             let mut items = Vec::new();
             let mut ordinal = 0;
-            for (event, range) in pulldown_cmark::Parser::new_ext(
+            for (event, range) in crate::utils::parser_options::document_events(
                 ctx.parser_input(),
                 crate::utils::parser_options::rumdl_parser_options_for(ctx.content),
-            )
-            .into_offset_iter()
-            {
+            ) {
                 match event {
                     // A quote can start with an item whose body is a heading
                     // or raw HTML. The marker line remains visible to list

@@ -303,7 +303,8 @@ impl SentenceEmphasis {
     ) {
         if text.contains(is_closing_emphasis) {
             let options = crate::utils::parser_options::rumdl_parser_options_for(text);
-            self.add_parsed_source(text, Parser::new_ext(text, options), original, accept);
+            let view = crate::utils::parser_options::closing_fence_view(text, options);
+            self.add_parsed_source(&view, Parser::new_ext(&view, options), original, accept);
         }
     }
 

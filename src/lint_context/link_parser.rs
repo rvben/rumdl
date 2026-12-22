@@ -1,6 +1,6 @@
 use crate::config::MarkdownFlavor;
 use crate::utils::code_block_utils::CodeBlockUtils;
-use crate::utils::parser_options::rumdl_parser_options_for;
+use crate::utils::parser_options::{closing_fence_view, document_events, rumdl_parser_options_for};
 use crate::utils::shortcode_utils::{MaskedBodies, body_prefix, has_highlight_tag, quote_depth};
 #[cfg(test)]
 use pulldown_cmark::BrokenLink;
@@ -219,7 +219,7 @@ pub(super) fn parse_links_images_pulldown<'a>(
     .map(|(event, range)| (event, start + range.start..start + range.end));
 
     let prefix = &content[..start];
-    let metadata = pulldown_cmark::Parser::new_ext(prefix, rumdl_parser_options_for(prefix)).into_offset_iter();
+    let metadata = document_events(prefix, rumdl_parser_options_for(prefix));
     let mut result = collect_links_images(
         content,
         lines,
@@ -664,7 +664,7 @@ pub(super) fn mkdocs_reference_label<'a>(line: &'a str, with_continuation: Optio
 /// empty URL and its references are links.
 struct ReferenceResolver<'c> {
     content: &'c str,
-    /// See [`LintContext::parser_input`](super::LintContext::parser_input).
+    /// [`closing_fence_view`] of [`LintContext::parser_input`](super::LintContext::parser_input).
     parser_input: &'c str,
     lines: &'c [LineInfo],
     html_comment_ranges: &'c [crate::utils::skip_context::ByteRange],
@@ -810,7 +810,8 @@ pub(super) fn finalize_links_and_images<'a>(
         mdx,
     } = *exclusions;
 
-    let resolver = ReferenceResolver::new(content, parser_input, lines, html_comment_ranges, mdx, flavor);
+    let fence_view = closing_fence_view(parser_input, rumdl_parser_options_for(parser_input));
+    let resolver = ReferenceResolver::new(content, &fence_view, lines, html_comment_ranges, mdx, flavor);
     // The fallbacks below read the source, where the code of a `highlight`
     // shortcode is not masked.
     let is_highlighted = |start: usize| parser_input.as_bytes()[start] != content.as_bytes()[start];
@@ -1394,7 +1395,9 @@ fn parser_definitions_at(content: &str, starts: &[usize]) -> Vec<Option<ParserDe
     relabeled.push_str(&content[copied..]);
 
     let mut definitions = vec![None; starts.len()];
-    let parser = pulldown_cmark::Parser::new_ext(&relabeled, rumdl_parser_options_for(content));
+    let options = rumdl_parser_options_for(content);
+    let view = closing_fence_view(&relabeled, options);
+    let parser = pulldown_cmark::Parser::new_ext(&view, options);
     for (label, definition) in parser.reference_definitions().iter() {
         let index = label
             .strip_prefix(marker.as_str())
@@ -1678,8 +1681,7 @@ fn mask_jinja_control_lines(content: &str, lines: &[LineInfo]) -> Option<String>
     // Only mask tags in actual prose paragraphs. A standalone-looking tag
     // in a multiline reference title (including a duplicate definition) is
     // not paragraph text, and masking it could manufacture a new definition.
-    let paragraphs: Vec<_> = pulldown_cmark::Parser::new_ext(content, rumdl_parser_options_for(content))
-        .into_offset_iter()
+    let paragraphs: Vec<_> = document_events(content, rumdl_parser_options_for(content))
         .filter_map(|(event, span)| matches!(event, Event::Start(Tag::Paragraph)).then_some(span))
         .collect();
     let mut masked = None;

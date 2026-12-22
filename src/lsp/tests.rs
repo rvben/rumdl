@@ -2736,6 +2736,15 @@ fn test_detect_code_fence_language_position_basic() {
 }
 
 #[test]
+fn a_closing_fence_with_a_tab_takes_no_language_and_the_next_fence_does() {
+    let text = "```py\ncode\n```\t\n\n```ru\ncode\n```\n";
+    let at =
+        |line, character| RumdlLanguageServer::detect_code_fence_language_position(text, Position { line, character });
+    assert_eq!(at(2, 3), None);
+    assert_eq!(at(4, 5), Some((3, "ru".to_string())));
+}
+
+#[test]
 fn test_detect_code_fence_language_position_partial_lang() {
     // Cursor in the middle of typing a language
     let text = "```py\ncode\n```";

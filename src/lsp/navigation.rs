@@ -209,7 +209,7 @@ fn reference_location(source_uri: &Url, source_lines: &[&str], link: &CrossFileL
 /// Uses pulldown-cmark to parse the document, which natively skips code blocks
 /// and code spans, eliminating false positives from literal `](#...)` text.
 fn find_same_file_fragment_links(carrier: &str, uri: &Url, anchor: &str) -> Vec<Location> {
-    use pulldown_cmark::{Event, Parser, Tag};
+    use pulldown_cmark::{Event, Tag};
 
     // Parsed after the byte order mark; the editor's first line starts with it.
     let content = crate::utils::bom::strip_bom(carrier);
@@ -217,7 +217,7 @@ fn find_same_file_fragment_links(carrier: &str, uri: &Url, anchor: &str) -> Vec<
 
     let options = crate::utils::parser_options::rumdl_parser_options_for(content);
 
-    let parser = Parser::new_ext(content, options).into_offset_iter();
+    let parser = crate::utils::parser_options::document_events(content, options);
 
     let mut locations = Vec::new();
 
@@ -1708,6 +1708,15 @@ mod tests {
         let locations = find_same_file_fragment_links(content, &uri, "heading");
         assert_eq!(locations.len(), 1);
         assert_eq!(locations[0].range.start.line, 2);
+    }
+
+    #[test]
+    fn fragment_links_are_found_after_a_closing_fence_with_a_tab() {
+        let content = "# Heading\n\n```\n[code](#heading)\n```\t\n\nSee [below](#heading).\n";
+        let uri = Url::parse("file:///test.md").unwrap();
+        let locations = find_same_file_fragment_links(content, &uri, "heading");
+        let lines: Vec<_> = locations.iter().map(|location| location.range.start.line).collect();
+        assert_eq!(lines, [6]);
     }
 
     #[test]

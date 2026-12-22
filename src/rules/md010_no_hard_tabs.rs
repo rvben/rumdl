@@ -251,42 +251,6 @@ impl MD010NoHardTabs {
         Self::columns_spanned(line, 0, after) + usize::from(line[after..].starts_with([' ', '\t']))
     }
 
-    /// The first of `lines` that closes the fence `opener` starts and has a tab
-    /// after its marker.
-    ///
-    /// CommonMark lets tabs follow a closing fence. The parser allows spaces only
-    /// and runs the block on past such a line, over prose and other blocks. The
-    /// lines after it are therefore not known to be in the opener's language. They
-    /// can still hold code of their own, which only the parser's range protects,
-    /// so this decides what a message names and never what is ignored.
-    fn tab_terminated_closer(
-        ctx: &crate::lint_context::LintContext,
-        lines: std::ops::RangeInclusive<usize>,
-        opener: &str,
-        enclosing: &[crate::utils::code_block_utils::Enclosure],
-    ) -> Option<usize> {
-        let marker = opener.chars().next().filter(|c| matches!(c, '`' | '~'))?;
-        let width = opener.len() - opener.trim_start_matches(marker).len();
-        lines.into_iter().find(|&line| {
-            let text = ctx.content[ctx.line_offsets[line]..].lines().next().unwrap_or("");
-            if !text.ends_with([' ', '\t']) {
-                return false;
-            }
-            let Some((indent, Some(fence_start))) =
-                crate::utils::code_block_utils::strip_enclosure(text, enclosing).map(|rest| rest.indent(text))
-            else {
-                return false;
-            };
-            let fence = &text[fence_start..];
-            let after = fence.trim_start_matches(marker);
-            // Four columns into its container, it is code.
-            indent < 4
-                && fence.len() - after.len() >= width
-                && after.contains('\t')
-                && after.trim_matches([' ', '\t']).is_empty()
-        })
-    }
-
     /// A label as the message shows it. A fence can hold a label of any length,
     /// and every tab in its block repeats it.
     fn displayed_label(label: &str) -> std::borrow::Cow<'_, str> {
@@ -363,20 +327,14 @@ impl MD010NoHardTabs {
             let quotes = prefix.matches('>').count();
             let fence_column = Self::columns_spanned(&prefix, 0, prefix.len())
                 .saturating_sub(Self::quote_text_column(&prefix, quotes));
-            let closer = Self::tab_terminated_closer(
-                ctx,
-                start_line + 1..=end_line,
-                &opener[fence_start..],
-                &detail.enclosing,
-            );
-            let (named_end, closed) = closer.map_or((end_line, detail.closed), |line| (line, true));
             let label: Option<std::rc::Rc<str>> = label.map(|label| Self::displayed_label(&label).into());
             for line in start_line..=end_line {
-                if let Some(label) = label.as_ref().filter(|_| line <= named_end) {
+                if let Some(label) = &label {
                     languages.entry(line + 1).or_insert_with(|| CodeLanguage {
                         label: std::rc::Rc::clone(label),
                         quotes,
-                        fence_column: (line > start_line && !(closed && line == named_end)).then_some(fence_column),
+                        fence_column: (line > start_line && !(detail.closed && line == end_line))
+                            .then_some(fence_column),
                     });
                 }
                 if is_ignored {
@@ -1515,8 +1473,8 @@ mod tests {
         }
     }
 
-    /// The parser reads both blocks as one, so its range is all that keeps the
-    /// second recipe from being rewritten.
+    /// The first block ends at its tabbed fence. The recipe after it is a block of its
+    /// own, whose tabs stay too.
     #[test]
     fn a_closing_fence_followed_by_a_tab_exposes_no_ignored_code() {
         let rule = MD010NoHardTabs::from_config_struct(MD010Config {

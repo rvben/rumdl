@@ -9,11 +9,11 @@ mod md088_config;
 use crate::filtered_lines::FilteredLinesExt;
 use crate::lint_context::LintContext;
 use crate::rule::{Fix, FixCapability, LintError, LintResult, LintWarning, Rule, RuleCategory, Severity};
-use crate::utils::parser_options::rumdl_parser_options_for;
+use crate::utils::parser_options::{document_events, rumdl_parser_options_for};
 use crate::utils::skip_context::is_in_math_context;
 use crate::utils::unicode;
 use md088_config::MD088Config;
-use pulldown_cmark::{Event, Parser, Tag};
+use pulldown_cmark::{Event, Tag};
 use std::cell::Cell;
 use std::cmp::Ordering;
 use std::collections::HashSet;
@@ -365,8 +365,7 @@ impl QuoteBlankLines {
 /// lines of HTML blocks.
 fn html_ranges(content: &str, body_start: usize) -> Vec<Range<usize>> {
     let body = &content[body_start..];
-    Parser::new_ext(body, rumdl_parser_options_for(body))
-        .into_offset_iter()
+    document_events(body, rumdl_parser_options_for(body))
         .filter(|(event, _)| matches!(event, Event::Html(_) | Event::InlineHtml(_)))
         .map(|(_, range)| body_start + range.start..body_start + range.end)
         .collect()
@@ -596,7 +595,7 @@ fn mkdocs_container_html_ranges(ctx: &LintContext) -> Vec<Range<usize>> {
             }
             text.push('\n');
         }
-        for (event, range) in Parser::new_ext(&text, rumdl_parser_options_for(&text)).into_offset_iter() {
+        for (event, range) in document_events(&text, rumdl_parser_options_for(&text)) {
             if !matches!(event, Event::Html(_) | Event::InlineHtml(_)) {
                 continue;
             }
@@ -701,7 +700,7 @@ fn fold_spaces(text: &str) -> String {
 fn structure_signature(content: &str) -> Vec<String> {
     let mut signature = Vec::new();
     let mut text = String::new();
-    for event in Parser::new_ext(content, rumdl_parser_options_for(content)) {
+    for (event, _) in document_events(content, rumdl_parser_options_for(content)) {
         if let Event::Text(t) = &event {
             text.push_str(&fold_spaces(t));
             continue;
@@ -869,7 +868,7 @@ fn isolate_structure_changes(content: &str, candidates: &[usize], budget: &Parse
 fn top_level_block_starts(content: &str) -> Vec<usize> {
     let mut starts = vec![0];
     let mut depth = 0usize;
-    for (event, range) in Parser::new_ext(content, rumdl_parser_options_for(content)).into_offset_iter() {
+    for (event, range) in document_events(content, rumdl_parser_options_for(content)) {
         match event {
             Event::Start(tag) => {
                 // The items of a top-level list are checked separately too: a list is

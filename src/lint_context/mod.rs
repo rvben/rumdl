@@ -4362,7 +4362,7 @@ fn detect_footnote_definitions(
     labels: &mut Vec<String>,
     definitions: &mut Vec<std::ops::Range<usize>>,
 ) -> Vec<(usize, usize)> {
-    use pulldown_cmark::{CodeBlockKind, Event, Parser, Tag, TagEnd};
+    use pulldown_cmark::{CodeBlockKind, Event, Tag, TagEnd};
 
     // A footnote definition must begin with this literal prefix.
     if !content.contains("[^") {
@@ -4370,7 +4370,7 @@ fn detect_footnote_definitions(
     }
 
     let options = crate::utils::parser_options::rumdl_parser_options_for(content);
-    let parser = Parser::new_ext(content, options).into_offset_iter();
+    let parser = crate::utils::parser_options::document_events(content, options);
 
     // Collect footnote ranges and fenced code block ranges within them
     let mut footnote_ranges: Vec<(usize, usize)> = Vec::new();
