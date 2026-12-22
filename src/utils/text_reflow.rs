@@ -527,6 +527,7 @@ fn breakable_units<'a>(
     let mut unit_start = None;
     let mut next_atomic = 0;
     let mut next_marker = 0;
+    let mut has_stray_marker = false;
     for (offset, ch) in content.char_indices() {
         while atomic.get(next_atomic).is_some_and(|&(_, end)| end <= offset) {
             next_atomic += 1;
@@ -543,7 +544,14 @@ fn breakable_units<'a>(
             next_marker += 1;
         }
         if matches!(ch, '`' | '*' | '_' | '~') && markers.get(next_marker).is_none_or(|&(start, _)| offset < start) {
-            return None;
+            // A stray backtick means the content is not modelled. A stray
+            // `*`, `_` or `~` is literal text (`publish_event`, `~1M`); it is
+            // only a hazard when it ends up alone on a line, checked below.
+            // A backslash-escaped marker keeps the span whole, as before.
+            if ch == '`' || content[..offset].ends_with('\\') {
+                return None;
+            }
+            has_stray_marker = true;
         }
         if is_breakable_whitespace(ch) {
             if let Some(start) = unit_start.take() {
@@ -555,6 +563,11 @@ fn breakable_units<'a>(
     }
     if let Some(start) = unit_start {
         units.push(&content[start..]);
+    }
+    // A unit of nothing but marker characters would start its own line as a
+    // list item (`*`) or a thematic break (`***`, `___`), rewriting the text.
+    if has_stray_marker && units.iter().any(|u| u.chars().all(|c| matches!(c, '*' | '_' | '~'))) {
+        return None;
     }
     Some(units)
 }
@@ -9412,6 +9425,45 @@ mod tests {
                 text,
                 "{open}...{close} wrapping must only replace a space with a newline"
             );
+        }
+    }
+
+    #[test]
+    fn test_overlong_span_with_literal_marker_chars_wraps() {
+        // `_` inside a word, a `~` before a number and a `*` inside a word are
+        // literal text. They must not keep an overlong span on one line.
+        let options = ReflowOptions {
+            line_length: 40,
+            atomic_spans: true,
+            ..Default::default()
+        };
+        for (open, body, close) in [
+            (
+                "**",
+                "publish_event users alpha beta gamma delta epsilon zeta eta theta",
+                "**",
+            ),
+            (
+                "_",
+                "Methodology ~1M users alpha beta gamma delta epsilon zeta eta theta",
+                "_",
+            ),
+            (
+                "*",
+                "Methodology ~1M users alpha beta gamma delta epsilon zeta eta theta",
+                "*",
+            ),
+            (
+                "**",
+                "publish*event users alpha beta gamma delta epsilon zeta eta theta",
+                "**",
+            ),
+        ] {
+            let text = format!("{open}{body}{close}");
+            let lines = reflow_line(&text, &options);
+            assert!(lines.len() > 1, "{text} was left on one line: {lines:?}");
+            assert!(lines.iter().all(|l| l.len() <= 40), "{text}: {lines:?}");
+            assert_eq!(lines.join(" "), text);
         }
     }
 
