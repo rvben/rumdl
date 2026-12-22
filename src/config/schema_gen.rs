@@ -58,13 +58,12 @@
 //!   at least one element. MD063, MD080 and MD082 load a level outside that range
 //!   and an empty command only fails when the tool runs, but no heading or
 //!   program can match either value.
-//! * `global.enable`/`disable`/`fixable`/`unfixable` and `per-file-ignores` keep
-//!   `{"type": "string"}` for rule names. A case-insensitive `pattern` naming
-//!   the 90 IDs and their 95 name aliases is buildable — `relax_severity`
-//!   shows how — so the reason is parity rather than expressiveness: rumdl only
-//!   warns about a rule name it does not know (`validation.rs`), and an editor
-//!   error would then be stricter than the loader. Same argument as the
-//!   misspelled key above.
+//! * The lists of rule names (`enable`, `disable`, `per-file-ignores`, …) offer
+//!   every ID and name alias for completion and accept any other string next to
+//!   them (see `rule_name_definitions`). rumdl only warns about a rule name it
+//!   does not know (`validation.rs`) and reads names in any case and with either
+//!   separator, so a closed list would be stricter than the loader. Same argument
+//!   as the misspelled key above.
 //! * The markdownlint-style wrapper the parser also accepts, `[rules.MD013]`,
 //!   gets the same properties as the root (see `rules_wrapper_schema`).
 //!   Without it the wrapper would still validate — it lands on the root
@@ -103,12 +102,18 @@ pub fn config_schema_json() -> Value {
     );
 
     let global_properties = root
-        .get("$defs")
-        .and_then(|defs| defs.get("GlobalConfig"))
-        .and_then(|global| global.get("properties"))
-        .and_then(Value::as_object)
-        .expect("schemars emits $defs/GlobalConfig.properties")
-        .clone();
+        .get_mut("$defs")
+        .and_then(|defs| defs.get_mut("GlobalConfig"))
+        .and_then(|global| global.get_mut("properties"))
+        .and_then(Value::as_object_mut)
+        .expect("schemars emits $defs/GlobalConfig.properties");
+    for key in RULE_LIST_KEYS {
+        global_properties
+            .get_mut(key)
+            .expect("`RULE_LIST_KEYS` and `GlobalConfig` agree on the rule lists")["items"] =
+            json!({ "$ref": "#/$defs/RuleSelector" });
+    }
+    let global_properties = global_properties.clone();
 
     let defs = root
         .get_mut("$defs")
@@ -117,6 +122,13 @@ pub fn config_schema_json() -> Value {
     add_rule_config_keys(defs);
     relax_severity(defs);
     defs.extend(rule_section_definitions());
+    defs.extend(rule_name_definitions());
+
+    // `ALL` selects nothing here, so only the names themselves are offered.
+    root.get_mut("properties")
+        .and_then(|properties| properties.get_mut("per-file-ignores"))
+        .and_then(|ignores| ignores.get_mut("additionalProperties"))
+        .expect("schemars emits the rule lists of `per-file-ignores`")["items"] = json!({ "$ref": "#/$defs/RuleName" });
 
     if let Some(properties) = root.get_mut("properties").and_then(Value::as_object_mut) {
         let sections = rule_section_properties();
@@ -141,6 +153,45 @@ pub fn config_schema_json() -> Value {
     }
 
     schema
+}
+
+/// The `GlobalConfig` properties that list rules, each of which takes `ALL` too.
+const RULE_LIST_KEYS: [&str; 6] = [
+    "enable",
+    "disable",
+    "extend-enable",
+    "extend-disable",
+    "fixable",
+    "unfixable",
+];
+
+/// `RuleName` for an entry that names a rule and `RuleSelector` for one that can
+/// also be `ALL`. The names are suggestions: an editor completes them, and the
+/// plain string beside them keeps every other spelling valid.
+fn rule_name_definitions() -> [(String, Value); 2] {
+    let names: Vec<String> = rule_section_properties().into_iter().map(|(name, _)| name).collect();
+    let mut selectors = vec!["ALL".to_string()];
+    selectors.extend(names.iter().cloned());
+
+    let definition = |description: &str, names: Vec<String>| {
+        json!({
+            "description": description,
+            "anyOf": [{ "type": "string", "enum": names }, { "type": "string" }]
+        })
+    };
+    [
+        (
+            "RuleName".to_string(),
+            definition("A rule ID such as `MD013`, or its name such as `line-length`.", names),
+        ),
+        (
+            "RuleSelector".to_string(),
+            definition(
+                "A rule ID such as `MD013`, its name such as `line-length`, or `ALL` for every rule.",
+                selectors,
+            ),
+        ),
+    ]
 }
 
 /// Root-level shorthand: rumdl reads the global keys from the document root as

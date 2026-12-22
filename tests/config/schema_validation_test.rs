@@ -582,3 +582,91 @@ fn test_schema_states_defaults_and_keywords() {
         }
     }
 }
+
+/// The names an editor can complete in a list described by `list`.
+fn suggested_rule_names(schema: &serde_json::Value, list: &serde_json::Value) -> Vec<String> {
+    let reference = list["items"]["$ref"].as_str().unwrap_or_else(|| panic!("{list}"));
+    let definition = schema.pointer(reference.trim_start_matches('#')).expect(reference);
+    definition["anyOf"][0]["enum"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{definition}"))
+        .iter()
+        .map(|name| name.as_str().unwrap().to_string())
+        .collect()
+}
+
+const RULE_LISTS: [&str; 6] = [
+    "enable",
+    "disable",
+    "extend-enable",
+    "extend-disable",
+    "fixable",
+    "unfixable",
+];
+
+#[test]
+fn test_schema_suggests_rule_names_in_rule_lists() {
+    let schema = load_schema();
+    let global = &schema["$defs"]["GlobalConfig"]["properties"];
+    let root = &schema["properties"];
+    let mut lists = Vec::new();
+    for key in RULE_LISTS {
+        lists.push((key, &global[key], true));
+        lists.push((key, &root[key], true));
+        lists.push((key, &root[key.replace('-', "_")], true));
+    }
+    // `ALL` has no effect in `per-file-ignores`.
+    let ignores = &root["per-file-ignores"]["additionalProperties"];
+    lists.push(("per-file-ignores", ignores, false));
+
+    let rules = rumdl_lib::rules::all_rules(&rumdl_lib::config::Config::default());
+    for (key, list, takes_all) in lists {
+        let names = suggested_rule_names(&schema, list);
+        for rule in &rules {
+            assert!(names.iter().any(|name| name == rule.name()), "{key}: {}", rule.name());
+        }
+        assert!(names.iter().any(|name| name == "line-length"), "{key}: {names:?}");
+        assert_eq!(names.iter().any(|name| name == "ALL"), takes_all, "{key}: {names:?}");
+        for name in names.iter().filter(|name| *name != "ALL") {
+            assert!(
+                rumdl_lib::config::is_valid_rule_name(name),
+                "{key} suggests `{name}`, which names no rule"
+            );
+        }
+    }
+}
+
+#[test]
+fn test_schema_accepts_every_spelling_of_a_rule_name() {
+    // rumdl reads these spellings, and only warns about a name it does not know.
+    for name in [
+        "MD013",
+        "md013",
+        "line-length",
+        "line_length",
+        "LINE-LENGTH",
+        "ALL",
+        "all",
+        "MD999",
+    ] {
+        for key in RULE_LISTS {
+            for section in ["", "[global]\n"] {
+                validate_toml_config(&format!("{section}{key} = [\"{name}\"]"))
+                    .unwrap_or_else(|error| panic!("{section}{key} = [{name}]: {error}"));
+            }
+        }
+        validate_toml_config(&format!("[per-file-ignores]\n\"a.md\" = [\"{name}\"]"))
+            .unwrap_or_else(|error| panic!("per-file-ignores {name}: {error}"));
+    }
+}
+
+#[test]
+fn test_schema_rejects_a_rule_name_that_is_not_a_string() {
+    for key in RULE_LISTS {
+        for section in ["", "[global]\n"] {
+            let config = format!("{section}{key} = [13]");
+            assert!(validate_toml_config(&config).is_err(), "{config}");
+        }
+    }
+    assert!(validate_toml_config("[per-file-ignores]\n\"a.md\" = [13]").is_err());
+}
