@@ -1240,6 +1240,7 @@ fn test_md063_heading_regions_linear_complexity() {
         ("unclosed destinations", "[word](", 1),
         ("unclosed bracketed destinations", "[word](<", 1),
         ("unclosed titles", "[word](target (", 1),
+        ("separators in a URL", "$a://", 1),
     ] {
         let times: Vec<_> = [2048, 4096, 8192]
             .into_iter()
@@ -1253,6 +1254,46 @@ fn test_md063_heading_regions_linear_complexity() {
             .collect();
         assert_linear_complexity(&format!("MD063 heading regions {name}"), &times, 3.0);
     }
+}
+
+/// A digit after each closing `$` makes the one before it text, which exposes the next.
+#[test]
+fn test_md063_prices_in_math_linear_complexity() {
+    let rule = MD063HeadingCapitalization::default();
+    let times: Vec<_> = [4096, 8192, 16384]
+        .into_iter()
+        .map(|count| {
+            let content = format!("# {}x{}\n", "$a{".repeat(count), "}$1".repeat(count));
+            let ctx = LintContext::new(&content, MarkdownFlavor::Standard, None);
+            assert!(rule.check(&ctx).unwrap().is_empty());
+            measure_rule_time_with_context(&rule, &ctx, 3)
+        })
+        .collect();
+    assert_linear_complexity("MD063 prices in math", &times, 3.0);
+}
+
+/// An opening delimiter whose only closer is in the code of a shortcode is passed once.
+#[test]
+fn test_md013_openers_before_a_highlight_linear_complexity() {
+    let times: Vec<_> = [4096, 8192, 16384]
+        .into_iter()
+        .map(|count| {
+            let text = format!(
+                "{} x {{{{< highlight go >}}}}]] code {{{{< /highlight >}}}} end",
+                "[[".repeat(count)
+            );
+            let mut samples: Vec<_> = (0..3)
+                .map(|_| {
+                    let start = MeasurementClock::now();
+                    std::hint::black_box(reflow_line(&text, &ReflowOptions::default()));
+                    start.elapsed()
+                })
+                .collect();
+            samples.sort();
+            samples[1]
+        })
+        .collect();
+    assert_linear_complexity("reflow of openers before a highlight", &times, 3.0);
 }
 
 /// The text of an image inside another is copied once, with the outermost.

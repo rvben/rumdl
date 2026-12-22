@@ -164,16 +164,78 @@ pub fn code_span_ranges_without_math(content: &str) -> Vec<(usize, usize)> {
 }
 
 /// The byte ranges of the code spans in `text`, a run of inline content such as
-/// a heading's, sorted by start and read without math.
+/// a heading's, sorted by start and read without math. The brackets of a wikilink
+/// are text here, so code between them is found too.
 pub(crate) fn inline_code_span_ranges(text: &str) -> Vec<(usize, usize)> {
     if !text.contains('`') {
         return Vec::new();
     }
-    // Text before it keeps the run from opening a block of its own.
-    const LEAD: &str = "x ";
-    code_span_ranges_without_math(&format!("{LEAD}{text}"))
-        .into_iter()
-        .map(|(start, end)| (start - LEAD.len(), end - LEAD.len()))
+    inline_ranges(text, |event| matches!(event, pulldown_cmark::Event::Code(_)))
+}
+
+/// The byte ranges of the code spans, HTML tags and autolinks in `text`, a run of
+/// inline content such as a heading's, sorted by start and read without math.
+pub(crate) fn inline_verbatim_ranges(text: &str) -> Vec<(usize, usize)> {
+    use pulldown_cmark::Event;
+    if !text.contains(['`', '<']) {
+        return Vec::new();
+    }
+    inline_ranges(text, |event| {
+        matches!(event, Event::Code(_) | Event::InlineHtml(_)) || is_autolink(event)
+    })
+}
+
+/// The byte ranges of the autolinks in `text`, a run of inline content such as a
+/// heading's, angle brackets included and sorted by start.
+pub(crate) fn inline_autolink_ranges(text: &str) -> Vec<(usize, usize)> {
+    if !text.contains('<') {
+        return Vec::new();
+    }
+    inline_ranges(text, is_autolink)
+}
+
+fn is_autolink(event: &pulldown_cmark::Event) -> bool {
+    use pulldown_cmark::{Event, LinkType, Tag};
+    matches!(
+        event,
+        Event::Start(Tag::Link {
+            link_type: LinkType::Autolink | LinkType::Email,
+            ..
+        })
+    )
+}
+
+/// The byte ranges of the events in `text` that `wanted` picks, read without math
+/// and wikilinks.
+fn inline_ranges(text: &str, wanted: fn(&pulldown_cmark::Event) -> bool) -> Vec<(usize, usize)> {
+    let content = format!("{INLINE_LEAD}{text}");
+    let options = rumdl_parser_options_for(&content) - (Options::ENABLE_MATH | Options::ENABLE_WIKILINKS);
+    pulldown_cmark::Parser::new_ext(&content, options)
+        .into_offset_iter()
+        .filter(|(event, _)| wanted(event))
+        .map(|(_, range)| (range.start - INLINE_LEAD.len(), range.end - INLINE_LEAD.len()))
+        .collect()
+}
+
+/// Text before a run of inline content keeps it from opening a block of its own.
+const INLINE_LEAD: &str = "x ";
+
+/// The byte ranges of the math in `text`, a run of inline content such as a
+/// heading's, delimiters included and sorted by start.
+pub(crate) fn inline_math_ranges(text: &str) -> Vec<(usize, usize)> {
+    if !text.contains('$') {
+        return Vec::new();
+    }
+    let content = format!("{INLINE_LEAD}{text}");
+    pulldown_cmark::Parser::new_ext(&content, rumdl_parser_options_for(&content))
+        .into_offset_iter()
+        .filter_map(|(event, range)| {
+            matches!(
+                event,
+                pulldown_cmark::Event::InlineMath(_) | pulldown_cmark::Event::DisplayMath(_)
+            )
+            .then(|| (range.start - INLINE_LEAD.len(), range.end - INLINE_LEAD.len()))
+        })
         .collect()
 }
 

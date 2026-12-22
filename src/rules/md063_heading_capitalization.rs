@@ -197,6 +197,9 @@ enum HeadingSegment {
     Text(String),
     /// Inline code that should be preserved as-is
     Code(String),
+    /// A word of the heading that is kept as written: math with its delimiters and the
+    /// letters right after it, or an autolink.
+    Verbatim(String),
     /// Link with text that may be capitalized and URL that's preserved
     Link {
         full: String,
@@ -233,6 +236,10 @@ impl HeadingSegment {
         }
     }
 }
+
+/// How often the math of a heading is parsed to tell its delimiters from prices and
+/// other text. Each pass settles all that the one before it exposed.
+const MAX_MATH_PASSES: usize = 64;
 
 /// Rule MD063: Heading capitalization
 #[derive(Clone)]
@@ -1055,10 +1062,25 @@ impl MD063HeadingCapitalization {
             special_regions.push((start, end, HeadingSegment::Code(text[start..end].to_string())));
         }
 
+        // Find math, where case tells one symbol from another. Letters right after
+        // it are the end of its word, as in `$n$th`.
+        for (start, end) in Self::math_ranges(text) {
+            let end = text[end..]
+                .find(|c: char| !c.is_alphanumeric())
+                .map_or(text.len(), |length| end + length);
+            special_regions.push((start, end, HeadingSegment::Verbatim(text[start..end].to_string())));
+        }
+
+        // Find autolinks, whose text is the destination.
+        for (start, end) in crate::utils::parser_options::inline_autolink_ranges(text) {
+            special_regions.push((start, end, HeadingSegment::Verbatim(text[start..end].to_string())));
+        }
+
         // Find inline HTML: a tag token is never prose, and neither is the content
         // of an element closed on the same line. A tag inside a code span is code,
         // and one in a link's destination or title is part of that.
         let mut literals: Vec<(usize, usize)> = special_regions.iter().map(|&(start, end, _)| (start, end)).collect();
+        literals.sort_unstable();
         let mut opaque = Self::inline_destinations(text, &literals);
         opaque.extend_from_slice(&literals);
         opaque.sort_unstable();
@@ -1114,7 +1136,82 @@ impl MD063HeadingCapitalization {
         segments
     }
 
-    /// `label` recased by `recase`, with the code and HTML in `literals` as they
+    /// The math of `text`. Code, HTML tags, link targets and URLs are read first, as
+    /// a `$` in one of them delimits no math outside it. A `$` before a digit closes
+    /// no math, since it starts a price, and neither does one that would take a
+    /// bracket from a link. When it takes too many passes to tell which those are, the
+    /// whole text counts as math and is kept as written.
+    fn math_ranges(text: &str) -> Vec<(usize, usize)> {
+        use crate::utils::parser_options::{inline_math_ranges, inline_verbatim_ranges};
+        if text.bytes().filter(|&byte| byte == b'$').nth(1).is_none() {
+            return Vec::new();
+        }
+        let literals = inline_verbatim_ranges(text);
+        let mut opaque = literals.clone();
+        let mut links: Vec<(usize, usize)> = Vec::new();
+        for (start, end, segment) in Self::link_regions(text, &literals) {
+            let label_end = match segment {
+                HeadingSegment::Link { text_end, .. } => start + text_end,
+                _ => start,
+            };
+            opaque.push((label_end, end));
+            links.push((start, end));
+        }
+        let mut read_to = 0;
+        while let Some(separator) = text[read_to..].find("://").map(|at| read_to + at) {
+            let scheme = text[..separator].trim_end_matches(|c: char| c.is_ascii_alphanumeric());
+            read_to = text[separator..]
+                .find(|c: char| c.is_whitespace() || matches!(c, '<' | ')' | ']'))
+                .map_or(text.len(), |length| separator + length);
+            opaque.push((scheme.len(), read_to));
+        }
+
+        // Placeholders of the same length keep every offset.
+        let mut masked = text.to_string();
+        let hide = |masked: &mut String, start: usize, end: usize| {
+            masked.replace_range(start..end, &"x".repeat(end - start));
+        };
+        for (start, end) in opaque {
+            hide(&mut masked, start, end);
+        }
+        for _ in 0..MAX_MATH_PASSES {
+            let ranges = inline_math_ranges(&masked);
+            let mut with_math = [literals.as_slice(), ranges.as_slice()].concat();
+            with_math.sort_unstable();
+            let kept = Self::link_regions(text, &with_math);
+            let lost: Vec<(usize, usize)> = links
+                .iter()
+                .copied()
+                .filter(|&(_, end)| {
+                    let next = kept.partition_point(|&(_, kept_end, _)| kept_end < end);
+                    kept.get(next).is_none_or(|&(start, ..)| start >= end)
+                })
+                .collect();
+            let openers: Vec<usize> = ranges
+                .iter()
+                .filter(|&&(start, end)| {
+                    let next = lost.partition_point(|&(_, link_end)| link_end <= start);
+                    text[end..].starts_with(|c: char| c.is_ascii_digit())
+                        || lost[next..]
+                            .iter()
+                            .take_while(|&&(link_start, _)| link_start < end)
+                            .any(|&(link_start, link_end)| link_start < start || end < link_end)
+                })
+                .map(|&(start, _)| start)
+                .collect();
+            if openers.is_empty() {
+                return ranges;
+            }
+            // Such a `$` is text, and the one after it may open math of its own.
+            for start in openers {
+                let length = masked[start..].bytes().take_while(|&byte| byte == b'$').count();
+                hide(&mut masked, start, start + length);
+            }
+        }
+        vec![(0, text.len())]
+    }
+
+    /// `label` recased by `recase`, with the code, math and HTML in `literals` as they
     /// are. Each stands in for one word without letters meanwhile, delimited by a
     /// character absent from the label.
     fn recase_label(label: &str, literals: &[(usize, usize)], recase: impl Fn(&str) -> String) -> String {
@@ -1161,7 +1258,7 @@ impl MD063HeadingCapitalization {
     /// preserved whole, alt text included, and so is a link whose label holds
     /// an image or a link with a destination of its own. The id of a reference in
     /// a label is one of that label's literals. A bracket in one of the `literals`,
-    /// the code and HTML of `text`, pairs with nothing.
+    /// the code, math and HTML of `text`, pairs with nothing.
     fn link_regions(text: &str, literals: &[(usize, usize)]) -> Vec<(usize, usize, HeadingSegment)> {
         let bytes = text.as_bytes();
         struct Region {
@@ -1605,7 +1702,9 @@ impl MD063HeadingCapitalization {
             // so a boundary inside them is not one a reader is offered.
             at_sentence_start = match segment {
                 HeadingSegment::Text(t) => {
-                    let is_first_text = text_segments.first() == Some(&i);
+                    // Math or a URL is read as a word, so no word after it opens the heading.
+                    let is_first_text = text_segments.first() == Some(&i)
+                        && !segments[..i].iter().any(|s| matches!(s, HeadingSegment::Verbatim(_)));
                     // A text segment is "last" only if it's the last text segment AND
                     // the last segment overall is also text. If there's Code/Link after,
                     // the last word should respect lowercase-words.
@@ -1620,7 +1719,7 @@ impl MD063HeadingCapitalization {
                     result_parts.push(capitalized);
                     ends_sentence
                 }
-                HeadingSegment::Code(c) => {
+                HeadingSegment::Code(c) | HeadingSegment::Verbatim(c) => {
                     result_parts.push(c.clone());
                     false
                 }

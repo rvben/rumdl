@@ -266,6 +266,135 @@ fn a_linked_image_in_a_heading_keeps_its_destination() {
     }
 }
 
+#[test]
+fn math_in_a_heading_is_kept() {
+    let config = &["--enable", "MD063"];
+    for (source, expected) in [
+        (
+            "# the interval $a_n + b$ is here\n",
+            "# The Interval $a_n + b$ Is Here\n",
+        ),
+        ("# the sum $$a + b$$ of it\n", "# The Sum $$a + b$$ of It\n"),
+        ("# $x$ of the thing\n", "# $x$ of the Thing\n"),
+        ("# the $n$th element\n", "# The $n$th Element\n"),
+        ("# where $a<b$ and $c>d$ hold\n", "# Where $a<b$ and $c>d$ Hold\n"),
+        (
+            "# see [the $a b$ docs](a-b.md) now\n",
+            "# See [The $a b$ Docs](a-b.md) Now\n",
+        ),
+        // A bracket in math pairs with nothing.
+        (
+            "# ![interval $[a,b)$ on the left](plot.png)\n",
+            "# ![interval $[a,b)$ on the left](plot.png)\n",
+        ),
+        (
+            "# see [the $]a,b]$ docs](a-b.md) now\n",
+            "# See [The $]a,b]$ Docs](a-b.md) Now\n",
+        ),
+        ("# all $f[a](b)$ of $x_y$\n", "# All $f[a](b)$ of $x_y$\n"),
+        ("# $2x$ and $3 to-$4 big\n", "# $2x$ and $3 to-$4 Big\n"),
+        // Controls: a price is no math, and code before the text is no word of it.
+        ("# from $5 up to $10 total\n", "# From $5 up to $10 Total\n"),
+        ("# `x` of the thing\n", "# `x` Of the Thing\n"),
+    ] {
+        assert_eq!(stable(source, config), expected);
+    }
+}
+
+/// A `$` in a link target, a URL, code or HTML ends no math that a price before it
+/// would open, so the words between are recased and the target is not.
+#[test]
+fn a_dollar_in_a_target_or_code_ends_no_math() {
+    let config = &["--enable", "MD063"];
+    for (source, expected) in [
+        (
+            "# save $5 with [guide](promo-$5-code.md)\n",
+            "# Save $5 with [Guide](promo-$5-code.md)\n",
+        ),
+        (
+            "# save $5 [see][p-$q_r] go\n\n[p-$q_r]: u\n",
+            "# Save $5 [See][p-$q_r] Go\n\n[p-$q_r]: u\n",
+        ),
+        (
+            "# save $5 [promo$](quick-start.md) x\n",
+            "# Save $5 [Promo$](quick-start.md) X\n",
+        ),
+        (
+            "# save $5 with ![a$ b](promo-$5-code.png) now\n",
+            "# Save $5 with ![a$ b](promo-$5-code.png) Now\n",
+        ),
+        (
+            "# save $5 with `$discount_code` now\n",
+            "# Save $5 with `$discount_code` Now\n",
+        ),
+        (
+            "# save $5 with <a href=\"$x_y\"> now\n",
+            "# Save $5 with <a href=\"$x_y\"> Now\n",
+        ),
+        (
+            "# cost $5 or <HTTPS://x.y/$foo_bar>\n",
+            "# Cost $5 or <HTTPS://x.y/$foo_bar>\n",
+        ),
+        (
+            "# cost $5 or HTTPS://x.y/$foo_bar now\n",
+            "# Cost $5 or HTTPS://x.y/$foo_bar Now\n",
+        ),
+        (
+            "# save $5 here <MAILTO:a$b@C.EXAMPLE> now\n",
+            "# Save $5 Here <MAILTO:a$b@C.EXAMPLE> Now\n",
+        ),
+        // Math right after a target that holds a `$`.
+        (
+            "# see [docs][c$d]$[a,b)$ now\n\n[c$d]: u\n",
+            "# See [Docs][c$d]$[a,b)$ Now\n\n[c$d]: u\n",
+        ),
+        // A digit after the second `$` makes it a price.
+        ("# save $5 with promo-$5-code\n", "# Save $5 with Promo-$5-Code\n"),
+        // Code between the brackets of a wikilink is code.
+        ("# use [[`get_user`]] now\n", "# Use [[`get_user`]] Now\n"),
+    ] {
+        assert_eq!(stable(source, config), expected);
+    }
+}
+
+#[test]
+fn an_autolink_in_a_heading_is_kept() {
+    for link in [
+        "<https://example.org/`quick-start`>",
+        "<https://example.org/a_b/quick-start>",
+        "<first.last@example.org>",
+    ] {
+        for (style, before, after) in [
+            ("title_case", "Go to", "Right Now"),
+            ("sentence_case", "Go to", "right now"),
+            ("all_caps", "GO TO", "RIGHT NOW"),
+        ] {
+            let dir = tempdir().unwrap();
+            let config = dir.path().join("rumdl.toml");
+            fs::write(
+                &config,
+                format!("[global]\nenable = [\"MD063\"]\n[MD063]\nstyle = \"{style}\"\n"),
+            )
+            .unwrap();
+            let output = Command::new(env!("CARGO_BIN_EXE_rumdl"))
+                .args(["fmt", "--no-cache", "--stdin", "--config"])
+                .arg(&config)
+                .stdin(fs::File::open(write(&dir, &format!("# go to {link} right now\n"))).unwrap())
+                .output()
+                .expect("run rumdl fmt");
+            assert_eq!(
+                String::from_utf8_lossy(&output.stdout),
+                format!("# {before} {link} {after}\n")
+            );
+        }
+    }
+    // It is the first word of a heading it opens.
+    assert_eq!(
+        stable("# <https://example.org> of the thing\n", &["--enable", "MD063"]),
+        "# <https://example.org> of the Thing\n"
+    );
+}
+
 /// A tag in a link's destination or title is part of the link, so it starts no
 /// element that would reach into the next one.
 #[test]
