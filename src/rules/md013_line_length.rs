@@ -6,6 +6,7 @@ use crate::rule::{LintError, LintResult, LintWarning, Rule, RuleCategory, Severi
 use crate::utils::mkdocs_admonitions;
 use crate::utils::mkdocs_attr_list::is_standalone_attr_list;
 use crate::utils::mkdocs_snippets::is_snippet_block_delimiter;
+use crate::utils::pymdown_blocks::{is_block_open, opens_block_after_label};
 use crate::utils::range_utils::calculate_excess_range;
 use crate::utils::regex_cache::{IMAGE_REF_PATTERN, LINK_REF_PATTERN, URL_PATTERN};
 use crate::utils::table_utils::TableUtils;
@@ -2649,6 +2650,19 @@ impl MD013LineLength {
                     let next = lines[i];
                     let next_trimmed = trim_breakable_whitespace(next);
 
+                    // A PyMdown block is read line by line: joining a line to
+                    // its closing marker leaves the block open.
+                    if ctx.lines[i].in_pymdown_block
+                        && (next_trimmed.is_empty() || ctx.lines[i].visual_indent >= FN_INDENT)
+                    {
+                        consecutive_blanks = 0;
+                        retained_lines.insert(i + 1);
+                        fn_lines.push(FnLineType::Verbatim(next.to_string(), true));
+                        last_consumed = i;
+                        i += 1;
+                        continue;
+                    }
+
                     // Blank line handling
                     if next_trimmed.is_empty() {
                         consecutive_blanks += 1;
@@ -3536,6 +3550,7 @@ impl MD013LineLength {
                 enum LineType {
                     Content(String, usize),           // content and 1-indexed line number
                     CodeBlock(String, usize),         // content and original indent
+                    KeptLine(String, usize),          // line of a PyMdown block and original indent
                     SemanticLine(String, usize), // NOTE:, WARNING:, etc that should stay separate, and original indent
                     SnippetLine(String, usize), // MkDocs Snippets delimiter (-8<-) on its own line, and original indent
                     DivMarker(String, usize),   // Quarto/Pandoc div marker (::: opening or closing) and original indent
@@ -3578,6 +3593,9 @@ impl MD013LineLength {
                     // it is a paragraph of its own. After a task checkbox the
                     // text is inline, so none of them can open there.
                     vec![LineType::CodeBlock(first_content.trim_start().to_string(), marker_len)]
+                } else if ctx.flavor == crate::config::MarkdownFlavor::MkDocs && opens_block_after_label(lines[i]) {
+                    // The header of a PyMdown block ends with its line.
+                    vec![LineType::CodeBlock(first_content.trim_start().to_string(), marker_len)]
                 } else {
                     vec![LineType::Content(first_content, i + 1)]
                 };
@@ -3587,6 +3605,20 @@ impl MD013LineLength {
                 // Collect continuation lines using ctx.lines for metadata
                 while i < lines.len() {
                     let line_info = &ctx.lines[i];
+
+                    // A PyMdown block marker is read before the list is, so one
+                    // short of the item's content ends the item without a blank
+                    // line between them. To the renderer that content starts at
+                    // the next multiple of four columns, so an opening marker
+                    // above that is outside the item as well.
+                    if line_info.in_pymdown_block
+                        && !line_info.is_blank
+                        && (line_info.visual_indent < content_continuation_column
+                            || (is_block_open(lines[i])
+                                && line_info.visual_indent / 4 <= ctx.lines[start_idx].visual_indent / 4))
+                    {
+                        break;
+                    }
 
                     // An invalid fence can be a lazy continuation of this
                     // paragraph. Re-indenting or joining it changes how GFM
@@ -3638,6 +3670,27 @@ impl MD013LineLength {
                         // so neither its tags nor their children change ownership.
                         leave_as_written |= line_info.is_mdx_flow;
                         let trimmed = line_info.content(ctx.content).trim();
+
+                        // A PyMdown block (`/// name` to `///`) is read line by line:
+                        // its markers and options hold only on lines of their own.
+                        // The block is kept as written, whatever its lines look like.
+                        // One written in an admonition's body stays in that body, so
+                        // the admonition is not split around it.
+                        if line_info.in_pymdown_block {
+                            let raw_content = line_info.content(ctx.content)[indent..].to_string();
+                            let in_admonition_body = line_info.in_admonition
+                                && matches!(
+                                    list_item_lines.iter().rfind(|line| !matches!(line, LineType::Empty)),
+                                    Some(LineType::AdmonitionHeader(..) | LineType::AdmonitionContent(..))
+                                );
+                            list_item_lines.push(if in_admonition_body {
+                                LineType::AdmonitionContent(raw_content, indent)
+                            } else {
+                                LineType::KeptLine(raw_content, indent)
+                            });
+                            i += 1;
+                            continue;
+                        }
 
                         // Check for MkDocs admonition lines inside list items BEFORE
                         // checking in_code_block. Lines inside code blocks within
@@ -4057,6 +4110,7 @@ impl MD013LineLength {
                             builder.feed_content(content, ctx.lines[line_num - 1].indent)
                         }
                         LineType::CodeBlock(content, indent) => builder.feed_code_line(content, *indent),
+                        LineType::KeptLine(content, indent) => builder.feed_kept_line(content, *indent),
                         LineType::SemanticLine(content, indent) => builder.feed_semantic_line(content, *indent),
                         LineType::SnippetLine(content, indent) => builder.feed_snippet_line(content, *indent),
                         LineType::DivMarker(content, indent) => builder.feed_div_marker(content, *indent),
@@ -4964,17 +5018,19 @@ impl MD013LineLength {
                                     result.push(format!("{header_indent_str}{header}"));
                                 }
 
-                                // Segment body content into code blocks (verbatim) and
-                                // text paragraphs (reflowable), separated by blank lines.
+                                // Segment body content into code and PyMdown blocks
+                                // (verbatim) and text paragraphs (reflowable), separated
+                                // by blank lines.
                                 // Code lines keep their own source indentation.
                                 enum AdmonSegment {
                                     Text(Vec<(String, usize)>),
-                                    Code(Vec<(String, usize)>),
+                                    /// Text, indentation and line index
+                                    Code(Vec<(String, usize, usize)>),
                                 }
 
                                 let mut segments: Vec<AdmonSegment> = Vec::new();
                                 let mut current_text = Vec::new();
-                                let mut current_code: Vec<(String, usize)> = Vec::new();
+                                let mut current_code: Vec<(String, usize, usize)> = Vec::new();
                                 let mut in_admon_code = false;
                                 // Track the opening fence character so closing fences
                                 // must match (backticks close backticks, tildes close tildes)
@@ -5005,6 +5061,16 @@ impl MD013LineLength {
                                 let mut fence_len: usize = 3;
 
                                 for (offset, (content, orig_indent)) in admon_lines.iter().enumerate() {
+                                    if ctx.lines[header_line + offset].in_pymdown_block {
+                                        if !current_text.is_empty() {
+                                            segments.push(AdmonSegment::Text(std::mem::take(&mut current_text)));
+                                        }
+                                        current_code.push((content.clone(), *orig_indent, header_line + offset));
+                                        continue;
+                                    }
+                                    if !in_admon_code && !current_code.is_empty() {
+                                        segments.push(AdmonSegment::Code(std::mem::take(&mut current_code)));
+                                    }
                                     if in_admon_code {
                                         // Closing fence must use the same character, be
                                         // at least as long, and have no info string
@@ -5012,12 +5078,12 @@ impl MD013LineLength {
                                             && ch == fence_char
                                             && len >= fence_len
                                         {
-                                            current_code.push((content.clone(), *orig_indent));
+                                            current_code.push((content.clone(), *orig_indent, header_line + offset));
                                             in_admon_code = false;
                                             segments.push(AdmonSegment::Code(std::mem::take(&mut current_code)));
                                             continue;
                                         }
-                                        current_code.push((content.clone(), *orig_indent));
+                                        current_code.push((content.clone(), *orig_indent, header_line + offset));
                                     } else if let Some((ch, len)) = get_opening_fence(content) {
                                         if !current_text.is_empty() {
                                             segments.push(AdmonSegment::Text(std::mem::take(&mut current_text)));
@@ -5025,7 +5091,7 @@ impl MD013LineLength {
                                         in_admon_code = true;
                                         fence_char = ch;
                                         fence_len = len;
-                                        current_code.push((content.clone(), *orig_indent));
+                                        current_code.push((content.clone(), *orig_indent, header_line + offset));
                                     } else if content.is_empty() {
                                         if !current_text.is_empty() {
                                             segments.push(AdmonSegment::Text(std::mem::take(&mut current_text)));
@@ -5034,7 +5100,7 @@ impl MD013LineLength {
                                         current_text.push((content.clone(), header_line + 1 + offset));
                                     }
                                 }
-                                if in_admon_code && !current_code.is_empty() {
+                                if !current_code.is_empty() {
                                     segments.push(AdmonSegment::Code(std::mem::take(&mut current_code)));
                                 }
                                 if !current_text.is_empty() {
@@ -5048,13 +5114,21 @@ impl MD013LineLength {
                                     let adjacent_literal = matches!(segment, AdmonSegment::Text(lines)
                                         if lines.first().is_some_and(|(_, number)| *number == header_line + 1
                                             && regions.literal[*number - 1]));
-                                    if !adjacent_literal {
+                                    // A blank line can also change what a PyMdown block
+                                    // holds, so its edges keep the source's spacing.
+                                    let first = match segment {
+                                        AdmonSegment::Text(lines) => lines[0].1 - 1,
+                                        AdmonSegment::Code(lines) => lines[0].2,
+                                    };
+                                    let touches_pymdown = !ctx.lines[first - 1].is_blank
+                                        && (ctx.lines[first].in_pymdown_block || ctx.lines[first - 1].in_pymdown_block);
+                                    if !adjacent_literal && !touches_pymdown {
                                         result.push(String::new());
                                     }
 
                                     match segment {
                                         AdmonSegment::Code(lines) => {
-                                            for (line, orig_indent) in lines {
+                                            for (line, orig_indent, _) in lines {
                                                 if line.is_empty() {
                                                     // Preserve blank lines inside code blocks
                                                     result.push(String::new());

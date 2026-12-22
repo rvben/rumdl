@@ -1,6 +1,6 @@
 //! `rumdl check --fix` with MD013 reflow on MkDocs list items holding more than
 //! one block. Python-Markdown keeps a later block in the item only at four
-//! columns of indentation.
+//! columns of indentation, and reads a PyMdown block line by line.
 
 use std::fs;
 use std::process::Command;
@@ -78,4 +78,74 @@ fn paragraphs_after_a_table_or_code_block_stay_in_their_item() {
     let fixed = fix(input);
     assert_eq!(fixed, expected);
     assert_eq!(fix(&fixed), fixed);
+}
+
+#[test]
+fn a_figure_block_in_an_item_is_kept_as_written() {
+    let input = "\
+# Example
+
+/// html | figure#top-level
+![Top-level image](image.png)
+*Figure 1: A figure at the top level.*
+///
+
+1. A list item with a figure. It has two sentences.
+
+    /// html | figure#in-list
+    ![Image in a list](image.png)
+    *Figure 2: A figure in a list item.*
+    ///
+";
+    let expected = input.replace("a figure. It has", "a figure.\n    It has");
+    let fixed = fix(input);
+    assert_eq!(fixed, expected);
+    assert_eq!(fix(&fixed), fixed);
+}
+
+#[test]
+fn a_block_opened_on_a_label_line_is_kept_as_written() {
+    let body = "    /// details\n    text\n    ///\n    ///\n";
+    for label in ["Ref[^a].\n\n[^a]:", "Term\n:  ", "-"] {
+        let input = format!("# Example\n\n{label} /// html | pre\n{body}");
+        assert_eq!(fix(&input), input);
+    }
+}
+
+#[test]
+fn a_block_header_on_a_label_line_is_not_split() {
+    for (label, body) in [
+        ("-", "  One. Two.\n  ///\n"),
+        ("-", "\n    One. Two.\n    ///\n"),
+        ("1.", "   One. Two.\n   ///\n"),
+        ("- a\n    -", "\n        One. Two.\n        ///\n"),
+        ("Ref[^a].\n\n[^a]:", "    One. Two.\n    ///\n"),
+        ("Term\n:  ", "    One. Two.\n    ///\n"),
+        ("-", ""),
+    ] {
+        let input = format!("# Example\n\n{label} /// details | Title. More.\n{body}");
+        assert_eq!(fix(&input), input);
+    }
+}
+
+#[test]
+fn slashes_after_words_on_a_marker_line_are_text() {
+    let input = "# Example\n\n- Use `the /// details\n    first. Second.` here.\n";
+    assert_eq!(fix(input), input);
+}
+
+#[test]
+fn a_block_right_below_a_list_is_kept_as_written() {
+    for (list, margin) in [("- One.", ""), ("- Item.\n\n    - One.", "    ")] {
+        let input =
+            format!("# Example\n\n{list}\n{margin}/// details | Title. More.\n{margin}Three. Four.\n{margin}///\n");
+        assert_eq!(fix(&input), input);
+    }
+}
+
+#[test]
+fn text_below_a_footnote_with_an_unclosed_block_is_checked() {
+    let input = "# Example\n\nRef[^n].\n\n[^n]: /// html | pre\n    One. Two.\n\nThree. Four.\n";
+    let expected = input.replace("Three. Four.", "Three.\nFour.");
+    assert_eq!(fix(input), expected);
 }

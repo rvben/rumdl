@@ -364,6 +364,16 @@ impl BlockBuilder {
         self.current_line += 1;
     }
 
+    /// Feed a line of a PyMdown block, which is kept as written.
+    /// One inside an HTML block is a line of that block, which goes on below it.
+    pub(super) fn feed_kept_line(&mut self, content: &str, indent: usize) {
+        if self.in_html_block {
+            self.feed_content(content, indent);
+        } else {
+            self.feed_code_line(content, indent);
+        }
+    }
+
     /// Feed a standalone semantic marker (NOTE:, WARNING:, …).
     pub(super) fn feed_semantic_line(&mut self, content: &str, indent: usize) {
         self.flush_for_new_block();

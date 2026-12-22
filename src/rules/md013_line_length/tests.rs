@@ -12729,6 +12729,19 @@ fn a_details_header_with_only_a_title_keeps_its_body() {
     }
 }
 
+/// The HTML block that holds a PyMdown block goes on below it, and its lines are kept.
+#[test]
+fn html_in_a_list_item_goes_on_below_a_pymdown_block() {
+    for (open, close) in [("<pre>", "</pre>"), ("<div>", "</div>"), ("<div markdown>", "</div>")] {
+        let block = "    /// details | Info\n    One. Two.\n    ///\n";
+        let html = format!("    {open}\n{block}    left\n    right\n    {close}\n");
+        assert_eq!(
+            mkdocs_reflow(&format!("- One. Two.\n\n{html}"), ReflowMode::SemanticLineBreaks, 80),
+            format!("- One.\n    Two.\n\n{html}"),
+        );
+    }
+}
+
 /// The modes that keep the indentation the author gave the lines under the
 /// marker.
 const INDENT_KEEPING_MODES: [ReflowMode; 3] = [
@@ -12828,4 +12841,181 @@ fn standard_list_paragraphs_share_the_first_paragraph_indent() {
         rule.fix(&ctx).unwrap(),
         "- First paragraph.\n  It continues here.\n\n  Second paragraph.\n  More.\n"
     );
+}
+
+/// A PyMdown block's markers and options are read only on lines of their own,
+/// so a block in a list item is kept as written while the prose around it is
+/// still reflowed.
+#[test]
+fn mkdocs_pymdown_block_in_a_list_item_is_kept_as_written() {
+    for block in [
+        "    /// html | figure#id\n    ![Image](image.png)\n    *Figure 1. A caption.*\n    ///\n",
+        "    /// caption\n        attrs: {id: my-id}\n\n    One line  \n    two lines. More.\n    ///\n",
+        "    //// details | Title\n    > quote. More.\n\n    - nested\n      item. More.\n\n    /// html | div\n    in. ner.\n    ///\n    ////\n",
+        "    /// admonition | Title\n\n    !!! note\n        Body one\n        two. More.\n\n    ///\n",
+        "    /// details | Title\n    ---\n    Body one\n    two. More.\n    ///\n",
+        "    /// html | pre\n    /// details | Title\n    Body one\n    two. More.\n    ///\n",
+    ] {
+        for mode in [ReflowMode::SemanticLineBreaks, ReflowMode::SentencePerLine] {
+            let input = format!("1. First paragraph. It\n   goes on.\n\n{block}\n    After it. More.\n");
+            assert_eq!(
+                mkdocs_reflow(&input, mode, 80),
+                format!("1. First paragraph.\n   It goes on.\n\n{block}\n    After it.\n    More.\n"),
+                "{mode:?}"
+            );
+        }
+        let input = format!("1. First paragraph\n    goes on.\n\n{block}\n    After\n    it.\n");
+        assert_eq!(
+            mkdocs_reflow(&input, ReflowMode::Normalize, 80),
+            format!("1. First paragraph goes on.\n\n{block}\n    After it.\n")
+        );
+    }
+}
+
+/// The renderer reads a block marker less than four columns into an item before it
+/// reads the list, so the item ends there. Text below the block is not moved to four
+/// columns, where it would be a code sample.
+#[test]
+fn mkdocs_pymdown_marker_short_of_four_columns_ends_the_list_item() {
+    let block = "  /// details | Info\n  Body\n  two.\n  ///\n";
+    for (list, fixed) in [
+        ("- First\n  paragraph.\n", "- First paragraph.\n"),
+        ("1. First\n   paragraph.\n", "1. First paragraph.\n"),
+    ] {
+        for block in [block.to_string(), block.replace("  ", "   ")] {
+            let after = if block.starts_with("   ") {
+                "   After."
+            } else {
+                "  After."
+            };
+            assert_eq!(
+                mkdocs_reflow(&format!("{list}{block}{after}\n"), ReflowMode::Normalize, 80),
+                format!("{fixed}{block}{after}\n")
+            );
+        }
+    }
+    // The container of a nested item starts at four columns.
+    let nested = block.replace("  ", "      ");
+    assert_eq!(
+        mkdocs_reflow(
+            &format!("- a\n\n    - First\n      paragraph.\n{nested}      After.\n"),
+            ReflowMode::Normalize,
+            80
+        ),
+        format!("- a\n\n    - First paragraph.\n{nested}      After.\n")
+    );
+    // A block opened in the item does not end it with its closing marker, nor does
+    // a marker in a code sample.
+    for own in [
+        "- /// details | Info\n  Body\n  two.\n  ///\n\n    After\n    it.\n",
+        "- /// details | Info\n  ```\n  /// details\n  ```\n  ///\n\n    After\n    it.\n",
+    ] {
+        assert_eq!(
+            mkdocs_reflow(own, ReflowMode::Normalize, 80),
+            own.replace("After\n    it.", "After it.")
+        );
+    }
+}
+
+/// A PyMdown block in a footnote is kept as written, wherever the note's own
+/// text starts, and that text is still reflowed.
+#[test]
+fn mkdocs_pymdown_block_in_a_footnote_is_kept_as_written() {
+    for block in [
+        "    /// details | Title\n    Body one\n    two. More.\n    ///\n",
+        "    /// html | pre\n    # Body one\n    two. More.\n    ///\n",
+        "    /// caption\n        attrs: {id: my-id}\n\n    One line  \n    two lines. More.\n\n    Three. Four.\n\n    ///\n",
+    ] {
+        for mode in [ReflowMode::SemanticLineBreaks, ReflowMode::SentencePerLine] {
+            for (note, fixed) in [
+                ("\n", "\n"),
+                (" Note. It\n    goes on.\n", " Note.\n    It goes on.\n"),
+                (" Note. It\n    goes on.\n\n", " Note.\n    It goes on.\n\n"),
+            ] {
+                assert_eq!(
+                    mkdocs_reflow(
+                        &format!("Text[^a].\n\n[^a]:{note}{block}\n    After it. More.\n\nEnd. More.\n"),
+                        mode,
+                        80
+                    ),
+                    format!("Text[^a].\n\n[^a]:{fixed}{block}\n    After it.\n    More.\n\nEnd.\nMore.\n"),
+                    "{mode:?}"
+                );
+            }
+        }
+    }
+}
+
+/// A PyMdown block in an admonition's body is kept as written too, and the
+/// text around it stays in the admonition.
+#[test]
+fn mkdocs_pymdown_block_in_an_admonition_is_kept_as_written() {
+    let block =
+        "    /// html | figure#id\n    ![Image](image.png)  \n    *Figure 1. A caption.*\n\n    More. Text.\n    ///\n";
+    let nested = block.replace("    ", "        ");
+    for mode in [ReflowMode::SemanticLineBreaks, ReflowMode::SentencePerLine] {
+        assert_eq!(
+            mkdocs_reflow(
+                &format!(
+                    "- Item. It\n  goes on.\n\n    !!! note\n\n        Body. More.\n\n{nested}\n        Tail. End.\n"
+                ),
+                mode,
+                80
+            ),
+            format!(
+                "- Item.\n  It goes on.\n\n    !!! note\n\n        Body.\n        More.\n\n{nested}\n        Tail.\n        End.\n"
+            ),
+            "{mode:?}"
+        );
+        // Text between two blocks stays between them.
+        assert_eq!(
+            mkdocs_reflow(
+                &format!("- Item. It\n  goes on.\n\n    !!! note\n\n{nested}\n        Mid. Text.\n\n{nested}"),
+                mode,
+                80
+            ),
+            format!("- Item.\n  It goes on.\n\n    !!! note\n\n{nested}\n        Mid.\n        Text.\n\n{nested}"),
+            "{mode:?}"
+        );
+        // The block's edges get no blank line that the source does not have.
+        assert_eq!(
+            mkdocs_reflow(
+                &format!("- Item. It\n  goes on.\n\n    !!! note\n{nested}        Tail. End.\n"),
+                mode,
+                80
+            ),
+            format!("- Item.\n  It goes on.\n\n    !!! note\n{nested}        Tail.\n        End.\n"),
+            "{mode:?}"
+        );
+        // A marker inside an indented code sample is code.
+        let code = "            mod m {\n            /// details\n            fn f() {}\n";
+        assert_eq!(
+            mkdocs_reflow(&format!("- Item. It\n  goes on.\n\n    !!! note\n\n{code}"), mode, 80),
+            format!("- Item.\n  It goes on.\n\n    !!! note\n\n{code}"),
+            "{mode:?}"
+        );
+        // Python-Markdown reads text that touches the block as one paragraph with
+        // it, so that text is left as written.
+        assert_eq!(
+            mkdocs_reflow(
+                &format!("!!! note\n\n    Body. More.\n{block}\n    Tail. End.\n"),
+                mode,
+                80
+            ),
+            format!("!!! note\n\n    Body. More.\n{block}\n    Tail.\n    End.\n"),
+            "{mode:?}"
+        );
+    }
+}
+
+/// `///` marks a block in the MkDocs flavor only.
+#[test]
+fn slashes_in_a_list_item_are_prose_outside_mkdocs() {
+    let rule = MD013LineLength::from_config_struct(MD013Config {
+        reflow: true,
+        reflow_mode: ReflowMode::SemanticLineBreaks,
+        ..Default::default()
+    });
+    let ctx = LintContext::new("- Item.\n\n  /// html\n  text\n  ///\n", MarkdownFlavor::Standard, None);
+    assert_eq!(rule.fix(&ctx).unwrap(), "- Item.\n\n  /// html text ///\n");
 }
