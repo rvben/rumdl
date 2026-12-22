@@ -654,6 +654,9 @@ Disables specific rules for specific files or file patterns. This is useful when
 
 # Disable heading style check for legacy documentation
 "docs/legacy/**/*.md" = ["MD003", "MD022"]
+
+# Disable every rule for imported files
+"imported/**/*.md" = ["ALL"]
 ```
 
 **Pattern Syntax**:
@@ -692,7 +695,9 @@ Alternatively, use separate entries (more verbose but equivalent):
 **Usage Notes**:
 
 - Rule IDs are case-insensitive but conventionally uppercase
-- More specific patterns take precedence over general ones
+- `"ALL"` stands for every rule. To leave a file out altogether, use
+  [`exclude`](#exclude): links into an excluded file are not checked against
+  its headings
 - Useful for handling special files like:
     - `README.md` files (often contain badges, HTML, custom formatting)
     - Generated documentation (API docs, changelogs)

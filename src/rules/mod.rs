@@ -1021,7 +1021,7 @@ pub fn filter_rules_for_file(
     }
     rules
         .iter()
-        .filter(|rule| !ignored.contains(rule.name()))
+        .filter(|rule| !crate::config::ignores_rule(&ignored, rule.name()))
         .map(|r| dyn_clone::clone_box(&**r))
         .collect()
 }

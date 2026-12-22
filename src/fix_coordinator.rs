@@ -625,7 +625,7 @@ impl FixCoordinator {
 
             let has_pending = ordered_rules.iter().enumerate().any(|(index, rule)| {
                 config_allows_fix(config, rule.name())
-                    && !ignored_for_file.contains(rule.name())
+                    && !crate::config::ignores_rule(&ignored_for_file, rule.name())
                     && rule.fix_capability() != FixCapability::Unfixable
                     && !proof_skips[index]
             });
@@ -725,7 +725,7 @@ impl FixCoordinator {
                     continue;
                 }
                 // Skip rules excluded for this file via [per-file-ignores].
-                if ignored_for_file.contains(rule.name()) {
+                if crate::config::ignores_rule(&ignored_for_file, rule.name()) {
                     continue;
                 }
                 // Use the inline-config-recreated instance when present so checks and

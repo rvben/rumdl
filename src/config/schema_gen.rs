@@ -60,7 +60,7 @@
 //!   program can match either value.
 //! * The lists of rule names (`enable`, `disable`, `per-file-ignores`, …) offer
 //!   every ID and name alias for completion and accept any other string next to
-//!   them (see `rule_name_definitions`). rumdl only warns about a rule name it
+//!   them (see `rule_selector_definition`). rumdl only warns about a rule name it
 //!   does not know (`validation.rs`) and reads names in any case and with either
 //!   separator, so a closed list would be stricter than the loader. Same argument
 //!   as the misspelled key above.
@@ -122,13 +122,13 @@ pub fn config_schema_json() -> Value {
     add_rule_config_keys(defs);
     relax_severity(defs);
     defs.extend(rule_section_definitions());
-    defs.extend(rule_name_definitions());
+    defs.insert("RuleSelector".to_string(), rule_selector_definition());
 
-    // `ALL` selects nothing here, so only the names themselves are offered.
     root.get_mut("properties")
         .and_then(|properties| properties.get_mut("per-file-ignores"))
         .and_then(|ignores| ignores.get_mut("additionalProperties"))
-        .expect("schemars emits the rule lists of `per-file-ignores`")["items"] = json!({ "$ref": "#/$defs/RuleName" });
+        .expect("schemars emits the rule lists of `per-file-ignores`")["items"] =
+        json!({ "$ref": "#/$defs/RuleSelector" });
 
     if let Some(properties) = root.get_mut("properties").and_then(Value::as_object_mut) {
         let sections = rule_section_properties();
@@ -155,7 +155,7 @@ pub fn config_schema_json() -> Value {
     schema
 }
 
-/// The `GlobalConfig` properties that list rules, each of which takes `ALL` too.
+/// The `GlobalConfig` properties that list rules.
 const RULE_LIST_KEYS: [&str; 6] = [
     "enable",
     "disable",
@@ -165,33 +165,16 @@ const RULE_LIST_KEYS: [&str; 6] = [
     "unfixable",
 ];
 
-/// `RuleName` for an entry that names a rule and `RuleSelector` for one that can
-/// also be `ALL`. The names are suggestions: an editor completes them, and the
-/// plain string beside them keeps every other spelling valid.
-fn rule_name_definitions() -> [(String, Value); 2] {
-    let names: Vec<String> = rule_section_properties().into_iter().map(|(name, _)| name).collect();
-    let mut selectors = vec!["ALL".to_string()];
-    selectors.extend(names.iter().cloned());
-
-    let definition = |description: &str, names: Vec<String>| {
-        json!({
-            "description": description,
-            "anyOf": [{ "type": "string", "enum": names }, { "type": "string" }]
-        })
-    };
-    [
-        (
-            "RuleName".to_string(),
-            definition("A rule ID such as `MD013`, or its name such as `line-length`.", names),
-        ),
-        (
-            "RuleSelector".to_string(),
-            definition(
-                "A rule ID such as `MD013`, its name such as `line-length`, or `ALL` for every rule.",
-                selectors,
-            ),
-        ),
-    ]
+/// An entry of a rule list: a rule's ID or name, or `ALL`. The names are
+/// suggestions: an editor completes them, and the plain string beside them keeps
+/// every other spelling valid.
+fn rule_selector_definition() -> Value {
+    let mut names = vec!["ALL".to_string()];
+    names.extend(rule_section_properties().into_iter().map(|(name, _)| name));
+    json!({
+        "description": "A rule ID such as `MD013`, its name such as `line-length`, or `ALL` for every rule.",
+        "anyOf": [{ "type": "string", "enum": names }, { "type": "string" }]
+    })
 }
 
 /// Root-level shorthand: rumdl reads the global keys from the document root as

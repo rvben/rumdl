@@ -611,22 +611,21 @@ fn test_schema_suggests_rule_names_in_rule_lists() {
     let root = &schema["properties"];
     let mut lists = Vec::new();
     for key in RULE_LISTS {
-        lists.push((key, &global[key], true));
-        lists.push((key, &root[key], true));
-        lists.push((key, &root[key.replace('-', "_")], true));
+        lists.push((key, &global[key]));
+        lists.push((key, &root[key]));
+        lists.push((key, &root[key.replace('-', "_")]));
     }
-    // `ALL` has no effect in `per-file-ignores`.
     let ignores = &root["per-file-ignores"]["additionalProperties"];
-    lists.push(("per-file-ignores", ignores, false));
+    lists.push(("per-file-ignores", ignores));
 
     let rules = rumdl_lib::rules::all_rules(&rumdl_lib::config::Config::default());
-    for (key, list, takes_all) in lists {
+    for (key, list) in lists {
         let names = suggested_rule_names(&schema, list);
         for rule in &rules {
             assert!(names.iter().any(|name| name == rule.name()), "{key}: {}", rule.name());
         }
         assert!(names.iter().any(|name| name == "line-length"), "{key}: {names:?}");
-        assert_eq!(names.iter().any(|name| name == "ALL"), takes_all, "{key}: {names:?}");
+        assert!(names.iter().any(|name| name == "ALL"), "{key}: {names:?}");
         for name in names.iter().filter(|name| *name != "ALL") {
             assert!(
                 rumdl_lib::config::is_valid_rule_name(name),
