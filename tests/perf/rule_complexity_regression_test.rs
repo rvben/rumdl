@@ -3119,6 +3119,47 @@ fn test_md013_pandoc_unclosed_destinations_linear_complexity() {
     assert_linear_complexity("MD013 unclosed Pandoc destinations", &times, 3.0);
 }
 
+/// The splitters run once per output line, so none of them may scan or measure
+/// the rest of the paragraph.
+#[test]
+fn test_md013_text_before_a_parenthetical_linear_complexity() {
+    let rule = MD013LineLength::from_config_struct(MD013Config {
+        line_length: LineLength::new(80),
+        reflow: true,
+        reflow_mode: ReflowMode::SemanticLineBreaks,
+        ..Default::default()
+    });
+    for (name, unit, aside) in [
+        ("plain words", "word ", ""),
+        ("break words", "word and item ", ""),
+        ("calls", "f(x) ", ""),
+        ("negative numbers", "-1 ", ""),
+        ("a run of spaces", " ", ""),
+        ("unmatched brackets", "[a ", ""),
+        ("a long address", "word ", "/path"),
+        (
+            "words and code spans",
+            "word word word word word word word word word word word word ",
+            " `x`",
+        ),
+    ] {
+        let times: Vec<_> = [4000, 8000, 16000]
+            .into_iter()
+            .map(|size| {
+                let input = format!(
+                    "Values {}(see https://example.com{}).\n",
+                    unit.repeat(size),
+                    aside.repeat(size)
+                );
+                let ctx = LintContext::new(&input, MarkdownFlavor::Standard, None);
+                assert_eq!(rule.check(&ctx).unwrap().len(), 1);
+                measure_rule_time_with_context(&rule, &ctx, 3)
+            })
+            .collect();
+        assert_linear_complexity(&format!("MD013 {name} before a parenthetical"), &times, 3.0);
+    }
+}
+
 /// Every overlong source line gets a diagnostic with the same edit.
 /// The abbreviation check applies to the whole edit once.
 #[test]

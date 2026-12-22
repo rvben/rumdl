@@ -7083,16 +7083,15 @@ fn test_slb_short_paren_abbreviations_not_split() {
 }
 
 #[test]
-fn test_slb_two_word_paren_is_valid_semantic_unit() {
-    // "(see above)" has two words and qualifies as a multi-word parenthetical —
-    // isolating it on its own line is correct semantic-line-breaks behaviour.
+fn test_slb_two_word_paren_stays_with_the_text_before_it() {
     let options = semantic_slb(50);
     let input = "This feature is useful (see above) for processing large amounts of data efficiently.";
-    let result = reflow_line(input, &options);
-    // The parenthetical must appear intact (not split mid-paren).
-    assert!(
-        result.iter().any(|l| l.trim() == "(see above)"),
-        "(see above) must be kept as an intact semantic unit. Got:\n{result:#?}"
+    assert_eq!(
+        reflow_line(input, &options),
+        [
+            "This feature is useful (see above)",
+            "for processing large amounts of data efficiently.",
+        ]
     );
 }
 
@@ -7181,6 +7180,313 @@ fn test_slb_break_word_inside_paren_not_split_point() {
             "foo and baz must be on the same line (paren not split). Got line: {line:?}\nFull:\n{result:#?}"
         );
     }
+}
+
+#[test]
+fn test_slb_short_paren_stays_in_its_sentence() {
+    let options = semantic_slb(80);
+    for (input, expected) in [
+        // A later clause break wins over the aside.
+        (
+            "The value is written as a number in the configuration file (e.g., `1`), and the tool reads it again on every run.",
+            vec![
+                "The value is written as a number in the configuration file (e.g., `1`),",
+                "and the tool reads it again on every run.",
+            ],
+        ),
+        // So does a break-word.
+        (
+            "The value is written as a number in the file (e.g., `1`) because the tool reads it again on every run.",
+            vec![
+                "The value is written as a number in the file (e.g., `1`)",
+                "because the tool reads it again on every run.",
+            ],
+        ),
+        // Before a plain word wrap, the aside is still the better break.
+        (
+            "The configured value is always written down in plain decimal notation (e.g., `1`) inside this file.",
+            vec![
+                "The configured value is always written down in plain decimal notation",
+                "(e.g., `1`) inside this file.",
+            ],
+        ),
+        // An earlier clause break is found past an aside that crosses the limit.
+        (
+            "When the value is a decimal number, it is always written down plainly here (e.g., `1`) inside this file.",
+            vec![
+                "When the value is a decimal number,",
+                "it is always written down plainly here (e.g., `1`) inside this file.",
+            ],
+        ),
+        // 24 columns is 30% of the limit, so this aside can stand alone.
+        (
+            "The value is written as a number in the file (see the section on types) because the tool reads it on every run.",
+            vec![
+                "The value is written as a number in the file",
+                "(see the section on types) because the tool reads it on every run.",
+            ],
+        ),
+    ] {
+        let result = reflow_line(input, &options);
+        assert_eq!(result, expected);
+        assert_eq!(reflow_line(&result.join(" "), &options), expected);
+    }
+}
+
+#[test]
+fn test_slb_short_paren_after_a_leading_one_is_a_break_point() {
+    let input = "(In short) the parser reads every configured input file from disk (hidden, nested ones) before linting starts.";
+    assert_eq!(
+        reflow_line(input, &semantic_slb(80)),
+        [
+            "(In short) the parser reads every configured input file from disk",
+            "(hidden, nested ones) before linting starts.",
+        ]
+    );
+}
+
+#[test]
+fn test_slb_break_that_would_be_folded_away_yields_to_the_next_choice() {
+    // Breaking at the colon would start a list with `+`.
+    let input = "Use the following shortcuts (see below): + to zoom in.";
+    assert_eq!(
+        reflow_line(input, &semantic_slb(50)),
+        ["Use the following shortcuts", "(see below): + to zoom in."]
+    );
+    // Breaking after the backslash would make it a hard line break.
+    let input = r"The shared files are always stored on drive C:\ (first choice) there.";
+    assert_eq!(
+        reflow_line(input, &semantic_slb(50)),
+        [
+            "The shared files are always stored on drive",
+            r"C:\ (first choice) there.",
+        ]
+    );
+    // An earlier break of the same kind is the next choice.
+    for (input, expected) in [
+        (
+            "When editing your document, use these keys (see here): + to zoom in.",
+            [
+                "When editing your document,",
+                "use these keys (see here): + to zoom in.",
+            ],
+        ),
+        (
+            r"Always keep the shared files because they live on drive C:\ because it is big.",
+            [
+                "Always keep the shared files",
+                r"because they live on drive C:\ because it is big.",
+            ],
+        ),
+    ] {
+        assert_eq!(reflow_line(input, &semantic_slb(60)), expected);
+    }
+}
+
+#[test]
+fn test_slb_short_leading_paren_keeps_later_breaks() {
+    let input = "(In short) The client loads the shared settings from every project directory (including hidden ones) by default.";
+    assert_eq!(
+        reflow_line(input, &semantic_slb(50)),
+        [
+            "(In short) The client loads the shared settings",
+            "from every project directory",
+            "(including hidden ones) by default.",
+        ]
+    );
+}
+
+#[test]
+fn test_slb_word_wrap_keeps_fitting_parens_whole() {
+    for (input, expected) in [
+        // Too little text precedes the aside for a semantic break there.
+        (
+            "(In short) we (the three administrators of this server) agree.",
+            vec!["(In short) we", "(the three administrators of this server) agree."],
+        ),
+        (
+            "Yes we (the three, administrators of this small server) agree.",
+            vec!["Yes we", "(the three, administrators of this small server)", "agree."],
+        ),
+        // The aside lies beyond the first wrapped line.
+        (
+            "The client loads the shared settings again from every project directory we have (including hidden ones) by default.",
+            vec![
+                "The client loads the shared settings again from",
+                "every project directory we have",
+                "(including hidden ones) by default.",
+            ],
+        ),
+    ] {
+        assert_eq!(reflow_line(input, &semantic_slb(50)), expected);
+    }
+}
+
+#[test]
+fn test_slb_word_wrap_keeps_a_fitting_paren_nested_in_an_oversized_one_whole() {
+    for (input, expected) in [
+        (
+            "(In v2) use render(value (see docs) plus any other options) here.",
+            vec![
+                "(In v2) use render(value",
+                "(see docs)",
+                "plus any other options) here.",
+            ],
+        ),
+        (
+            "Now use render(value (one more, two) plus any other options) here.",
+            vec![
+                "Now use render(value",
+                "(one more, two)",
+                "plus any other options) here.",
+            ],
+        ),
+    ] {
+        assert_eq!(reflow_line(input, &semantic_slb(32)), expected);
+    }
+}
+
+#[test]
+fn test_slb_word_wrap_with_a_paren_never_isolates_a_dash_run() {
+    for dashes in ["---", "--"] {
+        let input = format!("Some existing text {dashes} internationalization (see here).");
+        assert_eq!(
+            reflow_line(&input, &semantic_slb(20)),
+            [
+                "Some existing",
+                &format!("text {dashes}"),
+                "internationalization",
+                "(see here)."
+            ]
+        );
+    }
+}
+
+#[test]
+fn test_slb_escaped_parens_are_not_an_aside() {
+    assert_eq!(
+        reflow_line(r"The test \(item one, item two\) continues.", &semantic_slb(24)),
+        [r"The test \(item one,", r"item two\) continues."]
+    );
+    // An escaped backslash leaves the parenthesis a delimiter.
+    assert_eq!(
+        reflow_line(r"The test x \\(item one, item two) goes on.", &semantic_slb(24)),
+        ["The test x", r"\\(item one, item two)", "goes on."]
+    );
+    // An escaped parenthesis inside an aside does not close it.
+    assert_eq!(
+        reflow_line(
+            r"When choosing an operator (e.g. \) or x) we should use caution in code.",
+            &semantic_slb(50)
+        ),
+        [
+            "When choosing an operator",
+            r"(e.g. \) or x) we should use caution in code."
+        ]
+    );
+    assert_eq!(
+        reflow_line(
+            r"When choosing an operator (e.g. \), x) we should use caution in code.",
+            &semantic_slb(50)
+        ),
+        [
+            "When choosing an operator",
+            r"(e.g. \), x) we should use caution in code."
+        ]
+    );
+}
+
+#[test]
+fn test_slb_word_wrap_with_a_paren_keeps_lone_punctuation_attached() {
+    let input = "Voici le texte original ; les autres exemples (voir ici) seront fournis.";
+    assert_eq!(
+        reflow_line(input, &semantic_slb(23)),
+        [
+            "Voici le texte",
+            "original ;",
+            "les autres exemples",
+            "(voir ici)",
+            "seront fournis.",
+        ]
+    );
+}
+
+#[test]
+fn test_slb_paren_that_fits_only_without_its_period_is_split() {
+    assert_eq!(
+        reflow_line("See (choose, then apply).", &semantic_slb(20)),
+        ["See (choose,", "then apply)."]
+    );
+    assert_eq!(
+        reflow_line("See (choose, then apply).", &semantic_slb(21)),
+        ["See", "(choose, then apply)."]
+    );
+    // The name of a call counts as well.
+    assert_eq!(
+        reflow_line("Always use run(first, second) here.", &semantic_slb(20)),
+        ["Always use", "run(first, second)", "here."]
+    );
+    assert_eq!(
+        reflow_line("run(one, two three four) here.", &semantic_slb(22)),
+        ["run(one,", "two three four) here."]
+    );
+}
+
+#[test]
+fn test_slb_parenthetical_sentence_is_not_merged_back() {
+    let options = ReflowOptions {
+        require_sentence_capital: false,
+        ..semantic_slb(80)
+    };
+    assert_eq!(
+        reflow_line("**This is text.** (See above.)", &options),
+        ["**This is text.**", "(See above.)"]
+    );
+}
+
+#[test]
+fn test_slb_unmatched_paren_does_not_expose_an_aside() {
+    // The call's closing parenthesis lies beyond the limit.
+    let input = "The system stores the settings (one, two) using function(aLongSingleWordHere) as needed.";
+    assert_eq!(
+        reflow_line(input, &semantic_slb(60)),
+        [
+            "The system stores the settings",
+            "(one, two) using function(aLongSingleWordHere) as needed.",
+        ]
+    );
+    // The first closing parenthesis has no opener.
+    let input = "Choose option a) when the cache of the current project (fast because warm) works fine here.";
+    assert_eq!(
+        reflow_line(input, &semantic_slb(80)),
+        [
+            "Choose option a) when the cache of the current project",
+            "(fast because warm) works fine here.",
+        ]
+    );
+}
+
+#[test]
+fn test_slb_paren_just_below_the_share_of_the_limit_is_short() {
+    // 30% of 72 is 21.6 columns: the first aside has 21, the second 22.
+    let options = semantic_slb(72);
+    assert_eq!(
+        reflow_line(
+            "The user may specify a value (see the table above) because this setting is always required to proceed.",
+            &options
+        ),
+        [
+            "The user may specify a value (see the table above)",
+            "because this setting is always required to proceed.",
+        ]
+    );
+    assert_eq!(
+        reflow_line(
+            "The user may specify a value (see the tables above) because this setting is always required to proceed.",
+            &options
+        )[0],
+        "The user may specify a value"
+    );
 }
 
 #[test]
