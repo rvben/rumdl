@@ -72,9 +72,9 @@ unicase = "2.10"
 unicode-id = { version = "0.3", features = ["no_std"] }
 # MDX JavaScript boundaries. Oxc 0.160 needs Rust 1.98, which sets our minimum;
 # regular-expression validation is unnecessary for boundaries.
-oxc_parser = { version = "0.163.0", default-features = false }
-oxc_allocator = "0.163.0"
-oxc_span = "0.163.0"
+oxc_parser = { version = "0.164.0", default-features = false }
+oxc_allocator = "0.164.0"
+oxc_span = "0.164.0"
 regex = "1.13"
 toml_edit = "0.25"
 dyn-clone = "1"
@@ -89,7 +89,7 @@ tower-lsp = { version = "0.20", optional = true }
 # LSP needs async file/stdio/TCP I/O, tasks, synchronization, timers and macros.
 # Keep the existing parking_lot runtime locks; process and signal support are
 # unused. Avoid `full` so unrelated Tokio features do not enter native builds.
-tokio = { version = "1.54.1", features = ["fs", "io-std", "io-util", "macros", "net", "parking_lot", "rt-multi-thread", "sync", "time"], optional = true }
+tokio = { version = "1.54.2", features = ["fs", "io-std", "io-util", "macros", "net", "parking_lot", "rt-multi-thread", "sync", "time"], optional = true }
 # The default `humantime` feature pulls in jiff purely to render log timestamps,
 # which `main.rs` turns off with `.format_timestamp(None)`.
 env_logger = { version = "0.11", default-features = false, features = [
@@ -116,7 +116,7 @@ ec4rs = { version = "1.2.0", features = ["track-source"], optional = true }
 
 # Unified diffs for `--diff` and `fmt --check`. Only the CLI prints them, so the
 # browser wasm build leaves this out.
-similar = "3.2.1"
+similar = "3.3.0"
 
 [features]
 default = ["parallel", "native"]
@@ -166,7 +166,7 @@ ureq = "3.6"
 url = "2.5.9"
 # The reflow semantics oracle's third renderer, a port of cmark-gfm, which
 # GitHub renders with. `default-features` would add its CLI and syntect.
-comrak = { version = "1.3.0", default-features = false }
+comrak = { version = "1.4.0", default-features = false }
 
 # The CLI's global allocators. Optional and enabled by `native`, so a library
 # consumer built with `default-features = false` does not link an allocator it
