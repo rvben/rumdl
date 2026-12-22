@@ -1097,11 +1097,21 @@ impl<'a> LintContext<'a> {
         });
 
         // Pre-compute PyMdown Blocks ranges for MkDocs flavor (/// ... ///)
-        let pymdown_block_ranges = profile_section!("PyMdown block ranges", profile, {
+        let (pymdown_block_ranges, pymdown_fenced_ranges) = profile_section!("PyMdown block ranges", profile, {
             if flavor == MarkdownFlavor::MkDocs {
-                crate::utils::pymdown_blocks::detect_block_ranges(scanned)
+                // Front matter is metadata: neither a marker nor a tag in it
+                // reaches the renderer.
+                let blocks = crate::utils::pymdown_blocks::detect_blocks(&scanned[body_start..]);
+                // Literal text that looks like a block is left alone like one.
+                let mut ranges = blocks.protected_ranges();
+                let mut fenced_ranges = blocks.fenced_ranges;
+                for range in ranges.iter_mut().chain(&mut fenced_ranges) {
+                    range.start += body_start;
+                    range.end += body_start;
+                }
+                (ranges, fenced_ranges)
             } else {
-                Vec::new()
+                (Vec::new(), Vec::new())
             }
         });
 
@@ -1248,6 +1258,16 @@ impl<'a> LintContext<'a> {
         // The passes above take indented text in a container for prose. What a
         // `highlight` shortcode holds there is still code.
         mark_code_lines(&mut lines, &line_offsets, &highlight_bodies);
+
+        // Where a fence of SuperFences goes on below the CommonMark one, what looks
+        // like a PyMdown block is a sample. It is left alone like a block.
+        for range in &pymdown_fenced_ranges {
+            let first = line_offsets.partition_point(|&offset| offset < range.start);
+            let last = line_offsets.partition_point(|&offset| offset < range.end);
+            for line in lines.iter_mut().take(last).skip(first) {
+                line.in_pymdown_block |= !line.in_code_block;
+            }
+        }
 
         // Filter code_blocks to remove false positives from footnote continuation content.
         // Same pattern as MkDocs/JSX corrections below.

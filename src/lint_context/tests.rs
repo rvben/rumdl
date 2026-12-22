@@ -9157,4 +9157,84 @@ mod highlight_bodies {
             assert!(ctx.unresolved_images().is_empty(), "{code}");
         }
     }
+
+    #[test]
+    fn a_pymdown_block_below_front_matter_is_found() {
+        for value in ["<div>", "/// details", "```"] {
+            let source = format!(
+                "---\ndescription: |\n  {value}\n---\n\n- Item.\n\n    /// details\n    Body.\n    ///\n\nEnd.\n"
+            );
+            let ctx = LintContext::new(&source, MarkdownFlavor::MkDocs, None);
+            let lines: Vec<_> = ctx.lines.iter().map(|line| line.in_pymdown_block).collect();
+            assert_eq!(
+                lines,
+                [
+                    false, false, false, false, false, false, false, true, true, true, false, false
+                ],
+                "{value}"
+            );
+        }
+    }
+
+    #[test]
+    fn literal_text_that_looks_like_a_pymdown_block_is_left_alone() {
+        // Per line of the source: whether it is protected like a block.
+        for (source, expected) in [
+            // The list cannot interrupt the paragraph, so this is a code sample.
+            (
+                "Text\n- item\n\n    /// details\n    # Header\n\n    ///\n    # More\n\nEnd\n",
+                [false, false, false, true, true, true, true, true, false, false].as_slice(),
+            ),
+            (
+                "<div>\n\n/// details\n\n#Bad\n\n///\n\n</div>\n\nEnd\n",
+                &[false, false, true, true, true, true, true, true, true, false, false],
+            ),
+            // Not a marker anywhere, but literal here all the same.
+            (
+                "<div>\n\n/// Doc. Two\n#Bad\n</div>\n",
+                &[false, false, true, true, true],
+            ),
+            // Code and raw HTML without a marker are not looked at.
+            (
+                "Text\n- item\n\n    # Header\n\nEnd\n\n/// a\n///\n",
+                &[false, false, false, false, false, false, false, true, true],
+            ),
+            // A marker line in a paragraph is prose.
+            ("Text\n- item\n    /// details\n    prose\n", &[false; 4]),
+        ] {
+            let ctx = LintContext::new(source, MarkdownFlavor::MkDocs, None);
+            let lines: Vec<_> = ctx.lines.iter().map(|line| line.in_pymdown_block).collect();
+            assert_eq!(lines, expected, "{source}");
+        }
+        // A fence of SuperFences goes on below the CommonMark one, or ends with it.
+        for (source, expected) in [
+            (
+                "~~~markdown\n~~~~\n/// details\nOne. Two.\n///\n~~~~\n~~~\n\nEnd\n",
+                &[false, false, true, true, true, false, false, false, false][..],
+            ),
+            ("~~~markdown\n/// details\nOne. Two.\n///\n~~~\n\nEnd\n", &[false; 7]),
+            // The prose between two of them is not a sample.
+            (
+                "~~~markdown\n/// details\n~~~\n\nProse\n\n~~~markdown\n/// details\n~~~\n",
+                &[false; 9],
+            ),
+            (
+                "!!! note\n\n    ~~~markdown\n    /// details\n    One. Two.\n    ///\n    ~~~\n\nEnd\n",
+                &[false; 9],
+            ),
+        ] {
+            let ctx = LintContext::new(source, MarkdownFlavor::MkDocs, None);
+            let lines: Vec<_> = ctx.lines.iter().map(|line| line.in_pymdown_block).collect();
+            assert_eq!(lines, expected, "{source}");
+        }
+        // Neither of the two is a block.
+        for source in [
+            "Text\n- item\n\n    /// details\n    ///\n",
+            "<div>\n/// details\n///\n</div>\n",
+        ] {
+            let blocks = crate::utils::pymdown_blocks::detect_blocks(source);
+            assert!(blocks.ranges.is_empty(), "{source}");
+            assert_eq!(blocks.literal_ranges.len(), 1, "{source}");
+        }
+    }
 }

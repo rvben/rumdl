@@ -23,6 +23,10 @@
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
+use crate::utils::pymdown_blocks::{
+    BlockTracker, is_block_close, is_block_open, is_paragraph_break, opens_block_after_label,
+};
+
 const TAB: usize = 4;
 const MAX_DEPTH: usize = 160;
 /// Upper bound on the summed squared indentation the model will parse.
@@ -51,6 +55,7 @@ enum Tag {
     Root,
     Quote,
     Admonition,
+    Footnote,
     List,
     Li,
     Dl,
@@ -72,6 +77,7 @@ impl Tag {
 
 struct Node {
     tag: Tag,
+    parent: Option<usize>,
     children: Vec<usize>,
     /// Leaf id of text held directly in the element (a tight list item).
     text: Option<usize>,
@@ -89,12 +95,207 @@ enum State {
     Container,
 }
 
-struct Parser {
+/// PyMdown block markers at a container margin.
+struct BlockMarkers<'a> {
+    source: &'a Source<'a>,
+    /// Per source line, the number of the HTML element that holds it. Empty in a
+    /// document without block HTML.
+    elements: &'a [usize],
+    /// Per source line, whether it is a marker.
+    lines: Vec<bool>,
+    /// Per source line, whether the lines from here on are in a block, where
+    /// that can change.
+    inside: Vec<Option<bool>>,
+    /// Per source line, whether the block around the lines above ends with its
+    /// container. The line itself can open the next one.
+    ends_above: Vec<bool>,
+    /// Per source line, the paragraph it is in.
+    paragraphs: Vec<usize>,
+    /// The paragraph of the last marker.
+    paragraph: usize,
+    open: OpenBlocks,
+    /// The blocks left open in the footnote read last.
+    left_in_note: Option<OpenBlocks>,
+}
+
+/// The blocks open after the last marker.
+#[derive(Default)]
+struct OpenBlocks {
+    tracker: BlockTracker,
+    /// Where each of them is opened.
+    places: Vec<BlockPlace>,
+    /// The footnote being read is in a block itself.
+    around_note: bool,
+}
+
+struct BlockPlace {
+    /// The container that holds the block.
+    container: usize,
+    /// The lines of the block have a quote marker, like its opening marker.
+    quoted: bool,
+}
+
+impl OpenBlocks {
+    fn hold_lines(&self) -> bool {
+        self.around_note || self.places.iter().any(|place| !place.quoted)
+    }
+}
+
+impl<'a> BlockMarkers<'a> {
+    fn new(source: &'a Source<'a>, elements: &'a [usize]) -> Self {
+        let mut paragraph = 0;
+        let paragraphs = source.lines.iter().enumerate().map(|(idx, line)| {
+            if is_paragraph_break(line) && !source.fence_inside.contains(&idx) {
+                paragraph += 1;
+            }
+            paragraph
+        });
+        Self {
+            source,
+            elements,
+            lines: vec![false; source.lines.len()],
+            inside: vec![None; source.lines.len()],
+            ends_above: vec![false; source.lines.len()],
+            paragraphs: paragraphs.collect(),
+            paragraph: 0,
+            open: OpenBlocks::default(),
+            left_in_note: None,
+        }
+    }
+
+    /// The first line that opens or closes a block. PyMdown reads a marker up to
+    /// three columns into its container. One closes only a block that is opened in
+    /// the container being read or farther in, which `holds` tells.
+    fn find(&mut self, block: &[Ln<'_>], holds: impl Fn(usize) -> bool) -> Option<usize> {
+        block.iter().position(|line| {
+            if leading_spaces(line.text) >= TAB || !(is_block_open(line.text) || is_block_close(line.text)) {
+                return false;
+            }
+            let element = self.elements.get(line.idx).copied().unwrap_or_default();
+            self.open.tracker.enter_element(element);
+            let paragraph = self.paragraphs[line.idx];
+            if paragraph != self.paragraph {
+                self.open.tracker.end_paragraph();
+                self.paragraph = paragraph;
+            }
+            if is_block_close(line.text) {
+                let owner = self.open.tracker.owner(line.text);
+                owner.is_some_and(|idx| holds(self.open.places[idx].container))
+            } else {
+                self.open.tracker.takes(line.text)
+            }
+        })
+    }
+
+    /// Note a marker in a container, with the lines below it that can hold its options.
+    fn mark(&mut self, container: usize, marker: &Ln<'_>, below: &[Ln<'_>]) {
+        self.lines[marker.idx] = true;
+        self.open
+            .tracker
+            .process_marker(marker.text, below.iter().map(|line| line.text));
+        if is_block_open(marker.text) {
+            let raw = self.source.lines[marker.idx];
+            if self
+                .open
+                .places
+                .last()
+                .is_some_and(|around| around.container != container)
+            {
+                // The blocks around this container do not read its paragraphs.
+                self.open.tracker.end_paragraph();
+            }
+            self.open.places.push(BlockPlace {
+                container,
+                quoted: !is_block_open(raw) && !opens_block_after_label(raw),
+            });
+        }
+        self.open.places.truncate(self.open.tracker.depth());
+        self.inside[marker.idx] = Some(self.open.hold_lines());
+    }
+
+    /// Start on the body of a footnote, which has its first text at a line, and return
+    /// the blocks around it. The renderer reads notes after the rest of the document,
+    /// so a note neither closes a block around it nor leaves one open below it. It reads
+    /// them one after another into the same element, so a block left open in a note
+    /// goes on in the next.
+    fn enter_note(&mut self, note: usize, first: Option<usize>) -> OpenBlocks {
+        let mut open = self.left_in_note.take().unwrap_or_default();
+        open.around_note = self.open.hold_lines();
+        if let Some(container) = open.places.first().map(|place| place.container) {
+            for place in open.places.iter_mut().filter(|place| place.container == container) {
+                place.container = note;
+            }
+            open.tracker.end_paragraph();
+            if let Some(first) = first {
+                self.inside[first] = Some(open.hold_lines());
+            }
+        }
+        std::mem::replace(&mut self.open, open)
+    }
+
+    /// Return to the blocks around a footnote that has its last text at a line.
+    fn leave_note(&mut self, note: usize, around: OpenBlocks, last: Option<usize>) {
+        let open = std::mem::replace(&mut self.open, around);
+        if let Some(outermost) = open.places.first() {
+            // One left open in a container inside the note ends with it.
+            if outermost.container == note {
+                self.left_in_note = Some(open);
+            }
+            if let Some(last) = last {
+                self.update_below(last);
+            }
+        }
+    }
+
+    /// Go on at a line below a container that is in no block itself. The renderer
+    /// looks for an open block only in what it read last, so one left open in the
+    /// container ends.
+    fn leave_container(&mut self, line: usize) {
+        if !self.open.places.is_empty() {
+            self.open.tracker = BlockTracker::default();
+            self.open.places.clear();
+            self.update_from(line);
+        }
+    }
+
+    /// Go on below a quote that has its last text at a line. A block left open in it
+    /// takes the lines there, which have no quote marker.
+    fn leave_quote(&mut self, last: usize) {
+        let mut unclosed = false;
+        for place in &mut self.open.places {
+            unclosed |= std::mem::take(&mut place.quoted);
+        }
+        if unclosed {
+            self.update_below(last);
+        }
+    }
+
+    /// Note whether the lines below a line are in a block.
+    fn update_below(&mut self, last: usize) {
+        let below = (last + 1..self.inside.len()).find(|idx| !self.source.fence_inside.contains(idx));
+        if let Some(below) = below {
+            self.update_from(below);
+        }
+    }
+
+    /// Note whether the lines from a line on are in a block when a container ends
+    /// above it.
+    fn update_from(&mut self, line: usize) {
+        let holds = self.open.hold_lines();
+        self.inside[line] = Some(holds);
+        self.ends_above[line] = !holds;
+    }
+}
+
+struct Parser<'s> {
     /// Source lines with a block opener at the margin of their rendered container.
     directive_lines: Option<Vec<bool>>,
     bodies: Option<Vec<BodyLine>>,
+    block_markers: Option<BlockMarkers<'s>>,
     nodes: Vec<Node>,
     state: Vec<State>,
+    /// The parents where an open block takes the rest of the text, innermost last.
+    direct_parents: Vec<usize>,
     kinds: Vec<Vec<Leaf>>,
     /// Per line, the text a code block holds for it after de-indenting.
     code_text: Vec<Option<String>>,
@@ -148,6 +349,16 @@ fn is_admonition_opener(text: &str) -> bool {
         Some(b'=') => crate::utils::mkdocs_tabs::is_tab_marker(text),
         _ => false,
     }
+}
+
+/// The text after a footnote's label.
+fn footnote_body(text: &str) -> Option<&str> {
+    let indent = leading_spaces(text);
+    if indent >= TAB {
+        return None;
+    }
+    let (_, body) = text[indent..].strip_prefix("[^")?.split_once(']')?;
+    Some(body.strip_prefix(':')?.trim_start_matches(' '))
 }
 
 /// Python-Markdown strips one quote marker and at most one space per nesting level.
@@ -217,7 +428,7 @@ fn ulist_test(block: &Block<'_>) -> bool {
         .is_some_and(|l| item_match(l.text, 0, TAB - 1, false, true).is_some())
 }
 
-fn starts_with_tab(block: &Block<'_>) -> bool {
+fn starts_with_tab(block: &[Ln<'_>]) -> bool {
     block.first().is_some_and(|l| l.text.starts_with("    "))
 }
 
@@ -329,19 +540,22 @@ fn loose_detab(block: Block<'_>, level: usize) -> Block<'_> {
         .collect()
 }
 
-impl Parser {
+impl<'s> Parser<'s> {
     fn new(total_lines: usize) -> Self {
         Parser {
             directive_lines: None,
             bodies: None,
+            block_markers: None,
             nodes: vec![Node {
                 tag: Tag::Root,
+                parent: None,
                 children: Vec::new(),
                 text: None,
                 tail: None,
                 ordered: false,
             }],
             state: Vec::new(),
+            direct_parents: Vec::new(),
             kinds: vec![Vec::new(); total_lines],
             code_text: vec![None; total_lines],
             line_list: vec![None; total_lines],
@@ -365,6 +579,7 @@ impl Parser {
         let id = self.nodes.len();
         self.nodes.push(Node {
             tag,
+            parent: Some(parent),
             children: Vec::new(),
             text: None,
             tail: None,
@@ -372,6 +587,19 @@ impl Parser {
         });
         self.nodes[parent].children.push(id);
         id
+    }
+
+    /// A node and the nodes around it, innermost first.
+    fn ancestors(&self, node: usize) -> impl Iterator<Item = usize> + '_ {
+        std::iter::successors(Some(node), |&node| self.nodes[node].parent)
+    }
+
+    /// The first line that opens or closes a block in a container.
+    fn find_block_marker(&mut self, parent: usize, block: &[Ln<'_>]) -> Option<usize> {
+        let mut markers = self.block_markers.take()?;
+        let at = markers.find(block, |container| self.ancestors(container).any(|node| node == parent));
+        self.block_markers = Some(markers);
+        at
     }
 
     fn last_child(&self, parent: usize) -> Option<usize> {
@@ -392,6 +620,24 @@ impl Parser {
         }
     }
 
+    /// Parse the lines above a heading, a rule or an admonition, which adds an element
+    /// to the parent. A block left open in a list item above ends there, unless it took
+    /// text next to the item or around this parent.
+    fn parse_above(&mut self, parent: usize, above: VecDeque<Block<'_>>, line: usize) {
+        self.parse_blocks(parent, above);
+        let innermost = self
+            .block_markers
+            .as_ref()
+            .and_then(|markers| markers.open.places.last());
+        let is_left = innermost.is_some_and(|place| {
+            self.ancestors(parent)
+                .all(|node| node != place.container && !self.direct_parents.contains(&node))
+        });
+        if is_left && let Some(markers) = &mut self.block_markers {
+            markers.leave_container(line);
+        }
+    }
+
     fn parse_chunk(&mut self, parent: usize, block: &Block<'_>) {
         let blocks = split_blocks(block);
         self.parse_blocks(parent, blocks);
@@ -403,6 +649,10 @@ impl Parser {
             return;
         }
         self.depth += 1;
+        // Once an open block takes text here, it takes the rest directly too, without
+        // the indentation of a list around it being removed.
+        let mut is_direct = false;
+        let outer_parents = self.direct_parents.len();
         while let Some(front) = blocks.front() {
             if self.overrun || self.budget == 0 {
                 self.overrun = true;
@@ -417,7 +667,8 @@ impl Parser {
                 && let Some(at) = front.iter().position(|line| is_admonition_opener(line.text))
             {
                 self.run_admonition(parent, &mut blocks, at);
-            } else if self.directive_lines.is_some()
+            } else if !(is_direct && self.in_literal_block())
+                && self.directive_lines.is_some()
                 && starts_with_tab(front)
                 && let Some(container) = self
                     .last_child(parent)
@@ -425,32 +676,90 @@ impl Parser {
             {
                 let body = blocks.pop_front().unwrap_or_default();
                 self.parse_admonition_body(container, body, &mut blocks);
-            } else if self.indent_test(parent, front) {
+            } else if !(is_direct && self.in_literal_block()) && self.indent_test(parent, front) {
                 self.run_indent(parent, &mut blocks);
-            } else if starts_with_tab(front) {
-                self.run_code(parent, &mut blocks);
-            } else if let Some(at) = front.iter().position(|l| l.text.starts_with('#')) {
-                self.run_header(parent, &mut blocks, at);
-            } else if self.bodies.is_some()
-                && let Some(boundary) = body_boundary(front)
-            {
-                self.run_boundaries(parent, &mut blocks, boundary);
-            } else if olist_test(front) || ulist_test(front) {
-                self.run_list(parent, &mut blocks);
-            } else if self.bodies.is_some()
-                && let Some(at) = front.iter().position(|l| definition_body(l.text).is_some())
-                && (at > 0 || self.last_child(parent).is_some())
-            {
-                self.run_definition(parent, &mut blocks, at);
-            } else if self.directive_lines.is_some()
-                && let Some(at) = front.iter().position(|l| quote_content(l.text).is_some())
-            {
-                self.run_quote(parent, &mut blocks, at);
+            } else if let Some(at) = self.find_block_marker(parent, front) {
+                self.run_block_marker(parent, &mut blocks, at);
+                is_direct = false;
+                self.direct_parents.truncate(outer_parents);
+                if self.opened_block_in(parent) {
+                    self.direct_parents.push(parent);
+                }
             } else {
-                self.run_paragraph(parent, &mut blocks);
+                if !is_direct && self.in_block() {
+                    is_direct = true;
+                    self.direct_parents.push(parent);
+                }
+                self.parse_text(parent, &mut blocks);
             }
         }
+        self.direct_parents.truncate(outer_parents);
         self.depth -= 1;
+    }
+
+    /// Parse a block that belongs to no container above it and holds no PyMdown marker.
+    fn parse_text(&mut self, parent: usize, blocks: &mut VecDeque<Block<'_>>) {
+        let Some(front) = blocks.front() else { return };
+        if self.in_literal_block() {
+            // Literal content opens no list or other container.
+            blocks.pop_front();
+        } else if starts_with_tab(front) {
+            self.run_code(parent, blocks);
+        } else if let Some(at) = front.iter().position(|l| l.text.starts_with('#')) {
+            self.run_header(parent, blocks, at);
+        } else if self.bodies.is_some()
+            && let Some(boundary) = body_boundary(front)
+        {
+            self.run_boundaries(parent, blocks, boundary);
+        } else if olist_test(front) || ulist_test(front) {
+            self.run_list(parent, blocks);
+        } else if self.bodies.is_some()
+            && let Some(at) = front.iter().position(|l| definition_body(l.text).is_some())
+            && (at > 0 || self.last_child(parent).is_some())
+        {
+            self.run_definition(parent, blocks, at);
+        } else if self.directive_lines.is_some()
+            && let Some(at) = front.iter().position(|l| quote_content(l.text).is_some())
+        {
+            self.run_quote(parent, blocks, at);
+        } else if self.block_markers.is_some()
+            && let Some(at) = front.iter().position(|line| footnote_body(line.text).is_some())
+        {
+            self.run_footnote(parent, blocks, at);
+        } else {
+            self.run_paragraph(parent, blocks);
+        }
+    }
+
+    /// A PyMdown block marker splits its block. The lines after it start a block
+    /// of their own, which can open a list or an admonition. Successive markers
+    /// are read without copying the lines below each of them. An indented suffix
+    /// that belongs to an item must go through the indent processors first.
+    fn run_block_marker(&mut self, parent: usize, blocks: &mut VecDeque<Block<'_>>, mut at: usize) {
+        let block = blocks.pop_front().unwrap_or_default();
+        let mut lines = block.as_slice();
+        loop {
+            if at > 0 {
+                self.parse_blocks(parent, VecDeque::from([lines[..at].to_vec()]));
+            }
+            self.sub_element(parent, Tag::Boundary);
+            let marker = &lines[at];
+            lines = &lines[at + 1..];
+            if let Some(markers) = &mut self.block_markers {
+                markers.mark(parent, marker, lines);
+            }
+            if lines.is_empty() {
+                return;
+            }
+            if !self.indent_test(parent, lines)
+                && let Some(next) = self.find_block_marker(parent, lines)
+            {
+                at = next;
+            } else {
+                blocks.push_front(lines.to_vec());
+                return;
+            }
+        }
     }
 
     /// Advance over successive separators without copying or searching
@@ -462,7 +771,7 @@ impl Parser {
         loop {
             let (start, end) = boundary;
             if start > 0 {
-                self.parse_blocks(parent, VecDeque::from([lines[..start].to_vec()]));
+                self.parse_above(parent, VecDeque::from([lines[..start].to_vec()]), lines[start].idx);
             }
             self.sub_element(parent, Tag::Boundary);
             lines = &lines[end..];
@@ -528,15 +837,83 @@ impl Parser {
         self.state.push(State::Container);
         self.parse_chunk(quote, &body);
         self.state.pop();
+        if !self.ancestors(parent).any(|node| self.tag(node) == Tag::Quote)
+            && let (Some(markers), Some(last)) = (&mut self.block_markers, body.last())
+        {
+            markers.leave_quote(last.idx);
+        }
+    }
+
+    /// A footnote takes the rest of its block, up to the next footnote, and the
+    /// indented blocks after it. Each line loses at most one level of indent, and
+    /// the result is read on its own, outside the element holding the definition.
+    fn run_footnote(&mut self, parent: usize, blocks: &mut VecDeque<Block<'_>>, at: usize) {
+        let mut before = blocks.pop_front().unwrap_or_default();
+        let definitions = before.split_off(at);
+        if joined_nonempty(&before) {
+            self.parse_blocks(parent, VecDeque::from([before]));
+        }
+        let mut notes: Vec<Block<'_>> = Vec::new();
+        for line in definitions {
+            match (footnote_body(line.text), notes.last_mut()) {
+                (None, Some(note)) => note.push(line),
+                (body, _) => notes.push(vec![Ln {
+                    idx: line.idx,
+                    text: body.unwrap_or(line.text),
+                }]),
+            }
+        }
+        let last = notes.pop();
+        for note in notes {
+            self.parse_footnote(split_blocks(&loose_detab(note, 1)));
+        }
+        let Some(last) = last else { return };
+        let mut body = split_blocks(&loose_detab(last, 1));
+        while blocks.front().is_some_and(|block| starts_with_tab(block)) {
+            let mut block = blocks.pop_front().unwrap_or_default();
+            let next = block.iter().position(|line| footnote_body(line.text).is_some());
+            let rest = next.map(|next| block.split_off(next));
+            body.extend(split_blocks(&loose_detab(block, 1)));
+            if let Some(rest) = rest {
+                blocks.push_front(rest);
+                break;
+            }
+        }
+        self.parse_footnote(body);
+    }
+
+    fn parse_footnote(&mut self, body: VecDeque<Block<'_>>) {
+        let note = self.nodes.len();
+        self.nodes.push(Node {
+            tag: Tag::Footnote,
+            parent: None,
+            children: Vec::new(),
+            text: None,
+            tail: None,
+            ordered: false,
+        });
+        let first = body.iter().flatten().map(|line| line.idx).min();
+        let last = body.iter().flatten().map(|line| line.idx).max();
+        let around = self
+            .block_markers
+            .as_mut()
+            .map(|markers| markers.enter_note(note, first));
+        self.state.push(State::Container);
+        self.parse_blocks(note, body);
+        self.state.pop();
+        if let (Some(markers), Some(around)) = (&mut self.block_markers, around) {
+            markers.leave_note(note, around, last);
+        }
     }
 
     fn run_admonition(&mut self, parent: usize, blocks: &mut VecDeque<Block<'_>>, at: usize) {
         let mut before = blocks.pop_front().unwrap_or_default();
         let body = before.split_off(at + 1);
-        if let (Some(header), Some(openers)) = (before.pop(), &mut self.directive_lines) {
+        let header = before.remove(at);
+        if let Some(openers) = &mut self.directive_lines {
             openers[header.idx] = true;
         }
-        self.parse_chunk(parent, &before);
+        self.parse_above(parent, split_blocks(&before), header.idx);
         let container = self.sub_element(parent, Tag::Admonition);
         self.parse_admonition_body(container, body, blocks);
     }
@@ -561,10 +938,39 @@ impl Parser {
         }
     }
 
-    fn indent_test(&self, parent: usize, block: &Block<'_>) -> bool {
-        starts_with_tab(block)
-            && !self.is_state(State::Detabbed)
-            && (self.tag(parent).is_item() || self.last_child(parent).is_some_and(|c| self.tag(c).is_list()))
+    /// Definitions are looked for after PyMdown blocks are, so text that an open
+    /// block holds keeps its indentation there.
+    fn indent_test(&self, parent: usize, block: &[Ln<'_>]) -> bool {
+        if !starts_with_tab(block) || self.is_state(State::Detabbed) {
+            return false;
+        }
+        let last = self.last_child(parent).map(|child| self.tag(child));
+        if self.tag(parent) == Tag::Li || last == Some(Tag::List) {
+            return true;
+        }
+        (self.tag(parent) == Tag::Dd || last == Some(Tag::Dl)) && !self.in_literal_block()
+    }
+
+    /// Whether a PyMdown block is open.
+    fn in_block(&self) -> bool {
+        self.block_markers
+            .as_ref()
+            .is_some_and(|markers| !markers.open.places.is_empty())
+    }
+
+    /// Whether the innermost open PyMdown block is opened directly in a container.
+    fn opened_block_in(&self, container: usize) -> bool {
+        self.block_markers
+            .as_ref()
+            .and_then(|markers| markers.open.places.last())
+            .is_some_and(|place| place.container == container)
+    }
+
+    /// Whether the innermost open PyMdown block holds text.
+    fn in_literal_block(&self) -> bool {
+        self.block_markers
+            .as_ref()
+            .is_some_and(|markers| markers.open.tracker.holds_text())
     }
 
     fn get_level(&self, parent: usize, block: &Block<'_>) -> (usize, usize) {
@@ -614,6 +1020,7 @@ impl Parser {
             let p = self.nodes.len();
             self.nodes.push(Node {
                 tag: Tag::P,
+                parent: Some(li),
                 children: Vec::new(),
                 text: Some(id),
                 tail: None,
@@ -681,6 +1088,7 @@ impl Parser {
     fn run_list(&mut self, parent: usize, blocks: &mut VecDeque<Block<'_>>) {
         let block = blocks.pop_front().unwrap_or_default();
         let ordered = olist_test(&block);
+        let in_block = self.in_block();
         let mut items = self.get_items(block).into_iter();
         let sibling = self.last_child(parent);
         let lst = match sibling {
@@ -717,6 +1125,9 @@ impl Parser {
                     self.parse_blocks(last, VecDeque::from([item]));
                 }
             } else {
+                if !in_block && let (Some(markers), Some(first)) = (&mut self.block_markers, item.first()) {
+                    markers.leave_container(first.idx);
+                }
                 self.note_list(lst, &item);
                 let li = self.sub_element(lst, Tag::Li);
                 self.parse_blocks(li, VecDeque::from([item]));
@@ -733,7 +1144,7 @@ impl Parser {
         let mut rest = block.split_off(at);
         let after = rest.split_off(1);
         if !block.is_empty() {
-            self.parse_blocks(parent, VecDeque::from([block]));
+            self.parse_above(parent, VecDeque::from([block]), rest[0].idx);
         }
         let id = self.fresh_id();
         let heading = self.sub_element(parent, Tag::Boundary);
@@ -886,7 +1297,7 @@ struct LineModel {
     line_list: Vec<Option<(usize, bool)>>,
 }
 
-impl Parser {
+impl<'s> Parser<'s> {
     /// The number of list items enclosing each paragraph and code leaf.
     fn leaf_depths(&self) -> (HashMap<usize, usize>, HashMap<usize, usize>) {
         let mut paras = HashMap::new();
@@ -913,13 +1324,15 @@ impl Parser {
 }
 
 #[derive(Clone, Copy)]
-enum Track {
+enum Track<'a> {
     Lists,
     Directives,
     Bodies,
+    /// With the number of the HTML element that holds each line.
+    BlockMarkers(&'a [usize]),
 }
 
-fn parse_source(source: &Source<'_>, track: Track) -> Option<Parser> {
+fn parse_source<'s>(source: &'s Source<'s>, track: Track<'s>) -> Option<Parser<'s>> {
     let containers = !matches!(track, Track::Lists);
     let prepared = preprocess(source, containers);
     let lines: Vec<_> = prepared.iter().map(|(idx, text)| Ln { idx: *idx, text }).collect();
@@ -940,8 +1353,11 @@ fn parse_source(source: &Source<'_>, track: Track) -> Option<Parser> {
     if containers {
         parser.directive_lines = Some(vec![false; source.lines.len()]);
     }
-    if matches!(track, Track::Bodies) {
+    if matches!(track, Track::Bodies | Track::BlockMarkers(_)) {
         parser.bodies = Some(vec![BodyLine::Other; source.lines.len()]);
+    }
+    if let Track::BlockMarkers(elements) = track {
+        parser.block_markers = Some(BlockMarkers::new(source, elements));
     }
     let blocks = split_blocks(&lines);
     parser.parse_blocks(0, blocks);
@@ -986,6 +1402,36 @@ pub(crate) enum BodyLine {
 
 pub(crate) fn body_lines(source: &Source<'_>) -> Option<Vec<BodyLine>> {
     parse_source(source, Track::Bodies)?.bodies
+}
+
+/// What the lines of a document are to PyMdown blocks.
+pub(crate) struct BlockMarkerLines {
+    /// Whether each line is a block marker at the margin of its container.
+    pub markers: Vec<bool>,
+    /// Whether the lines from here on are in a block, on each line where that can
+    /// change. Blocks in a quote are left out.
+    pub inside: Vec<Option<bool>>,
+    /// Whether the block around the lines above each line ends with its container.
+    pub ends_above: Vec<bool>,
+    /// Whether each line is the text of an indented code sample.
+    pub code: Vec<bool>,
+}
+
+/// `elements` has the number of the HTML element around each line, and is empty in a
+/// document without block HTML. `None` when the document is too deeply nested to model.
+pub(crate) fn block_marker_lines<'a>(source: &'a Source<'a>, elements: &'a [usize]) -> Option<BlockMarkerLines> {
+    let parser = parse_source(source, Track::BlockMarkers(elements))?;
+    let markers = parser.block_markers?;
+    Some(BlockMarkerLines {
+        markers: markers.lines,
+        inside: markers.inside,
+        ends_above: markers.ends_above,
+        code: parser
+            .bodies?
+            .iter()
+            .map(|line| matches!(line, BodyLine::Code))
+            .collect(),
+    })
 }
 
 /// PyMdown block, admonition and tab openers after container margins are removed.
@@ -1487,5 +1933,26 @@ mod tests {
             differing("- a\n    - b\n\n      text", "- a\n    - b\n\n        text"),
             Some(BTreeSet::new())
         );
+    }
+
+    /// In a later paragraph than the one that opened the inner block, the outer
+    /// closing marker is text of the list item, which goes on below it.
+    #[test]
+    fn an_outer_block_marker_in_a_later_paragraph_is_text() {
+        for between in [""] {
+            let text = format!(
+                "//// details\n/// details\n{between}\n- a\n////\n\n    ///// html | pre\n    b\n    /////\n\n///\n\n////"
+            );
+            let lines: Vec<&str> = text.split('\n').collect();
+            let none = BTreeSet::new();
+            let source = Source {
+                lines: &lines,
+                fence_openers: &none,
+                fence_inside: &none,
+            };
+            let markers = block_marker_lines(&source, &[]).unwrap().markers;
+            let found: Vec<usize> = (0..lines.len()).filter(|&idx| markers[idx]).collect();
+            assert_eq!(found, [0, 1, 6, 8, 10, 12], "{between:?}");
+        }
     }
 }

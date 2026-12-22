@@ -102,7 +102,8 @@ pub struct LineInfo {
     pub in_definition_list: bool,
     /// Whether this line is inside an Obsidian comment (%%...%% syntax, Obsidian flavor only)
     pub in_obsidian_comment: bool,
-    /// Whether this line is inside a PyMdown Blocks region (/// ... ///, MkDocs flavor only)
+    /// Whether this line is inside a PyMdown Blocks region (/// ... ///, MkDocs flavor only),
+    /// or in a code sample or raw HTML that looks like one
     pub in_pymdown_block: bool,
     /// Whether this line is inside a kramdown extension block ({::comment}...{:/comment}, {::nomarkdown}...{:/nomarkdown})
     pub in_kramdown_extension_block: bool,
