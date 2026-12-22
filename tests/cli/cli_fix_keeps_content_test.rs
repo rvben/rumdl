@@ -395,6 +395,52 @@ fn an_autolink_in_a_heading_is_kept() {
     );
 }
 
+/// The end of a word that starts in code, math or markup is not a word of its own.
+#[test]
+fn the_end_of_a_word_in_a_heading_is_not_capitalized() {
+    let config = ["--enable", "MD063"];
+    for start in [
+        "`vec`",
+        "$x$",
+        "<b>x</b>",
+        "<https://example.org>",
+        "[Name](x)",
+        "![x](y)",
+    ] {
+        for end in ["'s", "\u{2019}s", "'ll,"] {
+            assert_eq!(
+                stable(&format!("# the {start}{end} derivative\n"), &config),
+                format!("# The {start}{end} Derivative\n")
+            );
+        }
+    }
+    for start in ["`vec`", "$x$", "[Name](x)"] {
+        assert_eq!(
+            stable(&format!("# the {start}s of old\n"), &config),
+            format!("# The {start}s of Old\n")
+        );
+    }
+    // What follows the end of a word, or stands apart from it, is a word of its own.
+    for (before, after) in [
+        ("<a id=\"x\"></a>name of it", "<a id=\"x\"></a>Name of It"),
+        ("the `x`'small' one", "The `x`'Small' One"),
+        ("the `x` 's one", "The `x` 'S One"),
+        ("`x`'s of the thing", "`x`'s of the Thing"),
+        ("the [api](x)AI's tools", "The [Api](x)AI's Tools"),
+        ("the `x`es' and `x`s'll", "The `x`es' and `x`s'll"),
+        ("intro<br>'hello world'", "Intro<br>'Hello World'"),
+        // A link's label is read the same way.
+        ("[using `API`s today](x.md)", "[Using `API`s Today](x.md)"),
+        ("[the `x`'s name](x.md)", "[The `x`'s Name](x.md)"),
+        ("[the $x$'s name](x.md)", "[The $x$'s Name](x.md)"),
+        ("[a `x`<b>y</b>'s name](x.md)", "[A `x`<b>y</b>'s Name](x.md)"),
+        ("[the <b>x</b>name of](x.md)", "[The <b>x</b>Name Of](x.md)"),
+        ("[the `x`'small' one](x.md)", "[The `x`'Small' One](x.md)"),
+    ] {
+        assert_eq!(stable(&format!("# {before}\n"), &config), format!("# {after}\n"));
+    }
+}
+
 /// A tag in a link's destination or title is part of the link, so it starts no
 /// element that would reach into the next one.
 #[test]
@@ -725,14 +771,6 @@ fn fixes_around_a_highlight_shortcode_write_no_other_text() {
     );
     let code = "{{< highlight c >}}foo{{< /highlight >}}";
     let percent = "{{% highlight c %}}foo{{% /highlight %}}";
-    let config = ["--config", "MD054.full=false"];
-    let definition = format!("[r]: <{percent}> \"the {code}\"\n");
-    assert_eq!(
-        stable(&format!("# T\n\n[a][r]\n\n{definition}"), &config),
-        format!("# T\n\n[a](<{percent}> \"the {code}\")\n\n{definition}")
-    );
-    let title = format!("the {code} {{{{< mark >}}}}xxx{{{{< /mark >}}}}");
-    assert_eq!(
     // A shortcode in a footnote's name does not keep the definitions from being ordered.
     assert_eq!(
         stable(
@@ -741,6 +779,14 @@ fn fixes_around_a_highlight_shortcode_write_no_other_text() {
         ),
         format!("# T\n\nA[^{code}] b[^2]\n\n[^{code}]: one\n[^2]: two\n")
     );
+    let config = ["--config", "MD054.full=false"];
+    let definition = format!("[r]: <{percent}> \"the {code}\"\n");
+    assert_eq!(
+        stable(&format!("# T\n\n[a][r]\n\n{definition}"), &config),
+        format!("# T\n\n[a](<{percent}> \"the {code}\")\n\n{definition}")
+    );
+    let title = format!("the {code} {{{{< mark >}}}}xxx{{{{< /mark >}}}}");
+    assert_eq!(
         stable(&format!("# T\n\n[a][r]\n\n[r]: /u \"{title}\"\n"), &config),
         format!("# T\n\n[a](/u \"{title}\")\n\n[r]: /u \"{title}\"\n")
     );

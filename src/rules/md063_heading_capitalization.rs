@@ -235,6 +235,40 @@ impl HeadingSegment {
             _ => false,
         }
     }
+
+    /// The length of the end of the segment's last word at the start of `after`, the
+    /// text that follows it.
+    fn word_end_in(&self, after: &str) -> usize {
+        word_end(
+            after,
+            matches!(self, HeadingSegment::Code(_) | HeadingSegment::Link { .. }),
+        )
+    }
+}
+
+/// What an apostrophe is followed by when it continues an English word. After any other
+/// letters it may as well open a quoted phrase, which starts with a word of its own.
+const APOSTROPHE_SUFFIXES: [&str; 7] = ["s", "t", "d", "m", "ll", "re", "ve"];
+
+/// The length of the end of a word at the start of `after`, the text right after a part
+/// of a heading that is kept as written: the letters that follow at once, as in a plural,
+/// when `takes_letters`, and a suffix such as `'s`.
+fn word_end(after: &str, takes_letters: bool) -> usize {
+    let letters = |text: &str| text.find(|c: char| !c.is_alphanumeric()).unwrap_or(text.len());
+    let glued = if takes_letters { letters(after) } else { 0 };
+    let Some(suffix) = after[glued..].strip_prefix(['\'', '’']) else {
+        return glued;
+    };
+    let length = letters(suffix);
+    let continues_word = APOSTROPHE_SUFFIXES
+        .iter()
+        .any(|known| known.eq_ignore_ascii_case(&suffix[..length]));
+    // A second quote makes the first one the start of a quoted word.
+    if continues_word && !suffix[length..].starts_with(['\'', '’']) {
+        after.len() - suffix.len() + length
+    } else {
+        glued
+    }
 }
 
 /// How often the math of a heading is parsed to tell its delimiters from prices and
@@ -1212,9 +1246,15 @@ impl MD063HeadingCapitalization {
     }
 
     /// `label` recased by `recase`, with the code, math and HTML in `literals` as they
-    /// are. Each stands in for one word without letters meanwhile, delimited by a
-    /// character absent from the label.
-    fn recase_label(label: &str, literals: &[(usize, usize)], recase: impl Fn(&str) -> String) -> String {
+    /// are, and with `keeps_word_ends` the end of a word that starts in one too. Each
+    /// stands in for one word without letters meanwhile, delimited by a character absent
+    /// from the label.
+    fn recase_label(
+        label: &str,
+        literals: &[(usize, usize)],
+        keeps_word_ends: bool,
+        recase: impl Fn(&str) -> String,
+    ) -> String {
         if literals.is_empty() {
             return recase(label);
         }
@@ -1230,6 +1270,11 @@ impl MD063HeadingCapitalization {
             if start < last_end {
                 continue;
             }
+            let end = if keeps_word_ends {
+                end + word_end(&label[end..], !label[start..].starts_with('<'))
+            } else {
+                end
+            };
             let token = format!("{delimiter}{}{delimiter}", tokens.len());
             masked.push_str(&label[last_end..start]);
             masked.push_str(&token);
@@ -1711,7 +1756,14 @@ impl MD063HeadingCapitalization {
                     let is_last_text = text_segments.last() == Some(&i) && last_segment_is_text;
 
                     let capitalized = match style {
-                        ResolvedStyle::TitleCase => self.apply_title_case_segment(t, is_first_text, is_last_text),
+                        ResolvedStyle::TitleCase => {
+                            let (word_end, rest) = match i.checked_sub(1) {
+                                Some(before) => t.split_at(segments[before].word_end_in(t)),
+                                None => ("", t.as_str()),
+                            };
+                            let is_first = is_first_text && word_end.is_empty();
+                            word_end.to_string() + &self.apply_title_case_segment(rest, is_first, is_last_text)
+                        }
                         ResolvedStyle::SentenceCase => self.apply_sentence_case_from(t, at_sentence_start),
                         ResolvedStyle::AllCaps => self.apply_all_caps(t),
                     };
@@ -1731,13 +1783,15 @@ impl MD063HeadingCapitalization {
                 } => {
                     // Apply capitalization to link text only
                     let link_text = &full[*text_start..*text_end];
-                    let capitalized_text = Self::recase_label(link_text, literals, |label| match style {
-                        ResolvedStyle::TitleCase => self.apply_title_case(label),
-                        // For sentence case, apply same preservation logic as text
-                        // This preserves acronyms (API), brand names (iPhone), etc.
-                        ResolvedStyle::SentenceCase => self.apply_sentence_case_from(label, at_sentence_start),
-                        ResolvedStyle::AllCaps => self.apply_all_caps(label),
-                    });
+                    let keeps_word_ends = matches!(style, ResolvedStyle::TitleCase);
+                    let capitalized_text =
+                        Self::recase_label(link_text, literals, keeps_word_ends, |label| match style {
+                            ResolvedStyle::TitleCase => self.apply_title_case(label),
+                            // For sentence case, apply same preservation logic as text
+                            // This preserves acronyms (API), brand names (iPhone), etc.
+                            ResolvedStyle::SentenceCase => self.apply_sentence_case_from(label, at_sentence_start),
+                            ResolvedStyle::AllCaps => self.apply_all_caps(label),
+                        });
                     // The link's own text ends the sentence, not its destination: a reader
                     // sees `[see:](url)` as `see:`, so the boundary is where they read it.
                     let ends_sentence = self.ends_sentence(capitalized_text.trim_end());
