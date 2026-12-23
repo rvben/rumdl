@@ -13107,3 +13107,93 @@ fn a_lone_quote_marker_in_a_pymdown_block_in_an_item_is_kept() {
         );
     }
 }
+
+/// Prose that starts with slashes is not made a PyMdown block marker, neither by
+/// joining the rest of a marker to them nor by ending the line after one.
+#[test]
+fn mkdocs_reflow_keeps_pymdown_markers_below_text() {
+    for text in [
+        // A block right below text, which joining the lines would dissolve.
+        "/// Example text\n/// details\nOne. Two.\n///\n",
+        "Example text\n/// details\nOne. Two.\n///\n",
+        // Text for its indent, which a smaller one would turn into a block.
+        "/// simple text\n    /// details\n\nBody. Text.\n\n///\n",
+        "Simple text here\n    /// details\n\nBody. Text.\n\n///\n",
+    ] {
+        let item: String = std::iter::once("- Item\n\n".to_string())
+            .chain(text.split_inclusive('\n').map(|line| match line {
+                "\n" => line.to_string(),
+                _ => format!("    {line}"),
+            }))
+            .collect();
+        for input in [text.to_string(), item] {
+            let markers = |text: &str| -> Vec<String> {
+                text.lines()
+                    .filter(|line| {
+                        let line = line.trim();
+                        crate::utils::pymdown_blocks::is_block_open(line)
+                            || crate::utils::pymdown_blocks::is_block_close(line)
+                    })
+                    .map(str::to_string)
+                    .collect()
+            };
+            for width in [15, 80] {
+                let fixed = mkdocs_reflow(&input, ReflowMode::Normalize, width);
+                assert_eq!(markers(&fixed), markers(&input), "{input:?} became {fixed:?}");
+            }
+        }
+    }
+}
+
+/// The renderer reads a marker in front of a closing tag, so joining it to the text above
+/// would dissolve the block.
+#[test]
+fn a_pymdown_marker_before_a_closing_tag_is_kept_below_text() {
+    for source in [
+        "<div markdown>\n\nFirst line\n/// details</div>\n\nOne. Two.\n\n///\n",
+        "<div markdown>\n\n/// details\n\nFirst line\n///</div>\n",
+        "- Item\n\n    <div markdown>\n\n    First line\n    /// details</div>\n\n    One.\n\n    ///\n",
+    ] {
+        for width in [15, 80] {
+            assert_eq!(mkdocs_reflow(source, ReflowMode::Normalize, width), source);
+        }
+    }
+}
+
+#[test]
+fn mkdocs_prose_with_slashes_does_not_become_a_pymdown_block() {
+    for (text, mode, width) in [
+        ("/// html\n| pre\n\nOne.\n", ReflowMode::Normalize, 80),
+        ("/// details about this topic.\n", ReflowMode::Normalize, 14),
+        ("Some text and /// details about it here.\n", ReflowMode::Normalize, 14),
+        ("Some text and ///\nmore of it here now.\n", ReflowMode::Normalize, 13),
+    ] {
+        for indent in ["", "    "] {
+            let item = if indent.is_empty() { "" } else { "- Item\n\n" };
+            let body: String = text
+                .split_inclusive('\n')
+                .map(|line| {
+                    if line == "\n" {
+                        line.to_string()
+                    } else {
+                        format!("{indent}{line}")
+                    }
+                })
+                .collect();
+            let input = format!("{item}{body}");
+            let fixed = mkdocs_reflow(&input, mode, width + indent.len());
+            assert!(
+                !fixed.lines().any(|line| {
+                    crate::utils::pymdown_blocks::is_block_open(line)
+                        || crate::utils::pymdown_blocks::is_block_close(line)
+                }),
+                "{input:?} became {fixed:?}"
+            );
+        }
+    }
+    // Prose around the same words is still wrapped.
+    assert_eq!(
+        mkdocs_reflow("Some text /// and more of it.\n", ReflowMode::Normalize, 18),
+        "Some text /// and\nmore of it.\n"
+    );
+}

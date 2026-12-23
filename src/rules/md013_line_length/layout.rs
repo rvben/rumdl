@@ -242,13 +242,34 @@ impl ReflowPlan {
     /// words share a line and on how far a line is indented.
     pub(super) fn preserves_line_meaning(&self, ctx: &LintContext, range: Range<usize>, replacement: &str) -> bool {
         let source = &ctx.content[range.clone()];
-        self.phrases
-            .as_ref()
-            .is_none_or(|phrases| phrases.preserves(source, replacement))
+        (ctx.flavor != MarkdownFlavor::MkDocs || keeps_block_markers(source, replacement))
+            && self
+                .phrases
+                .as_ref()
+                .is_none_or(|phrases| phrases.preserves(source, replacement))
             && (!ctx.flavor.is_pandoc_compatible()
                 || (text_reflow::preserves_pandoc_abbreviations(source, replacement)
                     && footnotes::preserves_note_ends(ctx, &self.note_columns, range, replacement)))
     }
+}
+
+/// Whether an edit leaves the lines that read as PyMdown block markers as they are:
+/// the same markers in the same order, each as far in. Slashes in prose open or
+/// close a block when a break, a join or a smaller indent completes a marker, and a
+/// marker right below text is lost when it joins that text.
+fn keeps_block_markers(source: &str, replacement: &str) -> bool {
+    use crate::utils::pymdown_blocks::{is_block_close, opens_block_after_label};
+
+    fn markers(text: &str) -> impl Iterator<Item = &str> {
+        text.lines()
+            .filter(|line| {
+                // The renderer takes a closing tag off the line before it looks for markers.
+                let line = line.split_once("</").map_or(*line, |(before, _)| before);
+                is_block_close(line) || opens_block_after_label(line)
+            })
+            .map(str::trim_end)
+    }
+    !(source.contains("///") || replacement.contains("///")) || markers(source).eq(markers(replacement))
 }
 
 /// A list writer also lays out non-prose blocks and their separating
