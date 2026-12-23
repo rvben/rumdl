@@ -926,6 +926,15 @@ impl MD060TableFormat {
         } else {
             ("", String::new())
         };
+        // Python-Markdown reads an item's content from four columns, wherever the
+        // text after the marker starts. A MkDocs table therefore keeps the
+        // indentation of its header, or of its delimiter row when the header is
+        // written after the list marker.
+        let written_prefix = (flavor == crate::config::MarkdownFlavor::MkDocs && list_context.is_some()).then(|| {
+            let row = usize::from(!list_prefix.trim_matches([' ', '\t']).is_empty());
+            let content = TableUtils::extract_table_row_content(table_lines[row], table_block, row);
+            (row, TableUtils::written_row_prefix(table_lines[row], content))
+        });
         let mdg_indent = Self::mdg_table_indent(
             &table_lines,
             list_context.as_ref().map(|ctx| ctx.content_indent),
@@ -1180,10 +1189,12 @@ impl MD060TableFormat {
             .map(|(i, line)| {
                 if in_jsx {
                     let row = formatted_indices[i];
-                    let prefix = TableUtils::jsx_row_prefix(table_lines[row], stripped_lines[i]);
+                    let prefix = TableUtils::written_row_prefix(table_lines[row], stripped_lines[i]);
                     format!("{prefix}{line}")
                 } else if let Some(mdg_indent) = &mdg_indent {
                     format!("{blockquote_prefix}{mdg_indent}{line}")
+                } else if let Some((_, prefix)) = written_prefix.filter(|&(first, _)| i >= first) {
+                    format!("{prefix}{line}")
                 } else if list_context.is_some() {
                     if i == 0 {
                         // Header line: add list prefix

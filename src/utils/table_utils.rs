@@ -1681,9 +1681,10 @@ impl TableUtils {
         }
     }
 
-    /// Keep a JSX row's container markers and indentation exactly as written.
-    /// The extracted row content is a suffix of the original line.
-    pub(crate) fn jsx_row_prefix<'a>(line: &'a str, row_content: &str) -> &'a str {
+    /// Everything in front of a row's first character: its container markers and
+    /// indentation exactly as written. `row_content` is the extracted row, a
+    /// suffix of `line`.
+    pub(crate) fn written_row_prefix<'a>(line: &'a str, row_content: &str) -> &'a str {
         debug_assert!(line.ends_with(row_content));
         &line[..line.len() - row_content.trim_start_matches([' ', '\t']).len()]
     }
