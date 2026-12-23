@@ -8534,76 +8534,114 @@ mod highlight_bodies {
     const BEFORE: &str = "# Title\n\nA [link][ref], a $x$ and a note[^2].\n\n";
     const AFTER: &str = "\n\n## Next  part ##\n\nA line\\\nand [another][other] with $y$ , a note[^1] and `code`.\n\n#### Deeper\n\n* one\nlazy\n* two\n\n> quote\nlazy\n\n$$\nz  =  1\n$$\n\n    indented  code\n\n```c\nx\n```\n\n~~~\ny\n~~~\nA “quoted” [ref] and https://example.com/x here…\n\n### Ends. <!-- c -->\n\nA [b][missing] and [missing], cost $`c  d`$ \"x\".\n\nText\n{% if a %}\n[ref]: https://example.com/again\n{% endif %}\n\n[^1]: First  note\n    # Heading in note\n[^2]: Second.\n\n[ref]: https://example.com/ref\n[other]: <https://example.com/оther>\n";
 
-    #[test]
-    fn a_body_changes_no_warning_outside_it() {
+    /// One test for each flavor and configuration, so they run in parallel. The
+    /// `match` fails to compile when a flavor is missing.
+    macro_rules! a_body_changes_no_warning_outside_it {
+        ($($name:ident: $flavor:ident,)*) => {
+            const _: fn(MarkdownFlavor) = |flavor| match flavor {
+                $(MarkdownFlavor::$flavor => (),)*
+            };
+
+            mod default_styles {
+                use super::*;
+                $(#[test]
+                fn $name() {
+                    assert_bodies_are_opaque_with_default_styles(MarkdownFlavor::$flavor);
+                })*
+            }
+
+            mod explicit_styles {
+                use super::*;
+                $(#[test]
+                fn $name() {
+                    assert_bodies_are_opaque_with_explicit_styles(MarkdownFlavor::$flavor);
+                })*
+            }
+        };
+    }
+
+    a_body_changes_no_warning_outside_it! {
+        standard: Standard,
+        hugo: Hugo,
+        kramdown: Kramdown,
+        obsidian: Obsidian,
+        mkdocs: MkDocs,
+        pandoc: Pandoc,
+        quarto: Quarto,
+        myst: MyST,
+        azure_devops: AzureDevOps,
+        mdx: MDX,
+        mdg: MDG,
+        gh_aw: GhAw,
+    }
+
+    fn assert_bodies_are_opaque_with_default_styles(flavor: MarkdownFlavor) {
         assert_bodies_are_opaque(
             &crate::config::Config::default(),
+            flavor,
             &[
                 "MD001", "MD003", "MD022", "MD034", "MD046", "MD048", "MD052", "MD064", "MD067", "MD095",
             ],
         );
     }
 
-    #[test]
-    fn a_body_changes_no_warning_outside_it_with_explicit_styles() {
+    fn assert_bodies_are_opaque_with_explicit_styles(flavor: MarkdownFlavor) {
         let styled = toml::from_str(
             "[MD003]\nstyle = \"setext_with_atx\"\n[MD004]\nstyle = \"plus\"\n[MD035]\nstyle = \"***\"\n\
              [MD046]\nstyle = \"fenced\"\n[MD048]\nstyle = \"backtick\"\n[MD063]\nstyle = \"title_case\"\n\
              [MD013]\nreflow = true\nreflow-mode = \"normalize\"\n",
         )
         .unwrap();
-        assert_bodies_are_opaque(&styled, &["MD003", "MD004", "MD013", "MD046", "MD048", "MD063"]);
+        assert_bodies_are_opaque(&styled, flavor, &["MD003", "MD004", "MD013", "MD046", "MD048", "MD063"]);
     }
 
     /// Runs every rule on each body and on plain words of the same shape. The body
     /// stays as it is and the text around it gets the same warnings and fixes.
     /// `reporting` names rules that must have something to report, as evidence that
     /// the comparison covers them.
-    fn assert_bodies_are_opaque(config: &crate::config::Config, reporting: &[&str]) {
+    fn assert_bodies_are_opaque(config: &crate::config::Config, flavor: MarkdownFlavor, reporting: &[&str]) {
         let rules = crate::rules::all_rules(config);
         let mut seen = std::collections::BTreeSet::new();
         let mut differ = Vec::new();
         let edited = std::cell::RefCell::new(Vec::new());
         for body in BODIES {
             let plain: String = body.chars().map(|c| if c.is_whitespace() { c } else { 'x' }).collect();
-            for flavor in FLAVORS {
-                for (before, after) in [(BEFORE, AFTER), (TOUCHING_BEFORE, TOUCHING_AFTER)] {
-                    let read = |body: &str| {
-                        let source = format!("{before}{{{{< highlight c >}}}}\n{body}\n{{{{< /highlight >}}}}{after}");
-                        let first = before.lines().count() + 2;
-                        let last = first + body.lines().count() - 1;
-                        let ctx = LintContext::new(&source, flavor, None);
-                        rules
-                            .iter()
-                            .map(|rule| {
-                                // A rule without a fix reports that as an error.
-                                let fixed = rule.fix(&ctx).unwrap_or_else(|_| source.clone());
-                                let highlight = |body: &str| format!("\n{body}\n{{{{< /highlight >}}}}");
-                                if !fixed.contains(&highlight(body)) {
-                                    edited.borrow_mut().push(format!("{flavor:?} {body:?} {}", rule.name()));
-                                }
-                                let warnings = rule
-                                    .check(&ctx)
-                                    .unwrap()
-                                    .into_iter()
-                                    .filter(|warning| !(first..=last).contains(&warning.line))
-                                    .map(|warning| {
-                                        let fix = warning.fix.map(|fix| (fix.range, fix.replacement));
-                                        (rule.name(), warning.line, warning.column, warning.message, fix)
-                                    })
-                                    .collect::<Vec<_>>();
-                                (warnings, fixed.replacen(&highlight(body), "", 1))
-                            })
-                            .collect::<Vec<_>>()
-                    };
-                    for ((actual, expected), rule) in read(body).into_iter().zip(read(&plain)).zip(&rules) {
-                        seen.extend(expected.0.iter().map(|warning| warning.0));
-                        if actual != expected {
-                            let name = rule.name();
-                            differ.push(format!(
-                                "{name} {flavor:?} {body:?}\n  got  {actual:?}\n  want {expected:?}"
-                            ));
-                        }
+            for (before, after) in [(BEFORE, AFTER), (TOUCHING_BEFORE, TOUCHING_AFTER)] {
+                let read = |body: &str| {
+                    let source = format!("{before}{{{{< highlight c >}}}}\n{body}\n{{{{< /highlight >}}}}{after}");
+                    let first = before.lines().count() + 2;
+                    let last = first + body.lines().count() - 1;
+                    let ctx = LintContext::new(&source, flavor, None);
+                    rules
+                        .iter()
+                        .map(|rule| {
+                            // A rule without a fix reports that as an error.
+                            let fixed = rule.fix(&ctx).unwrap_or_else(|_| source.clone());
+                            let highlight = |body: &str| format!("\n{body}\n{{{{< /highlight >}}}}");
+                            if !fixed.contains(&highlight(body)) {
+                                edited.borrow_mut().push(format!("{flavor:?} {body:?} {}", rule.name()));
+                            }
+                            let warnings = rule
+                                .check(&ctx)
+                                .unwrap()
+                                .into_iter()
+                                .filter(|warning| !(first..=last).contains(&warning.line))
+                                .map(|warning| {
+                                    let fix = warning.fix.map(|fix| (fix.range, fix.replacement));
+                                    (rule.name(), warning.line, warning.column, warning.message, fix)
+                                })
+                                .collect::<Vec<_>>();
+                            (warnings, fixed.replacen(&highlight(body), "", 1))
+                        })
+                        .collect::<Vec<_>>()
+                };
+                for ((actual, expected), rule) in read(body).into_iter().zip(read(&plain)).zip(&rules) {
+                    seen.extend(expected.0.iter().map(|warning| warning.0));
+                    if actual != expected {
+                        let name = rule.name();
+                        differ.push(format!(
+                            "{name} {flavor:?} {body:?}\n  got  {actual:?}\n  want {expected:?}"
+                        ));
                     }
                 }
             }
@@ -8611,7 +8649,14 @@ mod highlight_bodies {
         let edited = edited.into_inner();
         assert!(differ.is_empty(), "{}\nedited: {edited:#?}", differ.join("\n"));
         assert!(edited.is_empty(), "{edited:#?}");
-        for rule in reporting {
+        // MDX has no indented code for MD046 to report, and under Azure DevOps
+        // MD048 skips the lines of every code block.
+        let exempt = match flavor {
+            MarkdownFlavor::MDX => Some("MD046"),
+            MarkdownFlavor::AzureDevOps => Some("MD048"),
+            _ => None,
+        };
+        for rule in reporting.iter().filter(|rule| Some(**rule) != exempt) {
             assert!(seen.contains(rule), "{rule} reported nothing: {seen:?}");
         }
     }
