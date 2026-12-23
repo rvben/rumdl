@@ -460,7 +460,7 @@ fn body_lines(ctx: &LintContext, raw: &[bool], lines: &[String]) -> Option<Vec<B
 fn mark_container_blocks(ctx: &LintContext, lines: &[String], bodies: &[BodyLine], keep: &mut [bool]) {
     let member = |i: usize| {
         let info = &ctx.lines[i];
-        (info.in_admonition || info.in_content_tab) && !info.is_container_marker && !info.is_blank
+        (info.in_admonition || info.in_content_tab) && !info.is_container_marker && !super::is_blank_source_line(ctx, i)
     };
     let mut start = 0;
     while start < lines.len() {

@@ -149,3 +149,12 @@ fn text_below_a_footnote_with_an_unclosed_block_is_checked() {
     let expected = input.replace("Three. Four.", "Three.\nFour.");
     assert_eq!(fix(input), expected);
 }
+
+#[test]
+fn a_code_sample_with_a_quote_marker_above_slashes_gains_no_blank_line() {
+    let body = "\n    !!! note\n\n            >\n            /// comment\n            other\n";
+    let input = format!("# Example\n\n- Item. More.\n{body}");
+    let expected = format!("# Example\n\n- Item.\n    More.\n{body}");
+    assert_eq!(fix(&input), expected);
+    assert_eq!(fix(&expected), expected);
+}

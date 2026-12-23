@@ -13019,3 +13019,91 @@ fn slashes_in_a_list_item_are_prose_outside_mkdocs() {
     let ctx = LintContext::new("- Item.\n\n  /// html\n  text\n  ///\n", MarkdownFlavor::Standard, None);
     assert_eq!(rule.fix(&ctx).unwrap(), "- Item.\n\n  /// html text ///\n");
 }
+
+/// A line holding only `>` is code, or an empty line of a quote. It is not a
+/// blank line, so reflowing the item keeps it.
+#[test]
+fn a_lone_quote_marker_in_an_item_is_kept() {
+    let code = "    ```text\n    > first\n    >\n    > last\n\n    >\n    end\n    ```\n";
+    let indented = "        > first\n        >\n        > last\n";
+    let admonition = format!("    !!! note\n\n{indented}");
+    for mode in [ReflowMode::SemanticLineBreaks, ReflowMode::SentencePerLine] {
+        for body in [code, indented, &admonition] {
+            assert_eq!(
+                mkdocs_reflow(&format!("- Item. It\n  goes on.\n\n{body}\n    Tail. End.\n"), mode, 80),
+                format!("- Item.\n  It goes on.\n\n{body}\n    Tail.\n    End.\n"),
+                "{mode:?}"
+            );
+        }
+        let rule = MD013LineLength::from_config_struct(MD013Config {
+            reflow: true,
+            reflow_mode: mode,
+            ..Default::default()
+        });
+        for body in [
+            "\n  ```text\n  > first\n  >\n  > last\n  ```\n",
+            // An empty quote ends the paragraph, inside the item or below it.
+            "  >\n\n  Tail.\n",
+            ">\n\n  Tail.\n",
+        ] {
+            let source = format!("- Item. It\n  goes on.\n{body}");
+            let ctx = LintContext::new(&source, MarkdownFlavor::Standard, None);
+            assert_eq!(
+                rule.fix(&ctx).unwrap(),
+                format!("- Item.\n  It goes on.\n{body}"),
+                "{mode:?}"
+            );
+        }
+    }
+}
+
+/// An empty quote in an admonition or a tab ends the paragraph above it.
+#[test]
+fn a_lone_quote_marker_in_a_container_body_is_kept() {
+    for mode in [
+        ReflowMode::Normalize,
+        ReflowMode::SemanticLineBreaks,
+        ReflowMode::SentencePerLine,
+        ReflowMode::SentencePack,
+    ] {
+        for header in ["!!! note", "??? note", "=== \"Tab\""] {
+            for body in [
+                "    Other. More.\n    >\n",
+                "    Other.\n    More.\n    >\n    Next. Last.\n",
+            ] {
+                let source = format!("{header}\n\n{body}");
+                assert_eq!(mkdocs_reflow(&source, mode, 80), source, "{mode:?}");
+            }
+        }
+    }
+    let body = "    !!! note\n\n        Other. More.\n        >\n";
+    assert_eq!(
+        mkdocs_reflow(&format!("- One. Two.\n\n{body}"), ReflowMode::SemanticLineBreaks, 80),
+        format!("- One.\n    Two.\n\n{body}")
+    );
+}
+
+#[test]
+fn a_no_break_space_on_a_code_line_in_an_item_is_kept() {
+    let code = "    ```text\n    a\n    \u{a0}\n    b\n    ```\n";
+    for mode in [ReflowMode::SemanticLineBreaks, ReflowMode::SentencePerLine] {
+        assert_eq!(
+            mkdocs_reflow(&format!("- Item. It\n  goes on.\n\n{code}"), mode, 80),
+            format!("- Item.\n  It goes on.\n\n{code}"),
+            "{mode:?}"
+        );
+    }
+}
+
+/// The same line inside a PyMdown block belongs to the block.
+#[test]
+fn a_lone_quote_marker_in_a_pymdown_block_in_an_item_is_kept() {
+    let block = "    /// html | pre\n    > first\n    >\n    > last\n    ///\n";
+    for mode in [ReflowMode::SemanticLineBreaks, ReflowMode::SentencePerLine] {
+        assert_eq!(
+            mkdocs_reflow(&format!("- Item. It\n  goes on.\n\n{block}"), mode, 80),
+            format!("- Item.\n  It goes on.\n\n{block}"),
+            "{mode:?}"
+        );
+    }
+}

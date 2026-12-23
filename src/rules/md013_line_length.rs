@@ -62,6 +62,16 @@ impl ReflowTargets<'_> {
     }
 }
 
+/// Whether a line, by index, holds only spaces and tabs. The line info also
+/// counts a line holding only `>` as blank, which can be a quote, code or part of
+/// a block. A no-break space is text as well.
+fn is_blank_source_line(ctx: &crate::lint_context::LintContext, line: usize) -> bool {
+    ctx.lines[line]
+        .content(ctx.content)
+        .bytes()
+        .all(|b| matches!(b, b' ' | b'\t' | b'\r'))
+}
+
 #[derive(Clone, Default)]
 pub struct MD013LineLength {
     pub(crate) config: MD013Config,
@@ -3602,6 +3612,8 @@ impl MD013LineLength {
                 i += 1;
                 let mut leave_as_written = false;
 
+                let is_blank = |line: usize| is_blank_source_line(ctx, line);
+
                 // Collect continuation lines using ctx.lines for metadata
                 while i < lines.len() {
                     let line_info = &ctx.lines[i];
@@ -3612,7 +3624,7 @@ impl MD013LineLength {
                     // the next multiple of four columns, so an opening marker
                     // above that is outside the item as well.
                     if line_info.in_pymdown_block
-                        && !line_info.is_blank
+                        && !is_blank(i)
                         && (line_info.visual_indent < content_continuation_column
                             || (is_block_open(lines[i])
                                 && line_info.visual_indent / 4 <= ctx.lines[start_idx].visual_indent / 4))
@@ -3632,14 +3644,13 @@ impl MD013LineLength {
                         leave_as_written = true;
                     }
 
-                    // Use pre-computed is_blank from ctx
-                    if line_info.is_blank {
+                    if is_blank(i) {
                         // Empty line - check if next line is indented (part of list item)
                         if i + 1 < lines.len() {
                             let next_info = &ctx.lines[i + 1];
 
                             // Check if next line is indented enough to be continuation
-                            if !next_info.is_blank
+                            if !is_blank(i + 1)
                                 && next_info.indent >= min_continuation_indent
                                 && next_info.visual_indent >= min_continuation_column
                             {
@@ -5120,7 +5131,7 @@ impl MD013LineLength {
                                         AdmonSegment::Text(lines) => lines[0].1 - 1,
                                         AdmonSegment::Code(lines) => lines[0].2,
                                     };
-                                    let touches_pymdown = !ctx.lines[first - 1].is_blank
+                                    let touches_pymdown = !is_blank_source_line(ctx, first - 1)
                                         && (ctx.lines[first].in_pymdown_block || ctx.lines[first - 1].in_pymdown_block);
                                     if !adjacent_literal && !touches_pymdown {
                                         result.push(String::new());
