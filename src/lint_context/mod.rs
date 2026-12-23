@@ -3075,6 +3075,13 @@ impl<'a> LintContext<'a> {
             .filter(|&(start, _)| start < span.end)
     }
 
+    /// Whether the native Markdown parser reads `offset` as part of a pipe table,
+    /// rows without a pipe included. O(log n).
+    pub(crate) fn is_in_parsed_table(&self, offset: usize) -> bool {
+        let after = self.parser_table_ranges.partition_point(|&(start, _)| start <= offset);
+        after > 0 && offset < self.parser_table_ranges[after - 1].1
+    }
+
     /// Check if a position is within a code block or code span. O(log n).
     pub fn is_in_code_block_or_span(&self, pos: usize) -> bool {
         // Check code blocks first (already uses binary search internally)

@@ -722,6 +722,7 @@ fn a_title_line_that_needs_its_indentation_is_not_rewritten() {
             "---",
             "<div>",
             "--- | ---",
+            "--- : | ---",
             "| x |",
             ":--",
             ": x",
@@ -742,4 +743,65 @@ fn a_title_line_that_needs_its_indentation_is_not_rewritten() {
             }
         }
     }
+}
+
+/// A heading and a table row end with their line, so no title with a line break fits.
+#[test]
+fn a_title_of_several_lines_is_not_written_into_a_heading_or_a_table() {
+    use rumdl_lib::config::MarkdownFlavor::{MDX, Standard};
+    let rule = MD054LinkImageStyle::new(false, false, false, true, false, false);
+    let several = "\"one\n    two\"";
+    let fix = |block: &str, link: &str, title: &str, newline: &str, flavor| {
+        let content = format!("{}\n\n[b]: /u {title}\n", block.replace('@', link)).replace('\n', newline);
+        let ctx = LintContext::new(&content, flavor, None);
+        assert_eq!(rule.check(&ctx).unwrap().len(), 1, "{content:?}");
+        (rule.fix(&ctx).unwrap() != content, content)
+    };
+    for link in ["[a][b]", "![a][b]"] {
+        for newline in ["\n", "\r\n"] {
+            for (block, flavor) in [
+                ("# See @", Standard),
+                ("###### @", Standard),
+                ("#\tSee @", Standard),
+                ("- > ## See @", Standard),
+                (">># See @", Standard),
+                ("[^1]: # See @\n\nx[^1]", Standard),
+                ("[^1]:# See @\n\nx[^1]", Standard),
+                ("<A>\n  <B>\n\n    # See @\n\n  </B>\n</A>", MDX),
+                ("x | @\n--|--\ny | z", Standard),
+                ("x | @\n--- : | ---\ny | z", Standard),
+                ("x | y\n--|--\n@ | z", Standard),
+                ("x | y\n--|--\n@", Standard),
+                ("- > x | y\n  > --|--\n  > z | @", Standard),
+                ("[^1]: x | y\n    --|--\n    z | @\n\nx[^1]", Standard),
+                ("[^1]: x | y\n    --|--\n    @\n\nx[^1]", Standard),
+                ("<A>\n  <B>\n\n    x | y\n    --|--\n    z | @\n\n  </B>\n</A>", MDX),
+                ("<A>\n  <B>\n\n    x | y\n    --|--\n    @\n\n  </B>\n</A>", MDX),
+                (":::{note}\nx | y\n--|--\n@\n:::", Standard),
+            ] {
+                let (rewritten, content) = fix(block, link, several, newline, flavor);
+                assert!(!rewritten, "{content:?}");
+                let (rewritten, content) = fix(block, link, "\"one\"", newline, flavor);
+                assert!(rewritten, "a title of one line fits: {content:?}");
+            }
+            for block in ["See @ now.", "See @\n===", "> #1 @", "x | y\n\n# T\n\n- See @ x\n  | y"] {
+                let (rewritten, content) = fix(block, link, several, newline, Standard);
+                assert!(rewritten, "a paragraph takes it: {content:?}");
+            }
+        }
+    }
+}
+
+/// Each line is judged by itself.
+#[test]
+fn a_title_of_several_lines_is_written_only_where_it_fits() {
+    let rule = MD054LinkImageStyle::new(false, false, false, true, false, false);
+    let content = "See [a][b].\n\n# See [a][b]\n\nSee [a][b].\n\n[b]: /u \"one\n    two\"\n";
+    let ctx = LintContext::new(content, rumdl_lib::config::MarkdownFlavor::Standard, None);
+    assert_eq!(rule.check(&ctx).unwrap().len(), 3);
+    let inline = "See [a](/u \"one\ntwo\").";
+    assert_eq!(
+        rule.fix(&ctx).unwrap(),
+        format!("{inline}\n\n# See [a][b]\n\n{inline}\n\n[b]: /u \"one\n    two\"\n")
+    );
 }

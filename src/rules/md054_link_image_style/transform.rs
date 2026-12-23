@@ -178,6 +178,9 @@ struct LinkFacts {
     /// so any conversion to `Autolink` would silently drop user-authored
     /// title text — disallowed.
     has_title: bool,
+    /// Whether the title has a line break and the link is in a heading or table row,
+    /// which end with their line. An inline form would write the break into it.
+    title_leaves_its_line: bool,
     /// Whether the flavor reads the definition a reference resolves to as
     /// CommonMark does, so that a form written from CommonMark's reading of it
     /// keeps the destination and title. Always true for a form that writes its
@@ -244,7 +247,7 @@ fn convert_to_first_readable(
             labels.reserve_unresolved(ctx);
         }
         if matches!(target, Style::Inline | Style::UrlInline)
-            && (writes_kept_escape(ctx, url, title) || title_line_opens_a_block(title))
+            && (facts.title_leaves_its_line || writes_kept_escape(ctx, url, title) || title_line_opens_a_block(title))
         {
             continue;
         }
@@ -581,6 +584,18 @@ pub(super) fn plan(ctx: &LintContext, cfg: &MD054Config) -> FixPlan {
     // the link between an edit and the ref def it requires.
     let mut pending: Vec<(SpanEdit, Option<RefDefInsert>)> = Vec::new();
 
+    // Many links can share a line, so its text is looked at once. For a row without a
+    // pipe, the table index covers directives and JSX, the parser's tables footnotes.
+    let last_line = std::cell::Cell::new((0, false));
+    let ends_with_its_line = |line: usize, offset: usize| {
+        if last_line.get().0 != line {
+            let text = &content[ctx.line_content_byte_range(line)];
+            let ends = may_be_heading_or_table_row(text) || ctx.is_in_table_block(line);
+            last_line.set((line, ends));
+        }
+        last_line.get().1 || ctx.is_in_parsed_table(offset)
+    };
+
     for link in ctx.links() {
         let text_eq_url = super::link_text_matches_url(&link.text, &link.url);
         let Some(source) = Style::from_link_type(link.link_type, text_eq_url) else {
@@ -612,6 +627,8 @@ pub(super) fn plan(ctx: &LintContext, cfg: &MD054Config) -> FixPlan {
             autolink_safe: is_autolink_safe(&link.url) && flavor_links_autolink(ctx.flavor, &link.url),
             is_image: false,
             has_title: link.title.is_some(),
+            title_leaves_its_line: link.title.as_deref().is_some_and(|t| t.contains(['\n', '\r']))
+                && ends_with_its_line(link.line, link.byte_offset),
             definition_reads_alike: !link.is_reference
                 || resolves_alike(
                     link.reference_id.as_deref(),
@@ -656,6 +673,8 @@ pub(super) fn plan(ctx: &LintContext, cfg: &MD054Config) -> FixPlan {
             autolink_safe: is_autolink_safe(&image.url),
             is_image: true,
             has_title: image.title.is_some(),
+            title_leaves_its_line: image.title.as_deref().is_some_and(|t| t.contains(['\n', '\r']))
+                && ends_with_its_line(image.line, image.byte_offset),
             definition_reads_alike: !image.is_reference
                 || resolves_alike(
                     image.reference_id.as_deref(),
@@ -903,6 +922,16 @@ fn unreadable_as_definition(ctx: &LintContext, url: &str, title: Option<&str>) -
     }
 }
 
+/// Whether `line` can be an ATX heading or a table row, which end with their line. The
+/// text decides, in the containers of every flavor, so a paragraph line with a `|` or a
+/// lone `#` counts too. A quote marker and a footnote label need no space after them.
+fn may_be_heading_or_table_row(line: &str) -> bool {
+    line.contains('|')
+        || line
+            .split(|c: char| c.is_whitespace() || matches!(c, '>' | ':'))
+            .any(|word| !word.is_empty() && word.bytes().all(|b| b == b'#'))
+}
+
 /// Whether a line of `title` can end the paragraph or start a block when written anew.
 /// Its indentation, which can be all that made it paragraph text, is not part of the
 /// title. Inside a list, an ordered marker with any number starts an item.
@@ -914,11 +943,14 @@ fn title_line_opens_a_block(title: Option<&str>) -> bool {
                 .strip_prefix(['.', ')'])
                 .is_some_and(|text| text.is_empty() || text.starts_with([' ', '\t']))
     };
+    // The parser also takes delimiter rows outside the GFM grammar, such as `--- : | ---`.
+    let may_be_delimiter_row =
+        |line: &str| line.contains('|') && line.bytes().all(|b| matches!(b, b'|' | b':' | b'-' | b' ' | b'\t'));
     // As written, so that the last line has the quote that closes the title.
     let written = format_title(title).replace("\r\n", "\n");
     written.split(['\n', '\r']).skip(1).any(|line| {
         let line = line.trim_matches([' ', '\t']);
-        line.is_empty() || is_ordered_item(line) || starts_block_construct(line)
+        line.is_empty() || is_ordered_item(line) || may_be_delimiter_row(line) || starts_block_construct(line)
     })
 }
 

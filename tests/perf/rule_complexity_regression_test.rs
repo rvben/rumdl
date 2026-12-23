@@ -3502,6 +3502,22 @@ fn test_md054_long_line_linear_complexity() {
 /// reading takes is found in one lookup, and so is the close of each fence, so
 /// neither a paragraph of open labels, a long list of definitions nor a run of
 /// unclosed fences is rescanned once per line.
+/// Links on one line must not each scan that line for what can end it.
+#[test]
+fn test_md054_title_of_several_lines_linear_complexity() {
+    let rule = MD054LinkImageStyle::new(false, false, false, true, false, false);
+    let times: Vec<_> = [2000, 4000, 8000]
+        .into_iter()
+        .map(|size| {
+            let input = format!("{}\n\n[b]: /u \"one\n    two\"\n", "[a][b] ".repeat(size));
+            let ctx = LintContext::new(&input, MarkdownFlavor::Standard, None);
+            assert_eq!(rule.check(&ctx).unwrap().len(), size);
+            measure_rule_time_with_context(&rule, &ctx, 3)
+        })
+        .collect();
+    assert_linear_complexity("MD054 title of several lines", &times, 3.0);
+}
+
 #[test]
 fn test_md054_definition_reading_linear_complexity() {
     let rule = MD054LinkImageStyle::new(true, true, true, false, true, true);
