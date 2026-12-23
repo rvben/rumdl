@@ -1017,7 +1017,12 @@ impl<'a> LintContext<'a> {
         let containers = profile_section!(
             "Container lines",
             profile,
-            flavor_detection::detect_container_lines(&scanned_lines, &in_fenced_code, &tag_hiding, flavor)
+            flavor_detection::detect_container_lines(
+                &without_front_matter(&scanned_lines, front_matter_end),
+                &in_fenced_code,
+                &tag_hiding,
+                flavor
+            )
         );
 
         // Pre-compute HTML comment ranges ONCE for all operations.
@@ -2565,7 +2570,12 @@ impl<'a> LintContext<'a> {
                 self.line_number_at_offset(block.start)..self.line_number_at_offset(block.end.saturating_sub(1))
             })
             .collect();
-        crate::utils::mkdocs_html_markdown::raw_block_lines(&self.parser_lines(), &fenced, reader)
+        let lines = self.parser_lines();
+        crate::utils::mkdocs_html_markdown::raw_block_lines(
+            &without_front_matter(&lines, self.front_matter_end),
+            &fenced,
+            reader,
+        )
     }
 
     /// Zero-indexed source lines that can contain the requested syntax. The
@@ -4266,6 +4276,18 @@ fn lines_at<'t>(text: &'t str, offsets: &[usize], lines: &[&str]) -> Vec<&'t str
         .zip(offsets)
         .map(|(line, &offset)| &text[offset..offset + line.len()])
         .collect()
+}
+
+/// `lines` with the first `front_matter_end` of them empty. Front matter is
+/// metadata, so markup written in it opens and closes nothing on the page.
+fn without_front_matter<'a, 't>(lines: &'a [&'t str], front_matter_end: usize) -> Cow<'a, [&'t str]> {
+    if front_matter_end == 0 {
+        return Cow::Borrowed(lines);
+    }
+    let mut lines = lines.to_vec();
+    let end = front_matter_end.min(lines.len());
+    lines[..end].fill("");
+    Cow::Owned(lines)
 }
 
 /// The range an unclosed `<!--` hides when it opens a block the parser missed.

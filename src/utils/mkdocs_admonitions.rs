@@ -69,6 +69,13 @@ pub fn is_admonition_start(line: &str) -> bool {
         && ADMONITION_START.is_match(line)
 }
 
+/// Whether the renderer opens an admonition with a line, at whatever indent it has.
+/// Unlike `is_admonition_start`, this accepts no unfinished title or other text.
+pub(crate) fn opens_admonition(line: &str) -> bool {
+    UNTYPED_DETAILS.is_match(line)
+        || suffix(line).is_some_and(|suffix| is_compact(suffix.strip_prefix([' ', '\t']).unwrap_or(suffix)))
+}
+
 /// Check if a line contains any admonition marker.
 pub fn is_admonition_marker(line: &str) -> bool {
     ADMONITION_MARKER.is_match(line) || is_compact_admonition_start(line)
@@ -161,6 +168,18 @@ pub fn is_within_admonition(content: &str, position: usize) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A closing tag at the end of its line ends the paragraph, so a list can start
+    /// right below it and hold an admonition.
+    #[test]
+    fn a_list_below_the_closing_tag_of_an_element_holds_an_admonition() {
+        for above in ["<div markdown>\nText\n</div>\n", "<div markdown>\nText</div>\n"] {
+            let content = format!("{above}- Item\n\n    !!! note\n        Text\n");
+            let lines: Vec<&str> = content.lines().collect();
+            let expected: Vec<bool> = lines.iter().map(|line| line.contains("!!!")).collect();
+            assert_eq!(opener_lines(&lines, &vec![false; lines.len()]), expected, "{content:?}");
+        }
+    }
 
     #[test]
     fn details_can_have_only_a_title() {
@@ -436,5 +455,16 @@ Outside."#;
         assert!(!openers_of("- foo\n\n<!-- c -->\n    !!! foo\n\n        body\n")[3]);
         // Control: the same item without a comment owns the admonition.
         assert!(openers_of("- foo\n\n    !!! foo\n\n        body\n")[2]);
+    }
+
+    #[test]
+    fn raw_html_above_a_list_does_not_join_its_paragraph() {
+        // Python-Markdown sets the tag apart, so the item below it is a list
+        // item and owns the admonition.
+        for html in ["<div markdown>", "text\n<div>raw</div>", "<hr>"] {
+            let doc = format!("{html}\n- foo\n\n    !!! foo\n\n        body\n");
+            let line = doc.lines().position(|line| line.contains("!!!")).unwrap();
+            assert!(openers_of(&doc)[line], "{doc}");
+        }
     }
 }

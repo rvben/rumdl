@@ -9159,6 +9159,29 @@ mod highlight_bodies {
     }
 
     #[test]
+    fn an_admonition_below_front_matter_holding_html_is_found() {
+        for value in ["<div>", "<!--", "<pre>", "```"] {
+            let source = format!("---\ndescription: |\n  {value}\n---\n\n- Item.\n\n    !!! note\n\n        Body.\n");
+            let ctx = LintContext::new(&source, MarkdownFlavor::MkDocs, None);
+            let lines: Vec<_> = ctx.lines.iter().map(|line| line.in_admonition).collect();
+            assert_eq!(
+                lines,
+                [false, false, false, false, false, false, false, true, true, true],
+                "{value}"
+            );
+        }
+    }
+
+    #[test]
+    fn html_in_front_matter_leaves_the_page_markdown() {
+        let source = "---\ndescription: |\n  <div>\n---\n\nText.\n\n<div>\nraw\n</div>\n";
+        let ctx = LintContext::new(source, MarkdownFlavor::MkDocs, None);
+        let expected = [false, false, false, false, false, false, false, true, true, true];
+        assert_eq!(ctx.python_markdown_raw_html_lines(), expected);
+        assert_eq!(ctx.kramdown_raw_html_lines(), expected);
+    }
+
+    #[test]
     fn a_pymdown_block_below_front_matter_is_found() {
         for value in ["<div>", "/// details", "```"] {
             let source = format!(

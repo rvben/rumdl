@@ -134,7 +134,9 @@ pub(crate) fn nested_fences(lines: &[&str], skip: impl Fn(usize) -> bool) -> Vec
                 }
                 continue;
             }
+            // The line that ends the search for a closer opens no fence itself.
             open = None;
+            continue;
         }
         let (margin, depth, text) = fence_margin(raw, usize::MAX);
         if let Some(&mark @ (b'`' | b'~')) = text.as_bytes().first() {
@@ -502,7 +504,8 @@ pub(crate) fn detect_blocks(content: &str) -> PymdownBlocks {
 
     // The indentation of a marker counts from the container that holds it, and a block
     // left open in a quote goes on below it. A marker can also share its line with a
-    // closing tag. Only the model has that. A document with every marker on a line of
+    // closing tag, and a block left open in an HTML element can end below it. Only the
+    // model has that. Any other document with every marker on a line of
     // its own at the margin needs none.
     let needs_model = lines.iter().enumerate().any(|(idx, line)| {
         line.split_once("///").is_some_and(|(before, _)| {
@@ -513,7 +516,7 @@ pub(crate) fn detect_blocks(content: &str) -> PymdownBlocks {
                     before.contains('>') || opens_block_after_label(line)
                 }
         })
-    }) || html.as_ref().is_some_and(|html| !html.markers_before_tag.is_empty());
+    }) || html.as_ref().is_some_and(|html| !html.element_openers.is_empty());
     let state = needs_model.then(|| model.as_ref()).flatten();
 
     let mut ranges = Vec::new();
@@ -1122,6 +1125,71 @@ mod tests {
         }
     }
 
+    /// The renderer reads an HTML element with Markdown on its own. What a block took
+    /// in it no longer keeps the block open once the element is closed.
+    #[test]
+    fn a_new_element_below_a_closed_one_ends_a_block_left_open_in_it() {
+        let item = "- /// html | pre\n  Body\n";
+        let direct = "/// html | pre\n\nBody\n";
+        let took = "- /// html | pre\n  Body\n\nText\n";
+        let note = "!!! note\n    c\n";
+        let div = "<div markdown>\nc\n</div>\n";
+        let element = |inner: &str| format!("<div markdown>\n\n{inner}</div>\n");
+        for (content, goes_on) in [
+            (format!("{}\n{note}", element(item)), false),
+            (format!("{}\n{note}", element(took)), false),
+            (format!("{}\n{note}", element(direct)), false),
+            (format!("{}\n{div}", element(took)), false),
+            (format!("{}\n{div}", element(direct)), false),
+            (format!("{}{div}", element(took)), false),
+            (format!("{}{div}", element(direct)), false),
+            (format!("{}\n{note}", element(&element(took))), false),
+            // Text goes into the block, and so does what is below that text.
+            (format!("{}\nText\n", element(took)), true),
+            (format!("{}\nText\n\n{note}", element(direct)), true),
+            // Text the block took around the element still counts below it.
+            (format!("{took}\n{}\n{note}", element("x\n\n")), true),
+            (format!("{direct}\n{}\n{note}", element("x\n\n")), true),
+        ] {
+            let content = format!("{content}\nAfter\n");
+            let ranges = detect_block_ranges(&content);
+            let after = content.find("After").unwrap();
+            assert_eq!(is_within_block_ranges(&ranges, after), goes_on, "{content}");
+        }
+    }
+
+    /// An open block takes a line that is almost the header of an admonition as text.
+    #[test]
+    fn only_a_header_the_renderer_accepts_ends_a_block_left_open_above_it() {
+        for (header, goes_on) in [
+            ("!!! note", false),
+            ("!!!note", false),
+            ("!!! note inline end \"T\"", false),
+            ("??? note \"T\"", false),
+            ("???+ note", false),
+            ("??? \"T\"", false),
+            ("??? what is this?", true),
+            ("??? note T.", true),
+            ("!!! what, no", true),
+            ("!!! note \"T\" x", true),
+            ("!!! \"T\"", true),
+        ] {
+            let content = format!("- Item.\n\n    /// html | pre\n\n{header}\n\nAfter\n");
+            let ranges = detect_block_ranges(&content);
+            let after = content.find("After").unwrap();
+            assert_eq!(is_within_block_ranges(&ranges, after), goes_on, "{content}");
+        }
+    }
+
+    /// The range of a block that a footnote ends stops above the line below the note.
+    #[test]
+    fn a_block_ended_by_its_footnote_stops_above_the_next_line() {
+        let content = "x[^a]\n\n[^a]:\n    /// html | pre\n    a\n<!-- note -->\n\nAfter\n";
+        let ranges = detect_block_ranges(content);
+        assert_eq!(ranges.len(), 1);
+        assert_eq!(&content[ranges[0].start..ranges[0].end], "    /// html | pre\n    a\n");
+    }
+
     /// The renderer sets an element with a `markdown` attribute apart before it reads
     /// the blocks around it, so a marker in the element is text of a literal block.
     #[test]
@@ -1148,6 +1216,24 @@ mod tests {
                     .collect();
                 assert_eq!(found, [block.as_str()], "{content:?}");
             }
+        }
+    }
+
+    /// A closing tag at the end of its line ends the paragraph, so a list can start
+    /// right below it and hold a block. Below other text it is part of the paragraph.
+    #[test]
+    fn a_list_below_the_closing_tag_of_an_element_holds_a_block() {
+        let block = "    /// html | pre\n    First\n\nAfter\n\n///";
+        for (above, found) in [
+            ("<div markdown>\nText\n</div>\n", vec![block]),
+            ("<div markdown>\nText</div>\n", vec![block]),
+            ("<div markdown>\n<section markdown>\nText\n</section>\n", vec![block]),
+            ("<div markdown>\nText\n</div> tail\n", vec![]),
+        ] {
+            let content = format!("{above}- Item\n\n{block}\n\nEnd\n");
+            let ranges = detect_block_ranges(&content);
+            let ranges: Vec<_> = ranges.iter().map(|range| &content[range.start..range.end]).collect();
+            assert_eq!(ranges, found, "{content:?}");
         }
     }
 
@@ -1404,6 +1490,19 @@ mod tests {
         }
     }
 
+    /// A block that is closed in a quote leaves the text below it in the block around the
+    /// quote.
+    #[test]
+    fn a_block_closed_in_a_quote_does_not_end_the_block_around_the_quote() {
+        let content = "> Text\n//// tab | T\n> /// details\n> a\n> ///\nAlpha\n////\n\nText\n";
+        let ranges = detect_block_ranges(content);
+        let text = content.find("Alpha").unwrap();
+        assert!(
+            ranges.iter().any(|range| range.start <= text && text < range.end),
+            "{ranges:?}"
+        );
+    }
+
     /// Reading a marker does not copy the lines below it.
     #[test]
     fn successive_blocks_have_linear_complexity() {
@@ -1562,6 +1661,86 @@ mod tests {
         }
     }
 
+    /// The same for an HTML element that holds Markdown and for any element directly in
+    /// one. Raw HTML elsewhere is text of a paragraph, which the block takes.
+    #[test]
+    fn an_html_element_of_its_own_below_a_list_ends_a_block_left_open_in_it() {
+        let list = "- /// details | Example\n\n    First\n\n";
+        for (before, element, goes_on) in [
+            ("", "<div markdown>\nText\n</div>\n", false),
+            ("", "<div markdown=\"1\">\nText\n</div>\n", false),
+            ("", "<div markdown=\"span\">\nText\n</div>\n", false),
+            ("", "<p markdown>Text</p>\n", false),
+            ("", "<div>\nText\n</div>\n", true),
+            ("", "<div markdown=\"0\">\nText\n</div>\n", true),
+            ("", "<div><div markdown>Text</div></div>\n", true),
+            ("", "<hr markdown>\n", true),
+            ("", "<span markdown>Text</span>\n", true),
+            ("<div markdown>\n\n", "<div>\nText\n</div>\n", false),
+            ("<div markdown>\n\n", "<pre>\nText\n</pre>\n", false),
+            ("<div markdown>\n\n", "<script>\nText\n</script>\n", false),
+            ("<div markdown>\n\n", "<hr>\n", true),
+            ("//// details\n\n", "<div markdown>\nText\n</div>\n", true),
+        ] {
+            for (text, takes_text) in [("", false), ("Taken\n\n", true)] {
+                let content = format!("{before}{list}{text}{element}\nAfter\n");
+                let after = content.find("After").unwrap();
+                let is_inside = detect_block_ranges(&content)
+                    .iter()
+                    .any(|range| range.start <= after && after < range.end);
+                assert_eq!(is_inside, goes_on || takes_text, "{content}");
+            }
+        }
+    }
+
+    /// Successive headings, definitions and quoted blocks do not visit the lines below
+    /// or the blocks above each of them.
+    #[test]
+    fn successive_containers_have_linear_complexity() {
+        let time = |lines: &str, count: usize| {
+            let content = format!("{}\n    /// sample\n", lines.repeat(count));
+            (0..3)
+                .map(|_| {
+                    let start = std::time::Instant::now();
+                    detect_block_ranges(&content);
+                    start.elapsed()
+                })
+                .min()
+                .unwrap()
+        };
+        for lines in [
+            "# Title\n",
+            "# Title\n- Item\n",
+            "Term\n: Definition\n",
+            "> /// details\n",
+        ] {
+            let (small, large) = (time(lines, 2_000), time(lines, 16_000));
+            assert!(
+                large < small * 24,
+                "8 times {lines:?} took {large:?} instead of {small:?}"
+            );
+        }
+    }
+
+    /// The search for markers goes on where it ended in the same container, and still
+    /// finds one that has lost its indentation or follows a block that ended.
+    #[test]
+    fn a_marker_below_headings_and_definitions_is_found() {
+        for (above, indent) in [
+            ("# One\n# Two\n", ""),
+            ("# One\nText\n# Two\n", ""),
+            ("Term\n: One\n: Two\n\n", ""),
+            ("- # One\n    # Two\n\n", "    "),
+            ("- /// details\n    Left open\n# One\n# Two\n", ""),
+        ] {
+            let content = format!("{above}{indent}/// details\n{indent}Text\n{indent}///\n\nAfter\n");
+            let ranges = detect_block_ranges(&content);
+            let last = ranges.last().expect(&content);
+            assert!(content[last.start..last.end].contains("Text"), "{content}");
+            assert!(content[last.end..].contains("After"), "{content}");
+        }
+    }
+
     /// The end of a paragraph does not visit the blocks opened above it, and neither
     /// does a closing marker.
     #[test]
@@ -1630,6 +1809,61 @@ mod tests {
             "8 times the samples took {large:?} instead of {small:?}"
         );
     }
+
+    /// Text is not searched again after each block that is closed in it or each
+    /// admonition.
+    #[test]
+    fn closed_blocks_and_admonitions_in_one_paragraph_have_linear_complexity() {
+        for (part, end, count) in [
+            ("# H\n- /// html | pre\n  a\n  ///\n", "", 500),
+            ("# H\n- /// html | pre\n  a\n", "", 500),
+            (": /// html | pre\n    ///\n", "", 500),
+            ("!!! note\n", "\n    /// details\n", 4_000),
+        ] {
+            let time = |count: usize| {
+                let content = format!("T\n{}{end}", part.repeat(count));
+                (0..3)
+                    .map(|_| {
+                        let start = std::time::Instant::now();
+                        std::hint::black_box(detect_block_ranges(&content));
+                        start.elapsed()
+                    })
+                    .min()
+                    .unwrap()
+            };
+            let (small, large) = (time(count), time(8 * count));
+            assert!(
+                large < small * 24,
+                "8 times {part:?} took {large:?} instead of {small:?}"
+            );
+        }
+    }
+
+    /// A block opened in an item and left open there takes the text below it in an
+    /// outer block, where its closing marker has a meaning from then on.
+    #[test]
+    fn a_marker_closes_a_block_left_open_below_another_definition() {
+        let block = "//// details\n\nT\n: /// details\n    a\n: b\n///\n\nc\n\n////";
+        let content = format!("{block}\n\nAfter\n");
+        let ranges = detect_block_ranges(&content);
+        assert_eq!(ranges.len(), 1);
+        assert_eq!(&content[ranges[0].start..ranges[0].end], block);
+    }
+
+    /// A line that ends the search for the closer of a fence opens no fence itself.
+    #[test]
+    fn the_line_that_ends_an_unclosed_fence_opens_none() {
+        let lines: Vec<&str> = "    ~~~\n\n~~~\n/// html | pre\n~~~\n\na\n".lines().collect();
+        assert_eq!(nested_fences(&lines, |_| false), []);
+        let lines: Vec<&str> = "    ~~~\n\na\n~~~\nb\n~~~\n".lines().collect();
+        assert_eq!(nested_fences(&lines, |_| false), [(3, 5)]);
+
+        let content = "    ~~~\n\n~~~\n/// html | pre\n~~~\n\nOne. Two.\n\n///\n";
+        let ranges = detect_block_ranges(content);
+        assert_eq!(ranges.len(), 1);
+        assert!(content[ranges[0].start..].starts_with("/// html | pre"));
+    }
+
     /// A block left open in a list item ends at the next item of the same paragraph,
     /// and takes the items of a later paragraph. In an outer block it stays open, as
     /// the renderer hands the text below to the last block opened.
@@ -1702,6 +1936,38 @@ mod tests {
         let ranges = detect_block_ranges(&content);
         assert_eq!(ranges.len(), 1);
         assert_eq!(&content[ranges[0].start..ranges[0].end], block);
+    }
+
+    /// Raw HTML is set apart from the lines that touch it. A list below it opens
+    /// and owns the block, and a list above it has ended. HTML whose tag is indented
+    /// is text of the item above it.
+    #[test]
+    fn raw_html_touching_a_list_is_a_paragraph_of_its_own() {
+        let block = "    /// html | pre\n    text\n    ///";
+        for before in [
+            "<div markdown>\n- item\n\n",
+            "text\n<div>raw</div>\n- item\n\n",
+            "<hr>\n- item\n\n",
+            "- item\n  <hr>\n",
+            "- item\n   <div>raw</div>\n\n",
+            "- item\n <!-- c -->\n",
+            "<div markdown>\n- item\n  <hr>\n",
+        ] {
+            let content = format!("{before}{block}\n\nAfter\n");
+            let ranges = detect_block_ranges(&content);
+            assert_eq!(ranges.len(), 1, "{content}");
+            assert_eq!(&content[ranges[0].start..ranges[0].end], block, "{content}");
+        }
+        for before in [
+            "- item\n<div>raw</div>\n\n",
+            "- item\n<!-- c -->\n",
+            "- item\n<hr>\n",
+            "- item\n\n  <hr>\n",
+            "<div markdown>\n- item\n  </div>\n",
+        ] {
+            let content = format!("{before}{block}\n\nAfter\n");
+            assert!(detect_block_ranges(&content).is_empty(), "{content}");
+        }
     }
 
     /// SuperFences needs a closing fence. Without one the backticks are text and

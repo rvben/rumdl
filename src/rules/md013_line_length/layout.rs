@@ -410,7 +410,7 @@ fn body_lines(ctx: &LintContext, raw: &[bool], lines: &[String]) -> Option<Vec<B
                 if !note && extracted[i] {
                     ""
                 } else if raw[i] || ctx.lines[i].in_front_matter {
-                    "\u{2}html\u{3}"
+                    python_markdown_lists::HTML_PLACEHOLDER
                 } else if note
                     && i == start
                     && text.trim_start().starts_with("[^")
