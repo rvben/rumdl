@@ -4171,6 +4171,19 @@ pub(crate) fn starts_block_construct(text: &str) -> bool {
     }
 }
 
+/// Whether `text`, for which `starts_block_construct` holds, keeps opening a
+/// block however much text is appended to it. A thematic break, setext
+/// underline or delimiter row is one only while nothing else follows, and a
+/// marker or tag name that ends the text can still grow into another word.
+fn block_construct_is_settled(text: &str) -> bool {
+    let text = text.trim_start();
+    match text.as_bytes() {
+        [b'-' | b'*' | b'+', next, ..] => matches!(next, b' ' | b'\t'),
+        [b'-' | b'*' | b'+' | b'_' | b'=', ..] => false,
+        _ => text.contains([' ', '\t']),
+    }
+}
+
 /// Whether `line` ends in a backslash that no other backslash escapes, which
 /// makes a line ending after it a hard line break.
 fn ends_with_unescaped_backslash(line: &str) -> bool {
@@ -6120,19 +6133,88 @@ fn soft_break_drops_cjk_space(before: &str, after: &str, cjk: CjkSoftBreak) -> b
 /// interior positions need protection. The scan keeps looking left past
 /// construct-leading suffixes (e.g. a trailing `- `), so a usable earlier break
 /// point is found instead of forcing an overlong line.
+///
+/// Only spaces from byte `from` on are considered. Without a safe one, the error
+/// is the offset before which no space can become safe by appending to the line.
 fn rfind_safe_space(
     line: &str,
     element_spans: &[ElementSpan],
     options: &ReflowOptions,
     relax_soft_spans: bool,
-) -> Option<usize> {
-    line.char_indices().rev().map(|(pos, _)| pos).find(|&pos| {
-        line.as_bytes()[pos] == b' '
-            && !is_inside_element_filtered(pos, element_spans, options, relax_soft_spans)
-            && !starts_block_construct(&line[pos + 1..])
-            && !ends_with_unescaped_backslash(line[..pos].trim_end_matches(is_breakable_whitespace))
-            && !soft_break_drops_cjk_space(&line[..pos], &line[pos + 1..], options.cjk_soft_break)
-    })
+    from: usize,
+) -> Result<usize, usize> {
+    let mut never_safe_before = line.len();
+    for pos in (from..line.len()).rev() {
+        if line.as_bytes()[pos] != b' '
+            || is_inside_element_filtered(pos, element_spans, options, relax_soft_spans)
+            || ends_with_unescaped_backslash(line[..pos].trim_end_matches(is_breakable_whitespace))
+            || soft_break_drops_cjk_space(&line[..pos], &line[pos + 1..], options.cjk_soft_break)
+        {
+            continue;
+        }
+        let rest = &line[pos + 1..];
+        if !starts_block_construct(rest) {
+            return Ok(pos);
+        }
+        if !block_construct_is_settled(rest) {
+            never_safe_before = pos;
+        }
+    }
+    Err(never_safe_before)
+}
+
+/// The non-Text elements of the line being filled, with how much of that line
+/// is known to offer no break. The two change together: replacing the line
+/// clears or rebases its spans, which forgets the searched part as well.
+#[derive(Default)]
+struct LineSpans {
+    spans: Vec<ElementSpan>,
+    /// No space before this byte offset can become a safe break, so a line that
+    /// keeps growing without one is not searched from its start each time.
+    never_safe_before: usize,
+}
+
+impl LineSpans {
+    fn push(&mut self, span: ElementSpan) {
+        self.spans.push(span);
+    }
+
+    fn clear(&mut self) {
+        self.spans.clear();
+        self.never_safe_before = 0;
+    }
+
+    /// The last safe space of `line`, one inside a soft span only when there is
+    /// no other.
+    fn last_safe_space(&mut self, line: &str, options: &ReflowOptions) -> Option<usize> {
+        let from = self.never_safe_before;
+        let found = rfind_safe_space(line, &self.spans, options, false, from)
+            .or_else(|_| rfind_safe_space(line, &self.spans, options, true, from));
+        match found {
+            Ok(pos) => Some(pos),
+            Err(never_safe_before) => {
+                self.never_safe_before = never_safe_before;
+                None
+            }
+        }
+    }
+
+    /// Keep the spans that reach into the text starting at `carried_start` and
+    /// move them into that text's coordinates, discarding the ones that belong to
+    /// the line just emitted.
+    ///
+    /// A span that starts before `carried_start` is clamped to 0 rather than
+    /// dropped. `rfind_safe_space` never breaks inside a span, so this cannot
+    /// normally happen; clamping keeps the whole prefix protected if it ever does,
+    /// where dropping the span would license a break inside an element.
+    fn rebase_after_break(&mut self, carried_start: usize) {
+        self.spans.retain(|span| span.end > carried_start);
+        for span in &mut self.spans {
+            span.start = span.start.saturating_sub(carried_start);
+            span.end -= carried_start;
+        }
+        self.never_safe_before = 0;
+    }
 }
 
 fn is_inside_element_filtered(
@@ -6180,41 +6262,24 @@ fn break_before_attached(
     lines: &mut Vec<String>,
     current_line: &mut String,
     current_width: &mut LineWidth,
-    element_spans: &mut Vec<ElementSpan>,
+    element_spans: &mut LineSpans,
     attach: Attached<'_>,
     options: &ReflowOptions,
 ) -> Option<usize> {
     let length_mode = options.length_mode;
-    let last_space = rfind_safe_space(current_line, element_spans, options, false)
-        .or_else(|| rfind_safe_space(current_line, element_spans, options, true))?;
+    let last_space = element_spans.last_safe_space(current_line, options)?;
     let before = current_line[..last_space]
         .trim_end_matches(is_breakable_whitespace)
         .to_string();
     let after = current_line[last_space + 1..].to_string();
-    let after_width = measure(&after, last_space + 1, element_spans, length_mode);
+    let after_width = measure(&after, last_space + 1, &element_spans.spans, length_mode);
     lines.push(before);
     let carried = after.len();
     let Attached { text, width, separator } = attach;
     *current_line = format!("{after}{separator}{text}");
     *current_width = after_width + LineWidth::plain(display_len(separator, length_mode)) + width;
-    rebase_spans_after_break(element_spans, last_space + 1);
+    element_spans.rebase_after_break(last_space + 1);
     Some(carried)
-}
-
-/// Keep the spans that reach into the text starting at `carried_start` and move
-/// them into that text's coordinates, discarding the ones that belong to the
-/// line just emitted.
-///
-/// A span that starts before `carried_start` is clamped to 0 rather than
-/// dropped. `rfind_safe_space` never breaks inside a span, so this cannot
-/// normally happen; clamping keeps the whole prefix protected if it ever does,
-/// where dropping the span would license a break inside an element.
-fn rebase_spans_after_break(element_spans: &mut Vec<ElementSpan>, carried_start: usize) {
-    element_spans.retain(|span| span.end > carried_start);
-    for span in element_spans.iter_mut() {
-        span.start = span.start.saturating_sub(carried_start);
-        span.end -= carried_start;
-    }
 }
 
 /// Reflow elements into lines that fit within the line length
@@ -6225,7 +6290,7 @@ fn reflow_elements(elements: &[Element], options: &ReflowOptions, footnotes: Opt
     // exemption active both components are the plain display width.
     let mut current_width = LineWidth::default();
     // Track byte spans of non-Text elements in current_line for safe splitting
-    let mut current_line_element_spans: Vec<ElementSpan> = Vec::new();
+    let mut current_line_element_spans = LineSpans::default();
     let length_mode = options.length_mode;
     let exemptions = options.length_exemptions;
     // Abbreviations that end no sentence, when double spaces after sentences stay
@@ -8640,6 +8705,101 @@ mod tests {
         // Line 3 is the div marker — should not be reflowed
         let result = reflow_paragraph_at_line(content, 3, 80);
         assert!(result.is_none(), "Div marker line should not be reflowed");
+    }
+
+    /// What the spans remember about a growing line never changes the break
+    /// that a search of the whole line finds.
+    #[test]
+    fn a_growing_line_offers_the_same_breaks_as_a_fresh_search() {
+        const TOKENS: [&str; 24] = [
+            "-", "*", "+", "_", "=", "---", "--", "***", "<div", "<div>", "<!--", "#", "###", "1.", "[a", "]:", ":",
+            "|", "```", "end\\", "\u{4E2D}", "`a b`", "word", "x",
+        ];
+        let mut state = 7u64;
+        let mut next = |bound: usize| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) as usize % bound
+        };
+        let options = ReflowOptions {
+            cjk_soft_break: CjkSoftBreak::Join,
+            ..Default::default()
+        };
+        let (mut found, mut skipped) = (0, 0);
+        for _ in 0..20_000 {
+            let mut line = String::from("<div");
+            let mut spans = LineSpans::default();
+            for _ in 0..8 {
+                if next(4) > 0 {
+                    line.push(' ');
+                }
+                // The words are rare, so that lines without a safe space get long.
+                let choices = if next(6) == 0 { TOKENS.len() } else { TOKENS.len() - 2 };
+                let token = TOKENS[next(choices)];
+                if token.starts_with("`a") {
+                    let width = LineWidth::plain(token.len());
+                    let hard = next(2) == 0;
+                    spans.push(ElementSpan::new(line.len(), token.len(), token.len(), width, hard));
+                }
+                line.push_str(token);
+                let whole = rfind_safe_space(&line, &spans.spans, &options, false, 0)
+                    .or_else(|_| rfind_safe_space(&line, &spans.spans, &options, true, 0));
+                skipped += usize::from(spans.never_safe_before > 0);
+                let grown = spans.last_safe_space(&line, &options);
+                assert_eq!(grown, whole.ok(), "{line:?}");
+                if grown.is_some() {
+                    found += 1;
+                    break;
+                }
+            }
+        }
+        assert!(found > 1_000 && skipped > 1_000, "{found} found, {skipped} skipped");
+    }
+
+    /// What was found on a line without a safe break does not carry over to the
+    /// line after it, whether that one starts afresh or with carried text.
+    #[test]
+    fn a_line_after_one_without_a_safe_break_is_searched_whole() {
+        let options = ReflowOptions {
+            line_length: 20,
+            ..Default::default()
+        };
+        let long = format!("word{}", " <div".repeat(6));
+        let reflow = |rest: &str| reflow_line(&format!("{long} {rest}"), &options);
+        assert_eq!(
+            reflow("alpha beta gamma dd <div"),
+            [long.as_str(), "alpha beta gamma", "dd <div"]
+        );
+        assert_eq!(
+            reflow("=== <div # alpha be <div"),
+            [long.as_str(), "=== <div # alpha", "be <div"]
+        );
+    }
+
+    /// A line of nothing but block markers offers no break however long it gets.
+    /// Searching all of it for each marker costs the square of their number.
+    #[test]
+    fn a_line_without_a_safe_break_linear_complexity() {
+        let options = ReflowOptions::default();
+        let time = |markers: usize| {
+            let line = format!("word{}", " <div".repeat(markers));
+            (0..5)
+                .map(|_| {
+                    let start = std::time::Instant::now();
+                    assert_eq!(reflow_line(&line, &options), [line.as_str()]);
+                    start.elapsed()
+                })
+                .min()
+                .unwrap()
+        };
+        let (short, long) = (time(500), time(4_000));
+        let ratio = long.as_secs_f64() / short.as_secs_f64();
+        println!("guard: {short:?} for 500 markers, {long:?} for 4000 ({ratio:.2}x)");
+        assert!(
+            ratio < 20.0,
+            "filling a line grows faster than its length: {short:?} for 500, {long:?} for 4000 ({ratio:.2}x)"
+        );
     }
 
     #[test]
