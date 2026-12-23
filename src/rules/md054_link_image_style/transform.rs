@@ -34,6 +34,7 @@ use crate::lint_context::LintContext;
 use crate::lint_context::types::{LineInfo, ParsedImage, ParsedLink};
 use crate::utils::python_markdown_lists::expand_tabs;
 use crate::utils::shortcode_utils::has_highlight_tag;
+use crate::utils::text_reflow::starts_block_construct;
 
 use super::label::{LabelChoice, LabelGenerator, label_collision_key, normalize_label};
 use super::md054_config::{MD054Config, PreferredStyle};
@@ -242,7 +243,9 @@ fn convert_to_first_readable(
             }
             labels.reserve_unresolved(ctx);
         }
-        if matches!(target, Style::Inline | Style::UrlInline) && writes_kept_escape(ctx, url, title) {
+        if matches!(target, Style::Inline | Style::UrlInline)
+            && (writes_kept_escape(ctx, url, title) || title_line_opens_a_block(title))
+        {
             continue;
         }
         // A target this link cannot take, such as a collapsed form whose label is
@@ -255,12 +258,14 @@ fn convert_to_first_readable(
             labels.roll_back();
             continue;
         }
-        // A new definition that needs escapes is withheld, and so is the label it took.
+        // A new definition that needs escapes, or whose title would open a block, is
+        // withheld, and so is the label it took.
         // So is one Python-Markdown would not match: it finds a label written with
         // other whitespace than single spaces between words under no reference.
         if let Some(def) = &new_ref
             && (def.label.len() > MAX_LABEL_BYTES
                 || writes_kept_escape(ctx, &def.url, def.title.as_deref())
+                || title_line_opens_a_block(def.title.as_deref())
                 || (ctx.flavor == crate::config::MarkdownFlavor::MkDocs
                     && !label_written_plainly(&format!("[{}]", def.label))))
         {
@@ -896,6 +901,25 @@ fn unreadable_as_definition(ctx: &LintContext, url: &str, title: Option<&str>) -
         crate::config::MarkdownFlavor::Kramdown => title_spans_lines,
         _ => false,
     }
+}
+
+/// Whether a line of `title` can end the paragraph or start a block when written anew.
+/// Its indentation, which can be all that made it paragraph text, is not part of the
+/// title. Inside a list, an ordered marker with any number starts an item.
+fn title_line_opens_a_block(title: Option<&str>) -> bool {
+    let is_ordered_item = |line: &str| {
+        let rest = line.trim_start_matches(|c: char| c.is_ascii_digit());
+        rest.len() < line.len()
+            && rest
+                .strip_prefix(['.', ')'])
+                .is_some_and(|text| text.is_empty() || text.starts_with([' ', '\t']))
+    };
+    // As written, so that the last line has the quote that closes the title.
+    let written = format_title(title).replace("\r\n", "\n");
+    written.split(['\n', '\r']).skip(1).any(|line| {
+        let line = line.trim_matches([' ', '\t']);
+        line.is_empty() || is_ordered_item(line) || starts_block_construct(line)
+    })
 }
 
 /// Whether writing this destination and title anew, in an inline link or a

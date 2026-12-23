@@ -646,3 +646,100 @@ fn test_disable_line_clears_per_warning_fix_metadata() {
         );
     }
 }
+
+/// The quote that closes a title is part of its last line, which it can keep from
+/// opening a block.
+#[test]
+fn the_last_line_of_a_title_is_read_with_its_quote() {
+    let rule = MD054LinkImageStyle::new(false, false, true, false, false, false);
+    for (last, rewritten) in [
+        ("2024.", true),
+        ("---", true),
+        ("===", true),
+        ("2024. x", false),
+        ("# x", false),
+    ] {
+        let content = format!("See [a](/u \"in\n    {last}\") now.\n");
+        let ctx = LintContext::new(&content, rumdl_lib::config::MarkdownFlavor::Standard, None);
+        let expected = if rewritten {
+            format!("See [a][a] now.\n\n[a]: /u \"in\n{last}\"\n")
+        } else {
+            content.clone()
+        };
+        assert_eq!(rule.fix(&ctx).unwrap(), expected, "{last:?}");
+    }
+}
+
+/// A link that takes the label of a definition already there leaves the title as it is.
+#[test]
+fn a_title_line_that_needs_its_indentation_stays_in_a_reused_definition() {
+    let rule = MD054LinkImageStyle::new(false, false, true, false, false, false);
+    let definition = "[b]: /u \"one\n    ~~~\n    two\"\n";
+    let content = format!("See [a](/u \"one\n    ~~~\n    two\") now.\n\n{definition}");
+    let ctx = LintContext::new(&content, rumdl_lib::config::MarkdownFlavor::Standard, None);
+    assert_eq!(rule.fix(&ctx).unwrap(), format!("See [a][b] now.\n\n{definition}"));
+}
+
+/// The fixed document, and whether the fix rewrote it, for a link and an image whose
+/// title has `line` as its second line, written inline and as a definition.
+fn fix_title_line(line: &str, newline: &str) -> Vec<(String, bool)> {
+    let full_only = MD054LinkImageStyle::new(false, false, true, false, false, false);
+    let inline_only = MD054LinkImageStyle::new(false, false, false, true, false, false);
+    let title = format!("\"one\n    {line}\ntwo\"");
+    [
+        (&full_only, format!("See [a](/u {title}) now.\n")),
+        (&full_only, format!("See ![a](/u {title}) now.\n")),
+        (&inline_only, format!("See [a][b] now.\n\n[b]: /u {title}\n")),
+        (&inline_only, format!("See ![a][b] now.\n\n[b]: /u {title}\n")),
+    ]
+    .into_iter()
+    .map(|(rule, content)| {
+        let content = content.replace('\n', newline);
+        let ctx = LintContext::new(&content, rumdl_lib::config::MarkdownFlavor::Standard, None);
+        assert_eq!(rule.check(&ctx).unwrap().len(), 1, "{content:?}");
+        let fixed = rule.fix(&ctx).unwrap();
+        let rewritten = fixed != content;
+        (fixed, rewritten)
+    })
+    .collect()
+}
+
+#[test]
+fn a_title_line_that_needs_its_indentation_is_not_rewritten() {
+    for newline in ["\n", "\r\n"] {
+        for line in [
+            "~~~",
+            "~~~\t",
+            "```",
+            "# x",
+            "> x",
+            "- x",
+            "1. x",
+            "2. x",
+            "3)",
+            "***",
+            "===",
+            "---",
+            "<div>",
+            "--- | ---",
+            "| x |",
+            ":--",
+            ": x",
+            "::: x",
+            "[c]: /v",
+            "&#10;x",
+            "===&#32;",
+            "---&#9;",
+            "&#13;&#10;x",
+        ] {
+            for (fixed, rewritten) in fix_title_line(line, newline) {
+                assert!(!rewritten, "{line:?}: {fixed:?}");
+            }
+        }
+        for line in ["x", "x ~~~", "2.x", "2", "x\t", "x \\\\ &amp; y", "``", "-x", "x | y"] {
+            for (fixed, rewritten) in fix_title_line(line, newline) {
+                assert!(rewritten, "{line:?}: {fixed:?}");
+            }
+        }
+    }
+}
