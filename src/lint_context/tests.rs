@@ -8432,6 +8432,41 @@ fn test_mdx_list_in_jsx_reads_every_item_including_the_first() {
 }
 
 #[test]
+fn test_jsx_list_root_reads_elements_open_at_the_line_start() {
+    // `{unclosed` leaves no MDX parse, so the tag scan answers instead.
+    for ending in ["", "\n{unclosed\n"] {
+        for (content, expected) in [
+            ("- <Pic />\n- <Pic />\n  - c\n", [None, None, None]),
+            ("- <Pic>a</Pic>\n- <Pic>b</Pic>\n  - c\n", [None, None, None]),
+            (
+                "<A>\n\n  - <Pic />\n  - <Pic />\n  - c\n\n</A>\n",
+                [Some(3), Some(3), Some(3)],
+            ),
+        ] {
+            let content = format!("{content}{ending}");
+            let ctx = LintContext::new(&content, MarkdownFlavor::MDX, None);
+            let first = if expected[0].is_some() { 3 } else { 1 };
+            let roots: Vec<_> = (first..first + 3).map(|line| ctx.jsx_list_root(line)).collect();
+            assert_eq!(roots, expected, "{content:?}");
+        }
+
+        // The line that opens an element starts outside it, the closing line inside.
+        let content = format!("- <A>\n  text\n  </A>\n- <Pic />\n{ending}");
+        let ctx = LintContext::new(&content, MarkdownFlavor::MDX, None);
+        let starts: Vec<_> = ctx.lines[..4].iter().map(|line| line.jsx_element.is_some()).collect();
+        assert_eq!(starts, [false, true, true, false], "{content:?}");
+
+        // Each line has the innermost element, and the outer one again after it.
+        let content = format!("<A>\n\n<B>\n\n- x\n\n</B>\n<B>\n\n- y\n\n</B>\n\n- z\n\n</A>\n{ending}");
+        let ctx = LintContext::new(&content, MarkdownFlavor::MDX, None);
+        let [outer, first, second, after] = [3, 5, 10, 14].map(|line| ctx.lines[line - 1].jsx_element);
+        assert!(outer.is_some() && first.is_some() && second.is_some(), "{content:?}");
+        assert!(first != outer && second != outer && first != second, "{content:?}");
+        assert_eq!(after, outer, "{content:?}");
+    }
+}
+
+#[test]
 fn test_mdx_list_in_jsx_controls() {
     let item_lines = |content: &str, flavor| list_and_break_lines(content, flavor).0;
     // The same text outside a component keeps its CommonMark reading: four

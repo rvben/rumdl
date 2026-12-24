@@ -8,7 +8,7 @@ use crate::utils::list_fix_guard::{
     Allowed, drop_structure_changing_fixes, is_inside_literal_code, protect_literal_code,
 };
 use crate::utils::list_indent_shift::{Nesting, move_owned_lines};
-use crate::utils::range_utils::calculate_match_range;
+use crate::utils::range_utils::{calculate_match_range, visual_column_at_byte};
 
 use crate::lint_context::{ParsedListBlock, ParsedListBlocks, ParsedListItem};
 use crate::rule::{Fix, LintError, LintResult, LintWarning, Rule, RuleCategory, Severity};
@@ -16,15 +16,6 @@ use crate::rule::{Fix, LintError, LintResult, LintWarning, Rule, RuleCategory, S
 use std::cell::RefCell;
 use std::collections::HashMap;
 use toml;
-
-/// Convert a byte offset in `line` to a visual column, expanding tabs to 4-column CommonMark stops.
-#[inline]
-fn visual_column_at_byte(line: &str, byte_offset: usize) -> usize {
-    let prefix = &line[..byte_offset.min(line.len())];
-    prefix
-        .chars()
-        .fold(0, |col, c| if c == '\t' { (col / 4 + 1) * 4 } else { col + 1 })
-}
 
 /// Type alias for parent content column groups, keyed by (parent_col, is_ordered).
 /// Used by `group_by_parent_content_column` to separate ordered and unordered items.
@@ -875,6 +866,10 @@ impl MD005ListIndent {
                 // Top-level items should have the configured indentation, or the
                 // column their component gave the list.
                 for (line_num, indent, line_info) in &group {
+                    // Its parent is an item before this group, so neither applies.
+                    if ctx.jsx_list_item(*line_num).is_some_and(|item| item.nested) {
+                        continue;
+                    }
                     let expected = ctx
                         .jsx_list_root(*line_num)
                         .and_then(|root| {

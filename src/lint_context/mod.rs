@@ -42,7 +42,7 @@ mod tests;
 use crate::config::MarkdownFlavor;
 use crate::inline_config::InlineConfig;
 use crate::utils::code_block_utils::{CodeBlockDetail, CodeBlockUtils};
-use crate::utils::range_utils::byte_to_char_count;
+use crate::utils::range_utils::{byte_to_char_count, visual_column_at_byte};
 use crate::utils::shortcode_utils::MaskedBodies;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -432,6 +432,7 @@ pub struct LintContext<'a> {
     emphasis_spans_cache: OnceLock<Arc<Vec<EmphasisSpan>>>, // Lazy-loaded emphasis spans
     emphasis_by_end_cache: OnceLock<Vec<usize>>,            // Lazy-loaded indices of source_emphasis, by end offset
     bare_urls_cache: OnceLock<Arc<Vec<BareUrl>>>,           // Lazy-loaded bare URLs
+    jsx_list_items: OnceLock<Vec<JsxListItem>>,             // Lazy-loaded list items in JSX elements, by line
     has_mixed_list_nesting_cache: OnceLock<bool>, // Cached result for mixed ordered/unordered list nesting detection
     html_comment_ranges: Vec<crate::utils::skip_context::ByteRange>, // Pre-computed HTML comment ranges
     html_block_ranges: Vec<(usize, usize)>,       // Parser HTML blocks excluding opaque flavor regions
@@ -1162,7 +1163,7 @@ impl<'a> LintContext<'a> {
         profile_section!(
             "JSX block detection",
             profile,
-            flavor_detection::detect_jsx_blocks(scanned, &mut lines, flavor)
+            flavor_detection::detect_jsx_blocks(scanned, &mut lines, flavor, &code_span_ranges)
         );
 
         // Detect JSX expressions and MDX comments in MDX files
@@ -2319,6 +2320,9 @@ impl<'a> LintContext<'a> {
                 list_start_values,
                 definition_lists,
                 colon_definition_lines,
+                jsx_list_items: mdx_context
+                    .as_ref()
+                    .map_or_else(OnceLock::new, |mdx| mdx.jsx_list_items(content, &lines).into()),
                 mdx_ordered_lists: mdx_context.as_ref().map(|mdx| mdx.ordered_lists(content, &lines)),
                 commonmark_ordered_lists_cache: OnceLock::new(),
                 lines,
@@ -4071,49 +4075,86 @@ impl<'a> LintContext<'a> {
     /// without JSX, or one whose list starts outside the element.
     #[must_use]
     pub fn jsx_list_root(&self, line_num: usize) -> Option<usize> {
+        self.jsx_list_item(line_num).map(|item| item.root)
+    }
+
+    /// The list item on `line_num` (1-indexed) in the content of a JSX element.
+    pub(crate) fn jsx_list_item(&self, line_num: usize) -> Option<&JsxListItem> {
+        let items = self.jsx_list_items.get_or_init(|| self.compute_jsx_list_items());
+        let at = items.binary_search_by_key(&line_num, |item| item.line).ok()?;
+        Some(&items[at])
+    }
+
+    /// Whether the line at `line_idx` (0-indexed) holds JSX tags or an expression
+    /// that stand apart from text. Without an MDX parse, only a tag that opens an
+    /// element is known, from the line below it.
+    pub(crate) fn is_jsx_flow_line(&self, line_idx: usize) -> bool {
+        let depth = |info: &LineInfo| info.jsx_element.map_or(0, |element| element.depth);
+        self.lines.get(line_idx).is_some_and(|line| {
+            line.is_mdx_flow
+                || self
+                    .lines
+                    .get(line_idx + 1)
+                    .is_some_and(|next| depth(next) > depth(line))
+        })
+    }
+
+    /// The items of [`Self::jsx_list_item`] without an MDX parse: which items form
+    /// a list is read from the list blocks and the columns of the lines between them.
+    fn compute_jsx_list_items(&self) -> Vec<JsxListItem> {
         if !self.flavor.supports_jsx() {
-            return None;
+            return Vec::new();
         }
-        // An item is in the content of a JSX element when the element opened on
-        // an earlier line; an inline element on the item's own line does not count.
-        let in_content = |line: usize| {
-            // A quote that starts in the first column wraps the component, so its
-            // items are measured after the `> ` prefix like any other; a quote
-            // indented with the component is content of the component instead.
-            let jsx = |n: usize, quote_allowed: bool| {
-                n >= 1
-                    && self.lines.get(n - 1).is_some_and(|info| {
-                        info.in_jsx_block
-                            && (quote_allowed || info.blockquote.as_ref().is_none_or(|quote| quote.marker_column == 0))
-                    })
-            };
-            // The line above may be a quoted line: a list starts right after it.
-            jsx(line, false) && jsx(line - 1, true)
-        };
-        let block = self.list_blocks.get(
-            self.list_blocks
-                .partition_point(|block| block.start_line <= line_num)
-                .checked_sub(1)?,
-        )?;
-        let at = block.item_lines.binary_search(&line_num).ok()?;
-        if !in_content(line_num) {
-            return None;
-        }
-        // A tag line that opens or closes an element between two items puts them
-        // in different elements; a self-closing tag leaves them in the same one.
-        let separated = |from: usize, to: usize| {
-            self.lines[from..to - 1]
-                .iter()
-                .any(|info| info.is_mdx_flow && !info.content(self.content).trim_end().ends_with("/>"))
-        };
-        let mut root = line_num;
-        for &prev in block.item_lines[..at].iter().rev() {
-            if !in_content(prev) || separated(prev, root) {
-                break;
+        let mut items = Vec::new();
+        for block in &self.list_blocks {
+            // Each element holds lists of its own: the first item of the list open
+            // in it, and the column where the content of its last item starts.
+            let mut open_lists: HashMap<types::JsxElement, (usize, usize)> = HashMap::new();
+            let mut next_line = block.start_line;
+            for &line in &block.item_lines {
+                let Some(info) = self.lines.get(line.wrapping_sub(1)) else {
+                    continue;
+                };
+                // A tag or a line after a blank one that stands left of that column is
+                // not in the item, so it ends the list.
+                for between_idx in next_line.wrapping_sub(1)..line - 1 {
+                    let Some(between) = self.lines.get(between_idx) else {
+                        continue;
+                    };
+                    let starts_block =
+                        (between_idx > 0 && self.lines[between_idx - 1].is_blank) || self.is_jsx_flow_line(between_idx);
+                    if starts_block
+                        && !between.is_blank
+                        && let Some(element) = between.jsx_element
+                        && let Some(&(_, content_column)) = open_lists.get(&element)
+                    {
+                        let text = between.content(self.content);
+                        let block = text.trim_start_matches([' ', '\t', '>']);
+                        if visual_column_at_byte(text, text.len() - block.len()) < content_column {
+                            open_lists.remove(&element);
+                        }
+                    }
+                }
+                next_line = line + 1;
+                if let (Some(element), Some(item)) = (info.list_element(), &info.list_item) {
+                    let column = |at| visual_column_at_byte(info.content(self.content), at);
+                    let content = column(item.content_column);
+                    let list = open_lists.entry(element).or_insert((line, content));
+                    // An item that is not nested in the last one is its sibling.
+                    let nested = column(item.marker_column) >= list.1;
+                    if !nested {
+                        list.1 = content;
+                    }
+                    items.push(JsxListItem {
+                        line,
+                        root: list.0,
+                        nested,
+                    });
+                }
             }
-            root = prev;
         }
-        Some(root)
+        items.sort_unstable_by_key(|item| item.line);
+        items
     }
 
     /// The width of the quote prefix (`> `) that a list item line carries when

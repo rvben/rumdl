@@ -270,6 +270,55 @@ fn test_mdx_jsx_positions_linear_complexity() {
     assert_linear_complexity("MDX JSX positions", &durations, 3.0);
 }
 
+/// The start of a list in a component is looked up once per item.
+#[test]
+fn test_mdx_component_lists_linear_complexity() {
+    // The last one closes a component on the line where the next one opens.
+    for item in ["- x\n", "1. x\n", "\n- x\n\n</Tab><Tab>\n"] {
+        let durations: Vec<_> = [2048, 4096, 8192]
+            .into_iter()
+            .map(|count| {
+                let content = format!("- a\n\n<Tab>\n\n{}\n</Tab>\n", item.repeat(count));
+                let mut times: Vec<_> = (0..5)
+                    .map(|_| {
+                        // A new context each time: it keeps what the first check looked up.
+                        let ctx = LintContext::new(&content, MarkdownFlavor::MDX, None);
+                        let start = MeasurementClock::now();
+                        assert!(MD007ULIndent::default().check(&ctx).unwrap().is_empty());
+                        start.elapsed()
+                    })
+                    .collect();
+                times.sort();
+                times[times.len() / 2]
+            })
+            .collect();
+        assert_linear_complexity("MDX component lists", &durations, 3.0);
+    }
+}
+
+/// Backticks that open no code span are looked up once per line.
+#[test]
+fn test_mdx_unmatched_backticks_linear_complexity() {
+    let durations: Vec<_> = [256, 512, 1024]
+        .into_iter()
+        .map(|count| {
+            // Every run has a width of its own, so the content grows fourfold.
+            let line: String = (1..count).map(|width| "`".repeat(width) + " ").collect();
+            let content = format!("x {line}\n");
+            let mut times: Vec<_> = (0..5)
+                .map(|_| {
+                    let start = MeasurementClock::now();
+                    std::hint::black_box(LintContext::new(&content, MarkdownFlavor::MDX, None));
+                    start.elapsed()
+                })
+                .collect();
+            times.sort();
+            times[times.len() / 2]
+        })
+        .collect();
+    assert_linear_complexity("MDX unmatched backticks", &durations, 6.0);
+}
+
 #[test]
 fn test_mdx_links_linear_complexity() {
     let durations: Vec<_> = [1024, 2048, 4096]
