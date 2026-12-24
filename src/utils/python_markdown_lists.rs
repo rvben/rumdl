@@ -382,7 +382,7 @@ fn is_admonition_opener(text: &str, in_block: bool) -> bool {
     use crate::utils::mkdocs_admonitions::{is_admonition_start, opens_admonition};
     match text.as_bytes().first() {
         Some(b'!' | b'?') => is_admonition_start(text) && (!in_block || opens_admonition(text)),
-        Some(b'=') => crate::utils::mkdocs_tabs::is_tab_marker(text),
+        Some(b'=') => crate::utils::mkdocs_tabs::opens_tab(text),
         _ => false,
     }
 }

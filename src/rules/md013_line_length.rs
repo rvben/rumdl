@@ -6,7 +6,8 @@ use crate::rule::{LintError, LintResult, LintWarning, Rule, RuleCategory, Severi
 use crate::utils::mkdocs_admonitions;
 use crate::utils::mkdocs_attr_list::is_standalone_attr_list;
 use crate::utils::mkdocs_snippets::is_snippet_block_delimiter;
-use crate::utils::pymdown_blocks::{is_block_open, opens_block_after_label};
+use crate::utils::mkdocs_tabs::opens_tab;
+use crate::utils::pymdown_blocks::{is_block_open, opens_block_after_label, text_after_labels};
 use crate::utils::range_utils::calculate_excess_range;
 use crate::utils::regex_cache::{IMAGE_REF_PATTERN, LINK_REF_PATTERN, URL_PATTERN};
 use crate::utils::table_utils::TableUtils;
@@ -3560,7 +3561,7 @@ impl MD013LineLength {
                 enum LineType {
                     Content(String, usize),           // content and 1-indexed line number
                     CodeBlock(String, usize),         // content and original indent
-                    KeptLine(String, usize),          // line of a PyMdown block and original indent
+                    KeptLine(String, usize),          // line of a content tab or PyMdown block and original indent
                     SemanticLine(String, usize), // NOTE:, WARNING:, etc that should stay separate, and original indent
                     SnippetLine(String, usize), // MkDocs Snippets delimiter (-8<-) on its own line, and original indent
                     DivMarker(String, usize),   // Quarto/Pandoc div marker (::: opening or closing) and original indent
@@ -3592,6 +3593,8 @@ impl MD013LineLength {
                 // the paragraph above opened, and its content is code then.
                 // The marker line can just as well be the one that opens the
                 // span, closing on a line still to come.
+                let is_mkdocs = ctx.flavor == crate::config::MarkdownFlavor::MkDocs;
+                let opens_on_tab = is_mkdocs && opens_tab(text_after_labels(lines[i]));
                 let mut list_item_lines: Vec<LineType> = if (is_self_contained_display_math_line(&first_content)
                     || self.line_is_standalone_bracket_math(i + 1, ctx, config))
                     && !line_touches_multiline_code_span(&code_span_touches, i + 1)
@@ -3603,14 +3606,20 @@ impl MD013LineLength {
                     // it is a paragraph of its own. After a task checkbox the
                     // text is inline, so none of them can open there.
                     vec![LineType::CodeBlock(first_content.trim_start().to_string(), marker_len)]
-                } else if ctx.flavor == crate::config::MarkdownFlavor::MkDocs && opens_block_after_label(lines[i]) {
-                    // The header of a PyMdown block ends with its line.
+                } else if opens_on_tab || (is_mkdocs && opens_block_after_label(lines[i])) {
+                    // The header of a PyMdown block or a content tab ends with its line.
                     vec![LineType::CodeBlock(first_content.trim_start().to_string(), marker_len)]
                 } else {
                     vec![LineType::Content(first_content, i + 1)]
                 };
                 i += 1;
                 let mut leave_as_written = false;
+                // The column the body of the content tab above starts at, and the
+                // lines of the item that tabs hold, headers included.
+                // The body of one on the marker line starts one level past the item,
+                // and two levels past it once a blank line precedes the body.
+                let mut tab_body_column = opens_on_tab.then_some(min_continuation_column);
+                let mut tab_lines: HashSet<usize> = HashSet::new();
 
                 let is_blank = |line: usize| is_blank_source_line(ctx, line);
 
@@ -3682,12 +3691,35 @@ impl MD013LineLength {
                         leave_as_written |= line_info.is_mdx_flow;
                         let trimmed = line_info.content(ctx.content).trim();
 
+                        // The body of a content tab (`=== "Tab"`) is every line four
+                        // columns past the header, whatever block that line is in.
+                        // A line that a code span runs on into is code, not a header.
+                        if opens_on_tab && tab_body_column == Some(min_continuation_column) && is_blank(i - 1) {
+                            tab_body_column = Some(min_continuation_column + 4);
+                        }
+                        let in_tab = tab_body_column.is_some_and(|column| line_info.visual_indent >= column)
+                            || (is_mkdocs
+                                && !line_info.in_code_block
+                                && !line_info.in_pymdown_block
+                                && opens_tab(lines[i])
+                                && !line_ends_in_code_span(ctx, i - 1));
+                        if !in_tab {
+                            tab_body_column = None;
+                        } else {
+                            if tab_body_column.is_none_or(|column| line_info.visual_indent < column) {
+                                tab_body_column = Some(line_info.visual_indent + 4);
+                            }
+                            tab_lines.insert(i);
+                        }
+
                         // A PyMdown block (`/// name` to `///`) is read line by line:
                         // its markers and options hold only on lines of their own.
-                        // The block is kept as written, whatever its lines look like.
-                        // One written in an admonition's body stays in that body, so
-                        // the admonition is not split around it.
-                        if line_info.in_pymdown_block {
+                        // The header of a tab holds on a line of its own as well, and
+                        // its body can be any mix of blocks. Both are kept as written,
+                        // whatever their lines look like. One written in an
+                        // admonition's body stays in that body, so the admonition is
+                        // not split around it.
+                        if in_tab || line_info.in_pymdown_block {
                             let raw_content = line_info.content(ctx.content)[indent..].to_string();
                             let in_admonition_body = line_info.in_admonition
                                 && matches!(
@@ -3847,8 +3879,11 @@ impl MD013LineLength {
                             && !ctx.flavor.requires_strict_list_indent()
                             && line_info.visual_indent >= content_continuation_column + 4
                             && (marker_run || !paragraph_open);
+                        // Text right below a tab but short of the column its body
+                        // starts at goes on with the lines above it.
                         if (indent <= min_continuation_indent + 3 && !kept_by_indent)
                             || matches!(list_item_lines.last(), Some(LineType::Content(..)))
+                            || tab_lines.contains(&(i - 1))
                         {
                             // Extract content (remove indentation and trailing whitespace)
                             // Preserve hard breaks (2 trailing spaces) while removing excessive whitespace
@@ -4435,7 +4470,14 @@ impl MD013LineLength {
                             None
                         }
                     };
-                    if ctx.flavor.requires_strict_list_indent()
+                    // A line short of the body of a tab on the marker line ends the tab. Any
+                    // further in, it would be part of the body.
+                    if opens_on_tab
+                        && let Some(indent) = source_indent
+                        && indent < min_continuation_column
+                    {
+                        indent
+                    } else if ctx.flavor.requires_strict_list_indent()
                         && source_indent.is_some_and(|indent| indent >= min_continuation_indent)
                     {
                         indent_size.max(min_continuation_indent)
@@ -5070,9 +5112,11 @@ impl MD013LineLength {
                                     }
                                 };
                                 let mut fence_len: usize = 3;
+                                let kept_whole =
+                                    |line: usize| ctx.lines[line].in_pymdown_block || tab_lines.contains(&line);
 
                                 for (offset, (content, orig_indent)) in admon_lines.iter().enumerate() {
-                                    if ctx.lines[header_line + offset].in_pymdown_block {
+                                    if kept_whole(header_line + offset) {
                                         if !current_text.is_empty() {
                                             segments.push(AdmonSegment::Text(std::mem::take(&mut current_text)));
                                         }
@@ -5125,15 +5169,15 @@ impl MD013LineLength {
                                     let adjacent_literal = matches!(segment, AdmonSegment::Text(lines)
                                         if lines.first().is_some_and(|(_, number)| *number == header_line + 1
                                             && regions.literal[*number - 1]));
-                                    // A blank line can also change what a PyMdown block
+                                    // A blank line can also change what such a block
                                     // holds, so its edges keep the source's spacing.
                                     let first = match segment {
                                         AdmonSegment::Text(lines) => lines[0].1 - 1,
                                         AdmonSegment::Code(lines) => lines[0].2,
                                     };
-                                    let touches_pymdown = !is_blank_source_line(ctx, first - 1)
-                                        && (ctx.lines[first].in_pymdown_block || ctx.lines[first - 1].in_pymdown_block);
-                                    if !adjacent_literal && !touches_pymdown {
+                                    let touches_kept = !is_blank_source_line(ctx, first - 1)
+                                        && (kept_whole(first) || kept_whole(first - 1));
+                                    if !adjacent_literal && !touches_kept {
                                         result.push(String::new());
                                     }
 

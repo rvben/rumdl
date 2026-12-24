@@ -12742,6 +12742,252 @@ fn html_in_a_list_item_goes_on_below_a_pymdown_block() {
     }
 }
 
+/// Every kind of block a content tab in a list item can hold, and nested tabs.
+const TAB_BODIES: [&str; 11] = [
+    "One. Two.\nThree.",
+    "/// details | One. Two.\nOne. Two.\n///",
+    "/// caption\nOne. Two.\n///\n\nOne. Two.",
+    "!!! note \"One. Two.\"\n    One. Two.\n\nOne. Two.",
+    "One. Two.\n\n| a. B. | b |\n| --- | --- |\n| One. Two. | c |",
+    "- One. Two.\n\n    One. Two.\n- Three. Four.\n\nOne. Two.",
+    "``` { .py title=\"One. Two.\" }\none. Two.  \n\nthree. Four.\n```",
+    "$$\nx. Y.\n$$\n\n> One. Two.\n> Three.",
+    "--8<--\none.md\n--8<--\n\n--8<-- \"one.md\"",
+    "[one]: https://example.com \"One. Two.\"\n*[A]: One. Two.\n\n{: .one }  ",
+    "=== \"One. Two.\"\n\n    One. Two.\n\n=== \"Three. Four.\"\n\n    Three. Four.",
+];
+
+fn indented(text: &str, columns: usize) -> String {
+    let mut out = String::new();
+    for line in text.lines() {
+        if !line.is_empty() {
+            out.push_str(&" ".repeat(columns));
+            out.push_str(line);
+        }
+        out.push('\n');
+    }
+    out
+}
+
+const TAB_MODES: [ReflowMode; 4] = [
+    ReflowMode::Default,
+    ReflowMode::Normalize,
+    ReflowMode::SemanticLineBreaks,
+    ReflowMode::SentencePerLine,
+];
+
+/// A content tab in a list item is kept as written, and the text of the item around
+/// it is still reflowed.
+#[test]
+fn a_content_tab_in_a_list_item_is_kept_as_written() {
+    for header in ["===", "===!", "===+", "===+!"] {
+        for body in TAB_BODIES {
+            for gap in ["", "\n"] {
+                let tab = format!("    {header} \"One. Two! Three\"\n{gap}{}", indented(body, 8));
+                for mode in TAB_MODES {
+                    let fix = |first: &str, last: &str| format!("- {first}\n\n{tab}\n    {last}\n- Next.\n");
+                    let one = fix("First text. Second text.", "Third text. Fourth text.");
+                    let split = fix("First text.\n    Second text.", "Third text.\n    Fourth text.");
+                    let expected = match mode {
+                        ReflowMode::SemanticLineBreaks | ReflowMode::SentencePerLine => &split,
+                        _ => &one,
+                    };
+                    assert_eq!(&mkdocs_reflow(&one, mode, 80), expected, "{mode:?}");
+                }
+            }
+        }
+    }
+}
+
+/// The same for lines in HTML that look like a tab. The HTML goes on below them.
+#[test]
+fn html_in_a_list_item_goes_on_below_a_content_tab() {
+    for (open, close) in [("<pre>", "</pre>"), ("<div>", "</div>"), ("<div markdown>", "</div>")] {
+        for tab in [
+            "    === \"Tab\"\n",
+            "    === \"Tab\"\n        One. Two.\n",
+            "    === \"Tab\"\n\n        One. Two.\n\n",
+            "     === \"Tab\"\n",
+            "     === \"Tab\"\n        One. Two.\n",
+        ] {
+            let html = format!("    {open}\n{tab}    left\n    right\n    {close}\n");
+            assert_eq!(
+                mkdocs_reflow(&format!("- One. Two.\n\n{html}"), ReflowMode::SemanticLineBreaks, 80),
+                format!("- One.\n    Two.\n\n{html}"),
+            );
+        }
+    }
+}
+
+/// The same for a tab right below the text, in a nested item, in an admonition and
+/// on the line of the marker.
+#[test]
+fn a_content_tab_is_kept_wherever_the_list_item_holds_it() {
+    let tab = "=== \"One. Two\"\n    One. Two.\n    Three.\n=== \"Three. Four\"\n\n    Three. Four.\n";
+    for mode in TAB_MODES {
+        for source in [
+            format!("- Text.\n{}", indented(tab, 4)),
+            format!("1. Text.\n    - Text.\n\n{}\n    Text.\n", indented(tab, 8)),
+            format!(
+                "- Text.\n\n    !!! note\n        Text.\n\n{}\n        Text.\n",
+                indented(tab, 8)
+            ),
+            "- === \"One. Two\"\n\n        One. Two.\n        Three.\n\n    Text.\n".to_string(),
+            "- - === \"One. Two\"\n\n            One. Two.\n            Three.\n".to_string(),
+        ] {
+            assert_eq!(mkdocs_reflow(&source, mode, 80), source, "{mode:?}");
+        }
+    }
+}
+
+/// A tab in an admonition is kept as written, and the text around it is still reflowed.
+#[test]
+fn text_around_a_content_tab_in_an_admonition_is_reflowed() {
+    let tab = "        === \"One. Two\"\n\n            First. Second.\n";
+    assert_eq!(
+        mkdocs_reflow(
+            &format!("- Item. One.\n\n    !!! note\n\n{tab}\n        After. Tab.\n"),
+            ReflowMode::SentencePerLine,
+            80
+        ),
+        format!("- Item.\n    One.\n\n    !!! note\n\n{tab}\n        After.\n        Tab.\n"),
+    );
+}
+
+/// The body of a tab on the line of the marker starts one level past the item, and two
+/// levels past it below a blank line. Text short of that is outside the tab.
+#[test]
+fn text_below_a_content_tab_on_the_marker_line_stays_outside_it() {
+    for mode in TAB_MODES {
+        for source in [
+            "- === \"Tab\"\n    Inside\n  Outside.\n",
+            "1. === \"Tab\"\n    Inside\n   Outside.\n",
+            "- === \"Tab\"\n    Inside\n\n    Outside.\n",
+            "- === \"Tab\"\n\n        Inside\n    Outside.\n",
+        ] {
+            assert_eq!(mkdocs_reflow(source, mode, 20), source, "{mode:?}");
+        }
+        assert_eq!(
+            mkdocs_reflow("- === \"Tab\"\n\n    Outside.\n    More\n", ReflowMode::Normalize, 20),
+            "- === \"Tab\"\n\n    Outside. More\n",
+        );
+    }
+}
+
+/// Text that ends a tab on the line of the marker keeps its indent when it is wrapped, as
+/// it would be in the tab any further in.
+#[test]
+fn wrapped_text_below_a_content_tab_on_the_marker_line_stays_outside_it() {
+    for mode in [
+        ReflowMode::Default,
+        ReflowMode::Normalize,
+        ReflowMode::SemanticLineBreaks,
+    ] {
+        for body in ["<div>text</div>", "Inside", "```\n    x\n    ```"] {
+            for (marker, indent) in [("-", "  "), ("1.", "   ")] {
+                let head = format!("{marker} === \"Tab\"\n    {body}\n{indent}");
+                assert_eq!(
+                    mkdocs_reflow(&format!("{head}Text that belongs outside\n"), mode, 20),
+                    format!("{head}Text that belongs\n{indent}outside\n"),
+                    "{mode:?}"
+                );
+            }
+        }
+    }
+}
+
+/// A line that is kept on its own below such a tab stays outside it too, and the
+/// paragraph after it is wrapped.
+#[test]
+fn a_kept_line_below_a_content_tab_on_the_marker_line_stays_outside_it() {
+    for mode in [
+        ReflowMode::Default,
+        ReflowMode::Normalize,
+        ReflowMode::SemanticLineBreaks,
+    ] {
+        for line in ["NOTE: Outside.", "::: name", "--8<--"] {
+            for (marker, indent) in [("-", "  "), ("1.", "   ")] {
+                let head = format!("{marker} === \"Tab\"\n    > Inside\n{indent}{line}\n\n    ");
+                assert_eq!(
+                    mkdocs_reflow(&format!("{head}Words words words words\n"), mode, 20),
+                    format!("{head}Words words\n    words words\n"),
+                    "{mode:?} {line}"
+                );
+            }
+        }
+    }
+}
+
+/// A PyMdown block in a content tab is kept as written, whatever modifiers the tab has.
+#[test]
+fn a_block_in_a_content_tab_in_html_is_kept_as_written() {
+    for header in ["===", "===!", "===+"] {
+        for gap in ["", "\n"] {
+            let source = format!(
+                "<div markdown>\n{header} \"Tab\"\n{gap}    /// html | pre\n\n    One. Two.\n\n    ///\n</div>\n"
+            );
+            for mode in TAB_MODES {
+                assert_eq!(mkdocs_reflow(&source, mode, 80), source, "{mode:?}");
+            }
+        }
+    }
+}
+
+/// Text that is no tab header is reflowed.
+#[test]
+fn text_that_looks_like_a_content_tab_is_reflowed_as_text() {
+    assert_eq!(
+        mkdocs_reflow("- Text.\n    === Tab\n    More text.\n", ReflowMode::Normalize, 80),
+        "- Text. === Tab More text.\n"
+    );
+}
+
+/// A code span goes on across a line that looks like a tab header, and is not split
+/// around it. A backtick in the title of a tab opens no span that hides the tab.
+#[test]
+fn a_code_span_across_a_line_like_a_content_tab_is_not_split() {
+    for indent in ["  ", "    "] {
+        for source in [
+            format!("- This is `code. More.\n{indent}=== \"Tab\"\n{indent}end` here. Done.\n"),
+            format!("- Text.\n\n    A `code. More.\n{indent}=== \"Tab\"\n{indent}end` here. Done.\n"),
+        ] {
+            for mode in TAB_MODES {
+                let fixed = mkdocs_reflow(&source, mode, 80);
+                let span = |text: &str| -> String {
+                    let words: Vec<_> = text.split('`').nth(1).unwrap().split_whitespace().collect();
+                    words.join(" ")
+                };
+                assert_eq!(span(&fixed), span(&source), "{mode:?}");
+                assert!(!fixed.contains("`code.\n"), "{mode:?}: {source:?} became {fixed:?}");
+            }
+        }
+    }
+    let tab = "- Text.\n\n    === \"One ` Two\"\n        One. Two ` three. Four.\n";
+    for mode in TAB_MODES {
+        assert_eq!(mkdocs_reflow(tab, mode, 80), tab, "{mode:?}");
+    }
+}
+
+/// The header of a tab right below text is not joined into that text outside a list
+/// item either.
+#[test]
+fn a_content_tab_header_right_below_text_is_not_joined() {
+    for header in ["===", "===!", "===+"] {
+        for (before, indent) in [
+            ("", 0),
+            ("!!! note\n\n    ", 4),
+            ("=== \"Outer\"\n\n    ", 4),
+            (": ", 4),
+        ] {
+            let below = indented(&format!("{header} \"Tab\"\nMore text."), indent);
+            let source = format!("{before}Some text.\n{below}");
+            for width in [23, 80] {
+                assert_eq!(mkdocs_reflow(&source, ReflowMode::Normalize, width), source, "{width}");
+            }
+        }
+    }
+}
+
 /// The modes that keep the indentation the author gave the lines under the
 /// marker.
 const INDENT_KEEPING_MODES: [ReflowMode; 3] = [

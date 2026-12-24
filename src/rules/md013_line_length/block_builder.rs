@@ -364,7 +364,7 @@ impl BlockBuilder {
         self.current_line += 1;
     }
 
-    /// Feed a line of a PyMdown block, which is kept as written.
+    /// Feed a line of a content tab or a PyMdown block, which is kept as written.
     /// One inside an HTML block is a line of that block, which goes on below it.
     pub(super) fn feed_kept_line(&mut self, content: &str, indent: usize) {
         if self.in_html_block {

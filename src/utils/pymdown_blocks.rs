@@ -178,8 +178,13 @@ pub fn is_block_close(line: &str) -> bool {
 /// and footnote labels. Whether these are what they look like depends on the text
 /// around the line.
 pub(crate) fn opens_block_after_label(line: &str) -> bool {
+    is_block_open(text_after_labels(line))
+}
+
+/// The text of a line after its list markers, definition markers and footnote labels.
+pub(crate) fn text_after_labels(line: &str) -> &str {
     let mut rest = line.trim_start_matches([' ', '\t']);
-    while !rest.starts_with("///") {
+    loop {
         // A quote marker is left out, as the lines below one repeat it.
         let after = if let Some(label) = rest.strip_prefix("[^") {
             label.split_once("]:").map(|(_, after)| after)
@@ -191,10 +196,9 @@ pub(crate) fn opens_block_after_label(line: &str) -> bool {
                 is_label.then_some(after)
             })
         };
-        let Some(after) = after else { return false };
+        let Some(after) = after else { return rest };
         rest = after.trim_start_matches([' ', '\t']);
     }
-    is_block_open(rest)
 }
 
 /// Get the indentation level of a block marker
@@ -1658,6 +1662,27 @@ mod tests {
                 .iter()
                 .any(|range| range.start <= after && after < range.end);
             assert_eq!(is_inside, goes_on, "{content}");
+        }
+    }
+
+    /// A content tab ends a block left open in an admonition or a list item above it. A line
+    /// without a quoted label is no tab, so the block takes it.
+    #[test]
+    fn only_a_tab_with_a_quoted_label_ends_a_block_left_open_above_it() {
+        for container in ["!!! note\n\n", "- Item\n\n"] {
+            for (line, goes_on) in [
+                ("=== \"Tab\"", false),
+                ("===! \"Tab\"", false),
+                ("=== plain text", true),
+                ("=== \"Tab\" more", true),
+            ] {
+                let content = format!("{container}    /// html | pre\n\n{line}\n\nAfter\n\n///\n");
+                let after = content.find("After").unwrap();
+                let is_inside = detect_block_ranges(&content)
+                    .iter()
+                    .any(|range| range.start <= after && after < range.end);
+                assert_eq!(is_inside, goes_on, "{content}");
+            }
         }
     }
 
