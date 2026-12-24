@@ -186,27 +186,48 @@ applies to rule lists such as `enable` and `disable`, which accept `"emphasis-st
 
 rumdl uses four settings to control which rules are active. These follow the same model as [Ruff's lint rule selection](https://docs.astral.sh/ruff/settings/#lint_select):
 
-| rumdl            | Ruff equivalent | CLI flag    | Behavior                      |
-| ---------------- | --------------- | ----------- | ----------------------------- |
-| `enable`         | `select`        | `--enable`  | Set the enabled rules         |
-| `disable`        | `ignore`        | `--disable` | Set the disabled rules        |
-| `extend-enable`  | `extend-select` | (none)      | Add rules to the enabled set  |
-| `extend-disable` | `extend-ignore` | (none)      | Add rules to the disabled set |
+| rumdl            | Ruff equivalent | CLI flag           | Behavior                      |
+| ---------------- | --------------- | ------------------ | ----------------------------- |
+| `enable`         | `select`        | `--enable`         | Set the enabled rules         |
+| `disable`        | `ignore`        | `--disable`        | Set the disabled rules        |
+| `extend-enable`  | `extend-select` | `--extend-enable`  | Add rules to the enabled set  |
+| `extend-disable` | `extend-ignore` | `--extend-disable` | Add rules to the disabled set |
 
 ### How rules are resolved
 
 1. **Start with the base set.** If `enable` is omitted, the base set is all rules except [opt-in rules](#opt-in-rules). If `enable` is set, only the listed rules form the base set.
 2. **Merge `extend-enable`.** Any rules listed in `extend-enable` are added to the base set. This is the way to activate opt-in rules without replacing the entire default set.
-3. **Apply `disable` and `extend-disable`.** Rules in either list are removed. Disabling always wins over enabling.
+3. **Apply `disable`.** Listed rules are removed, except rules that `enable` names. `disable = ["ALL"]` removes everything that `enable` does not name, including rules from `extend-enable`.
+4. **Apply `extend-disable`.** Listed rules are removed, whatever the other lists say.
 
 Key behaviors:
 
 - **`enable` omitted**: all non-opt-in rules are active (the default)
-- **`enable = []`** (empty list): *no rules are active*; this is an explicit empty allowlist, not the same as omitting `enable`
+- **`enable = []`** (empty list): *no rules are active* unless `extend-enable` adds them; this is an explicit empty allowlist, not the same as omitting `enable`
 - **`enable = ["ALL"]`**: every rule is active, including opt-in rules
 - **`extend-enable = ["ALL"]`**: every rule is active (same effect as `enable = ["ALL"]`)
 - **`disable = ["all"]`** with no `enable`: no rules are active
-- **Disabling wins**: if a rule appears in both an enable list and a disable list, it is disabled
+- **`disable = ["ALL"]`** with `enable = ["MD001"]`: only MD001 is active
+- **`disable = ["ALL"]`** with `extend-enable = ["MD001"]`: no rules are active; name the rule in `enable` instead
+
+When a rule appears in two lists:
+
+| Lists                                | Result                   |
+| ------------------------------------ | ------------------------ |
+| `enable` and `disable`               | The rule is **enabled**  |
+| `extend-enable` and `disable`        | The rule is **disabled** |
+| `enable` and `extend-disable`        | The rule is **disabled** |
+| `extend-enable` and `extend-disable` | The rule is **disabled** |
+
+`enable` wins over `disable` so that a project can turn on a rule that the config it
+[extends](#extends) turns off. Within one config file, naming a rule in both lists is a
+mistake, and rumdl warns about it. It also warns when `disable = ["ALL"]` cancels an
+`extend-enable` entry or an `enabled = true` in a rule section.
+
+An empty list does not mean the same for every setting. `enable = []` starts from no rules, so only
+rules from `extend-enable` run. `fixable = []` allows every fix, because [`fixable`](#fixable) is a
+restriction that applies only when it names rules. In a config that [extends](#extends) another, an
+empty `disable` list replaces the inherited one, so the rules it disabled run again.
 
 ### Config precedence and merging
 
@@ -215,16 +236,23 @@ rumdl loads configuration from config files
 then applies CLI overrides on top.
 When CLI flags overlap with file settings:
 
-- `--enable` and `--disable` **replace** the config file value entirely.
-- `extend-enable` and `extend-disable` (config file only) **merge** additively with the base `enable`/`disable` values.
+- `--enable` **replaces** the whole rule selection of the config file: `enable`, `disable`, `extend-enable` and `extend-disable`.
+  Any other rule flags in the command then apply to that new selection.
+- Without `--enable`, `--disable`, `--extend-enable` and `--extend-disable` each **add** to the config file list of the same name.
 
 ```bash
 # Config file has disable = ["MD013"]
-# CLI replaces it: only MD033 is disabled, MD013 is re-enabled
+# Both MD013 and MD033 are disabled
 rumdl check --disable MD033 .
+
+# Only MD013 runs, although the config file disables it
+rumdl check --enable MD013 .
 ```
 
-To disable MD033 *in addition to* whatever the config file disables, use `extend-disable` in the config file instead of CLI `--disable`.
+On the command line, a rule in both `--enable` and `--disable` is **disabled**, unlike in a config
+file. With `ALL`, the config file rules apply: `--enable MD013 --disable all` runs only MD013.
+rumdl warns when a rule or `ALL` is in both flags, and when `--disable all`, or
+`disable = ["ALL"]` in the config file, cancels `--extend-enable`.
 
 ### Opt-in rules
 
@@ -500,10 +528,10 @@ enable = ["MD001", "MD003", "MD013", "MD022"]
 **Usage Notes**:
 
 - Rule IDs are case-insensitive but conventionally uppercase (e.g., "MD001")
-- `enable = []` (empty list) disables **all** rules; nothing will be linted
+- `enable = []` (empty list) disables all rules except those in `extend-enable`
 - Omitting `enable` entirely uses the default: all non-opt-in rules enabled, `disable` applied normally
-- `enable = ["ALL"]` explicitly enables every rule including [opt-in rules](#opt-in-rules); `disable` still applies on top
-- If `enable` lists specific rules, only those rules run (subject to `disable` and `extend-disable`)
+- `enable = ["ALL"]` explicitly enables every rule including [opt-in rules](#opt-in-rules); `disable` still applies to the rules it names
+- If `enable` lists specific rules, only those rules run, even if `disable` also names them; `extend-disable` can still remove them
 - When `enable` is set, `extend-enable` entries are merged into the allowlist
 - To add opt-in rules without replacing the defaults, use [`extend-enable`](#extend-enable) instead
 
@@ -517,14 +545,13 @@ rumdl check --enable MD001,MD003,MD013 .
 
 **Type**: `string[]`
 **Default**: `[]` (no additional rules)
-**CLI Equivalent**: None (configuration file only)
+**CLI Equivalent**: `--extend-enable`
 
 Adds rules to the enabled set.
 This is the primary way to activate [opt-in rules](#opt-in-rules)
 (MD060, MD063, MD072, MD073, MD074) without replacing the default rule set.
 
-When CLI `--enable` is used, it replaces the config file's `enable` list entirely.
-`extend-enable` in the config file is always additive;
+CLI `--enable` replaces the config file's `extend-enable` list as well as its `enable` list;
 see [Config precedence and merging](#config-precedence-and-merging).
 
 ```toml
@@ -536,7 +563,8 @@ extend-enable = ["MD060", "MD063"]
 
 - `extend-enable = ["ALL"]` enables every rule including opt-in rules (same as `enable = ["ALL"]`)
 - Can be combined with `enable`: when both are set, `extend-enable` entries are merged into the `enable` allowlist
-- Disabling always wins: if a rule appears in both `extend-enable` and `disable`/`extend-disable`, it is disabled
+- If a rule appears in both `extend-enable` and `disable` or `extend-disable`, it is disabled
+- `extend-enable` has no effect with `disable = ["ALL"]`; name the rules in `enable` instead
 - Rule IDs are case-insensitive but conventionally uppercase
 
 **Example: Enable opt-in rules alongside defaults**:
@@ -575,8 +603,9 @@ disable = ["MD013", "MD033", "MD041"]
     - `MD013`: Line length (for projects with longer lines)
     - `MD033`: Inline HTML (for projects that use HTML in Markdown)
     - `MD041`: First line heading (for files that don't start with headings)
-- Disabling always wins over enabling: if a rule appears in both `enable` and `disable`, it is disabled
-- CLI `--disable` replaces the config file's `disable` list; use [`extend-disable`](#extend-disable) in the config file for values that shouldn't be overridden by CLI
+- If a rule appears in both `enable` and `disable`, it is **enabled**, and rumdl warns when both lists are in the same config file
+- If a rule appears in both `extend-enable` and `disable`, it is disabled
+- CLI `--disable` adds to the config file's `disable` list
 
 **Example CLI usage**:
 
@@ -588,10 +617,11 @@ rumdl check --disable MD013,MD033 .
 
 **Type**: `string[]`
 **Default**: `[]` (no additional rules disabled)
-**CLI Equivalent**: None (configuration file only)
+**CLI Equivalent**: `--extend-disable`
 
-Adds rules to the disabled set. Always merges additively with `disable`, regardless of source.
-Useful for adding disabled rules that survive CLI `--disable` overrides;
+Adds rules to the disabled set, and wins over every other rule list.
+When a config [extends](#extends) another, the two `extend-disable` lists are combined, while a
+`disable` list replaces the inherited one. CLI `--enable` ignores the config file's `extend-disable` list;
 see [Config precedence and merging](#config-precedence-and-merging).
 
 ```toml
@@ -602,18 +632,19 @@ extend-disable = ["MD033", "MD041"]
 **Usage Notes**:
 
 - `extend-disable = ["ALL"]` disables every rule (effectively stops all linting)
-- Disabling always wins over enabling: if a rule appears in both `extend-enable` and `extend-disable`, it is disabled
+- If a rule appears in `extend-disable` and in `enable` or `extend-enable`, it is disabled
 - Rule IDs are case-insensitive but conventionally uppercase
 
-**Example: Disable rules that survive CLI overrides**:
+**Example: Keep the rules that a shared config disables**:
 
 ```toml
+extends = "../shared.rumdl.toml"  # disable = ["MD013"]
+
 [global]
-disable = ["MD013"]
-extend-disable = ["MD033"]  # Always disabled, even if --disable overrides the list above
+extend-disable = ["MD033"]  # MD013 stays disabled
 ```
 
-With `rumdl check --disable MD041 .`, the result is: MD013 replaced by MD041 (from CLI), plus MD033 (from `extend-disable`, always additive). Final disabled set: MD041, MD033.
+With `disable = ["MD033"]` instead, the list would replace the inherited one, and MD013 would run again.
 
 ### `fixable`
 
