@@ -439,7 +439,9 @@ fn validate_config_sourced_impl(
             });
         }
     }
-    // 2. Unknown options and type mismatches
+    // 2. Unknown options and type mismatches. Every rule section takes `enabled`,
+    // which is no option of the rule and so has no default in the registry.
+    let enabled = toml::Value::Boolean(true);
     for (rule, rule_cfg) in rules {
         if let Some(valid_keys) = registry.config_keys_for(rule) {
             for key in rule_cfg.values.keys() {
@@ -457,7 +459,12 @@ fn validate_config_sourced_impl(
                     });
                 } else {
                     // Type check: compare type of value to type of default
-                    if let Some(expected) = registry.expected_value_for(rule, key) {
+                    let expected = if key == "enabled" {
+                        Some(&enabled)
+                    } else {
+                        registry.expected_value_for(rule, key)
+                    };
+                    if let Some(expected) = expected {
                         let actual = &rule_cfg.values[key].value;
                         if !toml_value_type_matches(expected, actual) {
                             warnings.push(ConfigValidationWarning {

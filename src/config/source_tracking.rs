@@ -218,10 +218,10 @@ pub struct SourcedConfigFragment {
     /// `extends` the reference as written rather than the path it resolved to.
     /// `None` for keys that came from the command line and belong to no file.
     pub unknown_keys: Vec<(String, String, Option<String>)>,
-    /// Problems found while parsing this file that the code acting on the value
-    /// can no longer report itself, because the value was withheld before it got
-    /// there. Merged into [`SourcedConfig::discovery_warnings`], which is the
-    /// channel the withheld consumer's own message went to.
+    /// Problems found while parsing this file that nothing after the parser can
+    /// report: a value it dropped because the setting cannot hold it, or one it
+    /// withheld before the code acting on it could see it. Merged into
+    /// [`SourcedConfig::discovery_warnings`], which is always shown.
     pub load_warnings: Vec<String>,
     // Note: loaded_files is tracked globally in SourcedConfig.
 }

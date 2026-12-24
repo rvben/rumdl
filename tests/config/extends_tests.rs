@@ -1124,9 +1124,7 @@ fn test_direct_config_unknown_key_is_still_named() {
     );
 }
 
-/// The warnings that repeat a config *value* go through `log`, so they need
-/// `RUST_LOG` to be visible and this test drives the binary rather than the
-/// library. An invalid value in a file reached through `extends` is reported
+/// An invalid value in a file reached through `extends` is reported on every run,
 /// without echoing what the file said.
 #[test]
 fn test_extends_invalid_value_warning_does_not_echo_the_value() {
@@ -1150,7 +1148,7 @@ fn test_extends_invalid_value_warning_does_not_echo_the_value() {
             .args(["check", "--no-cache", "--config"])
             .arg(config)
             .arg(&doc)
-            .env("RUST_LOG", "warn")
+            .env_remove("RUST_LOG")
             .env("RUMDL_TEST_EXTENDS_FLAVOR_DIR", &target_dir)
             .output()
             .expect("failed to run the rumdl binary");
@@ -1248,7 +1246,7 @@ fn test_extends_invalid_glob_pattern_is_withheld() {
             .args(["check", "--no-cache", "--config"])
             .arg(config)
             .arg(&doc)
-            .env("RUST_LOG", "warn")
+            .env_remove("RUST_LOG")
             .env("RUMDL_TEST_EXTENDS_GLOB_DIR", &target_dir)
             .output()
             .expect("failed to run the rumdl binary");

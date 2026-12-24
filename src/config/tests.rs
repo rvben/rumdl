@@ -2730,7 +2730,7 @@ fn test_schema_rejects_a_rule_section_written_as_a_value() {
 
     // The one deliberate exception to "never stricter than the loader", and the
     // only one pinned here. rumdl warns and then ignores a rule section written
-    // as a value (`parsers.rs`, "Expected table for rule …; ignoring"), which
+    // as a value (`parsers.rs`, "Expected table for rule …"), which
     // leaves the rule running with its defaults while the file reads as if it
     // were switched off. The schema says so instead: the name is one it models,
     // and the shape it accepts is not open to interpretation.

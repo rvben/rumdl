@@ -357,6 +357,11 @@ pub fn resolve_config_groups(
                         crate::cli_config_override::apply_inline_overrides(&mut sourced, inline_overrides);
                         let validation =
                             rumdl_config::validate_config_sourced(&sourced, rumdl_config::default_registry());
+                        if reports_problems {
+                            grouping
+                                .load_warnings
+                                .extend(sourced.discovery_warnings.iter().cloned());
+                        }
                         let messages = sourced
                             .discovery_warnings
                             .iter()
@@ -412,6 +417,9 @@ pub struct ResolvedGroups {
     /// falls back to the root config for their files and warns; a caller that
     /// cannot tolerate a silently different config reads this instead.
     pub failed_configs: Vec<(PathBuf, String)>,
+    /// What loading left out of the subdirectory configs. `check` prints it as it
+    /// resolves; a caller that resolves under `--silent` reports it from here.
+    pub load_warnings: Vec<String>,
 }
 
 /// The groups being built, plus the state that spans them.
@@ -425,6 +433,7 @@ struct Grouping {
     /// `--deny-config-warnings` fails the run on.
     config_warning: bool,
     failed_configs: Vec<(PathBuf, String)>,
+    load_warnings: Vec<String>,
 }
 
 impl Grouping {
@@ -433,6 +442,7 @@ impl Grouping {
             groups: self.groups,
             config_warning: self.config_warning,
             failed_configs: self.failed_configs,
+            load_warnings: self.load_warnings,
         }
     }
 
