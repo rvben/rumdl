@@ -620,6 +620,7 @@ With `rumdl check --disable MD041 .`, the result is: MD013 replaced by MD041 (fr
 An empty list (the default) allows all enabled rules that offer fixes to apply
 them. A nonempty list restricts `rumdl fmt` and `rumdl check --fix` to fixes
 from the listed rules. Other enabled rules still report violations.
+`fixable = ["ALL"]` allows every rule, the same as an empty list.
 
 ### `unfixable`
 
@@ -631,6 +632,8 @@ For example, to keep MD010 diagnostics and leave tab fixes to another tool:
 [global]
 unfixable = ["MD010"]
 ```
+
+`unfixable = ["ALL"]` blocks every fix.
 
 ### `per-file-ignores`
 
@@ -1171,7 +1174,7 @@ output-format = "github"  # Use GitHub Actions format
 - `"concise"`: Minimal output (one line per warning, no brackets)
 - `"grouped"`: Warnings grouped by file with a header per file
 - `"json"`: JSON array of all warnings (collected across files)
-- `"json-lines"`: One JSON object per warning (streaming)
+- `"json-lines"` (or `"jsonlines"`): One JSON object per warning (streaming)
 - `"github"`: GitHub Actions annotation format (`::warning`/`::error`)
 - `"gitlab"`: GitLab Code Quality report (JSON)
 - `"pylint"`: Pylint-compatible format
