@@ -246,7 +246,7 @@ pub(super) fn parse_pyproject_toml(
         {
             let mut per_file_map = IndexMap::new();
             for (pattern, flavor_value) in per_file_table {
-                if let Ok(flavor) = MarkdownFlavor::deserialize(flavor_value.clone()) {
+                if let Some(Ok(flavor)) = flavor_value.as_str().map(str::parse::<MarkdownFlavor>) {
                     per_file_map.insert(pattern.clone(), flavor);
                 } else {
                     let pattern = display_path.quote(pattern);
@@ -829,7 +829,7 @@ pub(super) fn parse_rumdl_toml(
         for (pattern, value_item) in per_file_table {
             if let Some(toml_edit::Value::String(formatted_string)) = value_item.as_value() {
                 let flavor_str = formatted_string.value();
-                match MarkdownFlavor::deserialize(toml::Value::String(flavor_str.clone())) {
+                match flavor_str.parse::<MarkdownFlavor>() {
                     Ok(flavor) => {
                         per_file_map.insert(pattern.to_string(), flavor);
                     }

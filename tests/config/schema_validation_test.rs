@@ -207,13 +207,39 @@ invalid_property = "should not exist"
 
 #[test]
 fn test_invalid_flavor_value() {
-    for flavor in ["invalid_flavor", "gaw"] {
-        let toml = format!("[global]\nflavor = \"{flavor}\"\n");
-        assert!(
-            validate_toml_config(&toml).is_err(),
-            "Undocumented flavor '{flavor}' should fail validation"
-        );
+    for flavor in ["invalid_flavor", "gaw", "nonesuch", " "] {
+        for toml in flavor_settings(flavor) {
+            assert!(
+                validate_toml_config(&toml).is_err(),
+                "Undocumented flavor should fail validation: {toml}"
+            );
+        }
     }
+}
+
+/// Every place a config can name a flavor.
+fn flavor_settings(flavor: &str) -> [String; 3] {
+    [
+        format!("flavor = \"{flavor}\"\n"),
+        format!("[global]\nflavor = \"{flavor}\"\n"),
+        format!("[per-file-flavor]\n\"*.md\" = \"{flavor}\"\n"),
+    ]
+}
+
+/// `none` and an empty value are old spellings of `standard`: they stay valid, and
+/// an editor does not offer them.
+#[test]
+fn test_flavor_settings_accept_the_same_spellings() {
+    for flavor in ["mkdocs", "MkDocs", "Azure-DevOps", "none", "None", ""] {
+        for toml in flavor_settings(flavor) {
+            assert_eq!(validate_toml_config(&toml), Ok(()), "{toml}");
+        }
+    }
+
+    let offered = &load_schema()["$defs"]["MarkdownFlavor"]["anyOf"][0]["enum"];
+    let offered = offered.as_array().expect("the schema lists the flavors to complete");
+    assert!(offered.contains(&"standard".into()));
+    assert!(!offered.contains(&"none".into()) && !offered.contains(&"".into()));
 }
 
 #[test]

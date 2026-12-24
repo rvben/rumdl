@@ -2001,6 +2001,38 @@ mod tests {
         let _ = fs::remove_dir_all(&temp_dir);
     }
 
+    /// The encoding is positional, so a flavor that is written one way and read
+    /// another either fails to load or shifts every field after it.
+    #[cfg(feature = "native")]
+    #[test]
+    fn a_cached_index_keeps_the_flavor_of_each_file() {
+        use crate::config::{CANONICAL_MARKDOWN_FLAVORS, MarkdownFlavor};
+
+        for name in CANONICAL_MARKDOWN_FLAVORS.split(", ") {
+            let flavor: MarkdownFlavor = name.parse().unwrap();
+            let temp_dir = tempfile::tempdir().unwrap();
+            let mut index = WorkspaceIndex::new();
+            let mut file = FileIndex::for_content("abc123".to_string(), flavor);
+            file.add_heading(HeadingIndex {
+                text: "Test Heading".to_string(),
+                auto_anchor: "test-heading".to_string(),
+                custom_anchor: None,
+                line: 1,
+                text_lines: 1,
+                is_setext: false,
+            });
+            index.update_file(Path::new("docs/file.md"), file);
+            index.save_to_cache(temp_dir.path()).unwrap();
+
+            let loaded = WorkspaceIndex::load_from_cache(temp_dir.path())
+                .unwrap_or_else(|| panic!("an index holding a {name} file does not load"));
+            let file = loaded.get_file(Path::new("docs/file.md")).unwrap();
+            assert_eq!(file.flavor, flavor);
+            assert_eq!(file.content_hash, "abc123");
+            assert!(file.has_anchor("test-heading"), "{name}: the fields after the flavor");
+        }
+    }
+
     #[cfg(feature = "native")]
     #[test]
     fn test_cache_missing_file() {

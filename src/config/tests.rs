@@ -1584,15 +1584,16 @@ flavor = "mkdocs"
 }
 
 #[test]
-fn test_per_file_flavor_standard_alias_none() {
+fn test_per_file_flavor_accepts_the_global_flavor_spellings() {
     use std::path::PathBuf;
 
     let temp_dir = tempdir().unwrap();
     let config_path = temp_dir.path().join(".rumdl.toml");
-    // Test that "none" works as alias for "standard"
     let config_content = r#"
 [per-file-flavor]
 "plain/**/*.md" = "none"
+"empty/**/*.md" = ""
+"cased/**/*.md" = "MkDocs"
 "#;
     fs::write(&config_path, config_content).unwrap();
 
@@ -1602,6 +1603,16 @@ fn test_per_file_flavor_standard_alias_none() {
     // "none" should resolve to Standard
     let flavor = config.get_flavor_for_file(&PathBuf::from("plain/test.md"));
     assert_eq!(flavor, MarkdownFlavor::Standard);
+    let named: Vec<_> = config.per_file_flavor.values().copied().collect();
+    assert_eq!(
+        named,
+        [
+            MarkdownFlavor::Standard,
+            MarkdownFlavor::Standard,
+            MarkdownFlavor::MkDocs
+        ],
+        "per-file flavors load the spellings that the global flavor does"
+    );
 }
 
 #[test]
@@ -2546,9 +2557,10 @@ fn test_schema_and_loader_agree_on_global_values() {
     let schema = super::schema_gen::config_schema_json();
     let validator = jsonschema::validator_for(&schema).expect("generated schema is itself valid");
 
-    let check = |key: &str, loads: &dyn Fn(&str) -> bool| {
+    let output_format = &schema["$defs"]["GlobalConfig"]["properties"]["output-format"];
+    let check = |key: &str, definition: &serde_json::Value, loads: &dyn Fn(&str) -> bool| {
         let mut listed = Vec::new();
-        listed_strings(&schema["$defs"]["GlobalConfig"]["properties"][key], &mut listed);
+        listed_strings(definition, &mut listed);
         assert!(listed.len() >= 13, "{key} lists {listed:?}");
         for value in listed.iter().flat_map(|spelling| spelling_attempts(spelling)) {
             for document in [
@@ -2559,8 +2571,10 @@ fn test_schema_and_loader_agree_on_global_values() {
             }
         }
     };
-    check("flavor", &|value| value.parse::<MarkdownFlavor>().is_ok());
-    check("output-format", &|value| {
+    check("flavor", &schema["$defs"]["MarkdownFlavor"], &|value| {
+        value.parse::<MarkdownFlavor>().is_ok()
+    });
+    check("output-format", output_format, &|value| {
         value.parse::<crate::output::OutputFormat>().is_ok()
     });
 

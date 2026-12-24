@@ -418,7 +418,6 @@ fn apply_per_file_ignores_override(sourced: &mut SourcedConfig, opts: &toml::Tab
 /// override installs are the only ones there are to match.
 fn apply_per_file_flavor_override(sourced: &mut SourcedConfig, opts: &toml::Table) {
     use rumdl_lib::config::MarkdownFlavor;
-    use serde::Deserialize;
 
     let mut map = indexmap::IndexMap::new();
 
@@ -433,7 +432,7 @@ fn apply_per_file_flavor_override(sourced: &mut SourcedConfig, opts: &toml::Tabl
             );
             continue;
         };
-        match MarkdownFlavor::deserialize(toml::Value::String(flavor_str.clone())) {
+        match flavor_str.parse::<MarkdownFlavor>() {
             Ok(flavor) => {
                 map.insert(pattern.clone(), flavor);
             }

@@ -1068,9 +1068,11 @@ flavor = "mkdocs"  # Use MkDocs flavor
 - `"mdg"`: Markdown with Gherkin; steers headings, Doc String fences, and Gherkin tables toward the one spelling Gherkin accepts, and withholds corrections that are not safe
 - `"gh-aw"`: GitHub Agentic Workflows; preserves runtime imports, conditionals, and Markdown-looking message templates (preview)
 
-**Aliases**: `"gfm"`, `"commonmark"`, and `"github"` map to `"standard"`; `"qmd"`, `"rmd"`, and `"rmarkdown"` map to `"quarto"`; `"jekyll"` maps to `"kramdown"`.
+**Aliases**: `"gfm"`, `"commonmark"`, `"github"`, and the older `"none"` map to `"standard"`, as does an empty value;
+`"qmd"`, `"rmd"`, and `"rmarkdown"` map to `"quarto"`; `"jekyll"` maps to `"kramdown"`.
 The aliases `"azure-devops"`, `"azure"`, and `"ado"` map to `"azure_devops"`.
-`"mystmd"` maps to `"myst"`; `"goldmark"` maps to `"hugo"`; and `"markdown_with_gherkin"` maps to `"mdg"`
+`"mystmd"` maps to `"myst"`; `"goldmark"` maps to `"hugo"`; and `"markdown_with_gherkin"` maps to `"mdg"`.
+Names match in any case, and [`per-file-flavor`](#per-file-flavor) accepts the same ones.
 
 **Behavior**:
 
