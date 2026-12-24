@@ -62,11 +62,21 @@ impl AnchorStyle {
     }
 
     /// Forgejo reads the heading source, including inline HTML anchors.
-    pub(crate) fn heading_fragment(self, parsed: &crate::lint_context::ParsedHeading<'_>, source: &str) -> String {
+    /// Python-Markdown reads `[text][id]` as a link only if the document defines `id`.
+    pub(crate) fn heading_fragment(
+        self,
+        parsed: &crate::lint_context::ParsedHeading<'_>,
+        ctx: &crate::lint_context::LintContext<'_>,
+    ) -> String {
         let heading = parsed.heading;
+        if self == Self::PythonMarkdown {
+            return python_markdown::heading_to_fragment_with_references(&heading.slug_text, |id| {
+                ctx.reference_definition(id).is_some()
+            });
+        }
         self.generate_fragment(match self {
             // Goldmark passes the last content line of a Setext heading to its ID generator.
-            Self::Forgejo if heading.text_lines > 1 => parsed.line_info.content(source),
+            Self::Forgejo if heading.text_lines > 1 => parsed.line_info.content(ctx.content),
             Self::Forgejo => &heading.raw_text,
             _ => &heading.slug_text,
         })
