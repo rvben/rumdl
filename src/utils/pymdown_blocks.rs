@@ -1722,8 +1722,8 @@ mod tests {
     /// or the blocks above each of them.
     #[test]
     fn successive_containers_have_linear_complexity() {
-        let time = |lines: &str, count: usize| {
-            let content = format!("{}\n    /// sample\n", lines.repeat(count));
+        let time = |above: &str, lines: &str, count: usize| {
+            let content = format!("{above}{}\n    /// sample\n", lines.repeat(count));
             (0..3)
                 .map(|_| {
                     let start = std::time::Instant::now();
@@ -1733,13 +1733,16 @@ mod tests {
                 .min()
                 .unwrap()
         };
-        for lines in [
-            "# Title\n",
-            "# Title\n- Item\n",
-            "Term\n: Definition\n",
-            "> /// details\n",
+        for (above, lines) in [
+            ("", "# Title\n"),
+            ("", "# Title\n- Item\n"),
+            ("", "# Title\n    /// sample\n"),
+            ("", "---\n    code\n"),
+            ("", "Term\n: Definition\n"),
+            ("- /// details\n\n", ": /// details\n"),
+            ("", "> /// details\n"),
         ] {
-            let (small, large) = (time(lines, 2_000), time(lines, 16_000));
+            let (small, large) = (time(above, lines, 500), time(above, lines, 4_000));
             assert!(
                 large < small * 24,
                 "8 times {lines:?} took {large:?} instead of {small:?}"
@@ -1763,6 +1766,24 @@ mod tests {
             let last = ranges.last().expect(&content);
             assert!(content[last.start..last.end].contains("Text"), "{content}");
             assert!(content[last.end..].contains("After"), "{content}");
+        }
+    }
+
+    /// A header that an open block takes as text is an admonition once that block ends.
+    #[test]
+    fn an_admonition_below_a_closed_block_in_the_same_paragraph_is_found() {
+        let block = "/// details\n    Text\n    ///";
+        let admonition = |above: &str| format!("/// details\n\nText\n{above}!!! note \"Title\n    {block}\n\nAfter\n");
+        for (above, is_found) in [("///\n", true), ("", false)] {
+            let content = admonition(above);
+            let ranges = detect_block_ranges(&content);
+            assert_eq!(
+                ranges
+                    .iter()
+                    .any(|range| content[range.start..range.end].trim() == block),
+                is_found,
+                "{content}"
+            );
         }
     }
 

@@ -50,6 +50,35 @@ struct Ln<'a> {
 
 type Block<'a> = Vec<Ln<'a>>;
 
+/// The blocks still to be parsed in a container. What is left of one after its first
+/// lines are parsed goes back to the front without being copied.
+type Blocks<'b, 'a> = VecDeque<&'b [Ln<'a>]>;
+
+/// Per kind of line, the source line above which a container has none left. The text
+/// of the lines in it stays the same, so they are not searched again for each block
+/// that they are split into. The other kinds are looked for only where the rest of the
+/// block is parsed at once.
+#[derive(Default)]
+struct Searched {
+    marker: usize,
+    /// Outside and in an open PyMdown block.
+    admonition: [usize; 2],
+    heading: usize,
+    rule: usize,
+}
+
+/// The first line of a block that `is_match` accepts, where no line above the source
+/// line `searched` is one.
+fn search(block: &[Ln<'_>], searched: &mut usize, is_match: impl Fn(&str) -> bool) -> Option<usize> {
+    let start = block.partition_point(|line| line.idx < *searched);
+    let at = block[start..].iter().position(|line| is_match(line.text));
+    let at = at.map(|at| start + at);
+    if let Some(end) = at.map_or_else(|| block.last().map(|line| line.idx + 1), |at| Some(block[at].idx)) {
+        *searched = end.max(*searched);
+    }
+    at
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tag {
     Root,
@@ -116,9 +145,6 @@ struct BlockMarkers<'a> {
     open: OpenBlocks,
     /// The blocks left open in the footnote read last.
     left_in_note: Option<OpenBlocks>,
-    /// Per container, the source line up to which none of its lines looks like a
-    /// marker. A container is read in parts, each of which would search the rest.
-    searched: HashMap<usize, usize>,
 }
 
 /// The blocks open after the last marker.
@@ -177,27 +203,17 @@ impl<'a> BlockMarkers<'a> {
             paragraph: 0,
             open: OpenBlocks::default(),
             left_in_note: None,
-            searched: HashMap::new(),
         }
     }
 
     /// The first line that opens or closes a block. PyMdown reads a marker up to
     /// three columns into its container. One closes only a block that is opened in
     /// the container being read or farther in, which `holds` tells.
-    fn find(&mut self, container: usize, block: &[Ln<'_>], holds: impl Fn(usize) -> bool) -> Option<usize> {
-        // The container can still remove indentation from a line, so that is left out.
-        let is_marker = |line: &Ln<'_>| is_block_open(line.text) || is_block_close(line.text);
-        let searched = self.searched.entry(container).or_default();
-        let unsearched = block.partition_point(|line| line.idx < *searched);
-        let first = block[unsearched..].iter().position(is_marker);
-        let start = first.map_or(block.len(), |first| unsearched + first);
-        if let Some(line) = block.get(start) {
-            *searched = line.idx.max(*searched);
-        } else if let Some(last) = block.last() {
-            *searched = (last.idx + 1).max(*searched);
-        }
+    fn find(&mut self, block: &[Ln<'_>], searched: &mut usize, holds: impl Fn(usize) -> bool) -> Option<usize> {
+        let is_marker = |text: &str| leading_spaces(text) < TAB && (is_block_open(text) || is_block_close(text));
+        let start = search(block, searched, is_marker)?;
         let at = block[start..].iter().position(|line| {
-            if leading_spaces(line.text) >= TAB || !is_marker(line) {
+            if !is_marker(line.text) {
                 return false;
             }
             let element = self.elements.get(line.idx).copied().unwrap_or_default();
@@ -353,13 +369,13 @@ pub(crate) fn setext_marker(text: &str) -> bool {
 
 /// Setext takes priority over a rule and only matches the first
 /// two lines. A rule can split a block at any later line.
-fn body_boundary(lines: &[Ln<'_>]) -> Option<(usize, usize)> {
+fn body_boundary(lines: &[Ln<'_>], searched: &mut usize) -> Option<(usize, usize)> {
     if lines.get(1).is_some_and(|line| setext_marker(line.text)) {
         return Some((0, 2));
     }
-    let at = lines.iter().position(|line| {
-        let text = line.text.trim_matches(' ');
-        leading_spaces(line.text) < TAB && is_thematic_break(text) && !text.contains("   ")
+    let at = search(lines, searched, |line| {
+        let text = line.trim_matches(' ');
+        leading_spaces(line) < TAB && is_thematic_break(text) && !text.contains("   ")
     })?;
     Some((at, at + 1))
 }
@@ -474,7 +490,7 @@ fn joined_nonempty(block: &[Ln<'_>]) -> bool {
 }
 
 /// `text.split("\n\n")` over lines, keeping each line's source index.
-fn split_blocks_joined<'a>(lines: &[Ln<'a>]) -> VecDeque<Block<'a>> {
+fn split_blocks_joined<'b, 'a>(lines: &'b [Ln<'a>]) -> Blocks<'b, 'a> {
     let mut joined = String::new();
     let mut offsets = Vec::with_capacity(lines.len());
     for (i, line) in lines.iter().enumerate() {
@@ -492,14 +508,9 @@ fn split_blocks_joined<'a>(lines: &[Ln<'a>]) -> VecDeque<Block<'a>> {
             Some(p) => (start + p, Some(start + p + 2)),
             None => (joined.len(), None),
         };
-        let mut block = Vec::new();
-        while next_line < lines.len() && offsets[next_line] <= end {
-            if offsets[next_line] >= start {
-                block.push(lines[next_line]);
-            }
-            next_line += 1;
-        }
-        out.push_back(block);
+        let first = next_line + offsets[next_line..].partition_point(|&offset| offset < start);
+        next_line = first + offsets[first..].partition_point(|&offset| offset <= end);
+        out.push_back(&lines[first..next_line]);
         match next {
             Some(n) => start = n,
             None => break,
@@ -511,7 +522,7 @@ fn split_blocks_joined<'a>(lines: &[Ln<'a>]) -> VecDeque<Block<'a>> {
 /// Split on non-overlapping pairs of line separators without joining the
 /// block. Exactly one empty line separates the blocks; extra empty lines retain
 /// Python-Markdown's original leading-empty-block behavior.
-fn split_blocks<'a>(lines: &[Ln<'a>]) -> VecDeque<Block<'a>> {
+fn split_blocks<'b, 'a>(lines: &'b [Ln<'a>]) -> Blocks<'b, 'a> {
     // Source normally contains physical lines. Preserve the old reading for an
     // internal caller supplying a line containing its own separator.
     if lines.iter().any(|line| line.text.contains('\n')) {
@@ -522,14 +533,14 @@ fn split_blocks<'a>(lines: &[Ln<'a>]) -> VecDeque<Block<'a>> {
     let mut at = 1;
     while at + 1 < lines.len() {
         if lines[at].text.is_empty() {
-            out.push_back(lines[start..at].to_vec());
+            out.push_back(&lines[start..at]);
             start = at + 1;
             at += 2;
         } else {
             at += 1;
         }
     }
-    out.push_back(lines[start..].to_vec());
+    out.push_back(&lines[start..]);
     out
 }
 
@@ -547,11 +558,11 @@ fn detab<'a, 'b>(block: &'b [Ln<'a>]) -> (Block<'a>, &'b [Ln<'a>]) {
     (taken.collect(), rest)
 }
 
-fn loose_detab(block: Block<'_>, level: usize) -> Block<'_> {
+fn loose_detab<'a>(block: &[Ln<'a>], level: usize) -> Block<'a> {
     let pad = TAB * level;
     block
-        .into_iter()
-        .map(|l| {
+        .iter()
+        .map(|&l| {
             if leading_spaces(l.text) >= pad {
                 Ln {
                     idx: l.idx,
@@ -619,9 +630,9 @@ impl<'s> Parser<'s> {
     }
 
     /// The first line that opens or closes a block in a container.
-    fn find_block_marker(&mut self, parent: usize, block: &[Ln<'_>]) -> Option<usize> {
+    fn find_block_marker(&mut self, parent: usize, block: &[Ln<'_>], searched: &mut usize) -> Option<usize> {
         let mut markers = self.block_markers.take()?;
-        let at = markers.find(parent, block, |container| {
+        let at = markers.find(block, searched, |container| {
             self.ancestors(container).any(|node| node == parent)
         });
         self.block_markers = Some(markers);
@@ -655,7 +666,7 @@ impl<'s> Parser<'s> {
     }
 
     /// Parse the lines above a heading, a rule or an admonition.
-    fn parse_above(&mut self, parent: usize, above: VecDeque<Block<'_>>, line: usize) {
+    fn parse_above(&mut self, parent: usize, above: Blocks<'_, '_>, line: usize) {
         self.parse_blocks(parent, above);
         self.end_left_blocks(parent, line);
     }
@@ -677,12 +688,12 @@ impl<'s> Parser<'s> {
         }
     }
 
-    fn parse_chunk(&mut self, parent: usize, block: &Block<'_>) {
+    fn parse_chunk(&mut self, parent: usize, block: &[Ln<'_>]) {
         let blocks = split_blocks(block);
         self.parse_blocks(parent, blocks);
     }
 
-    fn parse_blocks(&mut self, parent: usize, mut blocks: VecDeque<Block<'_>>) {
+    fn parse_blocks(&mut self, parent: usize, mut blocks: Blocks<'_, '_>) {
         if self.depth >= MAX_DEPTH {
             self.overrun = true;
             return;
@@ -691,12 +702,13 @@ impl<'s> Parser<'s> {
         // Once an open block takes text here, it takes the rest directly too, without
         // the indentation of a list around it being removed.
         let mut is_direct = false;
+        let mut searched = Searched::default();
         let outer_parents = self.direct_parents.len();
-        let first = blocks.iter().flatten().next();
+        let first = blocks.iter().copied().flatten().next();
         let mut element = first.map_or(0, |line| self.element_around(line.idx));
         // The elements around that one, with what counted when it was entered.
         let mut outer_elements = Vec::new();
-        while let Some(front) = blocks.front() {
+        while let Some(&front) = blocks.front() {
             if self.overrun || self.budget == 0 {
                 self.overrun = true;
                 break;
@@ -730,9 +742,9 @@ impl<'s> Parser<'s> {
             if blank || leading_empty {
                 self.run_empty(&mut blocks);
             } else if self.directive_lines.is_some()
-                && let Some(at) = self.find_admonition(front)
+                && let Some(at) = self.find_admonition(front, &mut searched.admonition)
             {
-                self.run_admonition(parent, &mut blocks, at);
+                self.run_admonition(parent, &mut blocks, at, &mut searched.admonition);
             } else if !(is_direct && self.in_literal_block())
                 && self.directive_lines.is_some()
                 && starts_with_tab(front)
@@ -741,14 +753,14 @@ impl<'s> Parser<'s> {
                     .filter(|&node| self.tag(node) == Tag::Admonition)
             {
                 let body = blocks.pop_front().unwrap_or_default();
-                let after = self.parse_admonition_body(container, &body);
+                let after = self.parse_admonition_body(container, body);
                 if !after.is_empty() {
-                    blocks.push_front(after.to_vec());
+                    blocks.push_front(after);
                 }
             } else if !(is_direct && self.in_literal_block()) && self.indent_test(parent, front) {
                 self.run_indent(parent, &mut blocks);
-            } else if let Some(at) = self.find_block_marker(parent, front) {
-                self.run_block_marker(parent, &mut blocks, at);
+            } else if let Some(at) = self.find_block_marker(parent, front, &mut searched.marker) {
+                self.run_block_marker(parent, &mut blocks, at, &mut searched.marker);
                 is_direct = false;
                 self.direct_parents.truncate(outer_parents);
                 if self.opened_block_in(parent) {
@@ -759,7 +771,7 @@ impl<'s> Parser<'s> {
                     is_direct = true;
                     self.direct_parents.push(parent);
                 }
-                self.parse_text(parent, &mut blocks);
+                self.parse_text(parent, &mut blocks, &mut searched);
             }
         }
         self.direct_parents.truncate(outer_parents);
@@ -767,19 +779,19 @@ impl<'s> Parser<'s> {
     }
 
     /// Parse a block that belongs to no container above it and holds no PyMdown marker.
-    fn parse_text(&mut self, parent: usize, blocks: &mut VecDeque<Block<'_>>) {
-        let Some(front) = blocks.front() else { return };
+    fn parse_text(&mut self, parent: usize, blocks: &mut Blocks<'_, '_>, searched: &mut Searched) {
+        let Some(&front) = blocks.front() else { return };
         if self.in_literal_block() {
             // Literal content opens no list or other container.
             blocks.pop_front();
         } else if starts_with_tab(front) {
             self.run_code(parent, blocks);
-        } else if let Some(at) = front.iter().position(|l| l.text.starts_with('#')) {
-            self.run_header(parent, blocks, at);
+        } else if let Some(at) = search(front, &mut searched.heading, |text| text.starts_with('#')) {
+            self.run_header(parent, blocks, at, &mut searched.heading);
         } else if self.bodies.is_some()
-            && let Some(boundary) = body_boundary(front)
+            && let Some(boundary) = body_boundary(front, &mut searched.rule)
         {
-            self.run_boundaries(parent, blocks, boundary);
+            self.run_boundaries(parent, blocks, boundary, &mut searched.rule);
         } else if olist_test(front) || ulist_test(front) {
             self.run_list(parent, blocks);
         } else if self.bodies.is_some()
@@ -804,12 +816,11 @@ impl<'s> Parser<'s> {
     /// of their own, which can open a list or an admonition. Successive markers
     /// are read without copying the lines below each of them. An indented suffix
     /// that belongs to an item must go through the indent processors first.
-    fn run_block_marker(&mut self, parent: usize, blocks: &mut VecDeque<Block<'_>>, mut at: usize) {
-        let block = blocks.pop_front().unwrap_or_default();
-        let mut lines = block.as_slice();
+    fn run_block_marker(&mut self, parent: usize, blocks: &mut Blocks<'_, '_>, mut at: usize, searched: &mut usize) {
+        let mut lines = blocks.pop_front().unwrap_or_default();
         loop {
             if at > 0 {
-                self.parse_blocks(parent, VecDeque::from([lines[..at].to_vec()]));
+                self.parse_blocks(parent, VecDeque::from([&lines[..at]]));
             }
             self.sub_element(parent, Tag::Boundary);
             let marker = &lines[at];
@@ -821,11 +832,11 @@ impl<'s> Parser<'s> {
                 return;
             }
             if !self.indent_test(parent, lines)
-                && let Some(next) = self.find_block_marker(parent, lines)
+                && let Some(next) = self.find_block_marker(parent, lines, searched)
             {
                 at = next;
             } else {
-                blocks.push_front(lines.to_vec());
+                blocks.push_front(lines);
                 return;
             }
         }
@@ -834,24 +845,29 @@ impl<'s> Parser<'s> {
     /// Advance over successive separators without copying or searching
     /// the remaining block for ATX headings and directives each time.
     /// An indented suffix must go through the indent processors first.
-    fn run_boundaries(&mut self, parent: usize, blocks: &mut VecDeque<Block<'_>>, mut boundary: (usize, usize)) {
-        let block = blocks.pop_front().unwrap_or_default();
-        let mut lines = block.as_slice();
+    fn run_boundaries(
+        &mut self,
+        parent: usize,
+        blocks: &mut Blocks<'_, '_>,
+        mut boundary: (usize, usize),
+        searched: &mut usize,
+    ) {
+        let mut lines = blocks.pop_front().unwrap_or_default();
         loop {
             let (start, end) = boundary;
             if start > 0 {
-                self.parse_above(parent, VecDeque::from([lines[..start].to_vec()]), lines[start].idx);
+                self.parse_above(parent, VecDeque::from([&lines[..start]]), lines[start].idx);
             }
             self.sub_element(parent, Tag::Boundary);
             lines = &lines[end..];
             let Some(first) = lines.first() else { return };
             if !first.text.is_empty()
                 && !first.text.starts_with("    ")
-                && let Some(next) = body_boundary(lines)
+                && let Some(next) = body_boundary(lines, searched)
             {
                 boundary = next;
             } else {
-                blocks.push_front(lines.to_vec());
+                blocks.push_front(lines);
                 return;
             }
         }
@@ -861,9 +877,8 @@ impl<'s> Parser<'s> {
     /// the marker and later blocks can continue inside the same item.
     /// Successive definitions are read without copying or searching the lines
     /// below each of them, as in `run_header`.
-    fn run_definition(&mut self, parent: usize, blocks: &mut VecDeque<Block<'_>>, mut at: usize) {
-        let block = blocks.pop_front().unwrap_or_default();
-        let mut lines = block.as_slice();
+    fn run_definition(&mut self, parent: usize, blocks: &mut Blocks<'_, '_>, mut at: usize) {
+        let mut lines = blocks.pop_front().unwrap_or_default();
         let innermost = self.innermost_block();
         loop {
             let first = Ln {
@@ -887,8 +902,8 @@ impl<'s> Parser<'s> {
             let loose = loose || (at == 0 && self.last_child(list).is_some_and(|dd| self.last_child(dd).is_some()));
             let item = self.sub_element(list, Tag::Dd);
             self.state.push(if loose { State::LooseList } else { State::List });
-            let content = std::iter::once(first).chain(body).collect();
-            self.parse_blocks(item, VecDeque::from([content]));
+            let content: Block<'_> = std::iter::once(first).chain(body).collect();
+            self.parse_blocks(item, VecDeque::from([content.as_slice()]));
             self.state.pop();
             if !joined_nonempty(rest) {
                 return;
@@ -902,17 +917,17 @@ impl<'s> Parser<'s> {
             {
                 at = next;
             } else {
-                blocks.push_front(lines.to_vec());
+                blocks.push_front(lines);
                 return;
             }
         }
     }
 
     /// Consecutive quote blocks reuse their quote element, including the list it holds.
-    fn run_quote(&mut self, parent: usize, blocks: &mut VecDeque<Block<'_>>, at: usize) {
-        let mut before = blocks.pop_front().unwrap_or_default();
-        let mut body = before.split_off(at);
-        self.parse_chunk(parent, &before);
+    fn run_quote(&mut self, parent: usize, blocks: &mut Blocks<'_, '_>, at: usize) {
+        let (before, body) = blocks.pop_front().unwrap_or_default().split_at(at);
+        let mut body = body.to_vec();
+        self.parse_chunk(parent, before);
         let quote = match self.last_child(parent) {
             Some(node) if self.tag(node) == Tag::Quote => node,
             _ => self.sub_element(parent, Tag::Quote),
@@ -935,14 +950,13 @@ impl<'s> Parser<'s> {
     /// A footnote takes the rest of its block, up to the next footnote, and the
     /// indented blocks after it. Each line loses at most one level of indent, and
     /// the result is read on its own, outside the element holding the definition.
-    fn run_footnote(&mut self, parent: usize, blocks: &mut VecDeque<Block<'_>>, at: usize) {
-        let mut before = blocks.pop_front().unwrap_or_default();
-        let definitions = before.split_off(at);
-        if joined_nonempty(&before) {
+    fn run_footnote(&mut self, parent: usize, blocks: &mut Blocks<'_, '_>, at: usize) {
+        let (before, definitions) = blocks.pop_front().unwrap_or_default().split_at(at);
+        if joined_nonempty(before) {
             self.parse_blocks(parent, VecDeque::from([before]));
         }
         let mut notes: Vec<Block<'_>> = Vec::new();
-        for line in definitions {
+        for &line in definitions {
             match (footnote_body(line.text), notes.last_mut()) {
                 (None, Some(note)) => note.push(line),
                 (body, _) => notes.push(vec![Ln {
@@ -953,24 +967,25 @@ impl<'s> Parser<'s> {
         }
         let last = notes.pop();
         for note in notes {
-            self.parse_footnote(split_blocks(&loose_detab(note, 1)));
+            self.parse_footnote(&[loose_detab(&note, 1)]);
         }
         let Some(last) = last else { return };
-        let mut body = split_blocks(&loose_detab(last, 1));
-        while blocks.front().is_some_and(|block| starts_with_tab(block)) {
-            let mut block = blocks.pop_front().unwrap_or_default();
+        let mut body = vec![loose_detab(&last, 1)];
+        while let Some(&block) = blocks.front().filter(|block| starts_with_tab(block)) {
+            blocks.pop_front();
             let next = block.iter().position(|line| footnote_body(line.text).is_some());
-            let rest = next.map(|next| block.split_off(next));
-            body.extend(split_blocks(&loose_detab(block, 1)));
-            if let Some(rest) = rest {
+            let (block, rest) = block.split_at(next.unwrap_or(block.len()));
+            body.push(loose_detab(block, 1));
+            if !rest.is_empty() {
                 blocks.push_front(rest);
                 break;
             }
         }
-        self.parse_footnote(body);
+        self.parse_footnote(&body);
     }
 
-    fn parse_footnote(&mut self, body: VecDeque<Block<'_>>) {
+    fn parse_footnote(&mut self, body: &[Block<'_>]) {
+        let body: Blocks<'_, '_> = body.iter().flat_map(|part| split_blocks(part)).collect();
         let note = self.nodes.len();
         self.nodes.push(Node {
             tag: Tag::Footnote,
@@ -980,8 +995,8 @@ impl<'s> Parser<'s> {
             tail: None,
             ordered: false,
         });
-        let first = body.iter().flatten().map(|line| line.idx).min();
-        let last = body.iter().flatten().map(|line| line.idx).max();
+        let first = body.iter().copied().flatten().map(|line| line.idx).min();
+        let last = body.iter().copied().flatten().map(|line| line.idx).max();
         let around = self
             .block_markers
             .as_mut()
@@ -995,9 +1010,8 @@ impl<'s> Parser<'s> {
     }
 
     /// Successive admonitions are read without copying the lines below each of them.
-    fn run_admonition(&mut self, parent: usize, blocks: &mut VecDeque<Block<'_>>, mut at: usize) {
-        let block = blocks.pop_front().unwrap_or_default();
-        let mut lines = block.as_slice();
+    fn run_admonition(&mut self, parent: usize, blocks: &mut Blocks<'_, '_>, mut at: usize, searched: &mut [usize; 2]) {
+        let mut lines = blocks.pop_front().unwrap_or_default();
         loop {
             let header = lines[at].idx;
             if let Some(openers) = &mut self.directive_lines {
@@ -1008,20 +1022,22 @@ impl<'s> Parser<'s> {
             lines = self.parse_admonition_body(container, &lines[at + 1..]);
             let Some(first) = lines.first() else { return };
             if !first.text.is_empty()
-                && let Some(next) = self.find_admonition(lines)
+                && let Some(next) = self.find_admonition(lines, searched)
             {
                 at = next;
             } else {
-                blocks.push_front(lines.to_vec());
+                blocks.push_front(lines);
                 return;
             }
         }
     }
 
     /// The first line that opens an admonition or a content tab.
-    fn find_admonition(&self, block: &[Ln<'_>]) -> Option<usize> {
+    fn find_admonition(&self, block: &[Ln<'_>], searched: &mut [usize; 2]) -> Option<usize> {
         let in_block = self.in_block();
-        block.iter().position(|line| is_admonition_opener(line.text, in_block))
+        search(block, &mut searched[usize::from(in_block)], |text| {
+            is_admonition_opener(text, in_block)
+        })
     }
 
     /// Parse the indented lines below a header and return the lines after them.
@@ -1033,13 +1049,12 @@ impl<'s> Parser<'s> {
         after
     }
 
-    fn run_empty(&mut self, blocks: &mut VecDeque<Block<'_>>) {
-        let mut block = blocks.pop_front().unwrap_or_default();
-        if joined_nonempty(&block) {
-            block.remove(0);
-            if joined_nonempty(&block) {
-                blocks.push_front(block);
-            }
+    fn run_empty(&mut self, blocks: &mut Blocks<'_, '_>) {
+        let block = blocks.pop_front().unwrap_or_default();
+        if let Some((_, rest)) = block.split_first()
+            && joined_nonempty(rest)
+        {
+            blocks.push_front(rest);
         }
     }
 
@@ -1097,7 +1112,7 @@ impl<'s> Parser<'s> {
             .is_some_and(|markers| markers.open.tracker.holds_text())
     }
 
-    fn get_level(&self, parent: usize, block: &Block<'_>) -> (usize, usize) {
+    fn get_level(&self, parent: usize, block: &[Ln<'_>]) -> (usize, usize) {
         let indent_level = block.first().map_or(0, |l| leading_spaces(l.text) / TAB);
         let mut level = usize::from(self.is_state(State::List));
         let mut parent = parent;
@@ -1115,25 +1130,25 @@ impl<'s> Parser<'s> {
         (level, parent)
     }
 
-    fn run_indent(&mut self, parent: usize, blocks: &mut VecDeque<Block<'_>>) {
+    fn run_indent(&mut self, parent: usize, blocks: &mut Blocks<'_, '_>) {
         let block = blocks.pop_front().unwrap_or_default();
-        let (level, sibling) = self.get_level(parent, &block);
+        let (level, sibling) = self.get_level(parent, block);
         let block = loose_detab(block, level);
         self.state.push(State::Detabbed);
         if self.tag(parent).is_item() {
             match self.last_child(parent) {
-                Some(c) if self.tag(c).is_list() => self.parse_blocks(c, VecDeque::from([block])),
-                _ => self.parse_blocks(parent, VecDeque::from([block])),
+                Some(c) if self.tag(c).is_list() => self.parse_blocks(c, VecDeque::from([block.as_slice()])),
+                _ => self.parse_blocks(parent, VecDeque::from([block.as_slice()])),
             }
         } else if self.tag(sibling).is_item() {
-            self.parse_blocks(sibling, VecDeque::from([block]));
+            self.parse_blocks(sibling, VecDeque::from([block.as_slice()]));
         } else if let Some(li) = self.last_child(sibling).filter(|&c| self.tag(c).is_item()) {
             self.wrap_text(li);
             self.parse_chunk(li, &block);
         } else {
             let tag = if self.tag(sibling) == Tag::Dl { Tag::Dd } else { Tag::Li };
             let li = self.sub_element(sibling, tag);
-            self.parse_blocks(li, VecDeque::from([block]));
+            self.parse_blocks(li, VecDeque::from([block.as_slice()]));
         }
         self.state.pop();
     }
@@ -1154,14 +1169,14 @@ impl<'s> Parser<'s> {
         }
     }
 
-    fn run_code(&mut self, parent: usize, blocks: &mut VecDeque<Block<'_>>) {
+    fn run_code(&mut self, parent: usize, blocks: &mut Blocks<'_, '_>) {
         let sibling = self.last_child(parent);
         let block = blocks.pop_front().unwrap_or_default();
         let pre = match sibling {
             Some(s) if self.tag(s) == Tag::Pre => s,
             _ => self.sub_element(parent, Tag::Pre),
         };
-        let (taken, rest) = detab(&block);
+        let (taken, rest) = detab(block);
         self.record(&taken, |l| (!is_blank(l.text)).then_some(Leaf::Code(pre)));
         for line in taken.iter().filter(|l| !is_blank(l.text)) {
             if let Some(lines) = &mut self.bodies {
@@ -1172,13 +1187,13 @@ impl<'s> Parser<'s> {
             }
         }
         if joined_nonempty(rest) {
-            blocks.push_front(rest.to_vec());
+            blocks.push_front(rest);
         }
     }
 
-    fn get_items<'a>(&mut self, block: Block<'a>) -> Vec<Block<'a>> {
+    fn get_items<'a>(&mut self, block: &[Ln<'a>]) -> Vec<Block<'a>> {
         let mut items: Vec<Block<'_>> = Vec::new();
-        for line in block {
+        for &line in block {
             if let Some(content) = child_match(line.text) {
                 if let Some(slot) = self.kinds.get_mut(line.idx) {
                     slot.push(Leaf::Marker);
@@ -1209,9 +1224,9 @@ impl<'s> Parser<'s> {
         }
     }
 
-    fn run_list(&mut self, parent: usize, blocks: &mut VecDeque<Block<'_>>) {
+    fn run_list(&mut self, parent: usize, blocks: &mut Blocks<'_, '_>) {
         let block = blocks.pop_front().unwrap_or_default();
-        let ordered = olist_test(&block);
+        let ordered = olist_test(block);
         let in_block = self.in_block();
         let mut items = self.get_items(block).into_iter();
         let sibling = self.last_child(parent);
@@ -1230,7 +1245,7 @@ impl<'s> Parser<'s> {
                 self.state.push(State::LooseList);
                 if let Some(first) = items.next() {
                     self.note_list(s, &first);
-                    self.parse_blocks(li, VecDeque::from([first]));
+                    self.parse_blocks(li, VecDeque::from([first.as_slice()]));
                 }
                 self.state.pop();
                 s
@@ -1246,7 +1261,7 @@ impl<'s> Parser<'s> {
         for item in items {
             if item.first().is_some_and(|l| l.text.starts_with("    ")) {
                 if let Some(last) = self.last_child(lst) {
-                    self.parse_blocks(last, VecDeque::from([item]));
+                    self.parse_blocks(last, VecDeque::from([item.as_slice()]));
                 }
             } else {
                 if !in_block && let (Some(markers), Some(first)) = (&mut self.block_markers, item.first()) {
@@ -1254,7 +1269,7 @@ impl<'s> Parser<'s> {
                 }
                 self.note_list(lst, &item);
                 let li = self.sub_element(lst, Tag::Li);
-                self.parse_blocks(li, VecDeque::from([item]));
+                self.parse_blocks(li, VecDeque::from([item.as_slice()]));
             }
         }
         self.state.pop();
@@ -1264,12 +1279,11 @@ impl<'s> Parser<'s> {
     /// first, the heading becomes its own element, and the lines after it are
     /// parsed as a block of their own. Successive headings are read without copying
     /// or searching the lines below each of them.
-    fn run_header(&mut self, parent: usize, blocks: &mut VecDeque<Block<'_>>, mut at: usize) {
-        let block = blocks.pop_front().unwrap_or_default();
-        let mut lines = block.as_slice();
+    fn run_header(&mut self, parent: usize, blocks: &mut Blocks<'_, '_>, mut at: usize, searched: &mut usize) {
+        let mut lines = blocks.pop_front().unwrap_or_default();
         loop {
             if at > 0 {
-                self.parse_above(parent, VecDeque::from([lines[..at].to_vec()]), lines[at].idx);
+                self.parse_above(parent, VecDeque::from([&lines[..at]]), lines[at].idx);
             }
             let id = self.fresh_id();
             let heading = self.sub_element(parent, Tag::Boundary);
@@ -1279,17 +1293,17 @@ impl<'s> Parser<'s> {
             let Some(first) = lines.first() else { return };
             if !first.text.is_empty()
                 && !starts_with_tab(lines)
-                && let Some(next) = lines.iter().position(|line| line.text.starts_with('#'))
+                && let Some(next) = search(lines, searched, |text| text.starts_with('#'))
             {
                 at = next;
             } else {
-                blocks.push_front(lines.to_vec());
+                blocks.push_front(lines);
                 return;
             }
         }
     }
 
-    fn run_paragraph(&mut self, parent: usize, blocks: &mut VecDeque<Block<'_>>) {
+    fn run_paragraph(&mut self, parent: usize, blocks: &mut Blocks<'_, '_>) {
         let block = blocks.pop_front().unwrap_or_default();
         if !block.iter().any(|l| !is_blank(l.text)) {
             return;
@@ -1320,20 +1334,20 @@ impl<'s> Parser<'s> {
             id
         };
         if let Some(lines) = &mut self.directive_lines {
-            for line in &block {
+            for line in block {
                 lines[line.idx] =
                     !line.text.starts_with("    ") && line.text.trim_start_matches(' ').starts_with("///");
             }
         }
         if let Some(lines) = &mut self.bodies {
-            for line in &block {
+            for line in block {
                 lines[line.idx] = BodyLine::Paragraph {
                     first: block[0].idx,
                     len: line.text.len(),
                 };
             }
         }
-        self.record(&block, |l| (!is_blank(l.text)).then_some(Leaf::Para(id)));
+        self.record(block, |l| (!is_blank(l.text)).then_some(Leaf::Para(id)));
     }
 }
 
@@ -1619,7 +1633,7 @@ fn regions(source: &Source<'_>) -> Vec<usize> {
     for block in split_blocks(&lines) {
         let Some(first) = block.first() else { continue };
         let boundary =
-            !first.text.is_empty() && !first.text.starts_with("    ") && !olist_test(&block) && !ulist_test(&block);
+            !first.text.is_empty() && !first.text.starts_with("    ") && !olist_test(block) && !ulist_test(block);
         if boundary {
             starts.push(first.idx);
         }
