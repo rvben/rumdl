@@ -573,9 +573,9 @@ mod tests {
 
     #[test]
     fn test_style_from_str() {
-        assert_eq!(EmphasisStyle::from("asterisk"), EmphasisStyle::Asterisk);
-        assert_eq!(EmphasisStyle::from("underscore"), EmphasisStyle::Underscore);
-        assert_eq!(EmphasisStyle::from("other"), EmphasisStyle::Consistent);
+        assert_eq!("asterisk".parse(), Ok(EmphasisStyle::Asterisk));
+        assert_eq!("underscore".parse(), Ok(EmphasisStyle::Underscore));
+        assert!("other".parse::<EmphasisStyle>().is_err());
     }
 
     #[test]

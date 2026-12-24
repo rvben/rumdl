@@ -358,11 +358,8 @@ fn query_rule_field(
     // These options are parsed individually, outside the serde rule parser.
     if let Some(value) = written.and_then(|rule| rule.values.get(lookup)) {
         let valid = match (section, lookup) {
-            (_, "enabled") | ("MD073", "enforce-order") | ("MD076", "allow-loose-continuation") => {
-                value.value.is_bool()
-            }
+            (_, "enabled") | ("MD073", "enforce-order") => value.value.is_bool(),
             ("MD073", "min-level" | "max-level" | "indent") => value.value.is_integer(),
-            ("MD076", "style") => value.value.is_str(),
             _ => true,
         };
         if !valid {
@@ -438,12 +435,7 @@ fn query_rule_field(
             && let Some(normalized) = parsed.and_then(|table| table.get(lookup))
         {
             let fallback = match (section, lookup) {
-                ("MD004" | "MD036", _) => normalized != value,
-                ("MD049", "style") => value.as_str().is_some_and(|style| {
-                    normalized
-                        .as_str()
-                        .is_some_and(|parsed| !style.trim().eq_ignore_ascii_case(parsed))
-                }),
+                ("MD036", _) => normalized != value,
                 _ => false,
             };
             if fallback {
@@ -455,14 +447,6 @@ fn query_rule_field(
         let parsed = match (section, lookup, value) {
             ("MD073", "min-level" | "max-level", toml::Value::Integer(level)) => {
                 toml::Value::Integer(i64::from(MD073TocValidation::heading_level(*level)))
-            }
-            ("MD076", "style", toml::Value::String(style)) => {
-                let parsed = rules::ListItemSpacingStyle::from_spelling(style);
-                if parsed.as_str() != style {
-                    eprintln!("{section}.{lookup} falls back to its default.");
-                    return QueryValue::Set(toml::Value::String(parsed.as_str().to_owned()), ConfigSource::Default);
-                }
-                value.clone()
             }
             _ => value.clone(),
         };
