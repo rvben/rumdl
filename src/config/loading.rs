@@ -832,6 +832,20 @@ fn load_config_with_extends(
     Ok(())
 }
 
+/// Whether a rule list contains the keyword that stands for every rule.
+pub(super) fn lists_all_rules(list: &[String]) -> bool {
+    list.iter().any(|name| name.eq_ignore_ascii_case("all"))
+}
+
+/// The known rules, and the `all` keyword, that both lists name.
+fn shared_rules(enable: &[String], disable: &[String]) -> Vec<String> {
+    enable
+        .iter()
+        .filter(|name| disable.contains(name) && super::registry::is_valid_rule_name(name))
+        .cloned()
+        .collect()
+}
+
 impl SourcedConfig<ConfigLoaded> {
     /// Merges another SourcedConfigFragment into this SourcedConfig.
     /// Uses source precedence to determine which values take effect.
@@ -840,8 +854,19 @@ impl SourcedConfig<ConfigLoaded> {
         // config overrides parent, matching Ruff's `select`/`ignore`);
         // extend-enable/extend-disable use union semantics (additive across
         // config levels).
-        self.global.enable.merge_from(fragment.global.enable);
-        self.global.disable.merge_from(fragment.global.disable);
+        //
+        // A rule in both lists of one file is a contradiction worth reporting. In
+        // the lists of two files it is an override, so only a fragment that
+        // supplies both effective lists can contribute one.
+        let conflicts = shared_rules(&fragment.global.enable.value, &fragment.global.disable.value);
+        let extended = fragment.global.extend_enable.value.clone();
+        let replaces_enable = self.global.enable.merge_from(fragment.global.enable);
+        let replaces_disable = self.global.disable.merge_from(fragment.global.disable);
+        if replaces_enable && replaces_disable {
+            self.global.enabled_and_disabled = conflicts;
+        } else if replaces_enable || replaces_disable {
+            self.global.enabled_and_disabled.clear();
+        }
         self.global
             .extend_enable
             .merge_union_from(fragment.global.extend_enable);
@@ -855,6 +880,31 @@ impl SourcedConfig<ConfigLoaded> {
             .disable
             .value
             .retain(|rule| !self.global.enable.value.contains(rule));
+
+        // `disable = ["ALL"]` spares only what `enable` lists. Record what this
+        // file tries to switch on in another way; a file that disables everything
+        // over an inherited `extend-enable` does so on purpose.
+        if lists_all_rules(&self.global.disable.value) {
+            let sections = fragment
+                .rules
+                .iter()
+                .filter(|(_, rule)| {
+                    rule.values
+                        .get("enabled")
+                        .is_some_and(|enabled| enabled.value == toml::Value::Boolean(true))
+                })
+                .map(|(name, _)| name.to_ascii_uppercase());
+            for (recorded, names) in [
+                (&mut self.global.extended_over_disable_all, extended),
+                (&mut self.global.sections_over_disable_all, sections.collect()),
+            ] {
+                for name in names {
+                    if super::registry::is_valid_rule_name(&name) && !recorded.contains(&name) {
+                        recorded.push(name);
+                    }
+                }
+            }
+        }
 
         // Whether a message about the include patterns may quote them travels with
         // the patterns: the file supplying the winning list supplies what may be

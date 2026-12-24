@@ -538,6 +538,26 @@ fn rule_runs_for(rule: &str, relevant_rules: &HashSet<String>, config: &rumdl_co
     relevant_rules.contains(rule) && !config.get_ignored_rules_for_file(path).contains(rule)
 }
 
+/// Report the `--extend-enable` rules that no config of the run lets through, and
+/// answer whether there were any.
+///
+/// Asked of the resolved configs rather than the root one, because a subdirectory
+/// config can replace the `disable = ["ALL"]` that cancels the flag at the root.
+pub fn report_cancelled_extend_enable<'a>(
+    configs: impl IntoIterator<Item = &'a rumdl_config::Config>,
+    args: &crate::CheckArgs,
+) -> bool {
+    let flags = crate::file_processor::RuleSelectionFlags::from(&args.shared);
+    let configs = configs.into_iter().map(|config| &config.global);
+    let Some(message) = crate::file_processor::cancelled_extend_enable(&flags, configs) else {
+        return false;
+    };
+    if !args.silent {
+        eprintln!("{} {message}", rumdl_lib::utils::warning_label("cli warning"));
+    }
+    true
+}
+
 /// Report the MkDocs/Zensical site configs that could not decide the flavor of
 /// the files checked, and answer whether there were any.
 ///
@@ -635,6 +655,7 @@ pub struct StdinConfig {
 /// decision, unchanged by this.
 pub fn resolve_stdin_config(root: &RootConfig<'_>, args: &crate::CheckArgs) -> StdinConfig {
     let mut resolved = resolve_stdin_editorconfig(root, args);
+    resolved.config_warning |= report_cancelled_extend_enable([&resolved.config], args);
     // Per-file settings look the piped text up by its resolved path. The name
     // it was given counts too: through a symlink it can lie in an MkDocs docs
     // directory the resolved path is outside of, which makes it a page there.

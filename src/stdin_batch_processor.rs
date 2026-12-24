@@ -273,6 +273,10 @@ pub fn process_stdin_batch(ctx: &CheckRunContext<'_>, output_format: OutputForma
         })
         .collect();
     let mut config_warning = resolved.config_warning
+        | crate::resolution::report_cancelled_extend_enable(
+            resolved.groups.iter().map(|group| &group.config),
+            ctx.args,
+        )
         | crate::resolution::report_site_config_problems_for(
             resolved_paths
                 .iter()

@@ -134,6 +134,15 @@ pub struct SourcedGlobalConfig {
     /// has to leave it out. Already display-ready, as
     /// [`SourcedConfigFragment::unknown_keys`] describes.
     pub include_withheld: Option<String>,
+    /// Rules, or the `all` keyword, that the file supplying both lists names in
+    /// `enable` and in `disable`. The merge drops them from [`Self::disable`], so
+    /// the lists themselves no longer show the contradiction.
+    pub enabled_and_disabled: Vec<String>,
+    /// Rules, or the `all` keyword, that a file adds with `extend-enable` where
+    /// `disable = ["ALL"]` is in effect. Only `enable` survives that.
+    pub extended_over_disable_all: Vec<String>,
+    /// The same for a rule section with `enabled = true`.
+    pub sections_over_disable_all: Vec<String>,
     pub respect_gitignore: SourcedValue<bool>,
     pub line_length: SourcedValue<LineLength>,
     pub output_format: Option<SourcedValue<String>>,
@@ -156,6 +165,9 @@ impl Default for SourcedGlobalConfig {
             exclude: SourcedValue::new(Vec::new(), ConfigSource::Default),
             include: SourcedValue::new(Vec::new(), ConfigSource::Default),
             include_withheld: None,
+            enabled_and_disabled: Vec::new(),
+            extended_over_disable_all: Vec::new(),
+            sections_over_disable_all: Vec::new(),
             respect_gitignore: SourcedValue::new(true, ConfigSource::Default),
             line_length: SourcedValue::new(LineLength::default(), ConfigSource::Default),
             output_format: None,
@@ -246,6 +258,9 @@ impl SourcedGlobalConfig {
             exclude,
             include,
             include_withheld: _,
+            enabled_and_disabled: _,
+            extended_over_disable_all: _,
+            sections_over_disable_all: _,
             respect_gitignore,
             line_length,
             output_format,
@@ -260,7 +275,8 @@ impl SourcedGlobalConfig {
             editorconfig,
         } = self;
         // `include_withheld` describes `include` rather than being a setting of
-        // its own, so it is covered by the `include` check.
+        // its own, so it is covered by the `include` check. The three lists of
+        // conflicts describe the rule lists in the same way.
         output_format.is_none()
             && cache_dir.is_none()
             && [
