@@ -414,11 +414,18 @@ fn drop_null(schema: &mut Value) {
 /// the description, and into a list that an editor completes from. Every other spelling
 /// the parser takes stays valid: the aliases of a derived enum join the list, and what a
 /// hand-written parser normalizes (case, `-` for `_`, surrounding space) becomes a
-/// pattern beside it.
+/// pattern beside it. A schema that already has that shape is left as its rule wrote it.
 fn publish_spellings(schema: &mut Value, probe: &dyn Fn(&str) -> SpellingProbe) {
     let Some(map) = schema.as_object_mut() else {
         return;
     };
+    if let Some(Value::Array(alternatives)) = map.get("anyOf")
+        && alternatives
+            .iter()
+            .any(|alternative| alternative.get("pattern").is_some())
+    {
+        return;
+    }
     let Some(spellings) = enumerated_spellings(map) else {
         for_each_subschema(map, &mut |nested| publish_spellings(nested, probe));
         return;

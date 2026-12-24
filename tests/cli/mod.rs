@@ -9,6 +9,7 @@ mod cli_cache_flavor_test;
 mod cli_code_block_tool_modes_test;
 mod cli_config_override_test;
 mod cli_config_test;
+mod cli_config_value_warnings_test;
 mod cli_definition_list_tab_item_test;
 mod cli_disable_all_test;
 mod cli_docs_project_flavor_test;

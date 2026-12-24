@@ -3477,8 +3477,24 @@
       "type": "object",
       "properties": {
         "style": {
-          "description": "The style for horizontal rules (default: \"consistent\")\nCan be \"---\", \"***\", \"___\", \"- - -\", \"* * *\", \"_ _ _\", or \"consistent\"",
+          "description": "The divider to use throughout, written as it appears in the document, or\n`consistent` (default) for the one the document already uses most.",
           "type": "string",
+          "anyOf": [
+            {
+              "enum": [
+                "consistent",
+                "---",
+                "***",
+                "___",
+                "- - -",
+                "* * *",
+                "_ _ _"
+              ]
+            },
+            {
+              "pattern": "^\\s*(?:[Cc][Oo][Nn][Ss][Ii][Ss][Tt][Ee][Nn][Tt]|-{3,}|\\*{3,}|_{3,}|-(?:[ \\t]+-){2,}|\\*(?:[ \\t]+\\*){2,}|_(?:[ \\t]+_){2,})?\\s*$"
+            }
+          ],
           "default": "consistent"
         },
         "severity": {
