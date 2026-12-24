@@ -70,6 +70,7 @@ pub mod lint_context;
 pub mod markdownlint_config;
 mod mdx_parser;
 pub mod merge_conflict;
+mod output_format;
 pub mod profiling;
 pub mod rule;
 pub mod unused_assets;

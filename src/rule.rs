@@ -361,6 +361,13 @@ pub trait Rule: DynClone + Send + Sync {
         None
     }
 
+    /// Whether this rule's config section loads with `key = spelling`, for the
+    /// published schema. `None` for a rule without a typed section.
+    #[doc(hidden)]
+    fn probe_config_spelling(&self, _key: &str, _spelling: &str) -> Option<crate::rule_config_serde::SpellingProbe> {
+        None
+    }
+
     /// Returns config key aliases for this rule
     /// This allows rules to accept alternative config key names for backwards compatibility
     fn config_aliases(&self) -> Option<std::collections::HashMap<String, String>> {

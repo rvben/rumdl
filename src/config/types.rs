@@ -897,7 +897,7 @@ pub struct GlobalConfig {
     #[serde(default, alias = "line_length")]
     pub line_length: LineLength,
 
-    /// Output format for linting results (e.g., "text", "json", "pylint", etc.)
+    /// Output format for linting results, in any case.
     #[serde(skip_serializing_if = "Option::is_none", alias = "output_format")]
     #[schemars(extend("default" = "text"))]
     pub output_format: Option<String>,

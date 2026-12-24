@@ -291,6 +291,91 @@ pub fn config_json_schema_named<T: schemars::JsonSchema>(name: &str) -> Option<(
     Some((name.to_string(), value))
 }
 
+/// What a rule's own deserializer says about one spelling of an option value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SpellingProbe {
+    /// Whether the rule's config section loads with this spelling.
+    pub accepted: bool,
+    /// The variants the option declares, `#[serde(alias)]` spellings included, when
+    /// a derived `Deserialize` reads the value. A hand-written parser reads a string
+    /// and declares nothing.
+    pub variants: Option<&'static [&'static str]>,
+}
+
+/// Loads `T` from a section that holds only `key = spelling`.
+///
+/// The published schema asks the loader which spellings it takes instead of keeping a
+/// second list. An option that wants a list receives one with `spelling` as its only
+/// entry.
+pub fn probe_spelling<T: RuleConfig>(key: &str, spelling: &str) -> SpellingProbe {
+    let variants = std::cell::Cell::new(None);
+    let value = ProbeValue {
+        spelling,
+        variants: &variants,
+    };
+    let section = serde::de::value::MapDeserializer::new(std::iter::once((key, value)));
+    let accepted = T::deserialize(section).is_ok();
+    SpellingProbe {
+        accepted,
+        variants: variants.get(),
+    }
+}
+
+/// The deserializer behind [`probe_spelling`]: a string that notes the variants a
+/// derived enum asks for.
+#[derive(Clone, Copy)]
+struct ProbeValue<'a> {
+    spelling: &'a str,
+    variants: &'a std::cell::Cell<Option<&'static [&'static str]>>,
+}
+
+impl<'de> serde::de::IntoDeserializer<'de, serde::de::value::Error> for ProbeValue<'_> {
+    type Deserializer = Self;
+
+    fn into_deserializer(self) -> Self {
+        self
+    }
+}
+
+impl<'de> serde::Deserializer<'de> for ProbeValue<'_> {
+    type Error = serde::de::value::Error;
+
+    fn deserialize_any<V: serde::de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        visitor.visit_str(self.spelling)
+    }
+
+    fn deserialize_option<V: serde::de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        visitor.visit_some(self)
+    }
+
+    fn deserialize_newtype_struct<V: serde::de::Visitor<'de>>(
+        self,
+        _name: &'static str,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        visitor.visit_newtype_struct(self)
+    }
+
+    fn deserialize_seq<V: serde::de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        visitor.visit_seq(serde::de::value::SeqDeserializer::new(std::iter::once(self)))
+    }
+
+    fn deserialize_enum<V: serde::de::Visitor<'de>>(
+        self,
+        _name: &'static str,
+        variants: &'static [&'static str],
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        self.variants.set(Some(variants));
+        visitor.visit_enum(serde::de::value::StrDeserializer::new(self.spelling))
+    }
+
+    serde::forward_to_deserialize_any! {
+        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string bytes byte_buf
+        unit unit_struct tuple tuple_struct map struct identifier ignored_any
+    }
+}
+
 /// Removes `format` values that JSON Schema does not define.
 ///
 /// `schemars` writes `format: "uint"` for a `usize` and `format: "uint8"` for a `u8`.
@@ -373,6 +458,12 @@ macro_rules! impl_rule_config_schema {
 
         fn config_json_schema(&self) -> Option<(String, serde_json::Value)> {
             $crate::rule_config_serde::config_json_schema_for::<$config_ty>()
+        }
+
+        fn probe_config_spelling(&self, key: &str, spelling: &str) -> Option<$crate::rule_config_serde::SpellingProbe> {
+            Some($crate::rule_config_serde::probe_spelling::<$config_ty>(
+                key, spelling,
+            ))
         }
     };
 }

@@ -20,17 +20,34 @@ use std::sync::Arc;
 /// One boundary: the files in `source` must not link to the targets in `deny`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default, schemars::JsonSchema)]
 #[serde(default, rename_all = "kebab-case")]
+#[schemars(transform = require_source_and_deny)]
 pub struct BoundaryConfig {
     /// Globs for the files whose links the boundary checks, relative to the
     /// project root. The same dialect as `per-file-flavor`.
+    #[schemars(length(min = 1))]
     pub source: Vec<String>,
     /// Globs for the link targets that the source files must not link to,
     /// relative to the project root. A link to a directory matches the
     /// directory and the files below it.
+    #[schemars(length(min = 1))]
     pub deny: Vec<String>,
     /// Why the boundary exists. The warning shows it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+}
+
+/// `serde` fills a missing `source` or `deny` with an empty list, and a boundary with an
+/// empty list is not applied. The schema asks for both and offers no default.
+fn require_source_and_deny(schema: &mut schemars::Schema) {
+    let required = ["source", "deny"];
+    schema.insert("required".to_string(), serde_json::json!(required));
+    if let Some(properties) = schema.get_mut("properties").and_then(serde_json::Value::as_object_mut) {
+        for key in required {
+            if let Some(property) = properties.get_mut(key).and_then(serde_json::Value::as_object_mut) {
+                property.remove("default");
+            }
+        }
+    }
 }
 
 /// Configuration for MD102.
