@@ -206,7 +206,9 @@ pub use md023_heading_start_left::MD023HeadingStartLeft;
 mod md057_existing_relative_links;
 
 pub use md057_existing_relative_links::{AbsoluteLinksOption, MD057Config, MD057ExistingRelativeLinks};
-pub use md057_existing_relative_links::{DocumentLinks, LinkResolution, LinkResolver, TargetOrigin};
+pub use md057_existing_relative_links::{
+    DocumentLinks, LinkResolution, LinkResolver, TargetOrigin, begin_resolution_scope,
+};
 
 use crate::rule::Rule;
 

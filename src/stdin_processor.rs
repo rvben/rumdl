@@ -6,7 +6,7 @@ use rumdl_lib::config as rumdl_config;
 use rumdl_lib::exit_codes::exit;
 use rumdl_lib::lint_context::LinkTargetPolicy;
 use rumdl_lib::rule::{LintWarning, Rule, Severity};
-use rumdl_lib::rules::{LinkResolution, LinkResolver};
+use rumdl_lib::rules::{LinkResolution, LinkResolver, begin_resolution_scope};
 use rumdl_lib::workspace_index::{
     FileIndex, WorkspaceIndex, link_target_candidates, normalize_relative_path, workspace_key,
 };
@@ -92,6 +92,7 @@ fn cross_file_warnings(
     };
 
     let resolver = LinkResolver::from_config(config);
+    let _resolution_scope = begin_resolution_scope();
     let document_links = resolver.for_document(file_path);
     let follow_comment_links = rumdl_lib::rules::md051_link_fragments::reads_comment_links(config);
     for link in &file_index.cross_file_links {
