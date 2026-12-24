@@ -14,12 +14,12 @@ use crate::lint_context::{ParsedListBlock, ParsedListBlocks, ParsedListItem};
 use crate::rule::{Fix, LintError, LintResult, LintWarning, Rule, RuleCategory, Severity};
 // No regex patterns needed for this rule
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use toml;
 
 /// Type alias for parent content column groups, keyed by (parent_col, is_ordered).
 /// Used by `group_by_parent_content_column` to separate ordered and unordered items.
-type ParentContentGroups<'a> = HashMap<(usize, bool), Vec<(usize, usize, &'a crate::lint_context::LineInfo)>>;
+type ParentContentGroups<'a> = BTreeMap<(usize, bool), Vec<(usize, usize, &'a crate::lint_context::LineInfo)>>;
 
 /// Rule MD005: Inconsistent indentation for list items at the same level
 #[derive(Clone, Default)]
@@ -528,7 +528,7 @@ impl MD005ListIndent {
             .map(|(ln, _, _, item)| (*ln, item.content_column()))
             .collect();
 
-        let mut parent_content_groups: ParentContentGroups<'a> = HashMap::new();
+        let mut parent_content_groups: ParentContentGroups<'a> = BTreeMap::new();
 
         for (line_num, indent, line_info) in group {
             let item_is_ordered = is_ordered_map.get(line_num).copied().unwrap_or(false);
@@ -848,8 +848,9 @@ impl MD005ListIndent {
             indent_to_level.insert(*indent, (level, *line_num));
         }
 
-        // Now group items by their level
-        let mut level_groups: HashMap<usize, Vec<(usize, usize, &crate::lint_context::LineInfo)>> = HashMap::new();
+        // Now group items by their level. The order of the warnings decides which
+        // fixes are kept when they cannot all be applied, so the groups are ordered.
+        let mut level_groups: BTreeMap<usize, Vec<(usize, usize, &crate::lint_context::LineInfo)>> = BTreeMap::new();
         for (line_num, indent, line_info, _) in &all_list_items {
             let level = level_map[line_num];
             level_groups
@@ -1031,6 +1032,28 @@ impl Rule for MD005ListIndent {
 mod tests {
     use super::*;
     use crate::lint_context::LintContext;
+
+    /// Hash maps are seeded per instance, so an order taken from one shows up as
+    /// a difference between runs in the same process.
+    const REPEATS: usize = 40;
+
+    #[test]
+    fn warnings_come_in_the_same_order_on_every_run() {
+        let cases = [
+            // One warning on each of three levels.
+            (" - a\n   - b\n    - c\n      - d\n       - e\n", vec![1, 3, 5]),
+            // Two warnings on one level, under parents of different widths.
+            ("1. a\n   - b\n    - c\n10. d\n    - e\n     - f\n", vec![3, 6]),
+        ];
+        let rule = MD005ListIndent::default();
+        for (content, expected) in cases {
+            for _ in 0..REPEATS {
+                let ctx = LintContext::new(content, crate::config::MarkdownFlavor::Standard, None);
+                let lines: Vec<usize> = rule.check(&ctx).unwrap().iter().map(|w| w.line).collect();
+                assert_eq!(lines, expected, "{content}");
+            }
+        }
+    }
 
     #[test]
     fn test_valid_unordered_list() {
