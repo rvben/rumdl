@@ -84,7 +84,7 @@ const OTHER_NAMES: &[&str] = &[
     "showFound",
 ];
 
-fn strip_jsonc_comments(content: &str) -> String {
+pub(crate) fn strip_jsonc_comments(content: &str) -> String {
     let mut result = String::with_capacity(content.len());
     let mut chars = content.chars().peekable();
     let mut in_string = false;

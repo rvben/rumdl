@@ -28,6 +28,7 @@ mod cli_inline_compact_directives_test;
 mod cli_inline_directives_test;
 mod cli_integration_tests;
 mod cli_issue_846_test;
+mod cli_json_config_test;
 mod cli_link_target_resolution_test;
 mod cli_list_item_heading_fix_test;
 mod cli_list_rules_removed_test;

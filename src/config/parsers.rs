@@ -862,6 +862,51 @@ fn parse_global_key(
     true
 }
 
+/// The settings in a JSON file with the layout of a `.rumdl.toml` file, which is what
+/// `rumdl import` and `rumdl config` write as JSON.
+///
+/// The `global` table tells such a file from a markdownlint config, which has no use for
+/// that key. The result is `None` for a markdownlint config and for anything else.
+pub(super) fn rumdl_json(path: &str, content: &str) -> Option<serde_json::Value> {
+    if !path.ends_with(".json") && !path.ends_with(".jsonc") {
+        return None;
+    }
+    let json: serde_json::Value =
+        serde_json::from_str(&crate::markdownlint_config::strip_jsonc_comments(content)).ok()?;
+    json.get("global")?.is_object().then_some(json)
+}
+
+/// The text of a `.rumdl.toml` file with the settings that [`rumdl_json`] found.
+pub(super) fn rumdl_json_as_toml(mut json: serde_json::Value) -> Result<String, String> {
+    prepare_for_toml(&mut json, "")?;
+    toml::to_string(&json).map_err(|e| e.to_string())
+}
+
+/// Leaves out settings that are `null`, which is how JSON says that they are not set. Anything
+/// else that TOML cannot hold is an error that names the setting.
+fn prepare_for_toml(value: &mut serde_json::Value, setting: &str) -> Result<(), String> {
+    match value {
+        serde_json::Value::Object(table) => {
+            table.retain(|_, value| !value.is_null());
+            for (key, value) in table {
+                let setting = if setting.is_empty() {
+                    key.clone()
+                } else {
+                    format!("{setting}.{key}")
+                };
+                prepare_for_toml(value, &setting)?;
+            }
+            Ok(())
+        }
+        serde_json::Value::Array(items) => items.iter_mut().try_for_each(|item| prepare_for_toml(item, setting)),
+        serde_json::Value::Null => Err(format!("'{setting}' contains null")),
+        serde_json::Value::Number(number) if number.is_u64() && !number.is_i64() => {
+            Err(format!("'{setting}' is a number that is too large"))
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Parses rumdl.toml / .rumdl.toml content.
 pub(super) fn parse_rumdl_toml(
     content: &str,

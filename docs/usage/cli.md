@@ -299,6 +299,9 @@ A setting that cannot be converted is left out and reported as a `[config warnin
 on stderr. That includes `ignores` in a markdownlint-cli2 file: add an
 [`exclude`](../global-settings.md#exclude) list for those files.
 
+rumdl does not look for a JSON file by itself. Name it with
+`--config rumdl-config.json`, or import to `.rumdl.toml` instead.
+
 **Options:**
 
 | Option            | Description                               |

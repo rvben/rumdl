@@ -225,6 +225,11 @@ fn an_import_into_pyproject_toml_keeps_the_meaning() {
     assert_import_keeps_the_meaning(&["--output", "pyproject.toml"], &[]);
 }
 
+#[test]
+fn an_import_as_json_keeps_the_meaning() {
+    assert_import_keeps_the_meaning(&["--format", "json"], &["--config", "rumdl-config.json"]);
+}
+
 /// rumdl skips the files in `ignores` as long as it reads the markdownlint-cli2 file itself.
 #[test]
 fn an_import_reports_ignores_it_leaves_out() {
@@ -243,4 +248,27 @@ fn an_import_reports_ignores_it_leaves_out() {
     assert!(import(".markdownlint-cli2.yaml", "ignores: vendor\n").contains("Not importing 'ignores'"));
     assert_eq!(import(".markdownlint-cli2.jsonc", r#"{"ignores": []}"#), "");
     assert_eq!(import(".markdownlint-cli2.yaml", "globs: ['**/*.md']\n"), "");
+}
+
+/// Without the table, rumdl would take the file for a markdownlint config.
+#[test]
+fn an_import_as_json_always_has_a_global_table() {
+    let dir = tempdir().unwrap();
+    for (config, expected) in [
+        ("{}", serde_json::json!({"global": {}})),
+        (
+            r#"{"MD013": {"tables": false}}"#,
+            serde_json::json!({"global": {}, "MD013": {"tables": false}}),
+        ),
+        (
+            r#"{"MD009": false}"#,
+            serde_json::json!({"global": {"disable": ["MD009"]}}),
+        ),
+    ] {
+        fs::write(dir.path().join("source.json"), config).unwrap();
+        let output = rumdl(dir.path(), &["import", "--dry-run", "--format", "json", "source.json"]);
+        let written: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(written, expected, "{config}");
+        assert_eq!(written.as_object().unwrap().keys().next().unwrap(), "global");
+    }
 }

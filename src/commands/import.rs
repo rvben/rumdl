@@ -142,7 +142,12 @@ fn generate_toml_output(fragment: &SourcedConfigFragment, is_pyproject: bool) ->
 }
 
 fn generate_json_output(fragment: &SourcedConfigFragment) -> String {
-    let mut json = serde_json::to_string_pretty(&sections(fragment)).unwrap_or_else(|e| {
+    let mut sections = sections(fragment);
+    // This table is what tells a rumdl config in JSON from a markdownlint config.
+    if !sections.contains_key("global") {
+        sections.shift_insert(0, "global".to_string(), IndexMap::new());
+    }
+    let mut json = serde_json::to_string_pretty(&sections).unwrap_or_else(|e| {
         eprintln!("{}: Failed to serialize to JSON: {}", "Error".red().bold(), e);
         exit::tool_error();
     });

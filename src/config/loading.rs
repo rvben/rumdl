@@ -786,6 +786,12 @@ fn load_config_with_extends(
             Some(f) => f,
             None => return Ok(()), // No [tool.rumdl] section
         }
+    } else if matches!(origin, ConfigOrigin::Direct)
+        && let Some(json) = parsers::rumdl_json(&path_str, &content)
+    {
+        let toml =
+            parsers::rumdl_json_as_toml(json).map_err(|e| ConfigError::ParseError(format!("{described}: {e}")))?;
+        parsers::parse_rumdl_toml(&toml, &path_str, chain_source, origin)?
     } else {
         parsers::parse_rumdl_toml(&content, &path_str, chain_source, origin)?
     };
@@ -831,6 +837,12 @@ fn load_config_with_extends(
     sourced_config.loaded_files.push(path_str);
 
     Ok(())
+}
+
+/// Whether the file at `path` holds rumdl's settings as JSON. A file that cannot be read
+/// does not: whoever loads it reports why.
+fn is_rumdl_json(path: &str) -> bool {
+    std::fs::read_to_string(path).is_ok_and(|content| parsers::rumdl_json(path, &content).is_some())
 }
 
 /// Whether a rule list contains the keyword that stands for every rule.
@@ -1218,16 +1230,6 @@ impl SourcedConfig<ConfigLoaded> {
             sourced_config.project_root = Some(project_root);
         }
 
-        // Known markdownlint config files
-        const MARKDOWNLINT_FILENAMES: &[&str] = &[
-            ".markdownlint-cli2.jsonc",
-            ".markdownlint-cli2.yaml",
-            ".markdownlint-cli2.yml",
-            ".markdownlint.json",
-            ".markdownlint.yaml",
-            ".markdownlint.yml",
-        ];
-
         if filename == "pyproject.toml" || filename == ".rumdl.toml" || filename == "rumdl.toml" {
             // Use extends-aware loading for rumdl TOML configs
             let mut chain = ExtendsChain::default();
@@ -1240,11 +1242,11 @@ impl SourcedConfig<ConfigLoaded> {
                 ConfigOrigin::Direct,
                 &FsConfigFiles,
             )?;
-        } else if MARKDOWNLINT_FILENAMES.contains(&filename)
-            || path_str.ends_with(".json")
-            || path_str.ends_with(".jsonc")
-            || path_str.ends_with(".yaml")
-            || path_str.ends_with(".yml")
+        } else if MARKDOWNLINT_CONFIG_FILES.contains(&filename)
+            || ([".json", ".jsonc", ".yaml", ".yml"]
+                .iter()
+                .any(|extension| path.ends_with(extension))
+                && !is_rumdl_json(path))
         {
             // Parse as markdownlint config (JSON/YAML) - no extends support. An explicit
             // config is standalone, so it inherits nothing from parent directories.
@@ -1263,7 +1265,7 @@ impl SourcedConfig<ConfigLoaded> {
             sourced_config.merge(fragment);
             sourced_config.loaded_files.extend(chain);
         } else {
-            // Try TOML with extends support
+            // TOML, or rumdl's settings as JSON, with extends support
             let mut chain = ExtendsChain::default();
             let chain_source = source_from_filename(filename);
             load_config_with_extends(

@@ -246,6 +246,7 @@ rumdl import .markdownlint.json --output .rumdl.toml
 
 - Native: `.rumdl.toml` (TOML, with JSON schema support)
 - Python projects: `pyproject.toml` with `[tool.rumdl]` section
+- JSON: the settings of `.rumdl.toml` in a [JSON file](configuration/index.md#json-files), named with `--config`
 - Markdownlint: Automatic compatibility mode
 
 ### 5. Editor Integration
