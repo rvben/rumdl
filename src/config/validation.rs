@@ -636,7 +636,7 @@ fn unknown_table_array_keys(
 /// Tries to make the path relative to the current working directory.
 /// If that fails, returns the original path unchanged. The result uses `/`
 /// separators for consistent output across platforms.
-pub(super) fn to_relative_display_path(path: &str) -> String {
+pub(crate) fn to_relative_display_path(path: &str) -> String {
     let file_path = Path::new(path);
 
     // Try to make relative to CWD

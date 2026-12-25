@@ -522,7 +522,7 @@ fn per_file_type_warning(
     format!("Expected {expected} for {section} pattern '{pattern}' in {display_path}, found {found}")
 }
 
-fn severity_warning(rule: &str, value: Option<&str>, found: &str, display_path: ConfigRef<'_>) -> String {
+pub(crate) fn severity_warning(rule: &str, value: Option<&str>, found: &str, display_path: ConfigRef<'_>) -> String {
     match value {
         Some(value) => {
             let value = display_path.quote(value);

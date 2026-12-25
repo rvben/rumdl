@@ -793,6 +793,124 @@ fn an_inline_problem_quotes_the_document_and_not_the_extended_config() {
     }
 }
 
+#[test]
+fn a_markdownlint_config_reports_what_it_cannot_use() {
+    for (config, expected) in [
+        (
+            r#"{"MD003": {"style": "bogus"}}"#,
+            "Invalid configuration for rule MD003",
+        ),
+        (
+            r#"{"MD003": {"style": null}}"#,
+            "Ignoring option 'style' for rule MD003 in .markdownlint.json",
+        ),
+        (
+            r#"{"MD003": {"severity": "loud"}}"#,
+            "Invalid severity 'loud' for rule MD003 in .markdownlint.json",
+        ),
+        (
+            r#"{"MD003": "yes"}"#,
+            "for rule MD003 in .markdownlint.json, found \"yes\"",
+        ),
+        (r#"{"MD003": null}"#, "found null. The rule is disabled"),
+        (r#"{"default": 1}"#, "for 'default' in .markdownlint.json, found 1"),
+        (
+            r#"{"MD003": {"enabled": 0}}"#,
+            "for option 'enabled' of rule MD003 in .markdownlint.json, found 0. The rule is disabled",
+        ),
+        (
+            r#"{"MD054": {"style": "inline"}}"#,
+            "Unknown option for rule MD054: style",
+        ),
+    ] {
+        let check = |extra: &[&str]| run("check", extra, ".markdownlint.json", config, "# Title\n").0;
+        let text = stderr(&check(&[]));
+        assert_eq!(text.matches(expected).count(), 1, "{config}\n{text}");
+        assert_eq!(text.lines().count(), 1, "{text}");
+        assert_eq!(stderr(&check(&["--silent"])), "", "{config}");
+        assert_eq!(check(&["--deny-config-warnings"]).status.code(), Some(2), "{config}");
+    }
+}
+
+#[test]
+fn a_usable_markdownlint_config_reports_nothing() {
+    let config = r#"{
+        "$schema": "https://example.com/schema.json", "extends": null, "default": true,
+        "MD001": "error", "MD003": {"style": "atx", "severity": "warning"}, "MD009": false,
+        "MD013": {"line_length": 90, "heading_line_length": 60, "code_block_line_length": 100, "stern": false}
+    }"#;
+    let (output, _) = run(
+        "check",
+        &["--deny-config-warnings"],
+        ".markdownlint.json",
+        config,
+        "# Title\n",
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(stderr(&output), "");
+}
+
+/// The settings do in rumdl what they do in markdownlint.
+#[test]
+fn a_markdownlint_config_applies_severities_and_length_limits() {
+    let doc = "# A heading that is quite long\n\nA paragraph that is just as long\n";
+    let rows = [
+        (
+            r#"{"default": false, "MD013": {"line_length": 80, "heading_line_length": 20}}"#,
+            1,
+        ),
+        (r#"{"default": false, "MD013": {"line_length": 80}}"#, 0),
+    ];
+    for (config, expected) in rows {
+        let (output, _) = run("check", &[], ".markdownlint.json", config, doc);
+        let found = String::from_utf8_lossy(&output.stdout).matches("[MD013]").count();
+        assert_eq!(found, expected, "{config}");
+    }
+
+    for (severity, code) in [("error", 1), ("warning", 0)] {
+        for setting in [format!("\"{severity}\""), format!("{{\"severity\": \"{severity}\"}}")] {
+            let config = format!("{{\"default\": false, \"MD009\": {setting}}}");
+            let (output, _) = run(
+                "check",
+                &["--fail-on", "error"],
+                ".markdownlint.json",
+                &config,
+                "# Title\n\nText \n",
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains("MD009"), "{config}");
+            assert_eq!(output.status.code(), Some(code), "{config}");
+        }
+    }
+}
+
+#[test]
+fn import_reports_what_it_leaves_out_and_keeps_severities() {
+    let dir = tempdir().unwrap();
+    let config = r#"{"MD001": "warning", "MD003": {"style": null}, "MD009": {"strict": true, "severity": "error"}}"#;
+    fs::write(dir.path().join("in.json"), config).unwrap();
+    let import = |format: &str| {
+        let output = Command::new(env!("CARGO_BIN_EXE_rumdl"))
+            .current_dir(dir.path())
+            .env_remove("RUST_LOG")
+            .args(["import", "--dry-run", "--format", format, "in.json"])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert_eq!(
+            stderr(&output).trim(),
+            "[config warning] Ignoring option 'style' for rule MD003 in in.json: its value is or contains null"
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let parsed: toml::Table = import("toml").parse().unwrap();
+    assert_eq!(parsed["MD001"]["severity"].as_str(), Some("warning"));
+    assert_eq!(parsed["MD009"]["severity"].as_str(), Some("error"));
+    assert_eq!(parsed["MD009"]["strict"].as_bool(), Some(true));
+    let parsed: serde_json::Value = serde_json::from_str(&import("json")).unwrap();
+    assert_eq!(parsed["MD001"]["severity"], "warning");
+    assert_eq!(parsed["MD009"]["severity"], "error");
+}
+
 /// A language server and what it sends to the client.
 struct Server {
     child: std::process::Child,

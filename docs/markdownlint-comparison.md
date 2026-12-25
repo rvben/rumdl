@@ -453,6 +453,10 @@ uvx rumdl check .
 rumdl discovers supported `.markdownlint.*` and `.markdownlint-cli2.*` files.
 The check does not edit Markdown or replace the configuration.
 
+A rule can be `true`, `false`, `"error"`, `"warning"`, or an object with options,
+`enabled` and `severity`, as in markdownlint. A value that rumdl cannot use is
+reported as a `[config warning]`, and `--deny-config-warnings` makes it fail the run.
+
 ### 3. Explain differences before suppressing them
 
 Compare both outputs on representative files. Check the

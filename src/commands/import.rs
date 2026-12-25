@@ -7,6 +7,7 @@ use std::path::Path;
 use clap::ValueEnum;
 
 use rumdl_lib::exit_codes::exit;
+use rumdl_lib::rule::Severity;
 
 #[derive(Clone, Default, ValueEnum)]
 pub enum Format {
@@ -30,6 +31,10 @@ pub fn handle_import(file: String, output: Option<String>, format: Format, dry_r
 
     // Convert to rumdl config format
     let fragment = ml_config.map_to_sourced_rumdl_config_fragment(Some(&file));
+
+    for warning in &fragment.load_warnings {
+        eprintln!("{} {warning}", rumdl_lib::utils::warning_label("config warning"));
+    }
 
     // Determine if we're outputting to pyproject.toml
     let is_pyproject = output
@@ -104,19 +109,17 @@ pub(crate) fn generate_toml_output(fragment: &rumdl_lib::config::SourcedConfigFr
 
     // Add rule-specific settings
     for (rule_name, rule_config) in &fragment.rules {
-        if !rule_config.values.is_empty() {
+        if !rule_config.values.is_empty() || rule_config.severity.is_some() {
             let display = fragment
                 .rule_display_names
                 .get(rule_name)
                 .map(String::as_str)
                 .unwrap_or(rule_name);
             output.push_str(&format!("[{section_prefix}{display}]\n"));
+            if let Some(severity) = &rule_config.severity {
+                output.push_str(&format!("severity = \"{}\"\n", severity_text(severity.value)));
+            }
             for (key, sourced_value) in &rule_config.values {
-                // Skip the generic "value" key if we have more specific keys
-                if key == "value" && rule_config.values.len() > 1 {
-                    continue;
-                }
-
                 format_toml_value_line(&mut output, key, &sourced_value.value);
             }
             output.push('\n');
@@ -128,6 +131,14 @@ pub(crate) fn generate_toml_output(fragment: &rumdl_lib::config::SourcedConfigFr
     let mut result = trimmed.to_string();
     result.push('\n');
     result
+}
+
+fn severity_text(severity: Severity) -> &'static str {
+    match severity {
+        Severity::Error => "error",
+        Severity::Warning => "warning",
+        Severity::Info => "info",
+    }
 }
 
 fn format_toml_value_line(output: &mut String, key: &str, value: &toml::Value) {
@@ -242,8 +253,11 @@ pub(crate) fn generate_json_output(fragment: &rumdl_lib::config::SourcedConfigFr
 
     // Add rule-specific settings
     for (rule_name, rule_config) in &fragment.rules {
-        if !rule_config.values.is_empty() {
+        if !rule_config.values.is_empty() || rule_config.severity.is_some() {
             let mut rule_obj = serde_json::Map::new();
+            if let Some(severity) = &rule_config.severity {
+                rule_obj.insert("severity".to_string(), severity_text(severity.value).into());
+            }
             for (key, sourced_value) in &rule_config.values {
                 if let Ok(json_value) = serde_json::to_value(&sourced_value.value) {
                     rule_obj.insert(key.clone(), json_value);

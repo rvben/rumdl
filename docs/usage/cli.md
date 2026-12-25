@@ -295,6 +295,8 @@ rumdl import --dry-run .markdownlint.json
 rumdl import --format json .markdownlint.yaml --output rumdl-config.json
 ```
 
+A value that cannot be converted is left out and reported as a `[config warning]` on stderr.
+
 **Options:**
 
 | Option            | Description                               |

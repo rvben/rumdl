@@ -44,6 +44,7 @@ pub mod schema_gen;
 pub use schema_gen::config_schema_json;
 
 mod parsers;
+pub(crate) use parsers::severity_warning;
 
 #[cfg(test)]
 mod tests;
