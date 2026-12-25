@@ -198,6 +198,9 @@ pub struct LinterConfig {
     /// Markdown flavor: "standard", "mkdocs", "mdx", "pandoc", "quarto", "obsidian", "kramdown", "azure_devops", "myst", "hugo", "mdg", or preview flavor "gh-aw"
     pub flavor: Option<String>,
 
+    /// Inline dollar math policy for MD013 reflow.
+    pub dollar_math: Option<String>,
+
     /// Rules allowed to apply fixes (if specified, only these rules are fixed)
     pub fixable: Option<Vec<String>>,
 
@@ -253,6 +256,13 @@ impl LinterConfig {
 
         // Apply flavor
         config.global.flavor = self.markdown_flavor();
+
+        if let Some(value) = self.dollar_math.as_deref() {
+            match value.parse() {
+                Ok(policy) => config.global.dollar_math = Some(policy),
+                Err(message) => warnings.push(message),
+            }
+        }
 
         // Apply fixable / unfixable
         if let Some(ref fixable) = self.fixable {
@@ -696,6 +706,7 @@ impl Linter {
             "unfixable": self.config.global.unfixable,
             "line_length": self.config.global.line_length.get(),
             "flavor": self.flavor.to_string(),
+            "dollar_math": self.config.global.dollar_math,
             "rules": rules_json
         })
         .to_string()
@@ -1052,6 +1063,38 @@ mod tests {
         let internal = config.to_config();
         assert!(internal.global.disable.contains(&"MD041".to_string()));
         assert_eq!(internal.global.line_length.get(), 100);
+    }
+
+    #[test]
+    fn dollar_math_reaches_sentence_reflow() {
+        let text = "It costs $5. Then it costs $10 more.\n";
+        for (policy, expected) in [
+            ("pandoc", "It costs $5.\nThen it costs $10 more.\n"),
+            ("arithmatex", "It costs $5.\nThen it costs $10 more.\n"),
+            ("any-pair-of-dollar-signs", text),
+        ] {
+            let config: LinterConfig = serde_json::from_value(serde_json::json!({
+                "enable": ["MD013"],
+                "dollar-math": policy,
+                "MD013": {"reflow": true, "reflow-mode": "sentence-per-line"}
+            }))
+            .unwrap();
+            let linter = Linter::from_linter_config(&config).unwrap();
+            assert_eq!(linter.fix(text, None), expected, "{policy}");
+            let reported: serde_json::Value = serde_json::from_str(&linter.get_config()).unwrap();
+            assert_eq!(reported["dollar_math"], policy);
+        }
+    }
+
+    #[test]
+    fn invalid_dollar_math_warns_and_keeps_the_flavor_default() {
+        let config = LinterConfig {
+            dollar_math: Some("unknown".to_string()),
+            ..Default::default()
+        };
+        let (internal, warnings) = config.to_config_with_warnings();
+        assert!(internal.global.dollar_math.is_none());
+        assert!(warnings.iter().any(|message| message.contains("dollar-math")));
     }
 
     #[test]

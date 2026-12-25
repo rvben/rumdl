@@ -863,6 +863,7 @@ fn test_wasm_config_parity_all_global_fields_wired() {
     config.global.flavor = rumdl_lib::config::MarkdownFlavor::MkDocs;
     config.global.fixable = vec!["MD009".to_string()];
     config.global.unfixable = vec!["MD033".to_string()];
+    config.global.dollar_math = Some(rumdl_lib::config::DollarMath::Pandoc);
 
     // Verify every field is set to what we expect (non-default)
     assert_eq!(config.global.disable, vec!["MD041".to_string()], "disable");
@@ -886,6 +887,7 @@ fn test_wasm_config_parity_all_global_fields_wired() {
     );
     assert_eq!(config.global.fixable, vec!["MD009".to_string()], "fixable");
     assert_eq!(config.global.unfixable, vec!["MD033".to_string()], "unfixable");
+    assert_eq!(config.global.dollar_math, Some(rumdl_lib::config::DollarMath::Pandoc));
 
     // filter_rules should respect enable_is_explicit + extend_enable
     let all = all_rules(&config);
