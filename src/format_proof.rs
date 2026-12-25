@@ -930,12 +930,14 @@ impl<'a> FormatProof<'a> {
                         facts.reject(&[23]);
                     }
                     let tail = body.trim_end();
-                    // A custom id can follow a closing ATX sequence.
-                    let without_id = tail
-                        .strip_suffix('}')
-                        .and_then(|t| t.rfind("{#").map(|i| t[..i].trim_end()))
-                        .unwrap_or(tail);
-                    if without_id.ends_with('#') {
+                    // A custom id can follow a closing ATX sequence. The id
+                    // can itself contain `{#`, so try every possible start.
+                    let closes_before_id = tail.strip_suffix('}').is_some_and(|before| {
+                        before
+                            .match_indices("{#")
+                            .any(|(start, _)| before[..start].trim_end().ends_with('#'))
+                    });
+                    if tail.ends_with('#') || closes_before_id {
                         // Closing ATX syntax is uncommon and has independent
                         // source-spacing rules. Let those rules settle it.
                         facts.reject(&[3, 20, 21, 26]);
@@ -1779,6 +1781,27 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn closing_sequence_before_a_custom_id_keeps_native_spacing_analysis() {
+        for id in ["{#id}", "{#a{#b}", "{#{#b}"] {
+            for heading in ["#  Title #", "# Title  #", "# {#a  #"] {
+                let source = format!("{heading} {id}\n");
+                assert!(
+                    !NativeFormatPolicy::new(21).proven(&FormatProof::analyze(&source, MarkdownFlavor::Standard)),
+                    "{source}"
+                );
+                assert_proofs(&source);
+            }
+        }
+        for source in ["# Title {#id}\n", "# Title {#a{#b}\n", "# Title {#a} {#b}\n"] {
+            assert!(
+                NativeFormatPolicy::new(21).proven(&FormatProof::analyze(source, MarkdownFlavor::Standard)),
+                "{source}"
+            );
+            assert_proofs(source);
         }
     }
 
