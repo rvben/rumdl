@@ -91,8 +91,18 @@ fn resolve_cache_directory(
         }
     };
 
-    // Skipping an unusable value could empty a cache the user did not name.
     let unusable = apply_overrides(&mut sourced, inline_overrides);
+
+    // A value a config file could not contribute has the same effect here as it
+    // has on `check`, which fills the cache at the location this resolves to. One
+    // that an inline value replaces has none.
+    let problems = rumdl_config::validate_config_sourced(&sourced, rumdl_config::default_registry());
+    let problems = problems.iter().map(|warning| &warning.message);
+    for message in sourced.discovery_warnings.iter().chain(problems) {
+        eprintln!("{} {message}", rumdl_lib::utils::warning_label("config warning"));
+    }
+
+    // Skipping an unusable value could empty a cache the user did not name.
     if !unusable.is_empty() {
         for message in unusable {
             eprintln!("{}: {message}", "Nothing cleaned".red().bold());

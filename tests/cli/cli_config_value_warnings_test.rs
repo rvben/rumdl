@@ -911,6 +911,70 @@ fn import_reports_what_it_leaves_out_and_keeps_severities() {
     assert_eq!(parsed["MD009"]["severity"], "error");
 }
 
+/// `clean` empties the cache that `check` fills under the same config, and says
+/// what in that config it could not use.
+#[test]
+fn clean_reports_a_config_value_it_cannot_use() {
+    for (config, expected) in [
+        ("cache-dir = 2026\n", "'cache-dir'"),
+        ("[MD035]\nstyle = \"dash\"\n", "Invalid configuration for rule MD035"),
+        ("cach-dir = \"other\"\n", "cach-dir"),
+    ] {
+        let dir = tempdir().unwrap();
+        fs::write(dir.path().join(".rumdl.toml"), config).unwrap();
+        fs::write(dir.path().join("doc.md"), "# Title\n").unwrap();
+        let run = |args: &[&str]| {
+            Command::new(env!("CARGO_BIN_EXE_rumdl"))
+                .current_dir(dir.path())
+                .env_remove("RUST_LOG")
+                .env_remove("RUMDL_CACHE_DIR")
+                .args(args)
+                .output()
+                .unwrap()
+        };
+        run(&["check", "."]);
+        assert!(dir.path().join(".rumdl_cache").exists(), "{config}");
+        let output = run(&["clean"]);
+        let text = stderr(&output);
+        assert!(output.status.success(), "{config}\n{text}");
+        assert_eq!(text.matches("[config warning]").count(), 1, "{config}\n{text}");
+        assert!(text.contains(expected), "{config}\n{text}");
+        assert!(!dir.path().join(".rumdl_cache").exists(), "{config}");
+    }
+}
+
+/// A value that `--config` replaces is not in use, and one that it sets is.
+#[test]
+fn clean_reads_the_config_together_with_the_inline_values() {
+    for (style, inline, expected) in [
+        ("dash", "---", 0),
+        ("---", "dash", 1),
+        ("dash", "consistent", 0),
+        ("---", "***", 0),
+    ] {
+        let dir = tempdir().unwrap();
+        fs::write(
+            dir.path().join(".rumdl.toml"),
+            format!("[MD035]\nstyle = \"{style}\"\n"),
+        )
+        .unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_rumdl"))
+            .current_dir(dir.path())
+            .env_remove("RUST_LOG")
+            .env_remove("RUMDL_CACHE_DIR")
+            .args(["clean", "--config", &format!("MD035.style = \"{inline}\"")])
+            .output()
+            .unwrap();
+        let text = stderr(&output);
+        assert!(output.status.success(), "{style} {inline}\n{text}");
+        assert_eq!(
+            text.matches("Invalid configuration for rule MD035").count(),
+            expected,
+            "{style} {inline}\n{text}"
+        );
+    }
+}
+
 /// A language server and what it sends to the client.
 struct Server {
     child: std::process::Child,
