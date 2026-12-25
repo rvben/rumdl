@@ -1300,3 +1300,21 @@ fn an_html_block_opened_on_a_marker_line_keeps_its_body() {
         }
     }
 }
+
+/// The spaces after a nested marker on one line (`- -  foo`) set the column the
+/// inner item's content starts at, so a code block indented under it keeps its
+/// text only while they stay.
+#[test]
+fn the_spaces_after_a_nested_marker_keep_the_code_below_it() {
+    for source in [
+        "# T\n\n- -  foo\n\n         code\n",
+        "# T\n\n> - -  foo\n>\n>          code\n",
+    ] {
+        assert_eq!(stable(source, &[]), source);
+    }
+    // MD030 moves the content and the lines below it together.
+    assert_eq!(
+        stable("# T\n\n1. -  foo\n\n          code\n", &[]),
+        "# T\n\n1. - foo\n\n         code\n"
+    );
+}

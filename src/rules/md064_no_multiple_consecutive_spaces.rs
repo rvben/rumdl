@@ -143,24 +143,23 @@ impl MD064NoMultipleConsecutiveSpaces {
             line[..match_start].trim_start()
         };
 
-        // Unordered list markers: *, -, +
-        if before_text == "*" || before_text == "-" || before_text == "+" {
+        // The markers of every list item the line opens, outermost first: `-`,
+        // `1.` or `- -` and `1. -` for items nested on one line. The spaces
+        // after the last marker set where that item's content starts, which the
+        // item's continuation lines are aligned to, so removing one moves the
+        // content away from them. MD030 owns those spaces.
+        !before_text.is_empty() && before_text.split_ascii_whitespace().all(Self::is_list_marker)
+    }
+
+    /// Whether `token` is a list marker: `*`, `-`, `+`, or one to nine digits
+    /// followed by `.` or `)`.
+    fn is_list_marker(token: &str) -> bool {
+        if matches!(token, "*" | "-" | "+") {
             return true;
         }
-
-        // Ordered list markers: digits followed by . or )
-        // Examples: "1.", "2)", "10.", "123)"
-        if before_text.len() >= 2 {
-            let last_char = before_text.chars().last().unwrap();
-            if last_char == '.' || last_char == ')' {
-                let prefix = &before_text[..before_text.len() - 1];
-                if !prefix.is_empty() && prefix.chars().all(|c| c.is_ascii_digit()) {
-                    return true;
-                }
-            }
-        }
-
-        false
+        token
+            .strip_suffix(['.', ')'])
+            .is_some_and(|digits| (1..=9).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit()))
     }
 
     /// Check if the match is immediately after a blockquote marker (handled by MD027)
@@ -947,6 +946,33 @@ Normal paragraph.
         let ctx = LintContext::new(content, crate::config::MarkdownFlavor::Standard, None);
         let result = rule.check(&ctx).unwrap();
         assert!(result.is_empty());
+    }
+
+    #[test]
+    fn test_skip_spaces_after_nested_list_markers() {
+        let rule = MD064NoMultipleConsecutiveSpaces::new();
+
+        // The spaces after the inner marker of items nested on one line set the
+        // inner item's content column, which MD030 owns.
+        for content in [
+            "- -  foo\n\n         code\n",
+            "1. -  foo\n",
+            "- 1.  foo\n",
+            "* + -  foo\n",
+            "> - -  foo\n",
+        ] {
+            let ctx = LintContext::new(content, crate::config::MarkdownFlavor::Standard, None);
+            let result = rule.check(&ctx).unwrap();
+            assert!(result.is_empty(), "{content:?}: {result:?}");
+            assert_eq!(rule.fix(&ctx).unwrap(), content);
+        }
+
+        // Spaces in the content after the markers are still flagged, and text
+        // before a dash is no marker.
+        for content in ["- -  foo  bar\n", "a -  foo\n"] {
+            let ctx = LintContext::new(content, crate::config::MarkdownFlavor::Standard, None);
+            assert_eq!(rule.check(&ctx).unwrap().len(), 1, "{content:?}");
+        }
     }
 
     #[test]
