@@ -116,6 +116,28 @@
       },
       "default": []
     },
+    "dollar-math": {
+      "description": "How `$...$` inline math is recognized where a rule must keep a math span unbroken\n(for example MD013 reflow): `any-pair-of-dollar-signs`, `pandoc` or `arithmatex`.\nWhen unset, every flavor uses `any-pair-of-dollar-signs`, the long-standing behavior.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/DollarMath"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "dollar_math": {
+      "description": "How `$...$` inline math is recognized where a rule must keep a math span unbroken\n(for example MD013 reflow): `any-pair-of-dollar-signs`, `pandoc` or `arithmatex`.\nWhen unset, every flavor uses `any-pair-of-dollar-signs`, the long-standing behavior.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/DollarMath"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
     "extend-disable": {
       "description": "Additional rules to disable on top of the base set (additive).\nThe keyword \"ALL\" disables every rule.",
       "type": "array",
@@ -1563,6 +1585,17 @@
           "$ref": "#/$defs/MarkdownFlavor",
           "default": "standard"
         },
+        "dollar-math": {
+          "description": "How `$...$` inline math is recognized where a rule must keep a math span unbroken\n(for example MD013 reflow): `any-pair-of-dollar-signs`, `pandoc` or `arithmatex`.\nWhen unset, every flavor uses `any-pair-of-dollar-signs`, the long-standing behavior.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DollarMath"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "force-exclude": {
           "description": "\\[DEPRECATED\\] Whether to enforce exclude patterns for explicitly passed paths.\nThis option is deprecated as of v0.0.156 and has no effect.\nExclude patterns are now always respected, even for explicitly provided files.\nThis prevents duplication between rumdl config and tool configs like pre-commit.",
           "type": "boolean",
@@ -1652,6 +1685,14 @@
         {
           "pattern": "^(?:[Nn][Oo][Nn][Ee])?$"
         }
+      ]
+    },
+    "DollarMath": {
+      "type": "string",
+      "enum": [
+        "any-pair-of-dollar-signs",
+        "pandoc",
+        "arithmatex"
       ]
     },
     "CodeBlockToolsConfig": {

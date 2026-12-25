@@ -920,6 +920,7 @@ impl SourcedConfig<ConfigLoaded> {
         self.global.fixable.merge_from(fragment.global.fixable);
         self.global.unfixable.merge_from(fragment.global.unfixable);
         self.global.flavor.merge_from(fragment.global.flavor);
+        self.global.dollar_math.merge_from(fragment.global.dollar_math);
         self.global.force_exclude.merge_from(fragment.global.force_exclude);
         self.global.editorconfig.merge_from(fragment.global.editorconfig);
 
@@ -1968,6 +1969,7 @@ impl From<SourcedGlobalConfig> for GlobalConfig {
             fixable: sourced.fixable.value,
             unfixable: sourced.unfixable.value,
             flavor: sourced.flavor.value,
+            dollar_math: sourced.dollar_math.value,
             force_exclude: sourced.force_exclude.value,
             cache_dir: sourced.cache_dir.map(|v| v.value),
             cache: sourced.cache.value,

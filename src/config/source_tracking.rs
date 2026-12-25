@@ -3,7 +3,7 @@ use indexmap::IndexMap;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::marker::PhantomData;
 
-use super::flavor::{ConfigLoaded, MarkdownFlavor};
+use super::flavor::{ConfigLoaded, DollarMath, MarkdownFlavor};
 
 /// Configuration source with clear precedence hierarchy.
 ///
@@ -149,6 +149,7 @@ pub struct SourcedGlobalConfig {
     pub fixable: SourcedValue<Vec<String>>,
     pub unfixable: SourcedValue<Vec<String>>,
     pub flavor: SourcedValue<MarkdownFlavor>,
+    pub dollar_math: SourcedValue<Option<DollarMath>>,
     pub force_exclude: SourcedValue<bool>,
     pub cache_dir: Option<SourcedValue<String>>,
     pub cache: SourcedValue<bool>,
@@ -174,6 +175,7 @@ impl Default for SourcedGlobalConfig {
             fixable: SourcedValue::new(Vec::new(), ConfigSource::Default),
             unfixable: SourcedValue::new(Vec::new(), ConfigSource::Default),
             flavor: SourcedValue::new(MarkdownFlavor::default(), ConfigSource::Default),
+            dollar_math: SourcedValue::new(None, ConfigSource::Default),
             force_exclude: SourcedValue::new(false, ConfigSource::Default),
             cache_dir: None,
             cache: SourcedValue::new(true, ConfigSource::Default),
@@ -267,6 +269,7 @@ impl SourcedGlobalConfig {
             fixable,
             unfixable,
             flavor,
+            dollar_math,
             force_exclude,
             cache_dir,
             cache,
@@ -294,6 +297,7 @@ impl SourcedGlobalConfig {
             && respect_gitignore.source == ConfigSource::Default
             && line_length.source == ConfigSource::Default
             && flavor.source == ConfigSource::Default
+            && dollar_math.source == ConfigSource::Default
             && force_exclude.source == ConfigSource::Default
             && cache.source == ConfigSource::Default
             && editorconfig.source == ConfigSource::Default

@@ -823,6 +823,7 @@ fn test_wasm_config_parity_all_global_fields_wired() {
         fixable,
         unfixable,
         enable_is_explicit,
+        dollar_math,
         // Filesystem-only fields (not relevant for WASM single-string linting)
         exclude: _,
         include: _,
@@ -848,6 +849,7 @@ fn test_wasm_config_parity_all_global_fields_wired() {
     assert_eq!(flavor, rumdl_lib::config::MarkdownFlavor::Standard);
     assert!(fixable.is_empty());
     assert!(unfixable.is_empty());
+    assert!(dollar_math.is_none());
     assert!(!enable_is_explicit);
 
     // Now construct a Config with every WASM-relevant field set to non-default values

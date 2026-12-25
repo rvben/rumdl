@@ -23,26 +23,27 @@ order. These settings control file selection, rule enablement, and general linti
 
 ## Quick Reference
 
-| Setting                                   | Type       | Default        | Description                               |
-| ----------------------------------------- | ---------- | -------------- | ----------------------------------------- |
-| [`extends`](#extends)                     | `string`   | not set        | Inherit settings from another config file |
-| [`enable`](#enable)                       | `string[]` | not set        | Enable only specific rules                |
-| [`disable`](#disable)                     | `string[]` | `[]`           | Disable specific rules                    |
-| [`extend-enable`](#extend-enable)         | `string[]` | `[]`           | Additional rules to enable (additive)     |
-| [`extend-disable`](#extend-disable)       | `string[]` | `[]`           | Additional rules to disable (additive)    |
-| [`fixable`](#fixable)                     | `string[]` | `[]`           | Limit which rules may apply fixes         |
-| [`unfixable`](#unfixable)                 | `string[]` | `[]`           | Prevent fixes from specific rules         |
-| [`per-file-ignores`](#per-file-ignores)   | `table`    | `{}`           | Disable specific rules for specific files |
-| [`exclude`](#exclude)                     | `string[]` | `[]`           | Files/directories to exclude              |
-| [`include`](#include)                     | `string[]` | `[]`           | Files/directories to include              |
-| [`respect-gitignore`](#respect-gitignore) | `boolean`  | `true`         | Respect .gitignore files                  |
-| [`line-length`](#line-length)             | `integer`  | `80`           | Default line length for rules             |
-| [`flavor`](#flavor)                       | `string`   | `"standard"`   | Markdown flavor to use                    |
-| [`per-file-flavor`](#per-file-flavor)     | `table`    | `{}`           | Per-file flavor overrides                 |
-| [`output-format`](#output-format)         | `string`   | `"text"`       | Output format for linting results         |
-| [`cache`](#cache)                         | `boolean`  | `true`         | Enable result caching                     |
-| [`cache-dir`](#cache-dir)                 | `string`   | `.rumdl_cache` | Directory for cache files                 |
-| [`editorconfig`](#editorconfig)           | `boolean`  | `false`        | Read settings from `.editorconfig` files  |
+| Setting                                   | Type       | Default                      | Description                               |
+| ----------------------------------------- | ---------- | ---------------------------- | ----------------------------------------- |
+| [`extends`](#extends)                     | `string`   | not set                      | Inherit settings from another config file |
+| [`enable`](#enable)                       | `string[]` | not set                      | Enable only specific rules                |
+| [`disable`](#disable)                     | `string[]` | `[]`                         | Disable specific rules                    |
+| [`extend-enable`](#extend-enable)         | `string[]` | `[]`                         | Additional rules to enable (additive)     |
+| [`extend-disable`](#extend-disable)       | `string[]` | `[]`                         | Additional rules to disable (additive)    |
+| [`fixable`](#fixable)                     | `string[]` | `[]`                         | Limit which rules may apply fixes         |
+| [`unfixable`](#unfixable)                 | `string[]` | `[]`                         | Prevent fixes from specific rules         |
+| [`per-file-ignores`](#per-file-ignores)   | `table`    | `{}`                         | Disable specific rules for specific files |
+| [`exclude`](#exclude)                     | `string[]` | `[]`                         | Files/directories to exclude              |
+| [`include`](#include)                     | `string[]` | `[]`                         | Files/directories to include              |
+| [`respect-gitignore`](#respect-gitignore) | `boolean`  | `true`                       | Respect .gitignore files                  |
+| [`line-length`](#line-length)             | `integer`  | `80`                         | Default line length for rules             |
+| [`flavor`](#flavor)                       | `string`   | `"standard"`                 | Markdown flavor to use                    |
+| [`per-file-flavor`](#per-file-flavor)     | `table`    | `{}`                         | Per-file flavor overrides                 |
+| [`dollar-math`](#dollar-math)             | `string`   | `"any-pair-of-dollar-signs"` | Which `$...$` spans count as inline math  |
+| [`output-format`](#output-format)         | `string`   | `"text"`                     | Output format for linting results         |
+| [`cache`](#cache)                         | `boolean`  | `true`                       | Enable result caching                     |
+| [`cache-dir`](#cache-dir)                 | `string`   | `.rumdl_cache`               | Directory for cache files                 |
+| [`editorconfig`](#editorconfig)           | `boolean`  | `false`                      | Read settings from `.editorconfig` files  |
 
 ## Configuration Examples
 
@@ -1117,6 +1118,33 @@ Specifies Markdown flavors for specific files or file patterns. This allows diff
 "examples/**/*.md" = "standard"
 ".github/workflows/**/*.md" = "gh-aw"
 ```
+
+### `dollar-math`
+
+**Type**: `string`
+**Default**: `"any-pair-of-dollar-signs"` (for every flavor)
+**CLI Equivalent**: None (configuration file only)
+
+Chooses which `$...$` spans rumdl treats as inline math. Math is unbreakable, so MD013 does not wrap it. Markdown dialects disagree on the rule, and CommonMark has none.
+
+```toml
+[global]
+dollar-math = "pandoc"  # "$5 to $10" is prose, "$x^2$" is still math
+```
+
+**Values**:
+
+- `"any-pair-of-dollar-signs"` (default): any two single `$` on a line enclose math. `$5 to $10` is read as one math span, which is the behavior of earlier releases.
+- `"pandoc"`: the [Pandoc `tex_math_dollars`](https://pandoc.org/MANUAL.html#extension-tex_math_dollars) rule.
+  The opening `$` must not be followed by whitespace.
+  The closing `$` must not be preceded by whitespace and must not be followed by a digit. Currency such as `$5 to $10` stays prose and can be wrapped.
+- `"arithmatex"`: the Python-Markdown `pymdownx.arithmatex` `smart_dollar` rule. The same whitespace rules as `"pandoc"`, without the digit rule on the closing `$`.
+
+**Behavior**:
+
+- Setting this changes no flavor's default. Unset, every flavor behaves as `"any-pair-of-dollar-signs"`.
+- It affects how MD013 measures and reflows paragraphs. Other rules that skip math are unchanged.
+- An unrecognized value is ignored with a warning, like other global keys.
 
 **Available Flavors**:
 
