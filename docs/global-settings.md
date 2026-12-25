@@ -1119,33 +1119,6 @@ Specifies Markdown flavors for specific files or file patterns. This allows diff
 ".github/workflows/**/*.md" = "gh-aw"
 ```
 
-### `dollar-math`
-
-**Type**: `string`
-**Default**: `"any-pair-of-dollar-signs"` (for every flavor)
-**CLI Equivalent**: None (configuration file only)
-
-Chooses which `$...$` spans rumdl treats as inline math. Math is unbreakable, so MD013 does not wrap it. Markdown dialects disagree on the rule, and CommonMark has none.
-
-```toml
-[global]
-dollar-math = "pandoc"  # "$5 to $10" is prose, "$x^2$" is still math
-```
-
-**Values**:
-
-- `"any-pair-of-dollar-signs"` (default): any two single `$` on a line enclose math. `$5 to $10` is read as one math span, which is the behavior of earlier releases.
-- `"pandoc"`: the [Pandoc `tex_math_dollars`](https://pandoc.org/MANUAL.html#extension-tex_math_dollars) rule.
-  The opening `$` must not be followed by whitespace.
-  The closing `$` must not be preceded by whitespace and must not be followed by a digit. Currency such as `$5 to $10` stays prose and can be wrapped.
-- `"arithmatex"`: the Python-Markdown `pymdownx.arithmatex` `smart_dollar` rule. The same whitespace rules as `"pandoc"`, without the digit rule on the closing `$`.
-
-**Behavior**:
-
-- Setting this changes no flavor's default. Unset, every flavor behaves as `"any-pair-of-dollar-signs"`.
-- It affects how MD013 measures and reflows paragraphs. Other rules that skip math are unchanged.
-- An unrecognized value is ignored with a warning, like other global keys.
-
 **Available Flavors**:
 
 - `"standard"` (default): Standard Markdown with GFM extensions (tables, task lists, strikethrough)
@@ -1213,6 +1186,66 @@ flavor = "standard"  # Default for files not matching any pattern
 "packages/storybook/**/*.mdx" = "mdx"
 "packages/api/docs/**/*.md" = "standard"
 ```
+
+### `dollar-math`
+
+**Type**: `string`
+**Default**: `"any-pair-of-dollar-signs"` (for every flavor)
+**CLI Equivalent**: None (configuration file only)
+
+Chooses which `$...$` spans rumdl treats as inline math. Math is unbreakable, so MD013 does not wrap it. Markdown dialects disagree on the rule, and CommonMark has none.
+
+```toml
+[global]
+dollar-math = "pandoc"  # "$5 to $10" is prose, "$x^2$" is still math
+```
+
+**Values**:
+
+- `"any-pair-of-dollar-signs"` (default): any two single `$` on a line enclose math. `$5 to $10` is read as one math span, which is the behavior of earlier releases.
+- `"pandoc"`: the [Pandoc `tex_math_dollars`](https://pandoc.org/MANUAL.html#extension-tex_math_dollars) rule.
+  The opening `$` must not be followed by whitespace.
+  The closing `$` must not be preceded by whitespace and must not be followed by a digit. Currency such as `$5 to $10` stays prose and can be wrapped.
+- `"arithmatex"`: the Python-Markdown `pymdownx.arithmatex` `smart_dollar` rule. The same whitespace rules as `"pandoc"`, without the digit rule on the closing `$`.
+
+**Behavior**:
+
+- Setting this changes no flavor's default. Unset, every flavor behaves as `"any-pair-of-dollar-signs"`.
+- It affects how MD013 measures and reflows paragraphs. Other rules that skip math are unchanged.
+- With a strict value, `$` inside an attribute list is no longer hidden as math, so MD013's sentence
+  modes (`sentence-per-line`, `sentence-pack` and `semantic-line-breaks`) leave alone any paragraph
+  where a split could land inside an attribute list. In `mkdocs` that is any paragraph holding a `{`
+  outside a code span, including math braces and placeholders such as `{name}`; in `kramdown` any
+  `{:` attribute list or extension, and any complete list without the colon, such as
+  `{title="One. Two"}`, that runs over a line break. A single attribute line at the start or end of a
+  plain-prose paragraph is the exception: the lines between it and the other edge are still split. Some lines
+  rumdl skips may belong to the paragraph in the renderer: indented code, a bare `>`, a line holding
+  only a form feed, TOML or JSON front matter (MkDocs and Jekyll remove YAML front matter only, and
+  MkDocs keeps a `---` block whose YAML is not a mapping), and fenced code. When such a line touches
+  a paragraph with no blank line between (Python-Markdown leaves a placeholder for fenced code in
+  the paragraph around it), a code span in the paragraph no longer hides a brace. In `mkdocs` an
+  attribute list ends at its line and rumdl leaves the skipped line as it is, so a brace on it does
+  not hold the paragraph. In `kramdown` an attribute list or extension on such a line keeps the
+  paragraph as written, as it does every paragraph it reaches across blank lines, unless the line is
+  in fenced code kramdown certainly reads as rumdl does. kramdown pairs fences in order, so from the
+  first fence it may read differently on, none is certain: a fence is certain only if it is a `~`
+  fence at the margin after a blank line, with a one-word info string, an equal closing fence and no
+  earlier closing line, no attribute list or extension opened before it reaches it, and no line
+  before it outside certain fences that may open raw HTML, a `$$` math block or a fence at the
+  margin. In the flavors with attribute lists, including `hugo`, no sentence ends inside a complete
+  list such as `{title="One. Two"}` that starts outside a code span, link or HTML tag, even where it
+  starts in a math span.
+  With `"arithmatex"` in the `mkdocs` flavor, a brace closed inside the same `$...$` or
+  `\(...\)` math span, such as `$\text{a}$`, is not an attribute list, unless a backtick, an escaped
+  `\$`, a `|` (arithmatex scans each table cell on its own), a `[^` (a footnote definition's marker
+  is removed first), raw HTML that may start or end in the paragraph (a block-level tag, a comment
+  or a tag that closes itself at the start of a line), a blockquote, a math span across lines or
+  such a skipped line touching the paragraph makes the math spans uncertain.
+  Python-Markdown reads `markdown="span"`, and `markdown="1"` on an element such as `p`, `li` or
+  `td`, as one inline text, so inside any element with a `markdown` attribute a blank line does not
+  end a paragraph for these checks. Both renderers read a lone carriage return as a line end, so in
+  a file holding one every paragraph that holds such a brace stays as written.
+- An unrecognized value is ignored with a warning, like other global keys.
 
 ### `output-format`
 

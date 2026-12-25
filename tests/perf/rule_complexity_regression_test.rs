@@ -25,6 +25,7 @@
 //! make test-complexity
 //! ```
 
+use rumdl_lib::config::flavor::DollarMath;
 use rumdl_lib::config::{Config, MarkdownFlavor};
 use rumdl_lib::lint_context::LintContext;
 use rumdl_lib::rule::{Fix, LintWarning, Rule, Severity};
@@ -3157,6 +3158,73 @@ fn test_md013_mkdocs_tab_and_nested_references_linear_complexity() {
         })
         .collect();
     assert_linear_complexity("MD013 nested MkDocs references", &times, 3.0);
+}
+
+/// An attribute list holds no sentence end, so the elements in its value are
+/// read once rather than with everything in front of them each time. The
+/// apostrophe matters: the element tokenizer reads such a list as text.
+#[test]
+fn test_md013_elements_in_an_attribute_value_linear_complexity() {
+    for reflow_mode in [ReflowMode::SentencePerLine, ReflowMode::SemanticLineBreaks] {
+        let rule = MD013LineLength::from_config_struct(MD013Config {
+            // No width, which would wrap the long value between words.
+            line_length: LineLength::new(0),
+            reflow: true,
+            reflow_mode,
+            dollar_math: Some(DollarMath::Pandoc),
+            ..Default::default()
+        });
+        for element in ["`x`", "*x*"] {
+            let times: Vec<_> = [1000, 2000, 4000]
+                .into_iter()
+                .map(|size| {
+                    let list = format!(
+                        "{{:title=\"It's easy. {}Done.\"}}",
+                        format!("Use {element} now! ").repeat(size)
+                    );
+                    let input = format!("See [guide](guide.md){list} here. Then stop.\n");
+                    let ctx = LintContext::new(&input, MarkdownFlavor::Hugo, None);
+                    let warnings = rule.check(&ctx).unwrap();
+                    assert!(warnings.iter().any(|w| {
+                        w.fix
+                            .as_ref()
+                            .is_some_and(|fix| fix.replacement.contains(&format!("{list} here.\nThen stop.")))
+                    }));
+                    measure_rule_time_with_context(&rule, &ctx, 3)
+                })
+                .collect();
+            assert_linear_complexity("MD013 elements in an attribute value", &times, 3.0);
+        }
+    }
+}
+
+/// The part of an attribute list behind its last space is walked once, however
+/// long it is.
+#[test]
+fn test_md013_long_attribute_value_without_spaces_linear_complexity() {
+    let rule = MD013LineLength::from_config_struct(MD013Config {
+        line_length: LineLength::new(0),
+        reflow: true,
+        reflow_mode: ReflowMode::SentencePerLine,
+        dollar_math: Some(DollarMath::Pandoc),
+        ..Default::default()
+    });
+    let times: Vec<_> = [5000, 10000, 20000]
+        .into_iter()
+        .map(|size| {
+            let list = format!("{{key=\"{}\"}}", "a".repeat(size));
+            let input = format!("See {list} here. Then stop.\n");
+            let ctx = LintContext::new(&input, MarkdownFlavor::Hugo, None);
+            let warnings = rule.check(&ctx).unwrap();
+            assert!(warnings.iter().any(|w| {
+                w.fix
+                    .as_ref()
+                    .is_some_and(|fix| fix.replacement.contains(&format!("{list} here.\nThen stop.")))
+            }));
+            measure_rule_time_with_context(&rule, &ctx, 3)
+        })
+        .collect();
+    assert_linear_complexity("MD013 attribute value without spaces", &times, 3.0);
 }
 
 /// An unclosed destination must leave a later link available without

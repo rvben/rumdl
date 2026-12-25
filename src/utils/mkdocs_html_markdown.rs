@@ -711,10 +711,16 @@ impl MarkdownHtmlTracker {
     }
 }
 
-/// Whether `text` contains the word "markdown" in any letter case, the spelling
-/// range `scan_markdown_open_tag` accepts for the attribute name.
+/// Whether `text` contains the word "markdown" in any letter case, including
+/// the Kelvin sign, which Python also lowercases to `k`.
 pub fn mentions_markdown(text: &str) -> bool {
-    text.as_bytes().windows(8).any(|w| w.eq_ignore_ascii_case(b"markdown"))
+    let bytes = text.as_bytes();
+    bytes.windows(8).any(|w| w.eq_ignore_ascii_case(b"markdown"))
+        || bytes.windows(10).any(|w| {
+            w[..3].eq_ignore_ascii_case(b"mar")
+                && w[3..6] == *"\u{212a}".as_bytes()
+                && w[6..].eq_ignore_ascii_case(b"down")
+        })
 }
 
 #[cfg(test)]

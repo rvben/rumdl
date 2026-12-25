@@ -240,6 +240,9 @@ fn code_span_wraps_losslessly(content: &str) -> bool {
 struct NestedStructure {
     /// Balanced prose asides, held together only by semantic sentence detection.
     parentheticals: Vec<(usize, usize)>,
+    /// Attribute lists, in which no sentence ends. Only sentence detection
+    /// fills them in.
+    attr_lists: Vec<(usize, usize)>,
     /// Outermost label terminals, sorted by start and end without overlaps.
     terminal_links: Vec<TerminalLink>,
     /// Ranges a break may never land inside, merged into outermost,
@@ -309,7 +312,7 @@ fn merge_ranges(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
 /// Complete code, link and image spans in paragraph text, without
 /// interpreting reference-like text on a continuation as a definition.
 pub(crate) fn inline_literal_ranges(text: &str) -> Vec<(usize, usize)> {
-    let mut structure = nested_structure(text, None, false, DollarMath::default());
+    let mut structure = nested_structure(text, None, AttrLists::Prose, DollarMath::default());
     structure.links.extend(structure.code_spans);
     if text.contains('$') {
         // Parse math with the inline grammar so escapes and code delimiters
@@ -327,11 +330,29 @@ pub(crate) fn inline_literal_ranges(text: &str) -> Vec<(usize, usize)> {
     merge_ranges(structure.links)
 }
 
+/// How attribute lists such as `{.class key="value"}` are read.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AttrLists {
+    /// As prose.
+    Prose,
+    /// Held whole once every other construct is known, as the top level does
+    /// when it wraps to a width.
+    Wrapping,
+    /// Found ahead of math and never cut, for finding where a sentence ends.
+    Sentences,
+}
+
+impl AttrLists {
+    fn wrapping(attr_lists: bool) -> Self {
+        if attr_lists { Self::Wrapping } else { Self::Prose }
+    }
+}
+
 /// Classify the inline constructs nested inside a span's content.
 fn nested_structure(
     content: &str,
     defined_references: Option<&HashSet<String>>,
-    attr_lists: bool,
+    attr_lists: AttrLists,
     dollar_math: DollarMath,
 ) -> NestedStructure {
     let mut options = Options::empty();
@@ -430,23 +451,34 @@ fn nested_structure(
     }
     atomic.extend(crate::utils::shortcode_utils::inline_template_ranges(content));
 
+    // A price in an attribute cannot pair with a dollar in the prose. Text
+    // that reads as math here may be code to the renderer, so a list is found
+    // even where a dollar before it and one in it would pair up.
+    let (priced_lists, sentence_lists) = if attr_lists == AttrLists::Sentences && content.contains('{') {
+        let (whole, crossing) = sentence_attr_lists(content, &merge_ranges(atomic.clone()));
+        let all = merge_ranges(whole.iter().copied().chain(crossing).collect());
+        (whole, all)
+    } else {
+        (Vec::new(), Vec::new())
+    };
+
     // A `$` inside a code span, a link, an HTML tag or a shortcode neither
     // opens nor closes a math span: the code span wins in the renderer, and
     // the top level takes the construct that starts first. Read over a whole
     // paragraph, a `$` in prose and one in a later code span, or two code
     // spans each holding a `$`, would otherwise pair up across the prose
-    // between them and hide every sentence end there. The math sweeps run
-    // over a copy with those ranges blanked, character by character so every
-    // byte offset stays the same.
-    let held = merge_ranges(atomic.clone());
+    // between them and hide every sentence end there. Mask only the dollar
+    // signs. A link next to a delimiter in $[f](x) = n! A$ must still count
+    // as non-whitespace for the strict opening and closing rules.
+    let held = with_attr_lists(merge_ranges(atomic.clone()), &priced_lists);
     let mut masked = String::with_capacity(content.len());
     let mut next_held = 0;
     for (pos, ch) in content.char_indices() {
         while held.get(next_held).is_some_and(|&(_, end)| end <= pos) {
             next_held += 1;
         }
-        if held.get(next_held).is_some_and(|&(start, _)| start <= pos) {
-            masked.extend(std::iter::repeat_n(' ', ch.len_utf8()));
+        if ch == '$' && held.get(next_held).is_some_and(|&(start, _)| start <= pos) {
+            masked.push(' ');
         } else {
             masked.push(ch);
         }
@@ -465,7 +497,7 @@ fn nested_structure(
     // pattern anchors on `{`, so a non-overlapping sweep finds the same units
     // the top level does. Only when the flavor is enabled: otherwise `{a b}` is
     // literal prose and breaks like any other words, matching the top level.
-    if attr_lists {
+    if attr_lists == AttrLists::Wrapping {
         for found in ATTR_LIST_PATTERN.find_iter(content) {
             atomic.push((found.start(), found.end()));
         }
@@ -484,6 +516,7 @@ fn nested_structure(
     // bisects these lists on that ordering.
     NestedStructure {
         parentheticals: Vec::new(),
+        attr_lists: sentence_lists,
         terminal_links: Vec::new(),
         atomic: merge_ranges(atomic),
         markers: merge_ranges(markers),
@@ -527,8 +560,12 @@ fn breakable_units<'a>(
         return Some(split_breakable_words(content).collect());
     }
 
-    let NestedStructure { atomic, markers, .. } =
-        nested_structure(content, defined_references, attr_lists, dollar_math);
+    let NestedStructure { atomic, markers, .. } = nested_structure(
+        content,
+        defined_references,
+        AttrLists::wrapping(attr_lists),
+        dollar_math,
+    );
 
     let mut units = Vec::new();
     let mut unit_start = None;
@@ -650,7 +687,7 @@ pub struct ReflowOptions {
     /// How to measure string length for line-length comparisons
     pub length_mode: ReflowLengthMode,
     /// Whether to treat {#id .class key="value"} as atomic (unsplittable) elements.
-    /// Enabled for MkDocs and Kramdown flavors.
+    /// Enabled for MkDocs, Kramdown and Hugo.
     pub attr_lists: bool,
     /// Rule for deciding when `$...$` is inline math (see `DollarMath`).
     pub dollar_math: DollarMath,
@@ -1048,6 +1085,7 @@ impl ParagraphStructure<'_> {
             + self.structure.terminal_links[first_terminal..].partition_point(|link| link.start < window_end);
         NestedStructure {
             parentheticals: inside(&self.structure.parentheticals),
+            attr_lists: inside(&self.structure.attr_lists),
             // A partial link must never acquire a synthetic terminal boundary.
             terminal_links: self.structure.terminal_links[first_terminal..past_terminal]
                 .iter()
@@ -1765,19 +1803,47 @@ fn terminal_link_boundary(st: &SentenceText<'_>, pos: usize, punctuation: char) 
     st.cut_keeps_text(cut, resume).then_some(cut)
 }
 
+/// Inline syntax that determines where a sentence may end.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct SentenceSyntax {
+    pub link_text_punctuation: LinkTextPunctuation,
+    pub dollar_math: DollarMath,
+    /// Whether no sentence ends in an attribute list such as `{key="value"}`.
+    pub attr_lists: bool,
+}
+
+impl SentenceSyntax {
+    /// `attr_lists` is whether the flavor has attribute lists. They are held
+    /// whole only under a strict dollar rule, the one that lets a sentence
+    /// end between two dollar signs in an attribute's value.
+    pub(crate) fn new(link_text_punctuation: LinkTextPunctuation, dollar_math: DollarMath, attr_lists: bool) -> Self {
+        Self {
+            link_text_punctuation,
+            dollar_math,
+            attr_lists: attr_lists && dollar_math != DollarMath::AnyPairOfDollarSigns,
+        }
+    }
+}
+
+impl ReflowOptions {
+    fn sentence_syntax(&self) -> SentenceSyntax {
+        SentenceSyntax::new(self.link_text_punctuation, self.dollar_math, self.attr_lists)
+    }
+}
+
 fn sentence_structure_with_links(
     text: &str,
     references: Option<&HashSet<String>>,
     abbreviations: &Abbreviations,
-    policy: LinkTextPunctuation,
+    syntax: SentenceSyntax,
     semantic: bool,
 ) -> NestedStructure {
     let mut structure = if semantic {
-        semantic_sentence_structure(text, references)
+        semantic_sentence_structure(text, references, syntax)
     } else {
-        sentence_structure(text, references)
+        sentence_structure(text, references, syntax)
     };
-    if policy == LinkTextPunctuation::Trailing {
+    if syntax.link_text_punctuation == LinkTextPunctuation::Trailing {
         structure.terminal_links = parse_terminal_links(text, references, abbreviations);
     }
     structure
@@ -1809,7 +1875,7 @@ pub fn split_into_sentences(
         cjk_soft_break,
         defined_references,
         None,
-        LinkTextPunctuation::Ignore,
+        SentenceSyntax::default(),
     )
 }
 
@@ -1819,12 +1885,12 @@ pub(crate) fn split_into_sentences_with_link_text(
     references: Option<&HashSet<String>>,
     require_sentence_capital: bool,
     cjk: CjkSoftBreak,
-    policy: LinkTextPunctuation,
+    syntax: SentenceSyntax,
     abbreviations: &Option<Vec<String>>,
 ) -> Vec<String> {
     // Preserve the legacy checker's built-in-only abbreviation policy when
     // this option is off. The enabled path shares configured label guards.
-    let abbreviations = get_abbreviations(if policy == LinkTextPunctuation::Trailing {
+    let abbreviations = get_abbreviations(if syntax.link_text_punctuation == LinkTextPunctuation::Trailing {
         abbreviations
     } else {
         &None
@@ -1836,7 +1902,7 @@ pub(crate) fn split_into_sentences_with_link_text(
         cjk,
         references,
         None,
-        policy,
+        syntax,
     )
 }
 
@@ -1848,11 +1914,10 @@ pub(crate) fn semantic_sentence_count(
     require_sentence_capital: bool,
     cjk_soft_break: CjkSoftBreak,
     abbreviations: &Option<Vec<String>>,
-    link_text_punctuation: LinkTextPunctuation,
+    syntax: SentenceSyntax,
 ) -> usize {
     let abbreviations = get_abbreviations(abbreviations);
-    let structure =
-        sentence_structure_with_links(text, defined_references, &abbreviations, link_text_punctuation, true);
+    let structure = sentence_structure_with_links(text, defined_references, &abbreviations, syntax, true);
     split_into_sentence_ranges(
         text,
         &abbreviations,
@@ -1864,7 +1929,7 @@ pub(crate) fn semantic_sentence_count(
             structure: &structure,
             base: 0,
         }),
-        link_text_punctuation,
+        syntax,
     )
     .len()
 }
@@ -1883,7 +1948,7 @@ fn split_into_sentences_with_set(
     cjk_soft_break: CjkSoftBreak,
     defined_references: Option<&HashSet<String>>,
     paragraph: Option<ParagraphStructure<'_>>,
-    link_text_punctuation: LinkTextPunctuation,
+    syntax: SentenceSyntax,
 ) -> Vec<String> {
     split_into_sentence_ranges(
         text,
@@ -1892,7 +1957,7 @@ fn split_into_sentences_with_set(
         cjk_soft_break,
         defined_references,
         paragraph,
-        link_text_punctuation,
+        syntax,
     )
     .into_iter()
     .map(|(start, end)| text[start..end].to_string())
@@ -1922,7 +1987,7 @@ fn split_into_sentence_ranges(
     cjk_soft_break: CjkSoftBreak,
     defined_references: Option<&HashSet<String>>,
     paragraph: Option<ParagraphStructure<'_>>,
-    link_text_punctuation: LinkTextPunctuation,
+    syntax: SentenceSyntax,
 ) -> Vec<(usize, usize)> {
     let char_vec: Vec<char> = text.chars().collect();
     let char_offsets = char_byte_offsets(&char_vec);
@@ -1932,6 +1997,7 @@ fn split_into_sentence_ranges(
     // takes them from the paragraph's parse; only a whole text is parsed here.
     let NestedStructure {
         parentheticals,
+        attr_lists,
         terminal_links,
         atomic,
         links,
@@ -1940,7 +2006,7 @@ fn split_into_sentence_ranges(
         marker_closers,
     } = match paragraph {
         Some(paragraph) => paragraph.window(text.len()),
-        None => sentence_structure_with_links(text, defined_references, abbreviations, link_text_punctuation, false),
+        None => sentence_structure_with_links(text, defined_references, abbreviations, syntax, false),
     };
     let mut atomic_it = atomic.iter().peekable();
     let st = SentenceText {
@@ -1964,6 +2030,7 @@ fn split_into_sentence_ranges(
     // on the ones before it.
     let mut cuts: Vec<usize> = Vec::new();
     let mut pos = 0;
+    let mut lists_it = attr_lists.iter().peekable();
 
     while pos < char_vec.len() {
         let byte_idx = char_offsets[pos];
@@ -1975,6 +2042,16 @@ fn split_into_sentence_ranges(
             } else {
                 break;
             }
+        }
+
+        // Text that reads as an attribute list may be code to the renderer,
+        // where a new line break would show, so no sentence ends in one.
+        while lists_it.peek().is_some_and(|&&(_, end)| end <= byte_idx) {
+            lists_it.next();
+        }
+        if let Some(&&(_, end)) = lists_it.peek().filter(|&&&(start, _)| start <= byte_idx) {
+            pos += text[byte_idx..end].chars().count();
+            continue;
         }
 
         // True if the current character position falls inside an atomic construct.
@@ -1998,7 +2075,7 @@ fn split_into_sentence_ranges(
             None
         };
         if let Some(cut) = boundary
-            && !inside_parenthetical(char_offsets[cut], &parentheticals)
+            && !inside_group(char_offsets[cut], &parentheticals)
         {
             // Everything from the ender to the cut is glued to the sentence,
             // and none of it ends one, so the walk resumes past the cut.
@@ -2047,16 +2124,22 @@ fn split_into_sentence_ranges(
 /// its label, prose otherwise; without the definitions (`None`) it is held
 /// atomic wherever it appears, which keeps a real shortcut link whole at the
 /// price of leaving a bracketed prose aside on one line.
-fn sentence_structure(text: &str, defined_references: Option<&HashSet<String>>) -> NestedStructure {
+fn sentence_structure(
+    text: &str,
+    defined_references: Option<&HashSet<String>>,
+    syntax: SentenceSyntax,
+) -> NestedStructure {
     // Every construct that can hold whitespace, and every link-like construct,
     // opens with one of these. Emphasis needs the parse as well: its openers
     // identify step labels, and its closers determine CJK sentence boundaries.
     // Plain prose skips the parse entirely.
-    let holds_construct = text.contains(['`', '[', '<', '$']) || text.contains("{{%");
+    let holds_construct =
+        text.contains(['`', '[', '<', '$']) || text.contains("{{%") || (syntax.attr_lists && text.contains('{'));
     let holds_emphasis = text.contains(['*', '_', '~']);
     if !holds_construct && !holds_emphasis {
         return NestedStructure {
             parentheticals: Vec::new(),
+            attr_lists: Vec::new(),
             terminal_links: Vec::new(),
             atomic: Vec::new(),
             markers: Vec::new(),
@@ -2065,14 +2148,82 @@ fn sentence_structure(text: &str, defined_references: Option<&HashSet<String>>) 
             code_spans: Vec::new(),
         };
     }
-    nested_structure(text, defined_references, false, DollarMath::default())
+    let attr_lists = if syntax.attr_lists {
+        AttrLists::Sentences
+    } else {
+        AttrLists::Prose
+    };
+    nested_structure(text, defined_references, attr_lists, syntax.dollar_math)
+}
+
+/// Byte ranges as `(start, end)` pairs.
+type Ranges = Vec<(usize, usize)>;
+
+/// A complete attribute list. Only the quote that opens a value ends it, so the
+/// value may hold the other one.
+static ATTR_LIST: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(r#"\{:?\s*(?:(?:#[a-zA-Z0-9_][a-zA-Z0-9_-]*|\.[a-zA-Z_][a-zA-Z0-9_-]*|[a-zA-Z_][a-zA-Z0-9_-]*=(?:"[^"]*"|'[^']*'))\s*)+\}"#).unwrap()
+});
+
+/// Whether a line break falls inside a complete attribute list in `text`,
+/// counting lists in code spans and in the values of other lists.
+pub(crate) fn attr_list_spans_lines(text: &str) -> bool {
+    let mut from = 0;
+    while let Some(found) = ATTR_LIST.find_at(text, from) {
+        if found.as_str().contains('\n') {
+            return true;
+        }
+        from = found.start() + 1;
+    }
+    false
+}
+
+/// The complete attribute lists that start outside every `held` range, which
+/// must be sorted and disjoint: first those that meet none, then those that
+/// reach into one, as a list with a code span in a value does. A brace inside
+/// a code span opens no list, so it cannot pair with one in a later span and
+/// hide the prose between.
+fn sentence_attr_lists(text: &str, held: &[(usize, usize)]) -> (Ranges, Ranges) {
+    let (mut whole, mut crossing) = (Vec::new(), Vec::new());
+    let mut from = 0;
+    while let Some(found) = ATTR_LIST.find_at(text, from) {
+        let list = (found.start(), found.end());
+        let next_held = held.partition_point(|&(_, end)| end <= list.0);
+        from = match held.get(next_held) {
+            Some(&(start, end)) if start < list.0 => end,
+            Some(&(start, _)) if start < list.1 => {
+                crossing.push(list);
+                // The construct it reaches into may be the one that counts,
+                // and another list may start before that.
+                list.0 + 1
+            }
+            _ => {
+                whole.push(list);
+                list.1
+            }
+        };
+    }
+    (whole, crossing)
+}
+
+/// The `atomic` ranges with the attribute lists added.
+fn with_attr_lists(mut atomic: Ranges, attr_lists: &[(usize, usize)]) -> Ranges {
+    if attr_lists.is_empty() {
+        return atomic;
+    }
+    atomic.extend(attr_lists);
+    merge_ranges(atomic)
 }
 
 /// Semantic reflow treats a balanced prose aside as one unit during sentence
 /// detection. The width cascade can still wrap it if the aside itself is long.
 /// Read the whole paragraph so a group spanning inline elements is recognised.
-fn semantic_sentence_structure(text: &str, defined_references: Option<&HashSet<String>>) -> NestedStructure {
-    let mut structure = sentence_structure(text, defined_references);
+fn semantic_sentence_structure(
+    text: &str,
+    defined_references: Option<&HashSet<String>>,
+    syntax: SentenceSyntax,
+) -> NestedStructure {
+    let mut structure = sentence_structure(text, defined_references, syntax);
     let (Some(open), Some(close)) = (text.find('('), text.rfind(')')) else {
         return structure;
     };
@@ -2081,7 +2232,8 @@ fn semantic_sentence_structure(text: &str, defined_references: Option<&HashSet<S
     if open >= close || !text[open..close].contains(['.', '!', '?', '。', '！', '？']) {
         return structure;
     }
-    let mut atomic = structure.atomic.iter().peekable();
+    let atomic = with_attr_lists(structure.atomic.clone(), &structure.attr_lists);
+    let mut atomic = atomic.iter().peekable();
     let mut opens = Vec::new();
     let mut groups = Vec::new();
     let mut escaped = false;
@@ -2116,7 +2268,7 @@ fn semantic_sentence_structure(text: &str, defined_references: Option<&HashSet<S
 }
 
 /// A cut at a group's closing edge leaves the group intact and is allowed.
-fn inside_parenthetical(offset: usize, groups: &[(usize, usize)]) -> bool {
+fn inside_group(offset: usize, groups: &[(usize, usize)]) -> bool {
     let past = groups.partition_point(|&(start, _)| start < offset);
     past > 0 && offset < groups[past - 1].1
 }
@@ -2295,7 +2447,7 @@ pub(crate) fn lines_ending_in_code_span(lines: &[&str]) -> Vec<bool> {
         return vec![false; lines.len()];
     }
     let text = lines.join("\n");
-    let code_spans = nested_structure(&text, None, false, DollarMath::default()).code_spans;
+    let code_spans = nested_structure(&text, None, AttrLists::Prose, DollarMath::default()).code_spans;
     let mut spans = code_spans.iter().copied().peekable();
     let mut line_end = 0;
     lines
@@ -2395,7 +2547,7 @@ impl SoftBreakJoin {
             }
         }
         let code_spans = if !joins.is_empty() && joined.contains('`') {
-            nested_structure(&joined, None, false, DollarMath::default()).code_spans
+            nested_structure(&joined, None, AttrLists::Prose, DollarMath::default()).code_spans
         } else {
             Vec::new()
         };
@@ -2463,7 +2615,7 @@ pub(crate) fn code_span_crosses_last_break<S: AsRef<str>>(lines: &[S]) -> bool {
 /// emphasis delimiters, a link or a code span keeps its space: removing it could
 /// change what the delimiters parse as.
 pub(crate) fn join_soft_break_lines<S: AsRef<str>>(lines: &[S], cjk: CjkSoftBreak) -> String {
-    join_soft_break_lines_with_sentences(lines, cjk, None, LinkTextPunctuation::Ignore, None, None)
+    join_soft_break_lines_with_sentences(lines, cjk, None, SentenceSyntax::default(), None, None)
 }
 
 /// What a joined line break that ends a sentence becomes.
@@ -2478,20 +2630,23 @@ enum SentenceJoin {
 
 /// Join hard-wrapped continuations while retaining existing sentence breaks.
 /// The newline reaches the shared sentence splitter as source evidence; it is
-/// never introduced where the author wrote a space.
+/// never introduced where the author wrote a space. No sentence ends in
+/// an attribute list, and the splitter has to find the same lists, so where
+/// there may be one the join is given the references the splitter knows.
 pub(crate) fn join_sentence_lines<S: AsRef<str>>(
     lines: &[S],
     cjk: CjkSoftBreak,
     abbreviations: &Option<Vec<String>>,
-    link_text_punctuation: LinkTextPunctuation,
+    syntax: SentenceSyntax,
     references: Option<&HashSet<String>>,
 ) -> String {
+    let may_hold_list = syntax.attr_lists && lines.iter().any(|line| line.as_ref().contains('{'));
     join_soft_break_lines_with_sentences(
         lines,
         cjk,
         Some((abbreviations, SentenceJoin::Break)),
-        link_text_punctuation,
-        references.filter(|_| link_text_punctuation == LinkTextPunctuation::Trailing),
+        syntax,
+        references.filter(|_| syntax.link_text_punctuation == LinkTextPunctuation::Trailing || may_hold_list),
         None,
     )
 }
@@ -2504,7 +2659,7 @@ pub(crate) fn join_double_spaced_sentence_lines<S: AsRef<str>>(
     lines: &[S],
     cjk: CjkSoftBreak,
     abbreviations: &Option<Vec<String>>,
-    link_text_punctuation: LinkTextPunctuation,
+    syntax: SentenceSyntax,
     references: Option<&HashSet<String>>,
     footnotes: Option<&HashSet<String>>,
 ) -> String {
@@ -2512,7 +2667,7 @@ pub(crate) fn join_double_spaced_sentence_lines<S: AsRef<str>>(
         lines,
         cjk,
         Some((abbreviations, SentenceJoin::DoubleSpace)),
-        link_text_punctuation,
+        syntax,
         references,
         footnotes,
     )
@@ -2528,7 +2683,7 @@ fn join_reflow_lines<S: AsRef<str>>(
             lines,
             options.cjk_soft_break,
             &options.abbreviations,
-            options.link_text_punctuation,
+            options.sentence_syntax(),
             options.defined_references.as_ref(),
         )
     } else if options.sentence_double_space {
@@ -2536,7 +2691,7 @@ fn join_reflow_lines<S: AsRef<str>>(
             lines,
             options.cjk_soft_break,
             &options.abbreviations,
-            options.link_text_punctuation,
+            options.sentence_syntax(),
             options.defined_references.as_ref(),
             footnotes,
         )
@@ -2549,7 +2704,7 @@ fn join_soft_break_lines_with_sentences<S: AsRef<str>>(
     lines: &[S],
     cjk: CjkSoftBreak,
     sentences: Option<(&Option<Vec<String>>, SentenceJoin)>,
-    link_text_punctuation: LinkTextPunctuation,
+    syntax: SentenceSyntax,
     references: Option<&HashSet<String>>,
     footnotes: Option<&HashSet<String>>,
 ) -> String {
@@ -2567,7 +2722,7 @@ fn join_soft_break_lines_with_sentences<S: AsRef<str>>(
         for &join in &joins {
             joined.replace_range(join..=join, "\n");
         }
-        let structure = sentence_structure_with_links(&joined, references, abbreviations, link_text_punctuation, false);
+        let structure = sentence_structure_with_links(&joined, references, abbreviations, syntax, false);
         split_into_sentence_ranges(
             &joined,
             abbreviations,
@@ -2579,7 +2734,7 @@ fn join_soft_break_lines_with_sentences<S: AsRef<str>>(
                 structure: &structure,
                 base: 0,
             }),
-            link_text_punctuation,
+            syntax,
         )
         .into_iter()
         .map(|(_, end)| end)
@@ -4365,7 +4520,7 @@ fn reflow_elements_sentence_per_line(elements: &[Element], options: &ReflowOptio
         &paragraph_text,
         options.defined_references.as_ref(),
         &abbreviations,
-        options.link_text_punctuation,
+        options.sentence_syntax(),
         options.semantic_line_breaks,
     );
     let structure_from = |base: usize| ParagraphStructure {
@@ -4403,21 +4558,19 @@ fn reflow_elements_sentence_per_line(elements: &[Element], options: &ReflowOptio
 
     for (idx, element) in elements.iter().enumerate() {
         let (line_start, line_end, structure) = absorb(line.unwrap_or(piece_ranges[idx].0), piece_ranges[idx]);
-        // Once a held line has entered a protected aside, intervening pieces
-        // cannot contain a sentence cut. Read the held bytes again only when
-        // the group closes, rather than re-scanning a growing paragraph for
-        // every inline code/emphasis element inside the group.
-        if !paragraph.parentheticals.is_empty() && line.is_some() && idx > 0 {
+        // Once a held line has entered a protected aside or an attribute list,
+        // intervening pieces cannot contain a sentence cut. Read the held bytes
+        // again only when the group closes, rather than re-scanning a growing
+        // paragraph for every inline code/emphasis element inside the group.
+        if line.is_some() && idx > 0 {
             let previous_end = piece_ranges[idx - 1].1;
-            let past = paragraph
-                .parentheticals
-                .partition_point(|&(start, _)| start < previous_end);
-            if past > 0 {
-                let group_end = paragraph.parentheticals[past - 1].1;
-                if previous_end < group_end && line_end < group_end {
-                    line = Some(line_start);
-                    continue;
-                }
+            let stays_inside = |groups: &[(usize, usize)]| {
+                let past = groups.partition_point(|&(start, _)| start < previous_end);
+                past > 0 && line_end < groups[past - 1].1
+            };
+            if stays_inside(&paragraph.parentheticals) || stays_inside(&paragraph.attr_lists) {
+                line = Some(line_start);
+                continue;
             }
         }
         let combined = &paragraph_text[line_start..line_end];
@@ -4443,7 +4596,7 @@ fn reflow_elements_sentence_per_line(elements: &[Element], options: &ReflowOptio
                     options.cjk_soft_break,
                     options.defined_references.as_ref(),
                     Some(structure),
-                    options.link_text_punctuation,
+                    options.sentence_syntax(),
                 ),
                 None => trim_range(combined, 0, combined.len()).into_iter().collect(),
             };
@@ -4468,7 +4621,8 @@ fn reflow_elements_sentence_per_line(elements: &[Element], options: &ReflowOptio
             let closes_before_next = |sentence: &str| -> bool {
                 let sentence_end = line_start + combined.trim_end_matches(is_breakable_whitespace).len();
                 if glued_to_next
-                    || inside_parenthetical(sentence_end, &paragraph.parentheticals)
+                    || inside_group(sentence_end, &paragraph.parentheticals)
+                    || inside_group(sentence_end, &paragraph.attr_lists)
                     || text_ends_with_numbered_abbreviation(sentence, &paragraph_text[sentence_end..])
                 {
                     return false;
@@ -4488,7 +4642,7 @@ fn reflow_elements_sentence_per_line(elements: &[Element], options: &ReflowOptio
                     options.cjk_soft_break,
                     options.defined_references.as_ref(),
                     Some(structure_from(probe_start)),
-                    options.link_text_punctuation,
+                    options.sentence_syntax(),
                 );
                 probe_sentences.last().is_some_and(|last| last == next_str)
             };
@@ -4567,7 +4721,7 @@ fn reflow_elements_sentence_per_line(elements: &[Element], options: &ReflowOptio
             options.cjk_soft_break,
             options.defined_references.as_ref(),
             Some(structure_from(line_start)),
-            options.link_text_punctuation,
+            options.sentence_syntax(),
         ));
     }
     ReflowSentences {
@@ -5708,7 +5862,7 @@ pub(crate) fn plain_layout(
             options.cjk_soft_break,
             options.defined_references.as_ref(),
             None,
-            options.link_text_punctuation,
+            options.sentence_syntax(),
         )
     } else {
         // Default and normalize modes wrap words across sentence boundaries.
@@ -6031,7 +6185,7 @@ fn cascade_semantic_sentence(text: &str, options: &ReflowOptions, footnotes: Opt
         text,
         options.defined_references.as_ref(),
         &abbreviations,
-        options.link_text_punctuation,
+        options.sentence_syntax(),
         true,
     );
     let protected = structure.parentheticals.len();
@@ -6053,7 +6207,7 @@ fn cascade_semantic_sentence(text: &str, options: &ReflowOptions, footnotes: Opt
             structure: &structure,
             base: 0,
         }),
-        options.link_text_punctuation,
+        options.sentence_syntax(),
     )
     .into_iter()
     .flat_map(|(start, end)| cascade_split_line(&text[start..end], options, footnotes))
@@ -7112,7 +7266,12 @@ pub fn reflow_markdown(content: &str, options: &ReflowOptions) -> String {
                     paragraph_end += 1;
                 }
                 let joined_paragraph = lines[paragraph_start..paragraph_end].join(" ");
-                let joined_atomic = sentence_structure(&joined_paragraph, options.defined_references.as_ref()).atomic;
+                let joined_atomic = sentence_structure(
+                    &joined_paragraph,
+                    options.defined_references.as_ref(),
+                    options.sentence_syntax(),
+                )
+                .atomic;
                 let mut line_starts = Vec::with_capacity(paragraph_end - paragraph_start);
                 let mut line_offset = 0;
                 for paragraph_line in &lines[paragraph_start..paragraph_end] {
@@ -7924,7 +8083,7 @@ mod tests {
                 &["Use Widget.", "then retry."],
                 CjkSoftBreak::Space,
                 &custom,
-                LinkTextPunctuation::Ignore,
+                SentenceSyntax::default(),
                 None,
             ),
             "Use Widget. then retry."
@@ -7935,7 +8094,7 @@ mod tests {
             vec!["Read <span title=\"literal.", "text\"> here."],
         ] {
             assert_eq!(
-                join_sentence_lines(&lines, CjkSoftBreak::Space, &None, LinkTextPunctuation::Ignore, None),
+                join_sentence_lines(&lines, CjkSoftBreak::Space, &None, SentenceSyntax::default(), None),
                 lines.join(" ")
             );
         }
@@ -7944,7 +8103,7 @@ mod tests {
                 &["First sentence.", "lowercase follows."],
                 CjkSoftBreak::Space,
                 &None,
-                LinkTextPunctuation::Ignore,
+                SentenceSyntax::default(),
                 None,
             ),
             "First sentence.\nlowercase follows."
@@ -7954,7 +8113,7 @@ mod tests {
     #[test]
     fn double_spaced_sentence_lines_put_two_spaces_only_where_a_break_ends_a_sentence() {
         let join = |lines: &[&str], cjk| {
-            join_double_spaced_sentence_lines(lines, cjk, &None, LinkTextPunctuation::Ignore, None, None)
+            join_double_spaced_sentence_lines(lines, cjk, &None, SentenceSyntax::default(), None, None)
         };
         assert_eq!(
             join(&["First sentence.", "Second one."], CjkSoftBreak::Space),
@@ -8084,7 +8243,7 @@ mod tests {
             let start = text.find('`').unwrap();
             let end = text.rfind('`').unwrap() + 1;
             assert_eq!(
-                nested_structure(&text, None, false, DollarMath::default()).code_spans,
+                nested_structure(&text, None, AttrLists::Prose, DollarMath::default()).code_spans,
                 vec![(start, end)],
                 "{text:?}"
             );
@@ -8430,7 +8589,7 @@ mod tests {
         let len = |text: &str, defs: Option<&HashSet<String>>| {
             let chars: Vec<char> = text.chars().collect();
             let char_offsets = char_byte_offsets(&chars);
-            let NestedStructure { links, .. } = sentence_structure(text, defs);
+            let NestedStructure { links, .. } = sentence_structure(text, defs, SentenceSyntax::default());
             let st = SentenceText {
                 text,
                 chars: &chars,

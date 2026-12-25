@@ -48,6 +48,7 @@ mod cli_md013_alert_marker_case_test;
 mod cli_md013_bare_marker_reflow_test;
 mod cli_md013_break_code_spans_test;
 mod cli_md013_break_words_test;
+mod cli_md013_dollar_math_test;
 mod cli_md013_footnote_fence_test;
 mod cli_md013_frontmatter_test;
 mod cli_md013_initial_context_test;

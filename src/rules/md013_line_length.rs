@@ -21,6 +21,7 @@ use pulldown_cmark::LinkType;
 use std::collections::HashSet;
 use toml;
 
+mod attr_guard;
 mod block_builder;
 mod footnotes;
 mod front_matter;
@@ -440,6 +441,7 @@ impl MD013LineLength {
         config: &MD013Config,
         line_length: usize,
     ) -> crate::utils::text_reflow::ReflowOptions {
+        let syntax = config.sentence_syntax(ctx.flavor);
         crate::utils::text_reflow::ReflowOptions {
             line_length,
             break_on_sentences: true,
@@ -452,7 +454,7 @@ impl MD013LineLength {
             break_words: config.break_words.clone(),
             length_mode: config.reflow_length_mode(),
             attr_lists: ctx.flavor.supports_attr_lists(),
-            dollar_math: config.dollar_math.unwrap_or_else(|| ctx.flavor.default_dollar_math()),
+            dollar_math: syntax.dollar_math,
             myst_roles: ctx.flavor.supports_myst_roles(),
             require_sentence_capital: config.require_sentence_capital,
             link_text_punctuation: config.link_text_punctuation,
@@ -551,6 +553,7 @@ impl MD013LineLength {
     /// Count units in the joined text or prose segment supplied by the caller,
     /// before width wrapping, including abbreviations and parenthetical asides.
     fn reflow_sentence_count(
+        ctx: &crate::lint_context::LintContext,
         text: &str,
         config: &MD013Config,
         defined_references: &std::collections::HashSet<String>,
@@ -562,7 +565,7 @@ impl MD013LineLength {
                 config.require_sentence_capital,
                 config.cjk_soft_break,
                 &config.abbreviations_for_reflow(),
-                config.link_text_punctuation,
+                config.sentence_syntax(ctx.flavor),
             )
         } else {
             split_into_sentences_with_link_text(
@@ -570,7 +573,7 @@ impl MD013LineLength {
                 Some(defined_references),
                 config.require_sentence_capital,
                 config.cjk_soft_break,
-                config.link_text_punctuation,
+                config.sentence_syntax(ctx.flavor),
                 &config.abbreviations_for_reflow(),
             )
             .len()
@@ -600,7 +603,7 @@ impl MD013LineLength {
                 lines,
                 config.cjk_soft_break,
                 &config.abbreviations_for_reflow(),
-                config.link_text_punctuation,
+                config.sentence_syntax(ctx.flavor),
                 Some(references),
             )
         } else if config.reflow_sentence_double_space {
@@ -608,7 +611,7 @@ impl MD013LineLength {
                 lines,
                 config.cjk_soft_break,
                 &config.abbreviations_for_reflow(),
-                config.link_text_punctuation,
+                config.sentence_syntax(ctx.flavor),
                 Some(references),
                 ctx.spacing_footnote_labels(true),
             )
@@ -1080,7 +1083,7 @@ impl Rule for MD013LineLength {
                     Some(&defined_references),
                     effective_config.require_sentence_capital,
                     effective_config.cjk_soft_break,
-                    effective_config.link_text_punctuation,
+                    effective_config.sentence_syntax(ctx.flavor),
                     &effective_config.abbreviations_for_reflow(),
                 );
                 if sentences.len() == 1 {
@@ -1550,13 +1553,13 @@ impl MD013LineLength {
                     Some(&defined_references),
                     config.require_sentence_capital,
                     config.cjk_soft_break,
-                    config.link_text_punctuation,
+                    config.sentence_syntax(ctx.flavor),
                     &config.abbreviations_for_reflow(),
                 );
                 sentences.len() > 1 || line_data.len() > 1
             }
             ReflowMode::SemanticLineBreaks => {
-                let sentences = Self::reflow_sentence_count(&paragraph_text, config, &defined_references);
+                let sentences = Self::reflow_sentence_count(ctx, &paragraph_text, config, &defined_references);
                 sentences > 1
                     || line_data.len() > 1
                     || collected
@@ -1664,7 +1667,7 @@ impl MD013LineLength {
                         Some(&defined_references),
                         config.require_sentence_capital,
                         config.cjk_soft_break,
-                        config.link_text_punctuation,
+                        config.sentence_syntax(ctx.flavor),
                         &config.abbreviations_for_reflow(),
                     )
                     .len();
@@ -1678,7 +1681,7 @@ impl MD013LineLength {
                     }
                 }
                 ReflowMode::SemanticLineBreaks => {
-                    let num_sentences = Self::reflow_sentence_count(&paragraph_text, config, &defined_references);
+                    let num_sentences = Self::reflow_sentence_count(ctx, &paragraph_text, config, &defined_references);
                     format!("Paragraph should use semantic line breaks ({num_sentences} sentences)")
                 }
                 ReflowMode::Default => format!("Line length exceeds {} characters", config.line_length.get()),
@@ -1913,7 +1916,7 @@ impl MD013LineLength {
                     Some(&defined_references),
                     config.require_sentence_capital,
                     config.cjk_soft_break,
-                    config.link_text_punctuation,
+                    config.sentence_syntax(ctx.flavor),
                     &config.abbreviations_for_reflow(),
                 )
                 .len()
@@ -1921,7 +1924,7 @@ impl MD013LineLength {
                     || body_pieces.len() > 1
             }
             ReflowMode::SemanticLineBreaks => {
-                Self::reflow_sentence_count(body_text, config, &defined_references) > 1
+                Self::reflow_sentence_count(ctx, body_text, config, &defined_references) > 1
                     || body_pieces.len() > 1
                     || exceeds_limit()
             }
@@ -2035,7 +2038,7 @@ impl MD013LineLength {
                 ReflowMode::SentencePerLine | ReflowMode::SemanticLineBreaks
             ) && segment_reflowed.iter().map(String::as_str).ne(segment.iter().copied())
             {
-                rewritten_sentence_count += Self::reflow_sentence_count(segment_text, config, &defined_references);
+                rewritten_sentence_count += Self::reflow_sentence_count(ctx, segment_text, config, &defined_references);
             }
             reflowed.extend(segment_reflowed);
         }
@@ -2157,11 +2160,15 @@ impl MD013LineLength {
             ..Default::default()
         };
         let mut retained_lines = HashSet::new();
-        let plan = layout::ReflowPlan::new(ctx);
+        let mut plan = layout::ReflowPlan::new(ctx);
+        if let Some(dialect) = config.sentence_attr_guard(ctx.flavor) {
+            plan.guard_attr_lists(ctx, dialect);
+        }
         let table_lines = &plan.blocks.tables;
         let paragraph_warnings =
             self.generate_paragraph_fixes(ctx, config, ctx.raw_lines(), &plan, &mut retained_lines, &mut targets);
-        let conflicts = plan.conflicts(ctx, paragraph_warnings.iter().filter_map(|pw| pw.fix.as_ref()));
+        let mut conflicts = plan.conflicts(ctx, paragraph_warnings.iter().filter_map(|pw| pw.fix.as_ref()));
+        conflicts.extend(plan.attr_conflicts(ctx, paragraph_warnings.iter().filter_map(|pw| pw.fix.as_ref())));
         // Merge paragraph warnings with line warnings, removing duplicates
         for mut pw in paragraph_warnings {
             // Keep the original line warnings if the assembled changes
@@ -2379,6 +2386,12 @@ impl MD013LineLength {
         let mut i = 0;
         while i < lines.len() {
             let line_num = i + 1;
+            // A governed attribute line stays as written, so the paragraph
+            // below it is reflowed without it.
+            if plan.attr_edge_line(i) {
+                i += 1;
+                continue;
+            }
             // A literal marker line still owns the note's continuations.
             // Let the collector copy it whole and preserve nested lists.
             if regions.literal[i]
@@ -2473,6 +2486,7 @@ impl MD013LineLength {
                         }
                         if let Some(phrases) = &plan.phrases {
                             phrases.preserves(&body(source), &body(&fix.replacement))
+                                && plan.preserves_attr_lists(ctx, fix.range.clone(), &fix.replacement)
                         } else {
                             plan.preserves_line_meaning(ctx, fix.range.clone(), &fix.replacement)
                         }
@@ -3385,13 +3399,13 @@ impl MD013LineLength {
                             Some(&defined_references),
                             config.require_sentence_capital,
                             config.cjk_soft_break,
-                            config.link_text_punctuation,
+                            config.sentence_syntax(ctx.flavor),
                             &config.abbreviations_for_reflow(),
                         );
                         sentences.len() > 1 || container_lines.len() > 1
                     }
                     ReflowMode::SemanticLineBreaks => {
-                        let sentences = Self::reflow_sentence_count(&paragraph_text, config, &defined_references);
+                        let sentences = Self::reflow_sentence_count(ctx, &paragraph_text, config, &defined_references);
                         sentences > 1
                             || container_lines.len() > 1
                             || container_lines
@@ -4640,13 +4654,14 @@ impl MD013LineLength {
                                 Some(&defined_references),
                                 config.require_sentence_capital,
                                 config.cjk_soft_break,
-                                config.link_text_punctuation,
+                                config.sentence_syntax(ctx.flavor),
                                 &config.abbreviations_for_reflow(),
                             );
                             sentences.len() > 1 || has_wrapped_prose_run()
                         }
                         ReflowMode::SemanticLineBreaks => {
-                            let sentences = Self::reflow_sentence_count(&combined_content, config, &defined_references);
+                            let sentences =
+                                Self::reflow_sentence_count(ctx, &combined_content, config, &defined_references);
                             sentences > 1
                                 || has_wrapped_prose_run()
                                 || (list_start..i).any(|line_idx| {
@@ -4811,7 +4826,7 @@ impl MD013LineLength {
                                                     Some(&defined_references),
                                                     config.require_sentence_capital,
                                                     config.cjk_soft_break,
-                                                    config.link_text_punctuation,
+                                                    config.sentence_syntax(ctx.flavor),
                                                     &config.abbreviations_for_reflow(),
                                                 )
                                                 .len()
@@ -5311,7 +5326,7 @@ impl MD013LineLength {
                                     Some(&defined_references),
                                     config.require_sentence_capital,
                                     config.cjk_soft_break,
-                                    config.link_text_punctuation,
+                                    config.sentence_syntax(ctx.flavor),
                                     &config.abbreviations_for_reflow(),
                                 )
                                 .len();
@@ -5328,7 +5343,7 @@ impl MD013LineLength {
                             }
                             ReflowMode::SemanticLineBreaks => {
                                 let num_sentences =
-                                    Self::reflow_sentence_count(&combined_content, config, &defined_references);
+                                    Self::reflow_sentence_count(ctx, &combined_content, config, &defined_references);
                                 format!("Paragraph should use semantic line breaks ({num_sentences} sentences)")
                             }
                             ReflowMode::Normalize => {
@@ -5405,7 +5420,10 @@ impl MD013LineLength {
                 let next_line_num = i + 1;
                 let next_trimmed = next_line.trim();
 
-                if regions.literal[i] {
+                // A governed attribute line ends the paragraph above it in every
+                // shape, including ones no attribute recognizer below accepts,
+                // such as `{ hidden }` or `{: ref}`.
+                if regions.literal[i] || plan.attr_edge_line(i) {
                     break;
                 }
 
@@ -5797,7 +5815,7 @@ impl MD013LineLength {
             let layout_count = layout.as_ref().map(|layout| layout.sentence_count);
             let semantic_count = std::cell::LazyCell::new(|| {
                 layout_count
-                    .unwrap_or_else(|| Self::reflow_sentence_count(&paragraph_text, config, &defined_references))
+                    .unwrap_or_else(|| Self::reflow_sentence_count(ctx, &paragraph_text, config, &defined_references))
             });
 
             // Check if this paragraph needs reflowing
@@ -5812,7 +5830,7 @@ impl MD013LineLength {
                         Some(&defined_references),
                         config.require_sentence_capital,
                         config.cjk_soft_break,
-                        config.link_text_punctuation,
+                        config.sentence_syntax(ctx.flavor),
                         &config.abbreviations_for_reflow(),
                     );
 
@@ -6021,7 +6039,7 @@ impl MD013LineLength {
                                 Some(&defined_references),
                                 config.require_sentence_capital,
                                 config.cjk_soft_break,
-                                config.link_text_punctuation,
+                                config.sentence_syntax(ctx.flavor),
                                 &config.abbreviations_for_reflow(),
                             )
                             .len();
