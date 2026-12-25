@@ -362,6 +362,9 @@ impl MD053LinkImageReferenceDefinitions {
             }
         }
 
+        let beside_code = &ctx.highlight_neighbors().references;
+        usages.extend(beside_code.iter().map(|id| Self::normalize_reference(id)));
+
         // 3. Add usages from footnote references (e.g., [^1], [^note])
         for footnote_ref in ctx.footnote_references() {
             if !ctx.line_info(footnote_ref.line).is_some_and(|info| info.in_code_block) {
@@ -378,6 +381,7 @@ impl MD053LinkImageReferenceDefinitions {
         let mut span_ranges: Vec<(usize, usize)> = code_spans
             .iter()
             .map(|span| (span.byte_offset, span.byte_end))
+            .chain(ctx.highlight_spans().iter().copied())
             .collect();
         span_ranges.sort_unstable_by_key(|&(start, _)| start);
 
@@ -694,6 +698,51 @@ mod tests {
         ] {
             let content = format!("# T\n\nSee [used].\n\n{definition}\n");
             assert_eq!(warnings_of(&content), vec![], "{content:?}");
+        }
+    }
+
+    #[test]
+    fn test_a_reference_beside_code_that_spans_lines_is_a_usage() {
+        for text in [
+            "See [ref] {{< highlight c >}}one\ntwo{{< /highlight >}}",
+            "See ![ref] {{< highlight c >}}one\ntwo{{< /highlight >}}",
+            "{{< highlight c >}}one\ntwo{{< /highlight >}} [see][ref]",
+            "{{< highlight c >}}a\n{{< highlight c >}}b\nc{{< /highlight >}}\nd {{< /highlight >}} [ref]",
+        ] {
+            let content = format!("{text}\n\n[ref]: https://example.com\n");
+            assert_eq!(warnings_of(&content), vec![], "{text}");
+        }
+        let label = "a {{< highlight c >}}foo{{< /highlight >}}";
+        let content = format!(
+            "[see][{label}] {{{{< highlight c >}}}}one\ntwo{{{{< /highlight >}}}}\n\n[{label}]: https://example.com\n"
+        );
+        assert_eq!(warnings_of(&content), vec![]);
+        // Control: a reference in the code itself uses nothing.
+        let content = "{{< highlight c >}}one [ref]\n[ref] two{{< /highlight >}}\n\n[ref]: https://example.com\n";
+        assert_eq!(warnings_of(content).len(), 1);
+    }
+
+    #[test]
+    fn test_brackets_in_one_line_highlight_code_are_no_usage() {
+        let shortcode = |code: &str| format!("{{{{< highlight md >}}}}{code}{{{{< /highlight >}}}}");
+        for code in [
+            "[ref](example.com)",
+            "[ref]",
+            "a [ref] b",
+            "[a][ref]",
+            "![a][ref]",
+            "[ref][]",
+        ] {
+            let content = format!("See {}.\n\n[ref]: https://example.com\n", shortcode(code));
+            assert_eq!(warnings_of(&content).len(), 1, "{code}");
+        }
+        // Control: a reference on either side of the code is a usage.
+        for text in [
+            format!("[ref] {}", shortcode("[x]")),
+            format!("{} [ref]", shortcode("[x]")),
+        ] {
+            let content = format!("{text}\n\n[ref]: https://example.com\n");
+            assert_eq!(warnings_of(&content), vec![], "{text}");
         }
     }
 

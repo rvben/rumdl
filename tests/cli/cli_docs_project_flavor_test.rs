@@ -250,7 +250,13 @@ fn a_repository_nested_in_the_docs_directory_holds_pages() {
             fs::create_dir(sub.join(".git")).unwrap();
         }
 
-        let output = run(dir, &["check", "--no-cache", "docs/sub/page.md"]);
+        fs::write(sub.join("second.md"), PAGE).unwrap();
+        let output = run(dir, &["check", "--no-cache", "docs/sub", "README.md"]);
+        assert!(
+            warnings_for(&output, "README.md").contains(&"MD007".to_string()),
+            "{output:?}"
+        );
+        assert!(warnings_for(&output, "docs/sub/second.md").is_empty(), "{output:?}");
         assert_eq!(
             warnings_for(&output, "docs/sub/page.md"),
             Vec::<String>::new(),

@@ -199,9 +199,78 @@ pub(super) fn validate_config_sourced_internal<S>(
         }
     }
 
+    warnings.extend(validate_rule_list_conflicts(sourced));
     warnings.extend(validate_code_block_tools(&sourced.code_block_tools.value));
 
     warnings
+}
+
+/// A rule name as a config would write it, with the keyword in its documented case.
+pub fn display_rule_names(names: &[String]) -> String {
+    let shown: Vec<&str> = names
+        .iter()
+        .map(|name| if name.eq_ignore_ascii_case("all") { "ALL" } else { name })
+        .collect();
+    shown.join(", ")
+}
+
+/// Warnings for rule lists that cancel each other out.
+///
+/// The rules that run are well defined either way, but a config that switches a rule
+/// both on and off says something its author cannot have meant, and one that ends up
+/// running no rule at all reports success for every file.
+fn validate_rule_list_conflicts<S>(sourced: &SourcedConfig<S>) -> Vec<ConfigValidationWarning> {
+    let global = &sourced.global;
+    let mut messages = Vec::new();
+
+    if !global.enabled_and_disabled.is_empty() {
+        messages.push(format!(
+            "In both global.enable and global.disable: {}. global.enable wins over global.disable; remove the entry from one of the lists",
+            display_rule_names(&global.enabled_and_disabled)
+        ));
+    }
+
+    // Judged on the final lists: a later file can replace `disable`, name the rule in
+    // `enable` or switch its section off again.
+    if super::loading::lists_all_rules(&global.disable.value) {
+        let cancelled = |names: &[String]| -> Vec<String> {
+            names
+                .iter()
+                .filter(|name| !global.enable.value.contains(name))
+                .cloned()
+                .collect()
+        };
+        let mut extended = cancelled(&global.extended_over_disable_all);
+        extended.retain(|name| global.extend_enable.value.contains(name));
+        if !extended.is_empty() {
+            messages.push(format!(
+                "global.extend-enable has no effect with global.disable = [\"ALL\"]: {}. Use global.enable instead",
+                display_rule_names(&extended)
+            ));
+        }
+        let mut sections = cancelled(&global.sections_over_disable_all);
+        sections.retain(|name| {
+            sourced
+                .rules
+                .get(name)
+                .and_then(|rule| rule.values.get("enabled"))
+                .is_some_and(|enabled| enabled.value == toml::Value::Boolean(true))
+        });
+        for name in sections {
+            messages.push(format!(
+                "{name}.enabled = true has no effect with global.disable = [\"ALL\"]. Add {name} to global.enable instead"
+            ));
+        }
+    }
+
+    messages
+        .into_iter()
+        .map(|message| ConfigValidationWarning {
+            message,
+            rule: None,
+            key: None,
+        })
+        .collect()
 }
 
 /// Warnings for `[code-block-tools.languages.*]` tool ids that name nothing rumdl can
@@ -370,7 +439,9 @@ fn validate_config_sourced_impl(
             });
         }
     }
-    // 2. Unknown options and type mismatches
+    // 2. Unknown options and type mismatches. Every rule section takes `enabled`,
+    // which is no option of the rule and so has no default in the registry.
+    let enabled = toml::Value::Boolean(true);
     for (rule, rule_cfg) in rules {
         if let Some(valid_keys) = registry.config_keys_for(rule) {
             for key in rule_cfg.values.keys() {
@@ -388,7 +459,12 @@ fn validate_config_sourced_impl(
                     });
                 } else {
                     // Type check: compare type of value to type of default
-                    if let Some(expected) = registry.expected_value_for(rule, key) {
+                    let expected = if key == "enabled" {
+                        Some(&enabled)
+                    } else {
+                        registry.expected_value_for(rule, key)
+                    };
+                    if let Some(expected) = expected {
                         let actual = &rule_cfg.values[key].value;
                         if !toml_value_type_matches(expected, actual) {
                             warnings.push(ConfigValidationWarning {
@@ -404,6 +480,7 @@ fn validate_config_sourced_impl(
                             });
                         }
                     }
+                    warnings.extend(unknown_table_array_keys(rule, key, rule_cfg, registry));
                 }
             }
         }
@@ -492,6 +569,44 @@ fn validate_config_sourced_impl(
         }
     }
     warnings
+}
+
+/// One warning for each unknown key in a table of the array option `key`, for
+/// example `reasn` in a `[[MD102.boundaries]]` table. The message names the
+/// key as `boundaries.reasn`.
+///
+/// The parser already removed such a key from a file reached through
+/// `extends`, and recorded its warning. The key is text out of that file.
+fn unknown_table_array_keys(
+    rule: &str,
+    key: &str,
+    rule_cfg: &SourcedRuleConfig,
+    registry: &RuleRegistry,
+) -> Vec<ConfigValidationWarning> {
+    let (Some(valid_keys), toml::Value::Array(tables)) =
+        (registry.table_array_keys_for(rule, key), &rule_cfg.values[key].value)
+    else {
+        return Vec::new();
+    };
+    let valid_keys_vec: Vec<String> = valid_keys.iter().cloned().collect();
+    tables
+        .iter()
+        .filter_map(toml::Value::as_table)
+        .flat_map(|table| table.keys())
+        .filter(|table_key| !valid_keys.contains(*table_key))
+        .map(|table_key| {
+            let message = if let Some(suggestion) = suggest_similar_key(table_key, &valid_keys_vec) {
+                format!("Unknown option for rule {rule}: {key}.{table_key} (did you mean: {suggestion}?)")
+            } else {
+                format!("Unknown option for rule {rule}: {key}.{table_key}")
+            };
+            ConfigValidationWarning {
+                message,
+                rule: Some(rule.to_string()),
+                key: Some(format!("{key}.{table_key}")),
+            }
+        })
+        .collect()
 }
 
 /// Convert a file path to a display-friendly relative path.

@@ -850,7 +850,7 @@ jobs:
           for f in artifacts/wheel-*/*.whl artifacts/sdist/*.tar.gz; do
             if output=$(uv publish --check-url https://pypi.org/simple/rumdl/ "$f" 2>&1); then
               echo "$output"
-            elif echo "$output" | grep -qi "already exists"; then
+            elif grep -qi "already exists" <<< "$output"; then
               echo "⏭️ $(basename "$f") already on PyPI (first upload wins), skipping"
             else
               echo "$output"
@@ -904,7 +904,7 @@ jobs:
         run: |
           cd wasm-pkg
           if ! output=$(npm publish --provenance --access public 2>&1); then
-            if echo "$output" | grep -q "previously published"; then
+            if grep -q "previously published" <<< "$output"; then
               echo "⏭️ WASM package already published, skipping"
             else
               echo "$output"
@@ -951,7 +951,7 @@ jobs:
             echo "Publishing $(basename "$pkg")..."
             cd "$pkg"
             if ! output=$(npm publish --provenance --access public 2>&1); then
-              if echo "$output" | grep -q "previously published"; then
+              if grep -q "previously published" <<< "$output"; then
                 echo "⏭️ $(basename "$pkg") already published, skipping"
               else
                 echo "$output"
@@ -968,7 +968,7 @@ jobs:
         run: |
           cd npm-cli/rumdl
           if ! output=$(npm publish --provenance --access public 2>&1); then
-            if echo "$output" | grep -q "previously published"; then
+            if grep -q "previously published" <<< "$output"; then
               echo "⏭️ Main CLI package already published, skipping"
             else
               echo "$output"

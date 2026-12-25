@@ -48,29 +48,7 @@ impl MD040FencedCodeLanguage {
 
     /// Validate the configuration and return any errors
     fn validate_config(&self) -> Vec<String> {
-        let mut errors = Vec::new();
-
-        // A fence label is the first whitespace-separated word of the info
-        // string, so an entry holding whitespace anywhere, surrounding it
-        // included, could never match one.
-        for declared in &self.config.custom_languages {
-            if declared.trim().is_empty() {
-                errors.push("Empty entry in custom-languages.".to_string());
-            } else if declared.chars().any(char::is_whitespace) {
-                errors.push(format!(
-                    "Custom language '{declared}' contains whitespace, so no fence label can match it."
-                ));
-            }
-        }
-
-        errors.extend(
-            self.config
-                .preferred_aliases
-                .iter()
-                .filter_map(|(language, alias)| self.config.preferred_alias_problem(language, alias)),
-        );
-
-        errors
+        self.config.language_errors().map(|(_, message)| message).collect()
     }
 
     /// Whether an inline comment turns this rule off for the block's fence line.

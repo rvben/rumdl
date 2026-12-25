@@ -96,10 +96,12 @@ pub struct MD063Config {
 
     /// Minimum heading level to check (1-6)
     #[serde(default = "default_min_level", rename = "min-level", alias = "min_level")]
+    #[schemars(range(min = 1, max = 6))]
     pub min_level: u8,
 
     /// Maximum heading level to check (1-6)
     #[serde(default = "default_max_level", rename = "max-level", alias = "max_level")]
+    #[schemars(range(min = 1, max = 6))]
     pub max_level: u8,
 }
 

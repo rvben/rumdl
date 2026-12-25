@@ -2,7 +2,7 @@
 //! closer, or consume the entire note. Resolve that ambiguity before sharing
 //! the parser's block, span and link positions with the rules.
 
-use super::{MarkdownBody, ParsedDocument, PendingLinks, rumdl_parser_options_for};
+use super::{MarkdownBody, ParsedDocument, rumdl_parser_options_for};
 use crate::lint_context::flavor_detection::compute_obsidian_comment_ranges;
 use crate::utils::code_block_utils::{CodeBlockUtils, ParseResult, strip_enclosure};
 use crate::utils::skip_context::{scan_html_comments, unterminated_comment_range};
@@ -190,21 +190,6 @@ impl<'a> ParsedDocument<'a> {
         let mut parsed = ParsedDocument::parse_pulldown_observing_refs(body, offsets, |_, _| {}, None);
         parsed.structure.code_blocks.extend(literal);
         parsed.structure.code_blocks.sort_unstable();
-        // Only link events borrow the temporary input. Keep their values
-        // owned and read all source slices at the original offsets.
-        let links = parsed.pending_links;
-        let document = Self {
-            pending_links: PendingLinks {
-                content: source,
-                events: links
-                    .events
-                    .into_iter()
-                    .map(|(event, range)| (event.into_static(), range))
-                    .collect(),
-                ..links
-            },
-            ..parsed
-        };
-        (document, Some(masked))
+        (parsed.on_source(source), Some(masked))
     }
 }

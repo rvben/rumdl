@@ -27,6 +27,8 @@ rumdl check --fix .              # Lint and auto-fix issues
 | `--config <PATH>`            | Path to configuration file                                |
 | `--disable <RULES>`          | Disable specific rules (e.g., `MD013,MD033`), or `all`    |
 | `--enable <RULES>`           | Enable only specific rules                                |
+| `--extend-enable <RULES>`    | Enable rules in addition to the configured ones           |
+| `--extend-disable <RULES>`   | Disable rules in addition to the configured ones          |
 | `--exclude <PATTERNS>`       | Exclude files matching patterns                           |
 | `--include <PATTERNS>`       | Include only files matching patterns                      |
 | `--no-code-block-tools`      | Skip configured tools; keep checking the outer Markdown   |
@@ -303,12 +305,21 @@ rumdl import --format json .markdownlint.yaml --output rumdl-config.json
 
 ### `rule [<RULE>]`
 
-Show rule documentation.
+List rules or show details for one rule. With `--explain`, a single rule's
+text output includes its full Markdown page. In `json` and `json-lines`
+output, each result gets an `explanation` field containing that Markdown.
+The pages ship with the CLI and work offline in any directory.
+
+Both `rule` and `explain` accept a rule ID (`MD007`), its three digits
+(`007`), or a registered alias (`ul-indent`). If `--category` or `--fixable`
+excludes a requested rule, `rule` explains the mismatch on stderr and exits
+with status 2.
 
 ```bash
 rumdl rule                       # List all rules
 rumdl rule MD013                 # Show details for specific rule
 rumdl rule line-length           # Use rule alias
+rumdl rule MD007 --explain       # Include the Markdown page
 rumdl rule --list-categories     # Discover rule categories
 rumdl rule MD013 --output-format json
 rumdl rule MD013 --output-format json --explain
@@ -322,7 +333,17 @@ rumdl rule MD013 --output-format json --explain
 | `--category <NAME>`     | Filter listed rules by category                  |
 | `--fixable`             | Show only fixable rules                          |
 | `--output-format <FMT>` | Structured output such as `json` or `json-lines` |
-| `--explain`             | Include full documentation in JSON-based output  |
+| `--explain`             | Include the full rule documentation              |
+
+### `explain <RULE>`
+
+Read a rule's documentation in the terminal, with formatted headings,
+examples, and default configuration when available.
+
+```bash
+rumdl explain MD007
+rumdl explain ul-indent
+```
 
 ### `config [OPTIONS]`
 
@@ -331,8 +352,76 @@ Show effective configuration.
 ```bash
 rumdl config                     # Show merged configuration
 rumdl config --defaults          # Show default values only
-rumdl config --no-defaults       # Show non-default values only
+rumdl config --no-defaults       # Show explicitly configured settings
+rumdl config --output json get global
+rumdl config --defaults --output json get MD013.line-length
+rumdl config --no-defaults --output toml
 ```
+
+`config get` accepts a section or a single key. Put output and default options
+before `get`. JSON returns an object for a section and the value itself for a
+key. An unset option is `null`.
+
+Use `rumdl config --output toml get MD007` to copy a section into a config
+file. The table contains only explicit settings, so omitted options keep
+following the list context, Markdown flavor or other rules. With `--defaults`
+the table contains the rule's published defaults. Asking for a single key
+returns its effective value, which pins that setting if you copy it.
+TOML reports an error when the requested key has no single value.
+
+For example, without an explicit `MD007.style`, the expected indentation
+can depend on the parent list. In that case `config get MD007.style`
+explains the dependency and JSON returns `null` with a note on stderr.
+MkDocs sets a minimum indent of four spaces. Other flavors can require a
+specific style. For example, Markdown with Gherkin requires ATX headings.
+
+When MD033 allows HTML inside specific containers, an omitted
+`table-allowed-elements` can depend on the surrounding HTML. In that case
+JSON returns `null`. Setting an explicit list, even `[]`, overrides
+`allowed-inside` in table cells.
+
+Heading and code-block limits inherit the line length unless configured
+separately. Setting the main line length to zero disables both checks even
+when they have their own limits. For `MD060.max-width`,
+zero requests inheritance from MD013. When there is no table width limit,
+JSON returns `null` with an explanation on stderr. The same applies when
+MD077 needs the list item's position to calculate the indentation or MD060
+detects the padding from the table style.
+
+If a rule cannot parse its settings and falls back to defaults, a query for
+its effective settings reports the error. This also applies to queries
+that inherit an invalid setting. An explicit positive `MD060.max-width`
+remains available if MD013 settings are invalid. Use `--no-defaults` to
+inspect the original values. Use `--output toml` for TOML dates, times,
+datetimes and non-finite numbers such as `nan` or `inf`. JSON output rejects
+these types. A quoted date remains a string.
+
+Invalid regular expressions, fence language aliases, custom language names
+and link boundaries are errors when you query the affected option or its
+section. Linting ignores invalid entries. You can still query
+independently applied settings such as `severity` and `enabled`. For rules
+that parse each option separately, the query reports which options fall
+back to their defaults.
+
+Querying an unknown key directly is an error in every format. Exporting an
+explicit rule section preserves unrecognized options and warns about them.
+
+`config get MD012.enabled` reports the explicit per-rule setting, which is
+unset unless configured. Use `--defaults` to check the built-in activation.
+When a per-rule setting changes a global rule list, `config get global`
+labels that list as derived from global and per-rule settings.
+
+With `disable = ["all"]`, only rules selected by the global `enable` list
+can run. The effective `extend-disable` list can still exclude them.
+Setting `MD012.enabled = true` alone adds MD012 to `extend-enable`, which
+has no effect under `disable = ["all"]`.
+
+`--defaults` ignores config files and inline overrides. `--no-defaults`
+selects settings with an explicit source, including empty lists. For example,
+`config get MD013.line-length` includes a value inherited from `global`, while
+`config --no-defaults get MD013` shows only settings written for MD013. A configured
+`code-block-tools` section is exported as a unit. The order of
+`per-file-flavor` patterns is preserved because the first match wins.
 
 To copy the defaults into a configuration file, use `rumdl config --defaults
 --output toml`. The output omits `enable` so rumdl uses its default rule set.
@@ -454,9 +543,16 @@ rumdl check --disable MD013,MD033 .
 # Enable only specific rules
 rumdl check --enable MD001,MD003 .
 
+# Run an opt-in rule in addition to the configured rules
+rumdl check --extend-enable MD060 .
+
 # Disable every rule; an --enable list still survives
 rumdl check --disable all .
 ```
+
+`--enable` replaces the config file's whole rule selection. Without it,
+`--disable`, `--extend-enable` and `--extend-disable` add to the config file's lists. See
+[Config precedence and merging](../global-settings.md#config-precedence-and-merging).
 
 ### Code block tools
 

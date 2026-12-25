@@ -298,6 +298,12 @@ fn code_block_tools_lines(
     lines
 }
 
+fn severity_line(rule: &rumdl_config::SourcedRuleConfig, root: Option<&std::path::Path>) -> Option<(String, String)> {
+    let severity = rule.severity.as_ref()?;
+    let value = toml::Value::try_from(severity.value).expect("Severity serializes to a TOML string");
+    Some((format!("severity = {value}"), provenance_label(severity, root)))
+}
+
 /// Print configuration with provenance information, excluding default values
 pub fn print_config_with_provenance_no_defaults(sourced: &rumdl_config::SourcedConfig, _all_rules: &[Box<dyn Rule>]) {
     let g = &sourced.global;
@@ -455,6 +461,7 @@ pub fn print_config_with_provenance_no_defaults(sourced: &rumdl_config::SourcedC
     for rule_name in rule_names {
         let rule_cfg = &sourced.rules[&rule_name];
         let mut lines = Vec::new();
+        lines.extend(severity_line(rule_cfg, root));
         let mut keys: Vec<_> = rule_cfg.values.keys().collect();
         keys.sort();
         for key in keys {
@@ -474,15 +481,6 @@ pub fn print_config_with_provenance_no_defaults(sourced: &rumdl_config::SourcedC
                 };
                 lines.push((format!("{key} = {value_str}"), provenance_label(sv, root)));
             }
-        }
-        // MD013's effective limit differs from its default exactly when the
-        // global setting is not itself the default, which is the condition this
-        // listing of non-default values is selecting on.
-        if sourced.global.line_length.source != rumdl_config::ConfigSource::Default {
-            apply_inherited_md013_line_length(&rule_name, &mut lines, sourced, root);
-        }
-        if !lines.is_empty() {
-            apply_effective_md073_indent(&rule_name, &mut lines, sourced, root, false);
         }
         if !lines.is_empty() {
             all_lines.push((format!("[{rule_name}]"), String::new()));
@@ -716,6 +714,7 @@ pub fn print_config_with_provenance(sourced: &rumdl_config::SourcedConfig, all_r
         let mut lines = Vec::new();
         let norm_rule_name = rule_name.to_ascii_uppercase(); // Use uppercase for lookup
         if let Some(rule_cfg) = sourced.rules.get(&norm_rule_name) {
+            lines.extend(severity_line(rule_cfg, root));
             let mut keys: Vec<_> = rule_cfg.values.keys().collect();
             keys.sort();
             for key in keys {

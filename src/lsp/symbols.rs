@@ -61,21 +61,20 @@ pub(super) fn extract_heading_symbols(ctx: &LintContext, mark_units: u32) -> Vec
     let mut headings: Vec<HeadingSymbol> = Vec::new();
     for parsed in ctx.headings() {
         let heading = parsed.heading;
-        // The text of a Setext heading is the whole paragraph its underline
-        // ends, so it starts on the first line of that paragraph and ends on
-        // the line the heading is recorded on.
+        // A Setext heading starts on the first line of its paragraph.
         let first_index = parsed.first_line_num() - 1;
-        let last_index = parsed.line_num - 1;
+        let range = parsed.text_byte_range_with_flavor(ctx.content, ctx.flavor);
+        // A final Setext line can contain only the custom ID.
+        let last_index = ctx.line_number_at_offset(range.end) - 1;
         let first_text = line_texts[first_index];
         let last_text = line_texts[last_index];
-        let range = parsed.text_byte_range(ctx.content);
         let start_byte = range
             .start
             .saturating_sub(parsed.first_line_info().byte_offset)
             .min(first_text.len());
         let end_byte = range
             .end
-            .saturating_sub(parsed.line_info.byte_offset)
+            .saturating_sub(ctx.lines[last_index].byte_offset)
             .min(last_text.len());
         let name_start = byte_to_utf16_offset(first_text, start_byte) + on_first_line(first_index);
         let name_end = byte_to_utf16_offset(last_text, end_byte) + on_first_line(last_index);
@@ -445,6 +444,55 @@ mod tests {
         assert_eq!(children[0].selection_range.start.line, 3);
         assert_eq!(children[0].selection_range.start.character, 2, "name starts after `> `");
         assert_eq!(children[0].selection_range.end.character, 8);
+    }
+
+    #[test]
+    fn mdx_document_symbols_select_only_the_visible_heading() {
+        for (source, name, start, end) in [
+            ("## Beta ||pipe||\n", "Beta", 3, 7),
+            ("## Gamma \\{#custom\\}\n", "Gamma", 3, 8),
+            ("## Title ||literal|| ||id||\n", "Title ||literal||", 3, 20),
+            ("## Title ||literal|| ## {#id}\n", "Title ||literal||", 3, 20),
+            ("## Title ||literal|| {#id} ##\n", "Title ||literal||", 3, 20),
+            ("## Title ||id|| ##\n", "Title", 3, 8),
+            ("## Title \\{#literal\\} {#id}\n", "Title \\{#literal\\}", 3, 21),
+            ("## Title ||a<a id=\"alias\"></a>b||\n", "Title", 3, 8),
+            ("Title 🦀\n||custom-id||\n===\n", "Title 🦀", 0, 8),
+            ("Title ||literal||\n||id||\n===\n", "Title ||literal||", 0, 17),
+            (
+                "Title {\"#literal text\"}\n||id||\n===\n",
+                "Title {\"#literal text\"}",
+                0,
+                23,
+            ),
+            ("Title ||id|| <a id=\"alias\">\n</a>\n===\n", "Title", 0, 5),
+            ("Title {#id} <a id=\"alias\">\n</a>\n===\n", "Title", 0, 5),
+            ("Title\n\\{#custom-id\\}\n===\n", "Title", 0, 5),
+        ] {
+            let ctx = LintContext::new(source, MarkdownFlavor::MDX, None);
+            let tree = document_symbols(&ctx, 0);
+            assert_eq!(tree.len(), 1, "{source}");
+            assert_eq!(tree[0].name, name, "{source}");
+            assert_eq!(
+                tree[0].selection_range,
+                Range::new(Position::new(0, start), Position::new(0, end)),
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn mdx_setext_selection_tracks_source_columns_across_breaks() {
+        for (source, end) in [
+            ("One\n  two ||id||\n===\n", 5),
+            ("One\\\ntwo ||id||\n===\n", 3),
+            ("> One\n> two ||id||\n> ===\n", 5),
+        ] {
+            let ctx = LintContext::new(source, MarkdownFlavor::MDX, None);
+            let tree = document_symbols(&ctx, 0);
+            assert_eq!(tree[0].name, "One two");
+            assert_eq!(tree[0].selection_range.end, Position::new(1, end), "{source}");
+        }
     }
 
     #[test]

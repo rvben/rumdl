@@ -27,7 +27,8 @@ impl BackslashBreaks {
         let mut literal_regions = Vec::new();
         let mut reference_labels = Vec::new();
         let options = crate::utils::parser_options::rumdl_parser_options_for(content);
-        let parser = Parser::new_ext(content, options);
+        let view = crate::utils::parser_options::closing_fence_view(ctx.parser_input(), options);
+        let parser = Parser::new_ext(&view, options);
         let definitions = parser.reference_definitions();
         let has_references = definitions.iter().next().is_some();
         for (_, definition) in definitions.iter() {
@@ -94,6 +95,10 @@ pub struct MD009TrailingSpaces {
 }
 
 impl MD009TrailingSpaces {
+    pub fn supports_backslash(flavor: MarkdownFlavor) -> bool {
+        flavor == MarkdownFlavor::Standard
+    }
+
     pub fn new(br_spaces: usize, strict: bool) -> Self {
         Self {
             config: MD009Config {
@@ -182,7 +187,7 @@ impl Rule for MD009TrailingSpaces {
 
         let mut warnings = Vec::new();
         let backslash_breaks = if self.config.hard_break_style == HardBreakStyle::Backslash {
-            if ctx.flavor == MarkdownFlavor::Standard {
+            if Self::supports_backslash(ctx.flavor) {
                 Some(BackslashBreaks::parse(ctx))
             } else {
                 warnings.push(LintWarning {

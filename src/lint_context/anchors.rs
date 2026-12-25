@@ -2,7 +2,7 @@
 
 use super::{LineInfo, LintContext};
 use crate::config::MarkdownFlavor;
-use crate::utils::anchor_styles::AnchorStyle;
+use crate::utils::anchor_styles::{AnchorStyle, forgejo};
 use crate::utils::header_id_utils::{HTML_BLOCK_OPEN_TAG, HTML_OPEN_TAG, html_tag_attribute, is_backslash_escaped};
 use regex::Regex;
 use std::cell::LazyCell;
@@ -23,7 +23,7 @@ pub(crate) struct DocumentAnchors {
     /// Material setting anchors are indexed, but are not local HTML targets.
     pub settings: Vec<Range<usize>>,
     heading_lines: Vec<usize>,
-    styles: [OnceLock<Vec<HeadingAnchor>>; 4],
+    styles: [OnceLock<Vec<HeadingAnchor>>; 5],
 }
 
 pub(crate) struct HeadingAnchor {
@@ -95,6 +95,7 @@ impl DocumentAnchors {
             AnchorStyle::KramdownGfm => 1,
             AnchorStyle::Kramdown => 2,
             AnchorStyle::PythonMarkdown => 3,
+            AnchorStyle::Forgejo => 4,
         };
         self.styles[slot].get_or_init(|| {
             let python = style == AnchorStyle::PythonMarkdown;
@@ -102,9 +103,13 @@ impl DocumentAnchors {
             self.heading_lines
                 .iter()
                 .map(|&line| {
-                    let heading = ctx.heading_on_line(line).expect("recorded heading").heading;
-                    let fragment = style.generate_fragment(&heading.slug_text);
-                    let (primary, alias) = if fragment.is_empty() {
+                    let parsed = ctx.heading_on_line(line).expect("recorded heading");
+                    let fragment = style.heading_fragment(&parsed, ctx.content);
+                    let (primary, alias) = if style == AnchorStyle::Forgejo {
+                        let primary = forgejo::unique_fragment(fragment, &mut counts);
+                        let alias = format!("user-content-{primary}");
+                        (Some(primary), Some(alias))
+                    } else if fragment.is_empty() {
                         if python {
                             let count = counts.entry(fragment).or_insert(0);
                             *count += 1;
@@ -362,6 +367,7 @@ mod tests {
         for style in [
             AnchorStyle::PythonMarkdown,
             AnchorStyle::GitHub,
+            AnchorStyle::Forgejo,
             AnchorStyle::Kramdown,
             AnchorStyle::KramdownGfm,
             AnchorStyle::PythonMarkdown,
@@ -381,6 +387,29 @@ mod tests {
                 assert!(!index.has_anchor_with_case("_1", false));
             }
         }
+    }
+
+    #[test]
+    fn forgejo_headings_use_numeric_suffixes_and_heading_fallback() {
+        let content = "# Repeat\n\n# Repeat\n\n# Repeat\n\n# !!!\n\n# 日本語\n\n# 日本語\n";
+        let ctx = LintContext::new(content, MarkdownFlavor::Standard, None);
+        let anchors = DocumentAnchors::new(&ctx);
+        let headings: Vec<_> = anchors
+            .headings(&ctx, AnchorStyle::Forgejo)
+            .iter()
+            .map(|anchor| (anchor.line, anchor.primary.as_deref(), anchor.alias.as_deref()))
+            .collect();
+        assert_eq!(
+            headings,
+            [
+                (1, Some("repeat"), Some("user-content-repeat")),
+                (3, Some("repeat-1"), Some("user-content-repeat-1")),
+                (5, Some("repeat-2"), Some("user-content-repeat-2")),
+                (7, Some("heading"), Some("user-content-heading")),
+                (9, Some("日本語"), Some("user-content-日本語")),
+                (11, Some("日本語-1"), Some("user-content-日本語-1")),
+            ]
+        );
     }
 
     #[test]

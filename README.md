@@ -73,7 +73,7 @@ caching, and editor integration in a single tool.
 It offers:
 
 - ⚡️ **Built for fast feedback** with a native Rust binary and result caching
-- 🔍 **<!-- RULE_COUNT -->95<!-- /RULE_COUNT --> lint rules** covering common Markdown issues
+- 🔍 **<!-- RULE_COUNT -->96<!-- /RULE_COUNT --> lint rules** covering common Markdown issues
 - 🛠️ **Automatic formatting** with `--fix` for files and stdin/stdout
 - 🦀 **[Rust doc comments](https://rumdl.dev/rust-doc-comments/)** - lint and fix the Markdown in `///` and `//!` comments
 - 📦 **Zero dependencies** - single binary with no runtime requirements
@@ -231,7 +231,7 @@ mise ls-remote rumdl
 mise install rumdl
 
 # Use a specific version for the project
-mise use rumdl@0.4.2
+mise use rumdl@0.4.4
 ```
 
 ### Using Nix (macOS/Linux)
@@ -463,7 +463,7 @@ Add the following to your `.pre-commit-config.yaml`:
 ```yaml
 repos:
   - repo: https://github.com/rvben/rumdl-pre-commit
-    rev: v0.4.2
+    rev: v0.4.4
     hooks:
       - id: rumdl      # Lint only; add args [--fix] to auto-fix
       - id: rumdl-fmt  # Applies fixes in place, exits 0 on violations
@@ -483,7 +483,7 @@ The hook split mirrors `ruff` + `ruff-format`: the linter hook reports by defaul
 ```yaml
 repos:
   - repo: https://github.com/rvben/rumdl-pre-commit
-    rev: v0.4.2
+    rev: v0.4.4
     hooks:
       - id: rumdl
         args: [--fix]  # Auto-fix violations in place
@@ -500,7 +500,7 @@ However, for pre-commit workflows where you want to include all files, even when
 ```yaml
 repos:
   - repo: https://github.com/rvben/rumdl-pre-commit
-    rev: v0.4.2
+    rev: v0.4.4
     hooks:
       - id: rumdl
         args: [--no-exclude]  # Disable all exclude patterns
@@ -600,7 +600,7 @@ rumdl is also embedded out of the box in [MegaLinter](https://megalinter.io/), a
 
 ## Rules
 
-rumdl implements <!-- RULE_COUNT -->95<!-- /RULE_COUNT --> lint rules for Markdown files. Here are some key rule categories:
+rumdl implements <!-- RULE_COUNT -->96<!-- /RULE_COUNT --> lint rules for Markdown files. Here are some key rule categories:
 
 | Category       | Description                              | Example Rules       |
 | -------------- | ---------------------------------------- | ------------------- |
@@ -786,7 +786,7 @@ Show information about a rule or list all rules
 - `--list-categories`: List available rule categories and exit
 - `--category <name>`: Filter rules by category when listing
 - `--output-format <format>`: Emit structured output such as `json` or `json-lines`
-- `--explain`: Include full documentation in `json` and `json-lines` output
+- `--explain`: Include the Markdown page for a single rule or for each result in `json` and `json-lines` output
 
 #### `config [OPTIONS] [COMMAND]`
 
@@ -894,6 +894,9 @@ rumdl rule
 
 # Query a specific config key
 rumdl config get global.exclude
+
+# Read the built-in line length as a JSON number
+rumdl config --defaults --output json get MD013.line-length
 
 # Show the path of the loaded configuration file
 rumdl config file
@@ -1284,8 +1287,10 @@ code-blocks = true
 
 ### Non-Defaults Only (`rumdl config --no-defaults`)
 
-The `rumdl config --no-defaults` command shows only configuration values that differ from defaults, making it easy to see what you've customized. This is particularly useful when you want to see only
-your project-specific or user-specific overrides without the noise of default values.
+`rumdl config --no-defaults` shows explicitly configured settings. This includes
+values set to their built-in defaults, such as `flavor = "standard"`. Use
+`--output toml` or `--output json` to export those settings without the source
+annotations. The `code-block-tools` section is tracked and exported as a unit.
 
 **Example:**
 

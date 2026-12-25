@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use pulldown_cmark::{Event, Parser, Tag};
+use pulldown_cmark::{Event, Tag};
 use rumdl_lib::config::{Config, MarkdownFlavor, default_registry};
 use rumdl_lib::inline_config::InlineConfig;
 use rumdl_lib::output::{OutputFormat, OutputWriter};
@@ -12,7 +12,10 @@ use rumdl_lib::rule::{LintWarning, Rule};
 use rumdl_lib::rules::MD013Config;
 use rumdl_lib::rules::front_matter_utils::FrontMatterUtils;
 use rumdl_lib::rules::md013_line_length::md013_config::ReflowMode;
-use rumdl_lib::utils::{bom::strip_bom, parser_options::rumdl_parser_options_for};
+use rumdl_lib::utils::{
+    bom::strip_bom,
+    parser_options::{document_events, rumdl_parser_options_for},
+};
 
 #[derive(Default)]
 pub struct ReflowHint(AtomicBool);
@@ -123,7 +126,7 @@ fn has_wrappable_paragraph(content: &str, warnings: &[LintWarning], width: usize
     let mut depth = 0;
     let mut line = first_line;
     let mut previous = 0;
-    for (event, range) in Parser::new_ext(content, rumdl_parser_options_for(content)).into_offset_iter() {
+    for (event, range) in document_events(content, rumdl_parser_options_for(content)) {
         match event {
             Event::Start(tag) => {
                 if depth == 0 && tag == Tag::Paragraph {
@@ -155,4 +158,31 @@ fn plain_words_fit(line: &str, width: usize) -> bool {
                 .strip_suffix('.')
                 .is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit()))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_paragraph_after_a_closing_fence_with_a_tab_can_wrap() {
+        let long = "word ".repeat(20);
+        let content = format!("```\n{long}\n```\t\n\n{}\n", long.trim_end());
+        let wrappable = |line| {
+            let warning = LintWarning {
+                rule_name: Some("MD013".to_string()),
+                line,
+                column: 81,
+                end_line: line,
+                end_column: 100,
+                message: String::new(),
+                severity: rumdl_lib::rule::Severity::Warning,
+                fix: None,
+            };
+            has_wrappable_paragraph(&content, &[warning], 80, &InlineConfig::from_content(&content))
+        };
+        assert!(wrappable(5));
+        // The long line of the code itself does not wrap.
+        assert!(!wrappable(2));
+    }
 }

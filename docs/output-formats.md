@@ -183,7 +183,8 @@ expected by their target platform. They are stable but track upstream format
 changes.
 
 `gitlab` writes a Code Quality report. rumdl severities map onto GitLab's scale
-as `error` to `major`, `warning` to `minor`, and `info` to `info`.
+as `error` to `major`, `warning` to `minor`, and `info` to `info`. Every issue
+in a report has its own `fingerprint`, which is how GitLab tells issues apart.
 
 `text` (the default), `full`, `concise`, and `grouped` are human-readable and may
 be adjusted for readability at any time. Do not parse them; use a machine-readable

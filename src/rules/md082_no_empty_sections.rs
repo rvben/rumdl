@@ -43,6 +43,7 @@ pub struct MD082Config {
     /// every heading; set to 2 to exempt H1 (so `# Title` straight into
     /// `## Section` is allowed) while still requiring content under H2 and below.
     #[serde(default = "default_level")]
+    #[schemars(range(min = 1, max = 6))]
     pub level: u8,
 
     /// Accept a heading whose next heading is deeper, taking the subsections as
@@ -203,7 +204,7 @@ impl Rule for MD082NoEmptySections {
                 // The id was folded from the next line when the heading has an id
                 // but its own text carries no inline `{#id}`.
                 id_from_next_line: h.heading.custom_id.is_some()
-                    && crate::utils::header_id_utils::extract_header_id(&h.heading.raw_text)
+                    && crate::utils::header_id_utils::extract_header_id_with_flavor(&h.heading.raw_text, ctx.flavor)
                         .1
                         .is_none(),
                 text: h.heading.text.clone(),

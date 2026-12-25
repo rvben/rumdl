@@ -163,7 +163,8 @@ documentation, and tests.
 
 3. Create `docs/mdNNN.md` using an existing rule page as a template. Include
    the rule's purpose, rationale, correct and incorrect examples,
-   configuration, and flavor-specific behavior when relevant.
+   configuration, and flavor-specific behavior when relevant. Add the three
+   digits to `pages!` in `src/commands/explain.rs` so the CLI embeds the page.
 
 4. Add exactly one row for the rule to the appropriate category table in
    `docs/rules.md`. If the rule is opt-in, also add it to the opt-in overview.
@@ -247,6 +248,12 @@ rumdl uses [cargo-nextest](https://nexte.st/) with optimized test profiles:
 | `make test-quick`      | ~15s     | Quick feedback (skips slow tests)   |
 | `make test`            | ~30s     | Development default (dev profile)   |
 | `make test-ci`         | varies   | CI environment                      |
+
+Outside CI, the make targets that compile or test take a per-user lock, so runs
+started from several checkouts wait for each other. They use half the CPUs. Set
+`CARGO_BUILD_JOBS` and `NEXTEST_TEST_THREADS` to choose other limits, for example
+`NEXTEST_TEST_THREADS=12 make test`. Commands that call `cargo` directly do not
+take the lock.
 
 **⚠️ Never use `cargo test` directly** - it's 30-100x slower!
 

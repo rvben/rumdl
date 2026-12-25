@@ -134,6 +134,15 @@ pub struct SourcedGlobalConfig {
     /// has to leave it out. Already display-ready, as
     /// [`SourcedConfigFragment::unknown_keys`] describes.
     pub include_withheld: Option<String>,
+    /// Rules, or the `all` keyword, that the file supplying both lists names in
+    /// `enable` and in `disable`. The merge drops them from [`Self::disable`], so
+    /// the lists themselves no longer show the contradiction.
+    pub enabled_and_disabled: Vec<String>,
+    /// Rules, or the `all` keyword, that a file adds with `extend-enable` where
+    /// `disable = ["ALL"]` is in effect. Only `enable` survives that.
+    pub extended_over_disable_all: Vec<String>,
+    /// The same for a rule section with `enabled = true`.
+    pub sections_over_disable_all: Vec<String>,
     pub respect_gitignore: SourcedValue<bool>,
     pub line_length: SourcedValue<LineLength>,
     pub output_format: Option<SourcedValue<String>>,
@@ -156,6 +165,9 @@ impl Default for SourcedGlobalConfig {
             exclude: SourcedValue::new(Vec::new(), ConfigSource::Default),
             include: SourcedValue::new(Vec::new(), ConfigSource::Default),
             include_withheld: None,
+            enabled_and_disabled: Vec::new(),
+            extended_over_disable_all: Vec::new(),
+            sections_over_disable_all: Vec::new(),
             respect_gitignore: SourcedValue::new(true, ConfigSource::Default),
             line_length: SourcedValue::new(LineLength::default(), ConfigSource::Default),
             output_format: None,
@@ -206,10 +218,10 @@ pub struct SourcedConfigFragment {
     /// `extends` the reference as written rather than the path it resolved to.
     /// `None` for keys that came from the command line and belong to no file.
     pub unknown_keys: Vec<(String, String, Option<String>)>,
-    /// Problems found while parsing this file that the code acting on the value
-    /// can no longer report itself, because the value was withheld before it got
-    /// there. Merged into [`SourcedConfig::discovery_warnings`], which is the
-    /// channel the withheld consumer's own message went to.
+    /// Problems found while parsing this file that nothing after the parser can
+    /// report: a value it dropped because the setting cannot hold it, or one it
+    /// withheld before the code acting on it could see it. Merged into
+    /// [`SourcedConfig::discovery_warnings`], which is always shown.
     pub load_warnings: Vec<String>,
     // Note: loaded_files is tracked globally in SourcedConfig.
 }
@@ -246,6 +258,9 @@ impl SourcedGlobalConfig {
             exclude,
             include,
             include_withheld: _,
+            enabled_and_disabled: _,
+            extended_over_disable_all: _,
+            sections_over_disable_all: _,
             respect_gitignore,
             line_length,
             output_format,
@@ -260,7 +275,8 @@ impl SourcedGlobalConfig {
             editorconfig,
         } = self;
         // `include_withheld` describes `include` rather than being a setting of
-        // its own, so it is covered by the `include` check.
+        // its own, so it is covered by the `include` check. The three lists of
+        // conflicts describe the rule lists in the same way.
         output_format.is_none()
             && cache_dir.is_none()
             && [
@@ -363,6 +379,10 @@ pub struct SourcedConfig<State = ConfigLoaded> {
     pub unknown_keys: Vec<(String, String, Option<String>)>,
     /// Project root directory (parent of config file), used for resolving relative paths
     pub project_root: Option<std::path::PathBuf>,
+    /// The root of a discovered markdownlint config: the nearest `.git` above
+    /// the config file, else its directory. Discovery leaves `project_root`
+    /// unset for such a config (CLI2 semantics), and MD102 anchors its globs here.
+    pub markdownlint_root: Option<std::path::PathBuf>,
     /// Warnings about where the configuration came from and what of it could
     /// not be used: a `rumdl.toml` shadowed by a sibling `.rumdl.toml`, a
     /// setting a file could not contribute (see
@@ -398,6 +418,7 @@ impl Default for SourcedConfig<ConfigLoaded> {
             loaded_files: Vec::new(),
             unknown_keys: Vec::new(),
             project_root: None,
+            markdownlint_root: None,
             discovery_warnings: Vec::new(),
             discovery_trace: super::discovery_trace::DiscoveryTrace::default(),
             validation_warnings: Vec::new(),

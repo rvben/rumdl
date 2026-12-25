@@ -40,6 +40,7 @@ pub struct MD080Config {
     /// (any heading can be a fragment target). Set to `[1, 2]` to check only
     /// the MDXG virtual-page identifiers derived from H1/H2 titles.
     #[serde(default = "default_levels")]
+    #[schemars(inner(range(min = 1, max = 6)))]
     pub levels: Vec<u8>,
 }
 
@@ -96,22 +97,9 @@ impl MD080HeadingAnchorCollision {
         }
     }
 
-    /// The anchor a heading actually resolves to. An explicit `{#custom-id}`
-    /// wins over the generated slug (it is what platforms emit) and is
-    /// compared in its emitted case: HTML `id` matching is case-sensitive, so
-    /// `{#API}` and `{#api}` are distinct anchors. Generated slugs are already
-    /// case-normalized by the anchor style.
-    fn effective_anchor(&self, text: &str, custom_id: Option<&str>, anchor_style: AnchorStyle) -> String {
-        match custom_id {
-            Some(id) => id.to_string(),
-            None => anchor_style.generate_fragment(text),
-        }
-    }
-
     /// Resolve a heading's anchor and either record it as the first occurrence
     /// or, if some earlier heading already produced the same anchor, emit a
-    /// collision warning pointing back at that first heading. The anchor comes
-    /// from `slug_text`; the warning covers the heading text, which the
+    /// collision warning pointing back at that first heading. The warning covers the heading text, which the
     /// underline of a Setext heading can stretch across several lines.
     fn record(
         &self,
@@ -126,7 +114,11 @@ impl MD080HeadingAnchorCollision {
             return;
         }
 
-        let anchor = self.effective_anchor(&heading.slug_text, heading.custom_id.as_deref(), anchor_style);
+        // Explicit IDs retain their case for case-sensitive HTML matching.
+        let anchor = heading
+            .custom_id
+            .clone()
+            .unwrap_or_else(|| anchor_style.heading_fragment(parsed, ctx.content));
         if anchor.is_empty() {
             return;
         }
@@ -405,6 +397,60 @@ mod tests {
         };
         let w = check_with(cfg, "# Page\n\n### Dup\n\n### Dup\n");
         assert!(w.is_empty(), "H3 collisions excluded by levels=[1,2]: {w:?}");
+    }
+
+    #[test]
+    fn forgejo_anchor_style_collapses_separator_runs() {
+        // Both headings slug to `the-end-yay` under Forgejo, while GitHub
+        // keeps the punctuation as three hyphens and separates them.
+        let content = "# The End - yay\n\n## The End yay\n";
+        let forgejo = MD080Config {
+            anchor_style: AnchorStyle::Forgejo,
+            ..Default::default()
+        };
+        let github = MD080Config {
+            anchor_style: AnchorStyle::GitHub,
+            ..Default::default()
+        };
+        assert_eq!(
+            check_with(forgejo, content).len(),
+            1,
+            "Forgejo collapses `-` and spaces into one separator"
+        );
+        assert!(
+            check_with(github, content).is_empty(),
+            "GitHub keeps the slugs distinct"
+        );
+    }
+
+    #[test]
+    fn forgejo_fallback_and_source_markup_affect_collisions() {
+        let cfg = MD080Config {
+            anchor_style: AnchorStyle::Forgejo,
+            ..Default::default()
+        };
+        let content = "# !!!\n\n# ???\n\n# See [docs](a)\n\n# See [docs](b)\n\n# Title\n\n# Title <a id=\"x\"></a>\n";
+        let warnings = check_with(cfg, content);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert_eq!(warnings[0].line, 3);
+    }
+
+    #[test]
+    fn forgejo_prefixed_and_setext_headings_collide_with_their_base() {
+        let cfg = MD080Config {
+            anchor_style: AnchorStyle::Forgejo,
+            ..Default::default()
+        };
+        let warnings = check_with(cfg, "# Foo\n\n# User content foo\n\nFirst line\nFoo\n===\n");
+        assert_eq!(warnings.iter().map(|w| w.line).collect::<Vec<_>>(), [3, 5]);
+    }
+
+    #[test]
+    fn forgejo_anchor_style_is_configurable() {
+        let config: MD080Config = toml::from_str("anchor-style = \"forgejo\"").unwrap();
+        assert_eq!(config.anchor_style, AnchorStyle::Forgejo);
+        // `1.2 Foo bar` -> `1-2-foo-bar`, so it collides with that literal text.
+        assert_eq!(check_with(config, "# 1.2 Foo bar\n\n## 1-2-foo-bar\n").len(), 1);
     }
 
     #[test]

@@ -1,6 +1,6 @@
 {
   "name": "@rumdl/cli-win32-x64",
-  "version": "0.4.2",
+  "version": "0.4.4",
   "description": "rumdl binary for Windows x64",
   "license": "MIT",
   "repository": {
@@ -12,7 +12,8 @@
     "win32"
   ],
   "cpu": [
-    "x64"
+    "x64",
+    "arm64"
   ],
   "files": [
     "rumdl.exe"

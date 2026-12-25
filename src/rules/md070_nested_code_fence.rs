@@ -188,7 +188,7 @@ impl MD070NestedCodeFence {
     /// found from the line text: top-level fences only, minus those the parser
     /// ended without a closing fence (a container ending ends the block).
     fn blocks_from_lines(ctx: &crate::lint_context::LintContext) -> Vec<FenceBlock> {
-        let lines = ctx.raw_lines();
+        let lines = ctx.parser_lines();
         let unclosed: std::collections::HashSet<usize> = ctx
             .code_block_details
             .iter()

@@ -1429,34 +1429,115 @@ fn test_rule_command_json_lines_format() {
 
 #[test]
 fn test_rule_command_explain_flag() {
-    let rumdl_exe = env!("CARGO_BIN_EXE_rumdl");
-    let output = Command::new(rumdl_exe)
-        .args(["rule", "MD001", "--output-format", "json", "--explain"])
-        .output()
-        .expect("Failed to execute 'rumdl rule MD001 --explain'");
-    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-    let rule: serde_json::Value = serde_json::from_str(&stdout).expect("Failed to parse JSON");
+    let dir = tempdir().unwrap();
+    let json = |args: &[&str]| {
+        let result = cargo_bin_cmd!("rumdl")
+            .current_dir(dir.path())
+            .args(args)
+            .assert()
+            .success();
+        serde_json::from_slice::<serde_json::Value>(&result.get_output().stdout).unwrap()
+    };
 
-    // Should have explanation field
-    let explanation = rule.get("explanation").and_then(|e| e.as_str());
-    assert!(explanation.is_some(), "Should have explanation field with --explain");
-    assert!(
-        explanation.unwrap().contains("heading"),
-        "Explanation should contain 'heading'"
-    );
+    let summary = json(&["rule", "--output-format", "json", "MD007"]);
+    assert_eq!(summary["code"], "MD007");
+    assert!(summary.get("explanation").is_none());
 
-    // Without --explain, should not have explanation field
-    let output_no_explain = Command::new(rumdl_exe)
-        .args(["rule", "MD001", "--output-format", "json"])
-        .output()
-        .expect("Failed to execute 'rumdl rule MD001'");
-    let stdout_no_explain = String::from_utf8_lossy(&output_no_explain.stdout).to_string();
-    let rule_no_explain: serde_json::Value = serde_json::from_str(&stdout_no_explain).expect("Failed to parse JSON");
+    let mut full = json(&["rule", "--output-format", "json", "--explain", "MD007"]);
+    let explanation = full
+        .as_object_mut()
+        .unwrap()
+        .remove("explanation")
+        .expect("missing MD007 explanation");
+    assert_eq!(explanation, include_str!("../../docs/md007.md"));
+    assert_eq!(full, summary);
+}
 
-    assert!(
-        rule_no_explain.get("explanation").is_none(),
-        "Should not have explanation field without --explain"
-    );
+#[test]
+fn rule_explain_ignores_local_docs() {
+    let dir = tempdir().unwrap();
+    fs::create_dir(dir.path().join("docs")).unwrap();
+    fs::write(dir.path().join("docs/md007.md"), "# Local page\n\nUnrelated text").unwrap();
+
+    cargo_bin_cmd!("rumdl")
+        .current_dir(dir.path())
+        .args(["rule", "--explain", "ul-indent"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(include_str!("../../docs/md007.md")));
+}
+
+#[test]
+fn rule_explain_json_lines_includes_every_rule_page() {
+    let dir = tempdir().unwrap();
+    let result = cargo_bin_cmd!("rumdl")
+        .current_dir(dir.path())
+        .args(["rule", "--output-format", "json-lines", "--explain"])
+        .assert()
+        .success();
+    let output = std::str::from_utf8(&result.get_output().stdout).unwrap();
+    let rules = rumdl_lib::rules::all_rules(&rumdl_lib::config::Config::default());
+    assert_eq!(output.lines().count(), rules.len());
+    for (line, expected) in output.lines().zip(rules) {
+        let rule: serde_json::Value = serde_json::from_str(line).unwrap();
+        let code = rule["code"].as_str().unwrap();
+        assert_eq!(code, expected.name());
+        let page = fs::read_to_string(format!("docs/{}.md", code.to_ascii_lowercase())).unwrap();
+        assert_eq!(rule["explanation"], page, "wrong explanation for {code}");
+    }
+}
+
+#[test]
+fn rule_and_explain_require_a_valid_rule_identifier() {
+    for command in ["rule", "explain"] {
+        for query in ["md007", "007", "UL_INDENT"] {
+            cargo_bin_cmd!("rumdl")
+                .args([command, query])
+                .assert()
+                .success()
+                .stdout(predicate::str::starts_with("MD007 - "));
+        }
+        for query in ["MDMD007", "0MD07", "007md"] {
+            cargo_bin_cmd!("rumdl")
+                .args([command, query])
+                .assert()
+                .code(2)
+                .stdout("")
+                .stderr(predicate::str::contains(format!("Rule '{query}' not found")));
+        }
+    }
+}
+
+#[test]
+fn rule_reports_when_filters_exclude_a_named_rule() {
+    for format in ["text", "json", "json-lines"] {
+        cargo_bin_cmd!("rumdl")
+            .args([
+                "rule",
+                "MD007",
+                "--fixable",
+                "--category",
+                "list",
+                "--output-format",
+                format,
+            ])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("MD007"));
+        for (query, filter, description) in [
+            ("MD007", &["--category", "heading"][..], "category=heading"),
+            ("MD024", &["--fixable"][..], "fixable"),
+        ] {
+            cargo_bin_cmd!("rumdl")
+                .args(["rule", query, "--output-format", format])
+                .args(filter)
+                .assert()
+                .code(2)
+                .stdout("")
+                .stderr(predicate::str::contains(query))
+                .stderr(predicate::str::contains(description));
+        }
+    }
 }
 
 #[test]
@@ -5030,6 +5111,93 @@ fn closing_fence_indent_fix_preserves_rendering_and_never_edits_the_opener() {
         html
     };
     assert_eq!(render(&fixed), render(source));
+}
+
+#[test]
+fn mdx_setext_punctuation_fix_keeps_indented_text_and_custom_id() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("guide.mdx");
+    fs::write(&path, "Values\n    > 10\nonly. ||id||\n===\n").unwrap();
+    cargo_bin_cmd!("rumdl")
+        .current_dir(dir.path())
+        .args(["fmt", "--isolated", "--no-cache", "--enable", "MD026", "guide.mdx"])
+        .assert()
+        .success();
+    assert_eq!(
+        fs::read_to_string(path).unwrap(),
+        "Values\n    > 10\nonly ||id||\n===\n"
+    );
+}
+
+#[test]
+fn mdx_heading_capitalization_preserves_case_sensitive_links() {
+    let dir = tempdir().unwrap();
+    create_config(
+        dir.path(),
+        "[MD051]\nignore-case = false\n[MD063]\nstyle = \"title-case\"\n",
+    );
+    let path = dir.path().join("guide.mdx");
+    let run = |command: &str, rule: &str| {
+        cargo_bin_cmd!("rumdl")
+            .current_dir(dir.path())
+            .args([command, "--no-cache", "--enable", rule, "guide.mdx"])
+            .assert()
+            .success();
+    };
+    for suffix in [
+        "||custom-id||",
+        r"\{#custom-id\}",
+        r#"||custom-id|| <a id="alias"></a>"#,
+        r#"||custom<a id="alias"></a>-id||"#,
+    ] {
+        let source = format!("## my heading {suffix}\n\n[link](#custom-id)\n");
+        fs::write(&path, &source).unwrap();
+        run("check", "MD051");
+        run("fmt", "MD063");
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            source.replace("my heading", "My Heading")
+        );
+        run("check", "MD051,MD063");
+    }
+}
+
+#[test]
+fn closing_fence_indent_checks_standalone_myst_directives() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("test.md");
+    let source = "# Title\n\n:::{note}\ntext\n  :::\n";
+    let expected = "# Title\n\n:::{note}\ntext\n:::\n";
+    fs::write(&path, source).unwrap();
+    let run = |command: &str| {
+        cargo_bin_cmd!("rumdl")
+            .current_dir(dir.path())
+            .args([
+                command,
+                "--isolated",
+                "--no-cache",
+                "--flavor",
+                "myst",
+                "--enable",
+                "MD101",
+                "test.md",
+            ])
+            .assert()
+    };
+    run("check")
+        .code(1)
+        .stdout(predicate::str::contains("test.md:5:1: [MD101]"));
+    for _ in 0..2 {
+        run("fmt").success();
+        assert_eq!(fs::read_to_string(&path).unwrap(), expected);
+    }
+    run("check").success();
+    let render = |markdown: &str| {
+        let mut html = String::new();
+        pulldown_cmark::html::push_html(&mut html, pulldown_cmark::Parser::new(markdown));
+        html
+    };
+    assert_eq!(render(source), render(expected));
 }
 
 #[test]

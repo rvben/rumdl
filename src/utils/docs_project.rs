@@ -41,12 +41,41 @@ use serde_saphyr::{Spanned, Tagged};
 
 use crate::utils::upward_walk::UpwardWalk;
 
+#[cfg(test)]
+thread_local! {
+    static ANCESTOR_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn enclosing_repository_marker(above: &Path) -> bool {
+    #[cfg(test)]
+    ANCESTOR_PROBES.set(ANCESTOR_PROBES.get() + 1);
+    above.join(".git").exists()
+}
+
+/// Directory lookups and outer-site symlink searches cross the same roots.
+/// Share one ancestor scan per root without holding the map lock during I/O.
+#[derive(Debug, Default)]
+struct RepositoryNesting(Mutex<HashMap<PathBuf, Arc<OnceLock<bool>>>>);
+
+impl RepositoryNesting {
+    fn is_nested(&self, root: &Path, scan: impl FnOnce(&Path) -> bool) -> bool {
+        let Some(parent) = root.parent() else {
+            return false;
+        };
+        let result = {
+            let mut cache = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            cache.entry(root.to_path_buf()).or_default().clone()
+        };
+        *result.get_or_init(|| scan(parent))
+    }
+}
+
 /// The walk a site lookup from `dir` takes: up to the root of the outermost
 /// repository around it, and up to the home directory at most. A submodule
 /// or a checkout nested in a repository belongs to the site of the
 /// repository around it, which MkDocs builds it as part of, whatever git
 /// makes of it.
-fn site_walk(dir: &Path, home: Option<&Path>) -> impl Iterator<Item = PathBuf> {
+fn site_walk(dir: &Path, home: Option<&Path>, nesting: &RepositoryNesting) -> impl Iterator<Item = PathBuf> {
     // Inclusive: a site whose root is the home directory (a CI checkout with
     // HOME pointed at it) is still found, and nothing above is probed.
     let bounded = move |start: &Path| {
@@ -63,14 +92,14 @@ fn site_walk(dir: &Path, home: Option<&Path>) -> impl Iterator<Item = PathBuf> {
         // is asked only when the walk goes on, which a lookup that finds its
         // site there, or a cached one below, never does.
         if let Some(root) = repository_root.take()
-            && !root
-                .parent()
-                .is_some_and(|parent| bounded(parent).any(|above| above.join(".git").exists()))
+            && !nesting.is_nested(&root, |parent| {
+                bounded(parent).any(|above| enclosing_repository_marker(&above))
+            })
         {
             return None;
         }
         let current = walk.next()?;
-        if current.join(".git").exists() {
+        if walk.stop_reason().is_none() && current.join(".git").exists() {
             repository_root = Some(current.clone());
         }
         Some(current)
@@ -98,7 +127,7 @@ pub fn too_broad_to_watch(dir: &Path) -> bool {
 /// every change below it, so it yields nothing.
 pub fn site_search_dirs(dir: &Path) -> Vec<PathBuf> {
     let home = canonical_home();
-    let walk: Vec<PathBuf> = site_walk(dir, home.as_deref()).collect();
+    let walk: Vec<PathBuf> = site_walk(dir, home.as_deref(), &RepositoryNesting::default()).collect();
     if walk.last().is_none_or(|last| last.parent().is_none()) {
         return Vec::new();
     }
@@ -246,6 +275,7 @@ pub enum SiteLookup {
 /// config appears.
 #[derive(Debug, Default)]
 pub struct DocsProjects {
+    nesting: RepositoryNesting,
     by_dir: Mutex<HashMap<PathBuf, Cached<SiteLookup>>>,
     by_file: Mutex<HashMap<PathBuf, Cached<FileLookup>>>,
     /// Per site config, the pages its docs directory reaches through symlinks.
@@ -419,7 +449,7 @@ impl DocsProjects {
                 .get_or_init(crate::config::user_paths::process_home_path)
                 .clone();
             let mut asked = None;
-            for dir in site_walk(dir, home.as_deref()) {
+            for dir in site_walk(dir, home.as_deref(), &self.nesting) {
                 let outer = self.site_for_dir(&dir);
                 missing_docs.extend(outer.missing_docs);
                 let SiteLookup::Project(project) = &outer.value else {
@@ -479,7 +509,7 @@ impl DocsProjects {
             .home
             .get_or_init(crate::config::user_paths::process_home_path)
             .clone();
-        let walk = site_walk(dir, home.as_deref());
+        let walk = site_walk(dir, home.as_deref(), &self.nesting);
         let mut visited = Vec::new();
         let mut site = Cached {
             value: SiteLookup::None,
@@ -1320,6 +1350,38 @@ mod tests {
 
     fn builds(root: &Path, file: &str) -> bool {
         DocsProjects::default().for_file(&root.join(file)).is_page
+    }
+
+    #[test]
+    fn sibling_files_share_one_enclosing_repository_scan() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = canonical(temp.path());
+        let root = home.join("repo");
+        write(&root, ".git", "gitdir: elsewhere\n");
+        let projects = DocsProjects::default();
+        projects.home.set(Some(home.clone())).unwrap();
+        ANCESTOR_PROBES.set(0);
+        for i in 0..100 {
+            let file = write(&root, &format!("dir{}/page{i}.md", i % 2), "");
+            assert!(!projects.for_file(&file).is_page);
+            assert_eq!(ANCESTOR_PROBES.get(), 1, "file {i}");
+        }
+
+        let other = home.join("other");
+        write(&other, ".git", "gitdir: elsewhere\n");
+        assert!(!projects.for_file(&write(&other, "page.md", "")).is_page);
+        assert_eq!(ANCESTOR_PROBES.get(), 2);
+    }
+
+    #[test]
+    fn a_repository_at_home_never_probes_its_parent() {
+        let temp = repo();
+        let home = canonical(temp.path());
+        let projects = DocsProjects::default();
+        projects.home.set(Some(home.clone())).unwrap();
+        ANCESTOR_PROBES.set(0);
+        assert!(!projects.for_file(&write(&home, "page.md", "")).is_page);
+        assert_eq!(ANCESTOR_PROBES.get(), 0);
     }
 
     #[test]

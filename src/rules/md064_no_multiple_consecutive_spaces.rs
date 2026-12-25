@@ -517,6 +517,7 @@ impl Rule for MD064NoMultipleConsecutiveSpaces {
                 if ctx.is_in_obsidian_comment(abs_byte_start)
                     || ctx.is_in_html_comment(abs_byte_start)
                     || ctx.is_in_html_tag(abs_byte_start)
+                    || ctx.is_in_shortcode(abs_byte_start)
                 {
                     continue;
                 }

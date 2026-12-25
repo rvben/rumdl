@@ -90,6 +90,7 @@ mod md098_blanket_disable;
 mod md099_literal_unicode;
 mod md100_unnecessary_escape;
 mod md101_closing_fence_indent;
+mod md102_link_boundaries;
 mod prose_guard;
 
 pub use code_fence_utils::CodeFenceStyle;
@@ -180,6 +181,7 @@ pub use md098_blanket_disable::MD098BlanketDisable;
 pub use md099_literal_unicode::MD099LiteralUnicode;
 pub use md100_unnecessary_escape::MD100UnnecessaryEscape;
 pub use md101_closing_fence_indent::MD101ClosingFenceIndent;
+pub use md102_link_boundaries::{BoundaryConfig, MD102Config, MD102LinkBoundaries};
 
 mod md012_no_multiple_blanks;
 pub use md012_no_multiple_blanks::MD012NoMultipleBlanks;
@@ -204,7 +206,9 @@ pub use md023_heading_start_left::MD023HeadingStartLeft;
 mod md057_existing_relative_links;
 
 pub use md057_existing_relative_links::{AbsoluteLinksOption, MD057Config, MD057ExistingRelativeLinks};
-pub use md057_existing_relative_links::{DocumentLinks, LinkResolution, LinkResolver, TargetOrigin};
+pub use md057_existing_relative_links::{
+    DocumentLinks, LinkResolution, LinkResolver, TargetOrigin, begin_resolution_scope,
+};
 
 use crate::rule::Rule;
 
@@ -798,6 +802,12 @@ const RULES: &[RuleEntry] = &[
         ctor: MD101ClosingFenceIndent::from_config,
         opt_in: false,
     },
+    RuleEntry {
+        name: "MD102",
+        primary_alias: "link-boundaries",
+        ctor: MD102LinkBoundaries::from_config,
+        opt_in: true,
+    },
 ];
 
 /// Returns all rule instances (including opt-in) for config validation and CLI
@@ -1013,7 +1023,7 @@ pub fn filter_rules_for_file(
     }
     rules
         .iter()
-        .filter(|rule| !ignored.contains(rule.name()))
+        .filter(|rule| !crate::config::ignores_rule(&ignored, rule.name()))
         .map(|r| dyn_clone::clone_box(&**r))
         .collect()
 }

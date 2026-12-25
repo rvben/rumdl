@@ -72,6 +72,7 @@ pub mod lookup;
 pub mod processor;
 pub mod registry;
 pub mod run_state;
+mod spawn;
 mod versions;
 mod wait;
 

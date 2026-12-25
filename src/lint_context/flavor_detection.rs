@@ -3,6 +3,7 @@ use crate::utils::mkdocs_html_markdown::{MarkdownHtmlTracker, closes_markdown_el
 
 use super::ByteRanges;
 use super::types::*;
+use std::collections::HashMap;
 
 /// Tracks whether we're inside a fenced code block within a MkDocs container.
 ///
@@ -144,12 +145,23 @@ pub(super) fn detect_esm_blocks(content: &str, lines: &mut [LineInfo], flavor: M
 /// Lines between matched opening and closing JSX component tags are marked with `in_jsx_block`.
 /// Also clears false `in_code_block` flags for indented content inside JSX blocks
 /// (pulldown-cmark misclassifies 4-space indented content as indented code blocks).
-pub(super) fn detect_jsx_blocks(content: &str, lines: &mut [LineInfo], flavor: MarkdownFlavor) {
+pub(super) fn detect_jsx_blocks(
+    content: &str,
+    lines: &mut [LineInfo],
+    flavor: MarkdownFlavor,
+    code_spans: &[(usize, usize)],
+) {
     if !flavor.supports_jsx() {
         return;
     }
 
-    let mut tag_stack: Vec<(String, usize)> = Vec::new();
+    // Name and line of each open tag, and its element when that can hold blocks,
+    // which takes a line without text.
+    let mut tag_stack: Vec<(&str, usize, Option<JsxElement>)> = Vec::new();
+    // The same for the tags in expressions.
+    let mut expression_stack = Vec::new();
+    let mut elements = 0;
+    let mut scanner = JsxScanner::new(content, lines, code_spans);
 
     for i in 0..lines.len() {
         if lines[i].in_front_matter || lines[i].in_html_comment {
@@ -157,35 +169,50 @@ pub(super) fn detect_jsx_blocks(content: &str, lines: &mut [LineInfo], flavor: M
         }
 
         let line_content = lines[i].content(content);
-        let trimmed = line_content.trim();
 
         // Skip lines in code blocks that don't contain '<' — they can't have JSX tags
-        if lines[i].in_code_block && !trimmed.contains('<') {
+        if lines[i].in_code_block && !line_content.contains('<') {
             continue;
         }
 
-        for tag in scan_jsx_tags(trimmed) {
+        let after_marker = lines[i]
+            .list_item
+            .as_ref()
+            .and_then(|item| line_content.get(item.content_column..))
+            .unwrap_or(line_content);
+        let text = after_marker.trim_start_matches([' ', '\t', '>']);
+        let line_end = lines[i].byte_offset + line_content.len();
+
+        let (tags, tags_only) = scanner.scan_line(line_end - text.len(), line_end);
+        for tag in tags {
             if tag.is_self_closing {
                 lines[i].in_jsx_block = true;
                 continue;
             }
 
+            // The tags in expressions pair up with each other only.
+            let depth = tag_stack.len() + 1;
+            let tag_stack = if tag.in_expression {
+                &mut expression_stack
+            } else {
+                &mut tag_stack
+            };
             if tag.is_closing {
                 // Find the matching opening tag (innermost match)
-                if let Some(pos) = tag_stack.iter().rposition(|(name, _)| name == tag.name) {
-                    let (_tag_name, start_idx) = tag_stack.remove(pos);
+                if let Some(pos) = tag_stack.iter().rposition(|(name, ..)| *name == tag.name) {
+                    let (_tag_name, start_idx, element) = tag_stack.remove(pos);
                     for line in &mut lines[start_idx..=i] {
                         line.in_jsx_block = true;
                     }
+                    // Inner elements close first and keep their lines.
+                    for line in &mut lines[start_idx + 1..=i] {
+                        line.jsx_element = line.jsx_element.or(element);
+                    }
                 }
             } else {
-                // Check if the closing tag is on the same line (after the opening tag)
-                let after_tag = &trimmed[tag.end_offset..];
-                if has_closing_tag(after_tag, tag.name) {
-                    lines[i].in_jsx_block = true;
-                } else {
-                    tag_stack.push((tag.name.to_owned(), i));
-                }
+                elements += 1;
+                let element = tags_only.then_some(JsxElement { id: elements, depth });
+                tag_stack.push((tag.name, i, element));
             }
         }
     }
@@ -207,121 +234,222 @@ pub(super) fn detect_jsx_blocks(content: &str, lines: &mut [LineInfo], flavor: M
     }
 }
 
-/// A JSX tag found during line scanning.
+/// A JSX component tag found during line scanning.
 struct JsxTag<'a> {
     name: &'a str,
     is_closing: bool,
     is_self_closing: bool,
-    /// Byte offset in the line where the tag ends (after `>`)
-    end_offset: usize,
+    in_expression: bool,
 }
 
-/// Scan a line for all JSX component tags (uppercase-first names).
-/// Handles multiple tags per line and skips quoted attribute strings.
-fn scan_jsx_tags(line: &str) -> Vec<JsxTag<'_>> {
-    let mut tags = Vec::new();
-    let bytes = line.as_bytes();
-    let mut pos = 0;
+/// Finds JSX tags without an MDX parse, for lines that are asked for in order.
+/// Tags in attribute values, in code spans and in the strings and comments of an
+/// expression do not count.
+struct JsxScanner<'a> {
+    content: &'a str,
+    code_spans: &'a [(usize, usize)],
+    /// The end of each `{...}`, by where it starts. A `{` without a partner starts
+    /// no expression.
+    expressions: HashMap<usize, usize>,
+    /// Where the last `*/` ends.
+    last_comment_end: usize,
+    /// Where to go on, which is past the start of a line when a tag, string or
+    /// comment above goes on there.
+    pos: usize,
+    /// Where the last expression outside others that was entered ends.
+    expression_end: usize,
+}
 
-    while pos < bytes.len() {
-        if bytes[pos] != b'<' {
-            pos += 1;
-            continue;
-        }
-
-        let rest = &line[pos..];
-        let after_bracket = &rest[1..];
-        let is_closing = after_bracket.starts_with('/');
-        let tag_start_str = if is_closing { &after_bracket[1..] } else { after_bracket };
-
-        // JSX components must start with an uppercase ASCII letter
-        match tag_start_str.as_bytes().first() {
-            Some(&c) if c.is_ascii_uppercase() => {}
-            _ => {
-                pos += 1;
+impl<'a> JsxScanner<'a> {
+    fn new(content: &'a str, lines: &[LineInfo], code_spans: &'a [(usize, usize)]) -> Self {
+        let mut scanner = Self {
+            content,
+            code_spans,
+            expressions: HashMap::new(),
+            last_comment_end: content.rfind("*/").map_or(0, |start| start + 2),
+            pos: 0,
+            expression_end: 0,
+        };
+        let bytes = content.as_bytes();
+        let mut open = Vec::new();
+        let mut pos = 0;
+        while pos < bytes.len() {
+            if !open.is_empty()
+                && let Some(end) = scanner.js_literal_end(pos)
+            {
+                pos = end;
                 continue;
             }
-        }
-
-        // Read the component name (alphanumeric, dot, underscore)
-        let name_len = tag_start_str
-            .bytes()
-            .take_while(|c| c.is_ascii_alphanumeric() || *c == b'.' || *c == b'_')
-            .count();
-        if name_len == 0 {
-            pos += 1;
-            continue;
-        }
-        let name = &tag_start_str[..name_len];
-
-        // Scan forward to find '>', skipping quoted strings
-        let scan_start = pos + 1 + usize::from(is_closing) + name_len;
-        let mut j = scan_start;
-        let mut in_string = false;
-        let mut string_char = b'"';
-        let mut found_end = false;
-        let mut is_self_closing = false;
-
-        while j < bytes.len() {
-            let c = bytes[j];
-            if in_string {
-                if c == string_char && (j == 0 || bytes[j - 1] != b'\\') {
-                    in_string = false;
+            match bytes[pos] {
+                b'\\' => pos += 1,
+                b'{' if !scanner.in_code_span(pos) => {
+                    // Only within an expression can what looks like code be more of it.
+                    let line = lines.partition_point(|line| line.byte_offset <= pos).checked_sub(1);
+                    if !open.is_empty()
+                        || line.is_some_and(|line| {
+                            let line = &lines[line];
+                            !(line.in_code_block || line.in_front_matter || line.in_html_comment)
+                        })
+                    {
+                        open.push(pos);
+                    }
                 }
-            } else if c == b'"' || c == b'\'' {
-                in_string = true;
-                string_char = c;
-            } else if c == b'>' {
-                is_self_closing = !is_closing && j > 0 && bytes[j - 1] == b'/';
-                found_end = true;
-                j += 1;
-                break;
+                b'}' => {
+                    if let Some(start) = open.pop() {
+                        scanner.expressions.insert(start, pos + 1);
+                    }
+                }
+                _ => {}
             }
-            j += 1;
+            pos += 1;
         }
-
-        if !found_end {
-            // Tag extends beyond the line (multi-line attributes)
-            tags.push(JsxTag {
-                name,
-                is_closing,
-                is_self_closing: false,
-                end_offset: line.len(),
-            });
-            break;
-        }
-
-        tags.push(JsxTag {
-            name,
-            is_closing,
-            is_self_closing,
-            end_offset: j,
-        });
-        pos = j;
+        scanner
     }
 
-    tags
-}
+    fn in_code_span(&self, pos: usize) -> bool {
+        super::LintContext::binary_search_ranges(self.code_spans, pos)
+    }
 
-/// Check if a closing tag `</name>` exists in haystack, using byte-level comparison.
-fn has_closing_tag(haystack: &str, tag_name: &str) -> bool {
-    let bytes = haystack.as_bytes();
-    let pattern_len = 2 + tag_name.len() + 1; // </name>
-    if bytes.len() < pattern_len {
-        return false;
-    }
-    let mut i = 0;
-    while i + pattern_len <= bytes.len() {
-        if bytes[i] == b'<'
-            && bytes[i + 1] == b'/'
-            && haystack[i + 2..].starts_with(tag_name)
-            && bytes[i + 2 + tag_name.len()] == b'>'
-        {
-            return true;
+    /// The byte after the JavaScript string, comment, regular expression or escaped
+    /// character that starts at `pos`, if one does. A quote without a partner on its line is an
+    /// apostrophe in JSX text.
+    fn js_literal_end(&self, pos: usize) -> Option<usize> {
+        let bytes = self.content.as_bytes();
+        let line_end = || {
+            pos + bytes[pos..]
+                .iter()
+                .position(|&byte| byte == b'\n')
+                .unwrap_or(bytes.len() - pos)
+        };
+        match &bytes[pos..] {
+            [b'\\', ..] => Some(pos + 2),
+            [b'/', b'*', ..] if pos + 4 <= self.last_comment_end => {
+                self.content[pos + 2..].find("*/").map(|end| pos + 4 + end)
+            }
+            // The slashes of a URL in JSX text follow a colon.
+            [b'/', b'/', ..] if pos == 0 || bytes[pos - 1] != b':' => Some(line_end()),
+            &[quote @ (b'"' | b'\'' | b'`'), ..] => {
+                let mut end = pos + 1;
+                while end < bytes.len() && bytes[end] != quote && (quote == b'`' || bytes[end] != b'\n') {
+                    end += 1 + usize::from(bytes[end] == b'\\');
+                }
+                (bytes.get(end) == Some(&quote)).then_some(end + 1)
+            }
+            // A slash after an operand divides. One in a character class ends the
+            // expression here too, which leaves the rest of the class as code.
+            [b'/', next, ..] if *next != b'/' => {
+                let before = bytes[..pos].trim_ascii_end();
+                let starts = before.ends_with(b"=>") || before.last().is_some_and(|c| b"{([=,:;!&|?".contains(c));
+                let mut end = pos + 1;
+                while starts && end < bytes.len() && !matches!(bytes[end], b'/' | b'\n') {
+                    end += 1 + usize::from(bytes[end] == b'\\');
+                }
+                (starts && bytes.get(end) == Some(&b'/')).then_some(end + 1)
+            }
+            _ => None,
         }
-        i += 1;
     }
-    false
+
+    /// The byte after the `>` that ends the tag whose name ends at `pos`, or `None`
+    /// if the tag goes on after the line. An expression may span lines.
+    fn tag_end(&self, mut pos: usize) -> Option<usize> {
+        let bytes = self.content.as_bytes();
+        loop {
+            pos = match *bytes.get(pos)? {
+                b'>' => return Some(pos + 1),
+                b'\n' => return None,
+                b'{' => self.expressions.get(&pos).copied().unwrap_or(pos + 1),
+                quote @ (b'"' | b'\'') => {
+                    let mut value = bytes[pos + 1..].iter().take_while(|&&byte| byte != b'\n');
+                    pos + 2 + value.position(|&byte| byte == quote)?
+                }
+                _ => pos + 1,
+            };
+        }
+    }
+
+    /// The JSX component tags (uppercase-first names) that start in `start..end`,
+    /// which is the text of a line, and whether that text holds nothing but tags
+    /// and expressions.
+    fn scan_line(&mut self, start: usize, end: usize) -> (Vec<JsxTag<'a>>, bool) {
+        let content = self.content;
+        let bytes = content.as_bytes();
+        let mut tags = Vec::new();
+        let mut tags_only = true;
+        let mut pos = self.pos.max(start);
+        // The last backtick run of each width, from the first backtick on.
+        let mut last_runs: Option<HashMap<usize, usize>> = None;
+        let run = |at: usize| bytes[at..end].iter().take_while(|&&byte| byte == b'`').count();
+
+        while pos < end {
+            let in_expression = pos < self.expression_end;
+            let byte = bytes[pos];
+            if in_expression && let Some(literal_end) = self.js_literal_end(pos) {
+                pos = literal_end;
+                continue;
+            }
+            if byte == b'{' && !in_expression && self.expressions.contains_key(&pos) {
+                self.expression_end = self.expressions[&pos];
+            } else if byte == b'<' && !self.in_code_span(pos) {
+                let is_closing = bytes.get(pos + 1) == Some(&b'/');
+                let name_start = pos + 1 + usize::from(is_closing);
+                let name_len = bytes[name_start..]
+                    .iter()
+                    .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_'))
+                    .count();
+                let first = bytes.get(name_start);
+                // Only uppercase names are components, but the others are no text either.
+                let is_component = first.is_some_and(u8::is_ascii_uppercase);
+                if is_component || first.is_some_and(|c| c.is_ascii_lowercase() || *c == b'>') {
+                    let tag_end = self.tag_end(name_start + name_len);
+                    if is_component {
+                        tags.push(JsxTag {
+                            name: &content[name_start..name_start + name_len],
+                            is_closing,
+                            is_self_closing: !is_closing && tag_end.is_some_and(|end| bytes[end - 2] == b'/'),
+                            in_expression,
+                        });
+                    }
+                    // The attributes of a tag without an end go on after the line.
+                    pos = tag_end.unwrap_or(end);
+                    continue;
+                }
+                tags_only &= in_expression;
+            } else {
+                tags_only &= in_expression || byte.is_ascii_whitespace();
+                if byte == b'\\' {
+                    pos += 1;
+                } else if byte == b'`' {
+                    let width = run(pos);
+                    let last_runs = last_runs.get_or_insert_with(|| {
+                        let mut runs = HashMap::new();
+                        let mut at = pos;
+                        while at < end {
+                            let width = run(at);
+                            if width > 0 {
+                                runs.insert(width, at);
+                            }
+                            at += width.max(1);
+                        }
+                        runs
+                    });
+                    pos += width;
+                    // The code span ends at the next run of the same width, if any.
+                    if last_runs.get(&width).is_some_and(|&last| last >= pos) {
+                        while run(pos) != width {
+                            pos += run(pos).max(1);
+                        }
+                        pos += width;
+                    }
+                    continue;
+                }
+            }
+            pos += 1;
+        }
+
+        self.pos = pos;
+        (tags, tags_only)
+    }
 }
 
 /// Detect JSX expressions {expression} and MDX comments {/* comment */} in MDX files
@@ -1353,6 +1481,99 @@ pub(super) fn myst_colon_directive_opener(line: &str) -> Option<(usize, &str)> {
         }
     }
     None
+}
+
+impl super::LintContext<'_> {
+    /// Only matched directives can be realigned. The broader directive ranges
+    /// include unclosed blocks and can also cover examples inside literal text.
+    pub(crate) fn myst_fence_pairs(&self) -> Vec<(usize, usize)> {
+        struct Fence {
+            line: usize,
+            width: usize,
+            directive: bool,
+            allows_nested: bool,
+        }
+
+        let mut pairs = Vec::new();
+        let mut stack: Vec<Fence> = Vec::new();
+        // Backtick directives can expose Markdown for prose rules. Their
+        // original fences still bound the colon scan, including CSV data.
+        let mut fenced = self
+            .code_block_details
+            .iter()
+            .filter(|block| block.is_fenced)
+            .peekable();
+        let mut options_end = 0;
+        for (index, info) in self.lines.iter().enumerate() {
+            let text = info.content(self.content);
+            let indent = count_leading_spaces(text);
+            if indent > 3 || !text[indent..].starts_with(":::") {
+                continue;
+            }
+            let rest = &text[indent..];
+            let width = rest.bytes().take_while(|&b| b == b':').count();
+            while fenced.next_if(|block| block.end <= info.byte_offset).is_some() {}
+            let excluded = info.in_front_matter
+                || info.in_code_block
+                || fenced.peek().is_some_and(|block| block.start <= info.byte_offset)
+                || info.in_html_block
+                || info.in_html_comment
+                || (info.in_list_block && self.myst_item_at(info).is_some())
+                || info.list_item.is_some()
+                || info.blockquote.is_some()
+                || self.line_holds_html_block(index);
+
+            // MyST finds the outer closer before parsing its body. A wide
+            // enough bare run therefore ends the outermost matching fence.
+            let pos = stack.partition_point(|f| f.width > width);
+            if rest[width..].trim_matches([' ', '\t', '\r']).is_empty()
+                && let Some(open) = stack.get(pos)
+            {
+                if excluded {
+                    // The Markdown parse spans a MyST boundary. Even later
+                    // lines can now be on the wrong side of a code fence.
+                    break;
+                }
+                if open.directive {
+                    pairs.push((open.line, index));
+                }
+                stack.truncate(pos);
+                // Even unterminated options end with their directive.
+                options_end = 0;
+                continue;
+            }
+            if excluded || info.byte_offset < options_end {
+                continue;
+            }
+            if let Some(conflict) = stack.get_mut(pos) {
+                // This child cannot close independently. Keep the outer
+                // boundary but leave its ambiguous indentation untouched.
+                conflict.directive = false;
+                conflict.allows_nested = false;
+                stack.truncate(pos + 1);
+                continue;
+            }
+            if stack.last().is_some_and(|parent| !parent.allows_nested) {
+                continue;
+            }
+            let name = myst_colon_directive_opener(text).map(|(_, name)| name);
+            let has_content = name.is_some_and(|name| name != "csv-table" && is_myst_content_directive(name));
+            if has_content {
+                // YAML and indented option values can contain examples.
+                // Never scan the same option region again for nested fences.
+                options_end = myst_body_start(self.content, info.byte_offset, self.content.len());
+            }
+            stack.push(Fence {
+                line: index,
+                width,
+                directive: name.is_some(),
+                // MyST strips the parent's indent before reading the body.
+                // Only an unindented parent preserves source columns.
+                allows_nested: has_content && indent == 0,
+            });
+        }
+        pairs
+    }
 }
 
 /// Detect MyST colon fence directives (`:::{name} ... :::`) and mark their

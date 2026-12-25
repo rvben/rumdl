@@ -1,7 +1,7 @@
 use crate::lint_context::{LintContext, SourcePositions};
 use crate::rule::{CrossFileScope, FixCapability, LintError, LintResult, LintWarning, Rule, RuleCategory, Severity};
 use crate::rule_config_serde::RuleConfig;
-use crate::rules::{LinkResolution, LinkResolver};
+use crate::rules::{LinkResolution, LinkResolver, begin_resolution_scope};
 use crate::utils::anchor_styles::AnchorStyle;
 use crate::utils::anchor_suggestions::AnchorSuggester;
 use crate::utils::frontmatter_values;
@@ -884,7 +884,8 @@ impl Rule for MD051LinkFragments {
 
             // The message keeps the destination as written; the lookup uses the
             // file MD057 resolves the link to.
-            let document_links = document_links.get_or_insert_with(|| self.link_resolver.for_document(file_path));
+            let (_, document_links) = document_links
+                .get_or_insert_with(|| (begin_resolution_scope(), self.link_resolver.for_document(file_path)));
             let target_file_index = match document_links.resolve(&cross_link.target_path, policy) {
                 // The resolver spells the target canonically. An index keyed
                 // by the source's own spelling of its directory holds it under
@@ -1003,6 +1004,26 @@ mod tests {
             assert!(warnings[0].message.contains("#missing-body"));
             assert!(warnings[1].message.contains("#missing-frontmatter"));
         }
+    }
+
+    #[test]
+    fn mdx_escaped_custom_header_id_is_recognized() {
+        let content = "## Config \\{#config\\}\n\n[link](#config)\n\n## Pipe ||pipe||\n\n[link](#pipe)\n";
+        let rule = MD051LinkFragments::new();
+        let ctx = LintContext::new(content, crate::config::MarkdownFlavor::MDX, None);
+        let warnings = rule.check(&ctx).unwrap();
+        assert_eq!(warnings.len(), 0, "{warnings:?}");
+    }
+
+    #[test]
+    fn escaped_and_pipe_custom_ids_stay_literal_in_standard_flavor() {
+        let content = "## Config \\{#config\\}\n\n[link](#config)\n\n## Pipe ||pipe||\n\n[link](#pipe)\n";
+        let rule = MD051LinkFragments::new();
+        let ctx = LintContext::new(content, crate::config::MarkdownFlavor::Standard, None);
+        let warnings = rule.check(&ctx).unwrap();
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(warnings[0].message.contains("#config"));
+        assert!(warnings[1].message.contains("#pipe"));
     }
 
     /// A directory holding `files`, spelled canonically as a lint run keys

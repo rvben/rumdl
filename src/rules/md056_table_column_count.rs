@@ -36,40 +36,14 @@ impl MD056TableColumnCount {
 
         let is_delimiter = line_index == 1;
         let fixed = self.fix_row_cell_count(row_content, expected_count, is_delimiter, flavor)?;
-        if table_block.inside_jsx(ctx) {
-            let prefix = TableUtils::jsx_row_prefix(original_line, row_content);
-            return Some(format!("{prefix}{fixed}"));
-        }
-        Some(self.restore_prefixes(&fixed, table_block, line_index, original_line, header))
-    }
-
-    /// Restore list/blockquote prefixes to a fixed row
-    fn restore_prefixes(
-        &self,
-        fixed_content: &str,
-        table_block: &crate::utils::table_utils::TableBlock,
-        line_index: usize,
-        original_line: &str,
-        header: &str,
-    ) -> String {
-        // Extract blockquote prefix from original
-        let (blockquote_prefix, _) = TableUtils::extract_blockquote_prefix(original_line);
-
-        // Handle list context
-        if let Some(ref list_ctx) = table_block.list_context {
-            if line_index == 0 {
-                // Header line: use list prefix
-                format!("{blockquote_prefix}{}{fixed_content}", list_ctx.list_prefix)
-            } else {
-                // Continuation lines: use indentation
-                let indent = " ".repeat(list_ctx.content_indent);
-                format!("{blockquote_prefix}{indent}{fixed_content}")
-            }
+        // The row keeps the quote and list markers and the indentation it was
+        // written after.
+        let prefix = if table_block.list_context.is_some() || table_block.inside_jsx(ctx) {
+            TableUtils::written_row_prefix(original_line, row_content)
         } else {
-            // No list context: the row keeps the quote and list markers it was written after
-            let prefix = TableUtils::row_prefix(original_line, header, table_block, line_index);
-            format!("{prefix}{fixed_content}")
-        }
+            TableUtils::row_prefix(original_line, header, table_block, line_index)
+        };
+        Some(format!("{prefix}{fixed}"))
     }
 
     /// Fix a table row's cell count without losing text.
@@ -134,7 +108,12 @@ impl MD056TableColumnCount {
             }
         }
 
-        Some(result)
+        // Without a leading pipe, a space before the first cell would indent the row.
+        Some(if has_leading_pipe {
+            result
+        } else {
+            result.trim_start().to_string()
+        })
     }
 }
 
@@ -181,7 +160,7 @@ impl Rule for MD056TableColumnCount {
 
         for table_block in table_blocks
             .iter()
-            .filter(|block| block.parser_confirmed || block.repairable)
+            .filter(|block| (block.parser_confirmed || block.repairable) && !ctx.highlight_breaks_table(block))
         {
             // Collect all table lines for building the whole-table fix
             let all_line_indices: Vec<usize> = std::iter::once(table_block.header_line)
@@ -544,8 +523,8 @@ Some text in between.
     fn padding_a_row_without_a_closing_pipe_closes_it() {
         let rule = MD056TableColumnCount;
         for (content, expected) in [
-            ("a | b | c\n--|--|--\nx | y\n", "a | b | c\n--|--|--\n x | y |  |\n"),
-            ("|  |  |\n| --- | --- |\n`|`\n", "|  |  |\n| --- | --- |\n `|` |  |\n"),
+            ("a | b | c\n--|--|--\nx | y\n", "a | b | c\n--|--|--\nx | y |  |\n"),
+            ("|  |  |\n| --- | --- |\n`|`\n", "|  |  |\n| --- | --- |\n`|` |  |\n"),
             (
                 "| a | b | c |\n|--|--|--|\n| x | y |\n",
                 "| a | b | c |\n|--|--|--|\n| x | y |  |\n",

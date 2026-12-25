@@ -311,10 +311,50 @@ impl std::fmt::Debug for MD073TocValidation {
     }
 }
 
+/// The options of `[MD073]`, for the published schema. `from_config` reads them one by
+/// one, because an omitted `indent` follows MD007.
+#[derive(serde::Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+#[schemars(default)]
+struct MD073Config {
+    /// Whether this rule is enabled (opt-in, disabled by default).
+    pub(super) enabled: bool,
+    /// Minimum heading level to include in the table of contents.
+    #[schemars(range(min = 1, max = 6))]
+    pub(super) min_level: u8,
+    /// Maximum heading level to include in the table of contents.
+    #[schemars(range(min = 1, max = 6))]
+    pub(super) max_level: u8,
+    /// Whether the order of the entries must match the order of the headings.
+    pub(super) enforce_order: bool,
+    /// Indentation per nesting level, in spaces. Without it, the rule uses the `indent`
+    /// of MD007, or 2.
+    #[schemars(range(min = 1, max = 8))]
+    pub(super) indent: Option<usize>,
+}
+
+impl Default for MD073Config {
+    fn default() -> Self {
+        let rule = MD073TocValidation::default();
+        Self {
+            enabled: rule.enabled,
+            min_level: rule.min_level,
+            max_level: rule.max_level,
+            enforce_order: rule.enforce_order,
+            indent: None,
+        }
+    }
+}
+
 impl MD073TocValidation {
     /// Create a new rule with default settings
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// TOC bounds are limited to the six Markdown heading levels.
+    pub fn heading_level(level: i64) -> u8 {
+        level.clamp(1, 6) as u8
     }
 
     /// Returns the effective TOC indent and the rule supplying it.
@@ -830,6 +870,10 @@ impl Rule for MD073TocValidation {
         Some((name, section))
     }
 
+    fn config_json_schema(&self) -> Option<(String, serde_json::Value)> {
+        crate::rule_config_serde::config_json_schema_named::<MD073Config>("MD073")
+    }
+
     fn config_schema(&self) -> Option<(String, toml::Value)> {
         let value: toml::Value = toml::from_str(
             r#"
@@ -866,12 +910,12 @@ indent = 2
 
             // Parse min-level
             if let Some(min_level) = rule_config.values.get("min-level").and_then(toml::Value::as_integer) {
-                rule.min_level = (min_level.clamp(1, 6)) as u8;
+                rule.min_level = Self::heading_level(min_level);
             }
 
             // Parse max-level
             if let Some(max_level) = rule_config.values.get("max-level").and_then(toml::Value::as_integer) {
-                rule.max_level = (max_level.clamp(1, 6)) as u8;
+                rule.max_level = Self::heading_level(max_level);
             }
 
             // Parse enforce-order

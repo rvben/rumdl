@@ -403,7 +403,9 @@ fn destinations(content: &str, flavor: MarkdownFlavor) -> Vec<String> {
 /// Link, image and reference-definition destinations of `text` as parsed by
 /// CommonMark. Definitions are conservatively counted even when unused.
 fn markdown_destinations(text: &str, result: &mut Vec<String>) {
-    let parser = Parser::new_ext(text, crate::utils::rumdl_parser_options_for(text));
+    let options = crate::utils::rumdl_parser_options_for(text);
+    let text = crate::utils::parser_options::closing_fence_view(text, options);
+    let parser = Parser::new_ext(&text, options);
     result.extend(
         parser
             .reference_definitions()
@@ -577,4 +579,21 @@ fn decode_numeric(number: &str, radix: u32) -> Option<String> {
 
 fn path_error(path: &Path, e: &io::Error) -> io::Error {
     error(format!("Cannot scan {}: {e}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn destinations_after_a_closing_fence_with_a_tab_are_read() {
+        let mut found = Vec::new();
+        markdown_destinations(
+            "```\n![](code.png)\n```\t\n\n![](a.png) [b]\n\n[b]: b.png\n",
+            &mut found,
+        );
+        found.sort();
+        found.dedup();
+        assert_eq!(found, ["a.png", "b.png"]);
+    }
 }

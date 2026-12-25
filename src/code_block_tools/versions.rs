@@ -320,12 +320,13 @@ fn parse_lockfile(text: &str) -> Result<ExpectedVersions, String> {
 /// Pipe EOF is also bounded by the deadline. Reader threads are abandoned on
 /// failure so descendants retaining a pipe cannot delay the caller further.
 fn probe_version(resolved: &Path, name: &str, timeout: u64) -> Result<ProbedVersion, String> {
-    let mut child = Command::new(resolved)
+    let mut command = Command::new(resolved);
+    command
         .arg("--version")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
+        .stderr(Stdio::piped());
+    let mut child = super::spawn::spawn(&mut command)
         .map_err(|_| format!("Cannot determine version for '{name}': --version could not start"))?;
     let deadline = Instant::now() + Duration::from_millis(timeout);
     let stdout = child.stdout.take().unwrap();

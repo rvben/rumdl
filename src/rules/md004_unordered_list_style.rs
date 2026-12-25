@@ -51,6 +51,7 @@ use crate::LintContext;
 /// Consistent list markers improve readability and reduce distraction, especially in large documents or when collaborating with others. This rule helps enforce a uniform style across all unordered lists.
 use crate::rule::{Fix, LintError, LintResult, LintWarning, Rule, RuleCategory, Severity};
 use crate::utils::list_fix_guard::is_inside_literal_code;
+use std::collections::HashMap;
 use toml;
 
 mod md004_config;
@@ -75,6 +76,10 @@ pub struct MD004UnorderedListStyle {
 }
 
 impl MD004UnorderedListStyle {
+    fn from_config_struct(config: MD004Config) -> Self {
+        Self { config }
+    }
+
     pub fn new(style: UnorderedListStyle) -> Self {
         Self {
             config: MD004Config { style },
@@ -169,6 +174,12 @@ impl Rule for MD004UnorderedListStyle {
         };
 
         // Use centralized list blocks for better performance and accuracy
+        // The list depth of each item line, only needed to pick a marker by level.
+        let depths: HashMap<usize, usize> = if self.config.style == UnorderedListStyle::Sublist {
+            ctx.list_item_depths().into_iter().collect()
+        } else {
+            HashMap::new()
+        };
         for list_block in ctx.parsed_list_blocks() {
             // Check each list item in this block
             // We need to check individual items even in mixed lists (ordered with nested unordered)
@@ -214,9 +225,11 @@ impl Rule for MD004UnorderedListStyle {
                         }
                     }
                     UnorderedListStyle::Sublist => {
-                        // Calculate expected marker based on indentation level
-                        // Each 2 spaces of indentation represents a nesting level
-                        let nesting_level = list_item.marker_column() / 2;
+                        // The marker follows how many lists enclose the item's list,
+                        // not how far the marker is indented.
+                        let Some(&nesting_level) = depths.get(&list_item.line_num()) else {
+                            continue;
+                        };
                         let expected_marker = match nesting_level % 3 {
                             0 => '*',
                             1 => '+',
@@ -310,23 +323,7 @@ impl Rule for MD004UnorderedListStyle {
         self
     }
 
-    crate::impl_rule_config_sections!(MD004Config);
-
-    fn from_config(config: &crate::config::Config) -> Box<dyn Rule>
-    where
-        Self: Sized,
-    {
-        let style = crate::config::get_rule_config_value::<String>(config, "MD004", "style")
-            .unwrap_or_else(|| "consistent".to_string());
-        let style = match style.as_str() {
-            "asterisk" => UnorderedListStyle::Asterisk,
-            "dash" => UnorderedListStyle::Dash,
-            "plus" => UnorderedListStyle::Plus,
-            "sublist" => UnorderedListStyle::Sublist,
-            _ => UnorderedListStyle::Consistent,
-        };
-        Box::new(MD004UnorderedListStyle::new(style))
-    }
+    crate::impl_rule_config_methods!(MD004Config);
 }
 
 #[cfg(test)]
@@ -662,6 +659,56 @@ mod tests {
         let ctx = LintContext::new(content, crate::config::MarkdownFlavor::Standard, None);
         let fixed = rule.fix(&ctx).unwrap();
         assert_eq!(fixed, "* Item 1\n  + Item 2\n    - Item 3\n      * Item 4");
+    }
+
+    fn sublist_messages(content: &str) -> Vec<String> {
+        let rule = MD004UnorderedListStyle::new(UnorderedListStyle::Sublist);
+        let ctx = LintContext::new(content, crate::config::MarkdownFlavor::Standard, None);
+        rule.check(&ctx).unwrap().into_iter().map(|w| w.message).collect()
+    }
+
+    #[test]
+    fn sublist_level_is_the_list_depth_not_the_indent_width() {
+        for content in [
+            "* a\n    + b\n        - c\n",
+            "* a\n  + b\n    - c\n",
+            "* a\n   + b\n      - c\n",
+            "1. a\n   + b\n      - c\n",
+            "10. a\n    + b\n        - c\n",
+            "* a\n  1. b\n     - c\n",
+            "* a\n\t+ b\n\t\t- c\n",
+        ] {
+            assert!(sublist_messages(content).is_empty(), "{content:?}");
+        }
+    }
+
+    #[test]
+    fn sublist_messages_name_the_depth() {
+        assert_eq!(
+            sublist_messages("* a\n    * b\n        * c\n"),
+            vec![
+                "List marker '*' does not match expected style '+' for nesting level 1",
+                "List marker '*' does not match expected style '-' for nesting level 2",
+            ]
+        );
+    }
+
+    #[test]
+    fn sublist_siblings_at_different_indents_share_a_depth() {
+        // CommonMark: both items belong to one top-level list.
+        assert!(sublist_messages(" * a\n* b\n").is_empty());
+        assert!(sublist_messages("* a\n    + b\n  + c\n").is_empty());
+    }
+
+    #[test]
+    fn sublist_fix_of_four_space_nesting_is_exact() {
+        let rule = MD004UnorderedListStyle::new(UnorderedListStyle::Sublist);
+        let content = "- a\n    - b\n        - c\n            - d\n";
+        let ctx = LintContext::new(content, crate::config::MarkdownFlavor::Standard, None);
+        let fixed = rule.fix(&ctx).unwrap();
+        assert_eq!(fixed, "* a\n    + b\n        - c\n            * d\n");
+        let ctx = LintContext::new(&fixed, crate::config::MarkdownFlavor::Standard, None);
+        assert_eq!(rule.fix(&ctx).unwrap(), fixed);
     }
 
     #[test]

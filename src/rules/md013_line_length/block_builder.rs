@@ -56,6 +56,8 @@ pub(super) enum Block {
     /// A semantic marker (NOTE:, WARNING:, …) preserved on its own line.
     SemanticLine {
         content: String,
+        /// Original indent of the line.
+        indent: usize,
         /// Whether a blank line preceded this line in the source.
         has_preceding_blank: bool,
         /// Whether a blank line followed this line in the source.
@@ -64,12 +66,16 @@ pub(super) enum Block {
     /// An MkDocs snippet delimiter (`-8<-`) preserved verbatim.
     SnippetLine {
         content: String,
+        /// Original indent of the line.
+        indent: usize,
         /// Whether a blank line preceded this line in the source.
         has_preceding_blank: bool,
     },
     /// A Quarto/Pandoc div marker (`:::` opening or closing) preserved verbatim.
     DivMarker {
         content: String,
+        /// Original indent of the line.
+        indent: usize,
         /// Whether a blank line preceded this line in the source.
         has_preceding_blank: bool,
     },
@@ -84,6 +90,8 @@ pub(super) enum Block {
         header: String,
         /// Original indent of the header line.
         header_indent: usize,
+        /// One-based source line of the header.
+        header_line: usize,
         /// `(text, original_indent)` pairs for body lines.
         content_lines: Vec<(String, usize)>,
     },
@@ -249,7 +257,7 @@ pub(super) struct BlockBuilder {
     in_table: bool,
     in_admonition_block: bool,
 
-    admonition_header: Option<(String, usize)>,
+    admonition_header: Option<(String, usize, usize)>,
     admonition_content: Vec<(String, usize)>,
 
     had_preceding_blank: bool,
@@ -356,11 +364,22 @@ impl BlockBuilder {
         self.current_line += 1;
     }
 
+    /// Feed a line of a content tab or a PyMdown block, which is kept as written.
+    /// One inside an HTML block is a line of that block, which goes on below it.
+    pub(super) fn feed_kept_line(&mut self, content: &str, indent: usize) {
+        if self.in_html_block {
+            self.feed_content(content, indent);
+        } else {
+            self.feed_code_line(content, indent);
+        }
+    }
+
     /// Feed a standalone semantic marker (NOTE:, WARNING:, …).
-    pub(super) fn feed_semantic_line(&mut self, content: &str) {
+    pub(super) fn feed_semantic_line(&mut self, content: &str, indent: usize) {
         self.flush_for_new_block();
         self.blocks.push(Block::SemanticLine {
             content: content.to_string(),
+            indent,
             has_preceding_blank: self.had_preceding_blank,
             has_following_blank: false,
         });
@@ -369,10 +388,11 @@ impl BlockBuilder {
     }
 
     /// Feed an MkDocs snippet delimiter (`-8<-`).
-    pub(super) fn feed_snippet_line(&mut self, content: &str) {
+    pub(super) fn feed_snippet_line(&mut self, content: &str, indent: usize) {
         self.flush_for_new_block();
         self.blocks.push(Block::SnippetLine {
             content: content.to_string(),
+            indent,
             has_preceding_blank: self.had_preceding_blank,
         });
         self.had_preceding_blank = false;
@@ -380,10 +400,11 @@ impl BlockBuilder {
     }
 
     /// Feed a Quarto/Pandoc div marker (`:::` opening or closing).
-    pub(super) fn feed_div_marker(&mut self, content: &str) {
+    pub(super) fn feed_div_marker(&mut self, content: &str, indent: usize) {
         self.flush_for_new_block();
         self.blocks.push(Block::DivMarker {
             content: content.to_string(),
+            indent,
             has_preceding_blank: self.had_preceding_blank,
         });
         self.had_preceding_blank = false;
@@ -394,7 +415,7 @@ impl BlockBuilder {
     pub(super) fn feed_admonition_header(&mut self, header_text: &str, indent: usize) {
         self.flush_for_new_block();
         self.in_admonition_block = true;
-        self.admonition_header = Some((header_text.to_string(), indent));
+        self.admonition_header = Some((header_text.to_string(), indent, self.current_line));
         self.admonition_content.clear();
         self.had_preceding_blank = false;
         self.current_line += 1;
@@ -460,10 +481,11 @@ impl BlockBuilder {
 
     fn flush_admonition(&mut self) {
         if self.in_admonition_block {
-            if let Some((h, hi)) = self.admonition_header.take() {
+            if let Some((header, header_indent, header_line)) = self.admonition_header.take() {
                 self.blocks.push(Block::Admonition {
-                    header: h,
-                    header_indent: hi,
+                    header,
+                    header_indent,
+                    header_line,
                     content_lines: std::mem::take(&mut self.admonition_content),
                 });
             }
@@ -635,6 +657,7 @@ mod tests {
     fn semantic(content: &str, has_preceding_blank: bool, has_following_blank: bool) -> Block {
         Block::SemanticLine {
             content: content.to_string(),
+            indent: 0,
             has_preceding_blank,
             has_following_blank,
         }
@@ -647,10 +670,11 @@ mod tests {
         }
     }
 
-    fn admonition(header: &str, header_indent: usize, content_lines: &[(&str, usize)]) -> Block {
+    fn admonition(header: &str, header_indent: usize, header_line: usize, content_lines: &[(&str, usize)]) -> Block {
         Block::Admonition {
             header: header.to_string(),
             header_indent,
+            header_line,
             content_lines: content_lines.iter().map(|(c, i)| (c.to_string(), *i)).collect(),
         }
     }
@@ -726,6 +750,7 @@ mod tests {
             vec![admonition(
                 "!!! note",
                 0,
+                1,
                 &[("first body line", 4), ("", 0), ("second body line", 4)]
             )]
         );
@@ -758,11 +783,11 @@ mod tests {
         let mut b = BlockBuilder::new();
         b.feed_admonition_header("!!! warn", 0);
         b.feed_admonition_content("body", 4);
-        b.feed_semantic_line("NOTE:");
+        b.feed_semantic_line("NOTE:", 0);
         b.feed_content("after", 0);
         let blocks = finalize_test(b);
         assert_eq!(blocks.len(), 3);
-        assert_eq!(blocks[0], admonition("!!! warn", 0, &[("body", 4)]));
+        assert_eq!(blocks[0], admonition("!!! warn", 0, 1, &[("body", 4)]));
         assert_eq!(blocks[1], semantic("NOTE:", false, false));
         assert_eq!(blocks[2], paragraph(&["after"], false));
     }
@@ -771,10 +796,10 @@ mod tests {
     fn semantic_line_records_the_blank_lines_around_it() {
         let mut b = BlockBuilder::new();
         b.feed_content("para", 0);
-        b.feed_semantic_line("NOTE: tight");
+        b.feed_semantic_line("NOTE: tight", 0);
         b.feed_content("more", 0);
         b.feed_blank_line();
-        b.feed_semantic_line("NOTE: spaced");
+        b.feed_semantic_line("NOTE: spaced", 0);
         b.feed_blank_line();
         b.feed_content("after", 0);
         assert_eq!(
@@ -793,9 +818,9 @@ mod tests {
     fn snippet_div_and_semantic_each_flush_for_new_block() {
         let mut b = BlockBuilder::new();
         b.feed_content("para", 0);
-        b.feed_snippet_line("--8<--");
-        b.feed_div_marker(":::");
-        b.feed_semantic_line("NOTE:");
+        b.feed_snippet_line("--8<--", 0);
+        b.feed_div_marker(":::", 0);
+        b.feed_semantic_line("NOTE:", 0);
         let blocks = finalize_test(b);
         assert_eq!(
             blocks,
@@ -803,10 +828,12 @@ mod tests {
                 paragraph(&["para"], false),
                 Block::SnippetLine {
                     content: "--8<--".to_string(),
+                    indent: 0,
                     has_preceding_blank: false,
                 },
                 Block::DivMarker {
                     content: ":::".to_string(),
+                    indent: 0,
                     has_preceding_blank: false,
                 },
                 semantic("NOTE:", false, false),
@@ -819,10 +846,10 @@ mod tests {
         let mut b = BlockBuilder::new();
         b.feed_content("para", 0);
         b.feed_blank_line();
-        b.feed_snippet_line("--8<--");
+        b.feed_snippet_line("--8<--", 0);
         b.feed_blank_line();
-        b.feed_div_marker(":::");
-        b.feed_div_marker(":::");
+        b.feed_div_marker(":::", 0);
+        b.feed_div_marker(":::", 0);
         let blocks = finalize_test(b);
         assert_eq!(
             blocks,
@@ -830,14 +857,17 @@ mod tests {
                 paragraph(&["para"], false),
                 Block::SnippetLine {
                     content: "--8<--".to_string(),
+                    indent: 0,
                     has_preceding_blank: true,
                 },
                 Block::DivMarker {
                     content: ":::".to_string(),
+                    indent: 0,
                     has_preceding_blank: true,
                 },
                 Block::DivMarker {
                     content: ":::".to_string(),
+                    indent: 0,
                     has_preceding_blank: false,
                 },
             ]
@@ -967,8 +997,8 @@ mod tests {
         b.feed_admonition_header("!!! warning", 0);
         let blocks = finalize_test(b);
         assert_eq!(blocks.len(), 2);
-        assert_eq!(blocks[0], admonition("!!! note", 0, &[("body", 4)]));
-        assert_eq!(blocks[1], admonition("!!! warning", 0, &[]));
+        assert_eq!(blocks[0], admonition("!!! note", 0, 1, &[("body", 4)]));
+        assert_eq!(blocks[1], admonition("!!! warning", 0, 3, &[]));
     }
 
     #[test]
@@ -1055,7 +1085,7 @@ mod tests {
         b.feed_table_line("|---|", 0);
         let blocks = finalize_test(b);
         assert_eq!(blocks.len(), 2);
-        assert_eq!(blocks[0], admonition("!!! note", 0, &[("body", 4)]));
+        assert_eq!(blocks[0], admonition("!!! note", 0, 1, &[("body", 4)]));
         assert_eq!(blocks[1], table(&[("| a |", 0), ("|---|", 0)], false));
     }
 
@@ -1140,9 +1170,9 @@ mod tests {
                 FeedAction::Blank => b.feed_blank_line(),
                 FeedAction::Content(s) => b.feed_content(s, 0),
                 FeedAction::Code(s, i) => b.feed_code_line(s, *i),
-                FeedAction::Semantic(s) => b.feed_semantic_line(s),
-                FeedAction::Snippet(s) => b.feed_snippet_line(s),
-                FeedAction::DivMarker(s) => b.feed_div_marker(s),
+                FeedAction::Semantic(s) => b.feed_semantic_line(s, 0),
+                FeedAction::Snippet(s) => b.feed_snippet_line(s, 0),
+                FeedAction::DivMarker(s) => b.feed_div_marker(s, 0),
                 FeedAction::AdmonitionHeader(s, i) => b.feed_admonition_header(s, *i),
                 FeedAction::AdmonitionContent(s, i) => b.feed_admonition_content(s, *i),
                 FeedAction::Table(s, i) => b.feed_table_line(s, *i),
@@ -1217,7 +1247,13 @@ mod tests {
             let mut prefixed: Vec<FeedAction> = vec![FeedAction::Blank; n_blanks];
             prefixed.extend(actions.iter().cloned());
 
-            let baseline = run(&actions).into_iter().map(strip_preceding_blank_flag).collect::<Vec<_>>();
+            let mut baseline = run(&actions).into_iter().map(strip_preceding_blank_flag).collect::<Vec<_>>();
+            // Leading blanks shift every header by exactly the prefix length.
+            for block in &mut baseline {
+                if let Block::Admonition { header_line, .. } = block {
+                    *header_line += n_blanks;
+                }
+            }
             let with_prefix = run(&prefixed).into_iter().map(strip_preceding_blank_flag).collect::<Vec<_>>();
 
             prop_assert_eq!(baseline, with_prefix);
@@ -1252,15 +1288,18 @@ mod tests {
                 ..
             } => Block::SemanticLine {
                 content,
+                indent: 0,
                 has_preceding_blank: false,
                 has_following_blank,
             },
             Block::SnippetLine { content, .. } => Block::SnippetLine {
                 content,
+                indent: 0,
                 has_preceding_blank: false,
             },
             Block::DivMarker { content, .. } => Block::DivMarker {
                 content,
+                indent: 0,
                 has_preceding_blank: false,
             },
             admonition @ Block::Admonition { .. } => admonition,

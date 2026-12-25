@@ -596,6 +596,11 @@ fn load_discovered_markdownlint(
     let (ignores, option_files) = markdownlint_ignore_scopes(config_file, base_dir, home_boundary);
     sourced.merge(fragment);
     sourced.cli2_ignores = ignores;
+    sourced.markdownlint_root = std::path::absolute(config_file)
+        .ok()
+        .as_deref()
+        .and_then(Path::parent)
+        .map(SourcedConfig::find_project_root_from);
     for file in chain.into_iter().chain(option_files) {
         if !sourced.loaded_files.contains(&file) {
             sourced.loaded_files.push(file);
@@ -827,6 +832,20 @@ fn load_config_with_extends(
     Ok(())
 }
 
+/// Whether a rule list contains the keyword that stands for every rule.
+pub(super) fn lists_all_rules(list: &[String]) -> bool {
+    list.iter().any(|name| name.eq_ignore_ascii_case("all"))
+}
+
+/// The known rules, and the `all` keyword, that both lists name.
+fn shared_rules(enable: &[String], disable: &[String]) -> Vec<String> {
+    enable
+        .iter()
+        .filter(|name| disable.contains(name) && super::registry::is_valid_rule_name(name))
+        .cloned()
+        .collect()
+}
+
 impl SourcedConfig<ConfigLoaded> {
     /// Merges another SourcedConfigFragment into this SourcedConfig.
     /// Uses source precedence to determine which values take effect.
@@ -835,8 +854,19 @@ impl SourcedConfig<ConfigLoaded> {
         // config overrides parent, matching Ruff's `select`/`ignore`);
         // extend-enable/extend-disable use union semantics (additive across
         // config levels).
-        self.global.enable.merge_from(fragment.global.enable);
-        self.global.disable.merge_from(fragment.global.disable);
+        //
+        // A rule in both lists of one file is a contradiction worth reporting. In
+        // the lists of two files it is an override, so only a fragment that
+        // supplies both effective lists can contribute one.
+        let conflicts = shared_rules(&fragment.global.enable.value, &fragment.global.disable.value);
+        let extended = fragment.global.extend_enable.value.clone();
+        let replaces_enable = self.global.enable.merge_from(fragment.global.enable);
+        let replaces_disable = self.global.disable.merge_from(fragment.global.disable);
+        if replaces_enable && replaces_disable {
+            self.global.enabled_and_disabled = conflicts;
+        } else if replaces_enable || replaces_disable {
+            self.global.enabled_and_disabled.clear();
+        }
         self.global
             .extend_enable
             .merge_union_from(fragment.global.extend_enable);
@@ -850,6 +880,31 @@ impl SourcedConfig<ConfigLoaded> {
             .disable
             .value
             .retain(|rule| !self.global.enable.value.contains(rule));
+
+        // `disable = ["ALL"]` spares only what `enable` lists. Record what this
+        // file tries to switch on in another way; a file that disables everything
+        // over an inherited `extend-enable` does so on purpose.
+        if lists_all_rules(&self.global.disable.value) {
+            let sections = fragment
+                .rules
+                .iter()
+                .filter(|(_, rule)| {
+                    rule.values
+                        .get("enabled")
+                        .is_some_and(|enabled| enabled.value == toml::Value::Boolean(true))
+                })
+                .map(|(name, _)| name.to_ascii_uppercase());
+            for (recorded, names) in [
+                (&mut self.global.extended_over_disable_all, extended),
+                (&mut self.global.sections_over_disable_all, sections.collect()),
+            ] {
+                for name in names {
+                    if super::registry::is_valid_rule_name(&name) && !recorded.contains(&name) {
+                        recorded.push(name);
+                    }
+                }
+            }
+        }
 
         // Whether a message about the include patterns may quote them travels with
         // the patterns: the file supplying the winning list supplies what may be
@@ -1730,6 +1785,7 @@ impl SourcedConfig<ConfigLoaded> {
             loaded_files: self.loaded_files,
             unknown_keys: self.unknown_keys,
             project_root: self.project_root,
+            markdownlint_root: self.markdownlint_root,
             discovery_warnings: self.discovery_warnings,
             discovery_trace: self.discovery_trace,
             validation_warnings: warnings,
@@ -1769,6 +1825,7 @@ impl SourcedConfig<ConfigLoaded> {
             loaded_files: self.loaded_files,
             unknown_keys: self.unknown_keys,
             project_root: self.project_root,
+            markdownlint_root: self.markdownlint_root,
             discovery_warnings: self.discovery_warnings,
             discovery_trace: self.discovery_trace,
             validation_warnings: Vec::new(),
@@ -1896,6 +1953,33 @@ impl SourcedConfig<ConfigLoaded> {
     }
 }
 
+/// Extract the global settings before applying per-rule overrides.
+impl From<SourcedGlobalConfig> for GlobalConfig {
+    #[allow(deprecated)]
+    fn from(sourced: SourcedGlobalConfig) -> Self {
+        Self {
+            enable: sourced.enable.value,
+            disable: sourced.disable.value,
+            exclude: sourced.exclude.value,
+            include: sourced.include.value,
+            respect_gitignore: sourced.respect_gitignore.value,
+            line_length: sourced.line_length.value,
+            output_format: sourced.output_format.map(|v| v.value),
+            fixable: sourced.fixable.value,
+            unfixable: sourced.unfixable.value,
+            flavor: sourced.flavor.value,
+            force_exclude: sourced.force_exclude.value,
+            cache_dir: sourced.cache_dir.map(|v| v.value),
+            cache: sourced.cache.value,
+            extend_enable: sourced.extend_enable.value,
+            extend_disable: sourced.extend_disable.value,
+            editorconfig: sourced.editorconfig.value,
+            enable_is_explicit: sourced.enable.source != ConfigSource::Default,
+            include_withheld: sourced.include_withheld,
+        }
+    }
+}
+
 /// Convert a validated configuration to the final Config type.
 ///
 /// This implementation only exists for `SourcedConfig<ConfigValidated>`,
@@ -1917,8 +2001,6 @@ impl From<SourcedConfig<ConfigValidated>> for Config {
             }
             rules.insert(normalized_rule_name, RuleConfig { severity, values });
         }
-        // Enable is "explicit" if it was set by something other than the Default source
-        let enable_is_explicit = sourced.global.enable.source != ConfigSource::Default;
         // A site decides the flavor of its pages only when nothing else was asked
         // for: a `flavor` set anywhere, even to `standard`, is the user's choice.
         // Sites are read from the filesystem, so only the builds that have one
@@ -1928,31 +2010,9 @@ impl From<SourcedConfig<ConfigValidated>> for Config {
             && sourced.global.flavor.source == ConfigSource::Default)
             .then(Arc::default);
 
-        #[allow(deprecated)]
-        let global = GlobalConfig {
-            enable: sourced.global.enable.value,
-            disable: sourced.global.disable.value,
-            exclude: sourced.global.exclude.value,
-            include: sourced.global.include.value,
-            respect_gitignore: sourced.global.respect_gitignore.value,
-            line_length: sourced.global.line_length.value,
-            output_format: sourced.global.output_format.as_ref().map(|v| v.value.clone()),
-            fixable: sourced.global.fixable.value,
-            unfixable: sourced.global.unfixable.value,
-            flavor: sourced.global.flavor.value,
-            force_exclude: sourced.global.force_exclude.value,
-            cache_dir: sourced.global.cache_dir.as_ref().map(|v| v.value.clone()),
-            cache: sourced.global.cache.value,
-            extend_enable: sourced.global.extend_enable.value,
-            extend_disable: sourced.global.extend_disable.value,
-            editorconfig: sourced.global.editorconfig.value,
-            enable_is_explicit,
-            include_withheld: sourced.global.include_withheld,
-        };
-
         let mut config = Config {
             extends: None,
-            global,
+            global: sourced.global.into(),
             cli2_ignores: sourced.cli2_ignores,
             per_file_ignores: sourced.per_file_ignores.value,
             per_file_flavor: sourced.per_file_flavor.value,
@@ -1960,6 +2020,7 @@ impl From<SourcedConfig<ConfigValidated>> for Config {
             rules,
             withheld_rule_values,
             project_root: sourced.project_root,
+            markdownlint_root: sourced.markdownlint_root,
             per_file_ignores_cache: Arc::new(OnceLock::new()),
             per_file_flavor_cache: Arc::new(OnceLock::new()),
             docs_projects,

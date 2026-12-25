@@ -31,7 +31,6 @@ pub struct MD057Config {
     /// - "relative-to-docs" or "relative_to_docs": Resolve relative to MkDocs docs_dir and validate
     /// - "relative-to-roots" or "relative_to_roots": Resolve relative to one or more configured root directories
     #[serde(alias = "absolute_links")]
-    #[schemars(with = "String")]
     pub absolute_links: AbsoluteLinksOption,
 
     /// Warn when relative links contain unnecessary path traversal.

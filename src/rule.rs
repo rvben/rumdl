@@ -340,6 +340,12 @@ pub trait Rule: DynClone + Send + Sync {
         self.default_config_section()
     }
 
+    /// Parsed fields for configuration queries. Rules without a typed section
+    /// have no fields to supply. A rejected section returns None.
+    fn parsed_config(&self, _config: &crate::config::Config, _field: Option<&str>) -> Option<toml::Table> {
+        Some(toml::Table::new())
+    }
+
     /// Returns the rule name and a JSON Schema for its config section.
     ///
     /// This is what `rumdl.schema.json` publishes for `[MD###]`, so an editor can
@@ -352,6 +358,13 @@ pub trait Rule: DynClone + Send + Sync {
     /// describe them. Use [`impl_rule_config_schema`](crate::impl_rule_config_schema!) and
     /// derive `schemars::JsonSchema` on the struct to opt in.
     fn config_json_schema(&self) -> Option<(String, serde_json::Value)> {
+        None
+    }
+
+    /// Whether this rule's config section loads with `key = spelling`, for the
+    /// published schema. `None` for a rule without a typed section.
+    #[doc(hidden)]
+    fn probe_config_spelling(&self, _key: &str, _spelling: &str) -> Option<crate::rule_config_serde::SpellingProbe> {
         None
     }
 

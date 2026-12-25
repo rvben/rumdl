@@ -36,6 +36,30 @@ pub struct MD036NoEmphasisAsHeading {
 }
 
 impl MD036NoEmphasisAsHeading {
+    fn from_document_config(config: &crate::config::Config) -> Self {
+        let punctuation = crate::config::get_rule_config_value::<String>(config, "MD036", "punctuation")
+            .unwrap_or_else(|| ".,;:!?".to_string());
+
+        // Default to false: converting emphasis to a heading is a meaning
+        // change the linter cannot verify. A standalone emphasized line is
+        // textually indistinguishable whether it is a bold name, filename,
+        // label, version note, or a phrase genuinely meant as a heading, so
+        // auto-converting by default silently rewrites documents (and injects
+        // phantom entries into the heading structure). check() still warns;
+        // users who want the rewrite opt in with `fix = true`.
+        let fix = crate::config::get_rule_config_value::<bool>(config, "MD036", "fix").unwrap_or(false);
+
+        // heading_style currently only supports "atx"
+        let heading_style = HeadingStyle::Atx;
+
+        // HeadingLevel validation is handled by new_with_fix, which defaults to 2 if invalid
+        let heading_level = crate::config::get_rule_config_value::<u8>(config, "MD036", "heading-level")
+            .or_else(|| crate::config::get_rule_config_value::<u8>(config, "MD036", "heading_level"))
+            .unwrap_or(2);
+
+        Self::new_with_fix(punctuation, fix, heading_style, heading_level)
+    }
+
     pub fn new(punctuation: String) -> Self {
         Self {
             config: MD036Config {
@@ -329,32 +353,7 @@ impl Rule for MD036NoEmphasisAsHeading {
     where
         Self: Sized,
     {
-        let punctuation = crate::config::get_rule_config_value::<String>(config, "MD036", "punctuation")
-            .unwrap_or_else(|| ".,;:!?".to_string());
-
-        // Default to false: converting emphasis to a heading is a meaning
-        // change the linter cannot verify. A standalone emphasized line is
-        // textually indistinguishable whether it is a bold name, filename,
-        // label, version note, or a phrase genuinely meant as a heading, so
-        // auto-converting by default silently rewrites documents (and injects
-        // phantom entries into the heading structure). check() still warns;
-        // users who want the rewrite opt in with `fix = true`.
-        let fix = crate::config::get_rule_config_value::<bool>(config, "MD036", "fix").unwrap_or(false);
-
-        // heading_style currently only supports "atx"
-        let heading_style = HeadingStyle::Atx;
-
-        // HeadingLevel validation is handled by new_with_fix, which defaults to 2 if invalid
-        let heading_level = crate::config::get_rule_config_value::<u8>(config, "MD036", "heading-level")
-            .or_else(|| crate::config::get_rule_config_value::<u8>(config, "MD036", "heading_level"))
-            .unwrap_or(2);
-
-        Box::new(MD036NoEmphasisAsHeading::new_with_fix(
-            punctuation,
-            fix,
-            heading_style,
-            heading_level,
-        ))
+        Box::new(Self::from_document_config(config))
     }
 }
 

@@ -29,6 +29,20 @@ Because the attribute list must be hard against the block, rules that require bl
 
 Both the bare Goldmark form (`{class="a" id="b"}`) and the kramdown-style IAL form (`{:.class}`, `{:#id}`) are recognized.
 
+### Highlight Shortcodes
+
+Hugo passes the body of a [`highlight` shortcode](https://gohugo.io/shortcodes/highlight/) to its code renderer, so rumdl treats those lines as a code block. This applies under every flavor:
+
+```markdown
+{{</* highlight c */>}}
+#include <stdio.h>
+{{</* /highlight */>}}
+```
+
+Text on the same line as a tag whose code spans several lines, such as the rest of a table row, is left as written.
+
+The bodies of other shortcodes can hold Markdown and are checked as Markdown.
+
 ## Rule Behavior Changes
 
 | Rule  | Standard Behavior                        | Hugo Behavior                                                    |

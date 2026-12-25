@@ -10,6 +10,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 pub trait RuleConfig: Serialize + DeserializeOwned + Default + Clone {
     /// The rule name (e.g., "MD009")
     const RULE_NAME: &'static str;
+
+    /// Read settings as linting does, including any field-level fallbacks.
+    fn for_query(config: &crate::config::Config, _field: Option<&str>) -> Option<Self> {
+        try_load_rule_config(config)
+    }
 }
 
 /// Helper to load rule configuration from the global config
@@ -17,43 +22,45 @@ pub trait RuleConfig: Serialize + DeserializeOwned + Default + Clone {
 /// This function will emit warnings to stderr if the configuration is invalid,
 /// helping users identify and fix configuration errors.
 pub fn load_rule_config<T: RuleConfig>(config: &crate::config::Config) -> T {
-    config
-        .rules
-        .get(T::RULE_NAME)
-        .and_then(|rule_config| {
-            // Build the TOML table with backwards compatibility mappings
-            let mut table = toml::map::Map::new();
+    try_load_rule_config(config).unwrap_or_default()
+}
 
-            for (k, v) in &rule_config.values {
-                // No manual mapping needed - serde aliases handle this
-                table.insert(k.clone(), v.clone());
-            }
+/// Return None when linting has to discard a malformed rule section.
+pub fn try_load_rule_config<T: RuleConfig>(config: &crate::config::Config) -> Option<T> {
+    let Some(rule_config) = config.rules.get(T::RULE_NAME) else {
+        return Some(T::default());
+    };
+    // Build the TOML table with backwards compatibility mappings
+    let mut table = toml::map::Map::new();
 
-            let toml_table = toml::Value::Table(table);
+    for (k, v) in &rule_config.values {
+        // No manual mapping needed - serde aliases handle this
+        table.insert(k.clone(), v.clone());
+    }
 
-            // Deserialize directly from TOML, which preserves serde attributes
-            match toml_table.try_into::<T>() {
-                Ok(config) => Some(config),
-                Err(e) => {
-                    // Emit a warning about the invalid configuration. The error quotes
-                    // the value it could not read, which is text out of whichever file
-                    // supplied it; a file reached through `extends` is one this project
-                    // only pointed at, so its text is left out. The rule name and the
-                    // advice are rumdl's own.
-                    let detail: &dyn std::fmt::Display = if config.withheld_rule_values.contains(T::RULE_NAME) {
-                        &crate::config::WITHHELD
-                    } else {
-                        &e
-                    };
-                    eprintln!("Warning: Invalid configuration for rule {}: {detail}", T::RULE_NAME);
-                    eprintln!("Using default values for rule {}.", T::RULE_NAME);
-                    eprintln!("Hint: Check the documentation for valid configuration values.");
+    let toml_table = toml::Value::Table(table);
 
-                    None
-                }
-            }
-        })
-        .unwrap_or_default()
+    // Deserialize directly from TOML, which preserves serde attributes
+    match toml_table.try_into::<T>() {
+        Ok(config) => Some(config),
+        Err(e) => {
+            // Emit a warning about the invalid configuration. The error quotes
+            // the value it could not read, which is text out of whichever file
+            // supplied it; a file reached through `extends` is one this project
+            // only pointed at, so its text is left out. The rule name and the
+            // advice are rumdl's own.
+            let detail: &dyn std::fmt::Display = if config.withheld_rule_values.contains(T::RULE_NAME) {
+                &crate::config::WITHHELD
+            } else {
+                &e
+            };
+            eprintln!("Warning: Invalid configuration for rule {}: {detail}", T::RULE_NAME);
+            eprintln!("Using default values for rule {}.", T::RULE_NAME);
+            eprintln!("Hint: Check the documentation for valid configuration values.");
+
+            None
+        }
+    }
 }
 
 /// Compile a regex a rule read out of its own configuration, reporting a failure
@@ -284,6 +291,91 @@ pub fn config_json_schema_named<T: schemars::JsonSchema>(name: &str) -> Option<(
     Some((name.to_string(), value))
 }
 
+/// What a rule's own deserializer says about one spelling of an option value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SpellingProbe {
+    /// Whether the rule's config section loads with this spelling.
+    pub accepted: bool,
+    /// The variants the option declares, `#[serde(alias)]` spellings included, when
+    /// a derived `Deserialize` reads the value. A hand-written parser reads a string
+    /// and declares nothing.
+    pub variants: Option<&'static [&'static str]>,
+}
+
+/// Loads `T` from a section that holds only `key = spelling`.
+///
+/// The published schema asks the loader which spellings it takes instead of keeping a
+/// second list. An option that wants a list receives one with `spelling` as its only
+/// entry.
+pub fn probe_spelling<T: RuleConfig>(key: &str, spelling: &str) -> SpellingProbe {
+    let variants = std::cell::Cell::new(None);
+    let value = ProbeValue {
+        spelling,
+        variants: &variants,
+    };
+    let section = serde::de::value::MapDeserializer::new(std::iter::once((key, value)));
+    let accepted = T::deserialize(section).is_ok();
+    SpellingProbe {
+        accepted,
+        variants: variants.get(),
+    }
+}
+
+/// The deserializer behind [`probe_spelling`]: a string that notes the variants a
+/// derived enum asks for.
+#[derive(Clone, Copy)]
+struct ProbeValue<'a> {
+    spelling: &'a str,
+    variants: &'a std::cell::Cell<Option<&'static [&'static str]>>,
+}
+
+impl<'de> serde::de::IntoDeserializer<'de, serde::de::value::Error> for ProbeValue<'_> {
+    type Deserializer = Self;
+
+    fn into_deserializer(self) -> Self {
+        self
+    }
+}
+
+impl<'de> serde::Deserializer<'de> for ProbeValue<'_> {
+    type Error = serde::de::value::Error;
+
+    fn deserialize_any<V: serde::de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        visitor.visit_str(self.spelling)
+    }
+
+    fn deserialize_option<V: serde::de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        visitor.visit_some(self)
+    }
+
+    fn deserialize_newtype_struct<V: serde::de::Visitor<'de>>(
+        self,
+        _name: &'static str,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        visitor.visit_newtype_struct(self)
+    }
+
+    fn deserialize_seq<V: serde::de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        visitor.visit_seq(serde::de::value::SeqDeserializer::new(std::iter::once(self)))
+    }
+
+    fn deserialize_enum<V: serde::de::Visitor<'de>>(
+        self,
+        _name: &'static str,
+        variants: &'static [&'static str],
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        self.variants.set(Some(variants));
+        visitor.visit_enum(serde::de::value::StrDeserializer::new(self.spelling))
+    }
+
+    serde::forward_to_deserialize_any! {
+        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string bytes byte_buf
+        unit unit_struct tuple tuple_struct map struct identifier ignored_any
+    }
+}
+
 /// Removes `format` values that JSON Schema does not define.
 ///
 /// `schemars` writes `format: "uint"` for a `usize` and `format: "uint8"` for a `u8`.
@@ -355,12 +447,23 @@ fn strip_nonstandard_formats(value: &mut serde_json::Value) {
 #[macro_export]
 macro_rules! impl_rule_config_schema {
     ($config_ty:ty) => {
+        fn parsed_config(&self, config: &$crate::config::Config, field: Option<&str>) -> Option<toml::Table> {
+            let parsed = <$config_ty as $crate::rule_config_serde::RuleConfig>::for_query(config, field)?;
+            toml::Table::try_from(parsed).ok()
+        }
+
         fn config_schema(&self) -> Option<(String, toml::Value)> {
             $crate::rule_config_serde::config_schema_for::<$config_ty>()
         }
 
         fn config_json_schema(&self) -> Option<(String, serde_json::Value)> {
             $crate::rule_config_serde::config_json_schema_for::<$config_ty>()
+        }
+
+        fn probe_config_spelling(&self, key: &str, spelling: &str) -> Option<$crate::rule_config_serde::SpellingProbe> {
+            Some($crate::rule_config_serde::probe_spelling::<$config_ty>(
+                key, spelling,
+            ))
         }
     };
 }

@@ -177,6 +177,27 @@ fn test_gitlab_output_format() {
 }
 
 #[test]
+fn test_gitlab_fingerprints_are_unique() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let file = temp_dir.path().join("test.md");
+    // The heading lacks the blank line above it and the one below it.
+    std::fs::write(&file, "# Title\n\ntext\n## Section\ntext\n").unwrap();
+
+    let mut cmd = cargo_bin_cmd!("rumdl");
+    cmd.args(["check", "--no-config", "--no-cache", "--output-format", "gitlab"])
+        .arg(&file);
+    let output = cmd.assert().failure().get_output().stdout.clone();
+    let issues: Vec<serde_json::Value> = serde_json::from_slice(&output).unwrap();
+    let fingerprints: std::collections::HashSet<&str> = issues
+        .iter()
+        .map(|issue| issue["fingerprint"].as_str().unwrap())
+        .collect();
+
+    assert_eq!(issues.len(), 2, "{issues:?}");
+    assert_eq!(fingerprints.len(), issues.len(), "{issues:?}");
+}
+
+#[test]
 fn test_pylint_output_format() {
     let (_temp_dir, test_file) = create_test_file();
 

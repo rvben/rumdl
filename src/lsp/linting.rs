@@ -16,7 +16,6 @@ use crate::rules;
 use super::line_endings::EditorText;
 use super::server::RumdlLanguageServer;
 use super::types::{IndexState, QuickFixContext, quick_fix_actions, warnings_to_diagnostics};
-use crate::rules::md013_line_length::MD013Config;
 
 /// `config` with the document's own `rumdl-configure-file` overrides applied.
 ///
@@ -172,7 +171,7 @@ impl RumdlLanguageServer {
             None => std::collections::HashSet::new(),
         };
         if !ignored_for_file.is_empty() {
-            filtered_rules.retain(|rule| !ignored_for_file.contains(rule.name()));
+            filtered_rules.retain(|rule| !crate::config::ignores_rule(&ignored_for_file, rule.name()));
         }
 
         // Run rumdl linting with the configured flavor.
@@ -391,7 +390,7 @@ impl RumdlLanguageServer {
         if let Some(path) = super::match_path(uri) {
             let ignored = rumdl_config.get_ignored_rules_for_file(&path);
             if !ignored.is_empty() {
-                filtered_rules.retain(|rule| !ignored.contains(rule.name()));
+                filtered_rules.retain(|rule| !crate::config::ignores_rule(&ignored, rule.name()));
             }
         }
 
@@ -667,7 +666,7 @@ impl RumdlLanguageServer {
         if let Some(path) = super::match_path(uri) {
             let ignored = rumdl_config.get_ignored_rules_for_file(&path);
             if !ignored.is_empty() {
-                filtered_rules.retain(|rule| !ignored.contains(rule.name()));
+                filtered_rules.retain(|rule| !crate::config::ignores_rule(&ignored, rule.name()));
             }
         }
 
@@ -683,13 +682,8 @@ impl RumdlLanguageServer {
                 let mut actions = Vec::new();
 
                 if quick_fixes {
-                    // Extract MD013 config once so the "Reflow paragraph" action respects user settings,
-                    // including the document's own `rumdl-configure-file` overrides.
-                    let md013_config = MD013Config::from_document_config(&with_inline_overrides(
-                        rumdl_config.clone(),
-                        text,
-                        file_path.as_deref(),
-                    ));
+                    // Manual reflow also reads the list spacing settings.
+                    let action_config = with_inline_overrides(rumdl_config.clone(), text, file_path.as_deref());
 
                     // A warning may span several lines. Include it even when
                     // the cursor is on a later line of the affected paragraph.
@@ -702,7 +696,7 @@ impl RumdlLanguageServer {
                         })
                         .collect();
                     let context = QuickFixContext {
-                        md013: &md013_config,
+                        config: &action_config,
                         flavor: run.flavor(),
                         code: &code,
                     };
@@ -807,3 +801,7 @@ fn inline_config_warnings(
     let warnings = crate::inline_config::validate_inline_configuration(text, flavor, active_rules, ignored_for_file);
     warnings.iter().map(|w| w.to_lint_warning(text)).collect()
 }
+
+#[cfg(test)]
+#[path = "link_boundaries_tests.rs"]
+mod link_boundaries_tests;

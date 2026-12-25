@@ -3,7 +3,7 @@ use crate::types::NonNegativeUsize;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 /// Represents the blank-line requirement for a heading level.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, schemars::JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HeadingBlankRequirement {
     /// Require an exact minimum count of blank lines (0 or greater).
     /// Stored as `NonNegativeUsize` to forbid negative values while allowing `0`.
@@ -40,7 +40,7 @@ impl Default for HeadingBlankRequirement {
 }
 
 /// Configuration for blank lines that can be specified per heading level or globally
-#[derive(Debug, Clone, PartialEq, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum HeadingLevelConfig {
     /// Same value for all heading levels
     Scalar(HeadingBlankRequirement),
@@ -129,7 +129,7 @@ impl<'de> Deserialize<'de> for HeadingLevelConfig {
     {
         use serde::de::Error;
 
-        #[derive(Deserialize, schemars::JsonSchema)]
+        #[derive(Deserialize)]
         #[serde(untagged)]
         enum Helper {
             Scalar(HeadingBlankRequirement),
@@ -165,6 +165,28 @@ impl Serialize for HeadingLevelConfig {
     }
 }
 
+/// The TOML forms the hand-written `Deserialize` reads: one count for every level, or
+/// one count per level.
+impl schemars::JsonSchema for HeadingLevelConfig {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "HeadingLevelConfig".into()
+    }
+
+    fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({
+            "anyOf": [
+                { "type": "integer", "minimum": -1 },
+                {
+                    "type": "array",
+                    "items": { "type": "integer", "minimum": -1 },
+                    "minItems": 6,
+                    "maxItems": 6
+                }
+            ]
+        })
+    }
+}
+
 /// How the blank-line requirement above a heading is enforced.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
 #[serde(rename_all = "kebab-case")]
@@ -180,6 +202,7 @@ pub enum HeadingBlankMode {
 pub struct MD022Config {
     /// Number of blank lines required above headings (default: 1 for all levels)
     /// Can be a single integer (applies to all levels) or an array of 6 integers (one per level 1-6)
+    /// `-1` allows any number of blank lines.
     #[serde(default = "default_lines_above", alias = "lines_above")]
     pub lines_above: HeadingLevelConfig,
 
@@ -200,6 +223,7 @@ pub struct MD022Config {
 
     /// Number of blank lines required below headings (default: 1 for all levels)
     /// Can be a single integer (applies to all levels) or an array of 6 integers (one per level 1-6)
+    /// `-1` allows any number of blank lines.
     #[serde(default = "default_lines_below", alias = "lines_below")]
     pub lines_below: HeadingLevelConfig,
 

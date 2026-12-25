@@ -172,11 +172,11 @@ pub struct MD013Config {
     #[serde(default, alias = "enable_reflow", alias = "enable-reflow")]
     pub reflow: bool,
 
-    /// Reflow mode - how to handle reflowing (default: "long-lines")
+    /// Reflow mode - how to handle reflowing (default: "default")
     #[serde(default, alias = "reflow_mode")]
     pub reflow_mode: ReflowMode,
 
-    /// Length calculation mode (default: "chars")
+    /// Length calculation mode (default: "visual")
     /// - "chars": Count Unicode characters (emoji = 1, CJK = 1)
     /// - "visual": Count visual display width (emoji = 2, CJK = 2)
     /// - "bytes": Count raw bytes (not recommended for Unicode)

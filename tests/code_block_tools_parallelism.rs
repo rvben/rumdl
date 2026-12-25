@@ -431,3 +431,42 @@ fn one_worker_and_parallel_format_emit_warnings_in_the_same_source_order() {
         previous = Some(actual);
     }
 }
+
+/// A tool reads its input until every write end of the pipe is closed, so a tool
+/// that also held another tool's pipe would keep that one waiting until it exits.
+#[cfg(unix)]
+#[test]
+fn tools_started_together_do_not_hold_each_others_pipes() {
+    // About one start in a thousand picks up a stray pipe when starts overlap, so
+    // fewer tools would often miss it.
+    const TOOLS: usize = 3000;
+    let dir = setup("echo", "", "python = { lint = [\"list\"] }");
+    append_config(
+        dir.path(),
+        "\n[code-block-tools.tools.list]\ncommand = [\"sh\", \"-c\", \"echo /dev/fd/* > fds/$$\"]\n",
+    );
+    fs::create_dir(dir.path().join("fds")).unwrap();
+    let doc: String = (0..TOOLS).map(|n| format!("```python\n{n}\n```\n\n")).collect();
+    fs::write(dir.path().join("doc.md"), doc).unwrap();
+    let output = run(dir.path(), 16, "check", &["doc.md"]);
+    assert!(output.status.success(), "{output:?}");
+
+    let open_files: Vec<String> = fs::read_dir(dir.path().join("fds"))
+        .unwrap()
+        .map(|entry| fs::read_to_string(entry.unwrap().path()).unwrap())
+        .collect();
+    assert_eq!(open_files.len(), TOOLS);
+    // Whatever rumdl itself was started with shows up in every tool alike, so the
+    // shortest list is what a tool holds without anything of its neighbours.
+    let own = open_files
+        .iter()
+        .min_by_key(|files| files.split_whitespace().count())
+        .unwrap();
+    assert!(own.split_whitespace().count() >= 3, "{own}");
+    let extra: Vec<_> = open_files.iter().filter(|files| *files != own).collect();
+    assert!(
+        extra.is_empty(),
+        "{} tools held more than {own}: {extra:?}",
+        extra.len()
+    );
+}

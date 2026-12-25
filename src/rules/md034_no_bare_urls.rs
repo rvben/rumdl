@@ -1095,51 +1095,165 @@ impl MD034NoBareUrls {
     }
 }
 
-impl Rule for MD034NoBareUrls {
-    fn native_format_policy(&self) -> Option<crate::format_proof::NativeFormatPolicy> {
-        (self.config == Default::default()).then_some(crate::format_proof::NativeFormatPolicy::for_rule::<Self>(34))
+fn sorted_by_position(mut warnings: Vec<LintWarning>) -> Vec<LintWarning> {
+    warnings.sort_by_key(|warning| (warning.line, warning.column));
+    warnings
+}
+
+/// Converts between byte offsets and 1-indexed (line, character column)
+/// positions. Queries in ascending order continue from the previous one, so a
+/// line holding many URLs has its characters counted once rather than once
+/// per URL.
+struct PositionCursor<'a> {
+    ctx: &'a LintContext<'a>,
+    line: usize,
+    byte: usize,
+    column: usize,
+}
+
+impl<'a> PositionCursor<'a> {
+    fn new(ctx: &'a LintContext<'a>) -> Self {
+        Self {
+            ctx,
+            line: 0,
+            byte: 0,
+            column: 1,
+        }
     }
 
-    #[inline]
-    fn name(&self) -> &'static str {
-        "MD034"
+    /// Continue on `line` from the last position when `byte` lies at or after
+    /// it, otherwise start again at the line's first byte.
+    fn seek(&mut self, line: usize, line_start: usize, byte: usize) {
+        if line != self.line || byte < self.byte {
+            self.line = line;
+            self.byte = line_start;
+            self.column = 1;
+        }
     }
 
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
+    /// The byte offset of a column, clamped to the end of the line's content,
+    /// as [`LintContext::line_column_byte_range`] gives it.
+    fn byte_at(&mut self, line: usize, column: usize) -> usize {
+        let content = self.ctx.line_content_byte_range(line);
+        // A position on the line ending lies past the content, where columns
+        // are clamped, so counting starts again from the line's first byte.
+        if line != self.line || column < self.column || self.byte > content.end {
+            self.seek(line, content.start, content.start);
+        }
+        for c in self.ctx.content[self.byte..content.end].chars() {
+            if self.column >= column {
+                break;
+            }
+            self.byte += c.len_utf8();
+            self.column += 1;
+        }
+        self.byte
     }
 
-    crate::impl_rule_config_methods!(MD034Config);
+    /// The line and column of a byte offset, as
+    /// [`LintContext::offset_to_line_col`] gives them.
+    fn position_of(&mut self, offset: usize) -> (usize, usize) {
+        let line = self.ctx.line_number_at_offset(offset);
+        let line_start = self.ctx.line_start_byte(line).unwrap_or(0);
+        self.seek(line, line_start, offset);
+        self.column += self.ctx.content[self.byte..offset].chars().count();
+        self.byte = offset;
+        (line, self.column)
+    }
+}
 
-    #[inline]
-    fn category(&self) -> RuleCategory {
-        RuleCategory::Link
+impl MD034NoBareUrls {
+    /// Hugo, Quarto and Jinja expand their template regions before the Markdown
+    /// is parsed, so a region inside a link destination does not end the link,
+    /// and a URL that runs into a region continues through it. The document is
+    /// therefore checked with every region replaced by `&` bytes of the same
+    /// length: a URL character that cannot extend a scheme, an email address or
+    /// a `www.` domain, and that means nothing in Markdown unless an entity name
+    /// and `;` follow the region. Byte offsets do not move, so each warning maps
+    /// back onto the source. URLs that begin inside a region are template
+    /// arguments, which the masked document cannot see, so they come from
+    /// checking the source. A JSX flavor reads braces as
+    /// expressions evaluated after parsing, not as templates, so it is checked
+    /// as written.
+    fn check_through_templates(&self, ctx: &LintContext) -> Vec<LintWarning> {
+        let regions = ctx.jinja_ranges().iter().chain(ctx.shortcode_ranges());
+        if ctx.flavor.supports_jsx() || regions.clone().next().is_none() || self.should_skip_content(ctx.content) {
+            return self.check_context(ctx);
+        }
+        let mut masked = ctx.parser_input().as_bytes().to_vec();
+        let mut in_template = vec![false; masked.len()];
+        for &(start, end) in regions {
+            masked[start..end].fill(b'&');
+            in_template[start..end].fill(true);
+        }
+        let overlaps = |range: &std::ops::Range<usize>| in_template[range.clone()].contains(&true);
+
+        let mut warnings = Vec::new();
+        let mut source_positions = PositionCursor::new(ctx);
+        for mut warning in sorted_by_position(self.check_context(ctx)) {
+            let range = source_positions.byte_at(warning.line, warning.column)
+                ..source_positions.byte_at(warning.end_line, warning.end_column);
+            if !in_template.get(range.start).copied().unwrap_or(false) {
+                continue;
+            }
+            // A URL that runs out of its region, or that holds a template
+            // delimiter, would move part of the template's structure into the
+            // autolink.
+            let url = &ctx.content[range.clone()];
+            if in_template[range].contains(&false) || ["{{", "}}", "{%", "%}"].iter().any(|d| url.contains(d)) {
+                warning.fix = None;
+            }
+            warnings.push(warning);
+        }
+
+        // Regions begin and end at ASCII delimiters, so each replaced byte
+        // belongs to a character that lies wholly inside a region.
+        let masked = String::from_utf8(masked).expect("masking whole characters keeps UTF-8 valid");
+        let masked_ctx = LintContext::new(&masked, ctx.flavor, None);
+
+        let mut masked_positions = PositionCursor::new(&masked_ctx);
+        let mut source_positions = PositionCursor::new(ctx);
+        for mut warning in sorted_by_position(self.check_context(&masked_ctx)) {
+            let range = masked_positions.byte_at(warning.line, warning.column)
+                ..masked_positions.byte_at(warning.end_line, warning.end_column);
+            // A region may span lines or hold multi-byte characters, so the
+            // position is recounted in the source.
+            (warning.line, warning.column) = source_positions.position_of(range.start);
+            (warning.end_line, warning.end_column) = source_positions.position_of(range.end);
+            if !overlaps(&range) {
+                warnings.push(warning);
+                continue;
+            }
+            let masked_url = &masked[range.clone()];
+            let source_url = &ctx.content[range];
+            warning.message = warning
+                .message
+                .replacen(&format!("'{masked_url}'"), &format!("'{source_url}'"), 1);
+            // The fix stays only when the source text, template included, is
+            // one URL by the characters the URL pattern accepts, and crosses no
+            // statement, which may open or close a conditional around it.
+            let autolink_safe = !source_url.contains("{%")
+                && !source_url.contains(|c: char| c.is_whitespace() || "<>[]\\'\"`".contains(c));
+            warning.fix = match warning.fix.take() {
+                Some(fix) if autolink_safe => {
+                    Some(Fix::new(fix.range, fix.replacement.replace(masked_url, source_url)))
+                }
+                _ => None,
+            };
+            warnings.push(warning);
+        }
+        warnings.sort_by_key(|warning| (warning.line, warning.column));
+        warnings
     }
 
-    fn skippable_by_category(&self) -> bool {
-        // Bare email addresses and `xmpp:` URIs are MD034 findings, but the
-        // document-wide Link prefilter deliberately recognizes only Markdown
-        // links and common URL forms. Let MD034's own cheap `should_skip`
-        // predicate decide so email/XMPP-only documents are still checked.
-        false
-    }
-
-    fn should_skip(&self, ctx: &crate::lint_context::LintContext) -> bool {
-        !ctx.likely_has_links_or_images() && self.should_skip_content(ctx.content)
-    }
-
-    #[inline]
-    fn description(&self) -> &'static str {
-        "No bare URLs - wrap URLs in angle brackets"
-    }
-
-    fn check(&self, ctx: &LintContext) -> LintResult {
+    /// Check a document whose template regions are already masked or absent.
+    fn check_context(&self, ctx: &LintContext) -> Vec<LintWarning> {
         let mut warnings = Vec::new();
         let content = ctx.content;
 
         // Quick skip for content without URLs
         if self.should_skip_content(content) {
-            return Ok(warnings);
+            return warnings;
         }
 
         // Reference-definition lines are detected by rumdl's shared parser (which
@@ -1219,26 +1333,6 @@ impl Rule for MD034NoBareUrls {
             // This handles inline comments like: text %%https://hidden.com%% text
             line_warnings.retain(|warning| !ctx.is_position_in_obsidian_comment(warning.line, warning.column));
 
-            // Preserve template boundaries. A statement may close a conditional
-            // around the URL; an expression may extend beyond the regex match.
-            // Remove unsafe fixes after context filtering, which needs their byte
-            // ranges to exclude links and multiline code spans accurately.
-            for warning in &mut line_warnings {
-                if let Some(fix) = &warning.fix {
-                    let source = &ctx.content[fix.range.clone()];
-                    if !source.contains('{') {
-                        continue;
-                    }
-                    let crosses_statement = source
-                        .match_indices("{%")
-                        .any(|(offset, _)| ctx.is_in_jinja_range(fix.range.start + offset));
-                    let partial_expression = source.contains("{{") && ctx.is_in_jinja_range(fix.range.end);
-                    if crosses_statement || partial_expression {
-                        warning.fix = None;
-                    }
-                }
-            }
-
             warnings.extend(line_warnings);
         }
 
@@ -1251,7 +1345,50 @@ impl Rule for MD034NoBareUrls {
             }
         }
 
-        Ok(warnings)
+        warnings
+    }
+}
+
+impl Rule for MD034NoBareUrls {
+    fn native_format_policy(&self) -> Option<crate::format_proof::NativeFormatPolicy> {
+        (self.config == Default::default()).then_some(crate::format_proof::NativeFormatPolicy::for_rule::<Self>(34))
+    }
+
+    #[inline]
+    fn name(&self) -> &'static str {
+        "MD034"
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    crate::impl_rule_config_methods!(MD034Config);
+
+    #[inline]
+    fn category(&self) -> RuleCategory {
+        RuleCategory::Link
+    }
+
+    fn skippable_by_category(&self) -> bool {
+        // Bare email addresses and `xmpp:` URIs are MD034 findings, but the
+        // document-wide Link prefilter deliberately recognizes only Markdown
+        // links and common URL forms. Let MD034's own cheap `should_skip`
+        // predicate decide so email/XMPP-only documents are still checked.
+        false
+    }
+
+    fn should_skip(&self, ctx: &crate::lint_context::LintContext) -> bool {
+        !ctx.likely_has_links_or_images() && self.should_skip_content(ctx.content)
+    }
+
+    #[inline]
+    fn description(&self) -> &'static str {
+        "No bare URLs - wrap URLs in angle brackets"
+    }
+
+    fn check(&self, ctx: &LintContext) -> LintResult {
+        Ok(self.check_through_templates(ctx))
     }
 
     fn fix(&self, ctx: &LintContext) -> Result<String, LintError> {
@@ -2453,6 +2590,478 @@ Parens https://ex.com/a(b and https://en.wikipedia.org/wiki/Foo_(bar).
             !has_balanced_parens("https://ex.com/)a("),
             "equal counts are not balance"
         );
+    }
+
+    fn template_findings(content: &str, flavor: MarkdownFlavor) -> Vec<(usize, String, bool)> {
+        let rule = MD034NoBareUrls::default();
+        let ctx = crate::lint_context::LintContext::new(content, flavor, None);
+        rule.check(&ctx)
+            .unwrap()
+            .into_iter()
+            .map(|w| (w.line, w.message, w.fix.is_some()))
+            .collect()
+    }
+
+    const TEMPLATED_DESTINATIONS: &[&str] = &[
+        "[Slides](https://example.org/{{< meta talk-slug >}})",
+        "[Slides](https://example.org/{{% meta talk-slug %}})",
+        "[A](https://example.org/{{ page.slug }})",
+        "[C](https://example.org/{% raw %}x{% endraw %})",
+        "[Ref](https://example.org/{{< meta slug >}}/page \"Title\")",
+        "[Ref](https://example.org/{{< meta slug >}}/page 'Title')",
+        "[Ref]( https://example.org/{{< meta slug >}} )",
+        "[Ref](<https://example.org/{{< meta slug >}}>)",
+        "[Multi](https://example.org/{{< a x >}}/mid/{{< b y >}}.html)",
+        "[Paren](https://example.org/{{< ref \"a(b\" >}}/c)",
+        "![Img](https://example.org/{{< meta img >}}.png)",
+        "[ref]: https://example.org/{{< meta talk-slug >}}",
+        "[ref]: <https://example.org/{{< meta talk-slug >}}>",
+        "[ref]: https://example.org/{{< meta talk-slug >}} \"Title\"",
+        "<https://example.org/{{< meta talk-slug >}}>",
+        "<https://example.org/{{ page.slug }}>",
+        "- [Slides](https://example.org/{{< meta talk-slug >}})",
+        "1. [Slides](https://example.org/{{< meta talk-slug >}})",
+        "> [Slides](https://example.org/{{< meta talk-slug >}})",
+        "> - [Slides](https://example.org/{{< meta talk-slug >}})",
+        "> [ref]: https://example.org/{{< meta talk-slug >}}",
+        "- [ref]: https://example.org/{{< meta talk-slug >}}",
+        "[www](www.example.org/{{< meta talk-slug >}})",
+        "<www.example.org/{{ page.slug }}>",
+    ];
+
+    #[test]
+    fn test_templated_link_destination_is_not_bare() {
+        for flavor in [MarkdownFlavor::Standard, MarkdownFlavor::Quarto] {
+            for source in TEMPLATED_DESTINATIONS {
+                let content = format!("# Doc\n\n{source}\n");
+                let findings = template_findings(&content, flavor);
+                assert!(
+                    findings.is_empty(),
+                    "templated link destination must not be reported ({flavor:?}): {source:?} -> {findings:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_templated_url_in_code_span_or_link_text_is_not_reported() {
+        for content in [
+            "# Doc\n\n`https://example.org/{{ page.slug }}`\n",
+            "# Doc\n\nText `start\nhttps://example.org/{{< a b >}}\nend` text\n",
+            "# Doc\n\n[see https://example.org/{{ page.slug }} now](https://real.example.org)\n",
+        ] {
+            let findings = template_findings(content, MarkdownFlavor::Quarto);
+            assert!(findings.is_empty(), "{content:?} -> {findings:?}");
+        }
+    }
+
+    #[test]
+    fn test_templated_destination_split_over_lines_is_not_bare() {
+        for content in [
+            "[a](https://example.org/{{< a b >}}\n\"title\")\n",
+            "[a](https://example.org/{{< a b >}}\n)\n",
+            "[a]: https://example.org/{{< a b >}}\n\"title\"\n",
+            "> - [a](https://example.org/{{< a b >}}\n>   \"title\")\n",
+            "[a]:\n  https://example.org/{{ b c }}\n",
+            "> [a]:\n> https://example.org/{{ b c }}\n",
+            "[a]: <https://example.org/{{ b c }}>\n",
+            "[a](https://example.org/{{ b\nc }}/x)\n",
+            "[a](https://example.org/{{< b\nc >}}/x \"t\")\n",
+            "- [a]: https://example.org/{{ b\nc }}\n",
+        ] {
+            let findings = template_findings(content, MarkdownFlavor::Quarto);
+            assert!(findings.is_empty(), "{content:?} -> {findings:?}");
+        }
+    }
+
+    #[test]
+    fn test_templated_url_in_prose_is_reported_whole_without_fix() {
+        let cases = [
+            (
+                "Text https://example.org/{{< meta x >}} bare.",
+                "https://example.org/{{< meta x >}}",
+            ),
+            (
+                "Text https://example.org/{{ page.slug }} bare.",
+                "https://example.org/{{ page.slug }}",
+            ),
+            (
+                "Text https://example.org/{{< a x >}}/mid/{{< b y >}}.html bare.",
+                "https://example.org/{{< a x >}}/mid/{{< b y >}}.html",
+            ),
+            (
+                "Text https://example.org/{{< a x >}}/p?q=1#f, bare.",
+                "https://example.org/{{< a x >}}/p?q=1#f",
+            ),
+            ("Text www.example.org/{{< a x >}} bare.", "www.example.org/{{< a x >}}"),
+            (
+                "Text https://example.org/{{ a b }}/(x{{ c d }}) bare.",
+                "https://example.org/{{ a b }}/(x{{ c d }})",
+            ),
+            (
+                "(see https://example.org/{{< a x >}})",
+                "https://example.org/{{< a x >}}",
+            ),
+        ];
+        for (content, url) in cases {
+            let findings = template_findings(&format!("# Doc\n\n{content}\n"), MarkdownFlavor::Quarto);
+            assert_eq!(
+                findings,
+                vec![(
+                    3,
+                    format!("URL without angle brackets or link formatting: '{url}'"),
+                    false
+                )],
+                "{content:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_invalid_templated_destination_is_still_reported() {
+        for content in [
+            "[a]: https://example.org/{{< a b >}} \"t\" trailing",
+            "[a](https://example.org/{{< a b >}} 'x)",
+            "[a](https://example.org/{{< a b >}} trailing words",
+            "word https://example.org/{{< a b >}}",
+            "[a] https://example.org/{{< a b >}}",
+            "word](https://example.org/{{< a b >}})",
+            "plain line\nword](https://example.org/{{< a b >}})",
+        ] {
+            let findings = template_findings(&format!("# Doc\n\n{content}\n"), MarkdownFlavor::Quarto);
+            assert_eq!(findings.len(), 1, "{content:?} -> {findings:?}");
+            assert!(!findings[0].2, "a templated URL gets no fix: {content:?}");
+        }
+    }
+
+    #[test]
+    fn test_templated_url_outside_a_link_construct_is_still_reported() {
+        for content in [
+            "[^1]: https://ex.org/{{< a b >}}\n",
+            "see x]: y\n[a]: https://ex.org/{{ a b }}\n",
+            "`foo` is great\n[a]: https://ex.org/{{< a b >}}/x\n",
+            "~5 items\n[a]: https://ex.org/{{< a b >}}/x\n",
+            "#hashtag text\n[a]: https://ex.org/{{< a b >}}/x\n",
+            "see x]:\n[a]: https://ex.org/{{ a b }}\n",
+            "[^1]:\n    https://ex.org/{{ a b }}\n",
+            "text\n[a]: https://ex.org/{{< a b >}}\n",
+            "text\n[a]:\nhttps://ex.org/{{ a b }}\n",
+            "if a < https://ex.org/{{ a b }}> ok\n",
+        ] {
+            let findings = template_findings(&format!("# Doc\n\n{content}"), MarkdownFlavor::Quarto);
+            assert_eq!(findings.len(), 1, "{content:?} -> {findings:?}");
+            assert!(!findings[0].2, "{content:?}");
+        }
+    }
+
+    #[test]
+    fn test_templated_definition_after_non_paragraph_line_is_not_bare() {
+        for content in [
+            "[x]: https://ex.org/a\n[a]: https://ex.org/{{< a b >}}\n",
+            "# Head\n[a]: https://ex.org/{{< a b >}}\n",
+            "```\ncode\n```\n[a]: https://ex.org/{{< a b >}}\n",
+            "text\n\n[a]: https://ex.org/{{< a b >}}\n",
+            "text\n- [a]: https://ex.org/{{< a b >}}\n",
+            "<!-- c -->\n[a]: https://ex.org/{{ a b }}\n",
+            "[a](\nhttps://ex.org/{{ a b }})\n",
+            "see [the long\ntalk slides](https://ex.org/{{ a b }}) ok\n",
+            "![alt text\nmore](https://ex.org/{{ a b }}.png)\n",
+            "[x\ny](https://ex.org/{{ a b }}\n\"title\")\n",
+            "- [a]\n  [b](https://ex.org/{{ a b }})\n",
+            "> [a](\n> https://ex.org/{{ a b }}/x \"t\")\n",
+            "<div>\nx\n</div>\n[a]: https://ex.org/{{ a b }}\n",
+            "[a](https://ex.org/{{< a b >}}/x) and [b](https://ex.org/{{< c d >}}/y)\n",
+        ] {
+            let findings = template_findings(&format!("# Doc\n\n{content}"), MarkdownFlavor::Quarto);
+            assert!(findings.is_empty(), "{content:?} -> {findings:?}");
+        }
+    }
+
+    #[test]
+    fn test_templated_urls_on_one_line_linear_complexity() {
+        let time = |count: usize| {
+            let content = format!("# Doc\n\n{}\n", "x https://ex.org/{{ a }}".repeat(count));
+            let start = std::time::Instant::now();
+            let findings = template_findings(&content, MarkdownFlavor::Quarto);
+            assert_eq!(findings.len(), count);
+            start.elapsed().as_secs_f64()
+        };
+        let small = time(1000).max(0.001);
+        let large = time(4000);
+        assert!(large / small < 12.0, "4x the URLs took {:.1}x the time", large / small);
+    }
+
+    #[test]
+    fn test_templated_urls_next_to_a_long_line_linear_complexity() {
+        let time = |neighbour_words: usize| {
+            let content = format!(
+                "# Doc\n\n{}\n{}\n",
+                "word ".repeat(neighbour_words),
+                "x https://ex.org/{{ a }}".repeat(400)
+            );
+            let start = std::time::Instant::now();
+            let findings = template_findings(&content, MarkdownFlavor::Quarto);
+            assert_eq!(findings.len(), 400);
+            start.elapsed().as_secs_f64()
+        };
+        let short = time(10).max(0.002);
+        let long = time(40000);
+        assert!(
+            long / short < 10.0,
+            "a 4000x longer neighbouring line took {:.1}x the time",
+            long / short
+        );
+    }
+
+    #[test]
+    fn test_many_templated_urls_on_one_line_linear_complexity() {
+        let time = |count: usize| {
+            let content = format!("# Doc\n\n{}\n", "x https://e.org/{{ a }} ".repeat(count));
+            let start = std::time::Instant::now();
+            let findings = template_findings(&content, MarkdownFlavor::Quarto);
+            assert_eq!(findings.len(), count);
+            start.elapsed().as_secs_f64()
+        };
+        let small = time(5000).max(0.002);
+        let large = time(40000);
+        assert!(large / small < 16.0, "8x the URLs took {:.1}x the time", large / small);
+    }
+
+    #[test]
+    fn test_many_destinations_without_link_text_linear_complexity() {
+        let time = |count: usize| {
+            let content = format!("# Doc\n\n{}\n", "](https://e.org/{{ a }}".repeat(count));
+            let start = std::time::Instant::now();
+            let findings = template_findings(&content, MarkdownFlavor::Quarto);
+            assert_eq!(findings.len(), count);
+            start.elapsed().as_secs_f64()
+        };
+        let small = time(5000).max(0.002);
+        let large = time(80000);
+        assert!(large / small < 40.0, "16x the URLs took {:.1}x the time", large / small);
+    }
+
+    #[test]
+    fn test_unterminated_titles_on_one_line_linear_complexity() {
+        let time = |count: usize| {
+            let content = format!("# Doc\n\n{}\n", "[a](https://e.org/{{ a }} (".repeat(count));
+            let start = std::time::Instant::now();
+            let _ = template_findings(&content, MarkdownFlavor::Quarto);
+            start.elapsed().as_secs_f64()
+        };
+        let small = time(500).max(0.002);
+        let large = time(4000);
+        assert!(large / small < 16.0, "8x the links took {:.1}x the time", large / small);
+    }
+
+    #[test]
+    fn test_templated_url_after_unrelated_line_is_still_reported() {
+        for content in [
+            "# Doc\n\nplain text\n  https://example.org/{{ b c }}\n",
+            "# Doc\n\n[a]: https://example.org/x\n\nhttps://example.org/{{ b c }}\n",
+            "# Doc\n\n[a]:\n  https://example.org/{{ b c }} trailing\n",
+            "# Doc\n\nSee https://example.org/{{ b\nc }}/x there\n",
+        ] {
+            let findings = template_findings(content, MarkdownFlavor::Quarto);
+            assert_eq!(findings.len(), 1, "{content:?} -> {findings:?}");
+            assert!(!findings[0].2, "{content:?}");
+        }
+    }
+
+    #[test]
+    fn test_url_not_touching_a_template_is_unchanged() {
+        let content = "# Doc\n\nSee https://example.org/plain and {{< meta x >}} next.\n";
+        let findings = template_findings(content, MarkdownFlavor::Quarto);
+        assert_eq!(
+            findings,
+            vec![(
+                3,
+                "URL without angle brackets or link formatting: 'https://example.org/plain'".to_string(),
+                true
+            )]
+        );
+        let content = "# Doc\n\nSee https://example.org/plain {{ page.slug }} then.\n";
+        let findings = template_findings(content, MarkdownFlavor::Standard);
+        assert_eq!(findings.len(), 1);
+        assert!(findings[0].2, "the fix of an untemplated URL stays");
+    }
+
+    #[test]
+    fn test_templated_url_continues_through_a_multiline_region() {
+        let content = "# Doc\n\nSee https://ex.org/{{ a\nb }}/x tail\n";
+        let ctx = crate::lint_context::LintContext::new(content, MarkdownFlavor::Standard, None);
+        let warnings = MD034NoBareUrls::default().check(&ctx).unwrap();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        let warning = &warnings[0];
+        assert_eq!(
+            (warning.line, warning.column, warning.end_line, warning.end_column),
+            (3, 5, 4, 7)
+        );
+        assert!(
+            warning.message.ends_with("'https://ex.org/{{ a\nb }}/x'"),
+            "{warning:?}"
+        );
+        assert!(warning.fix.is_none());
+    }
+
+    #[test]
+    fn test_templated_url_extension_respects_cjk_punctuation() {
+        let rule = MD034NoBareUrls::with_cjk_punctuation(true);
+        let content = "# Doc\n\n见https://example.org/{{< a b >}}/x。后文\n";
+        let ctx = crate::lint_context::LintContext::new(content, MarkdownFlavor::Quarto, None);
+        let result = rule.check(&ctx).unwrap();
+        assert_eq!(result.len(), 1);
+        assert!(
+            result[0].message.ends_with("'https://example.org/{{< a b >}}/x'"),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn test_template_syntax_inside_a_destination_does_not_end_the_link() {
+        for content in [
+            "[a](https://ex.org/{{< ref \"x]\" >}})\n",
+            "[a](https://ex.org/{{< ref \"x)\" >}}/y)\n",
+            "[a]: https://ex.org/{{< a b >}}\n  \"wrapped\n  title\"\n",
+            "[one\ntwo\nthree](https://ex.org/{{ a b }})\n",
+            "[a](https://ex.org/{{< meta \"é\" >}}/x)\n",
+        ] {
+            let findings = template_findings(&format!("# Doc\n\n{content}"), MarkdownFlavor::Quarto);
+            assert!(findings.is_empty(), "{content:?} -> {findings:?}");
+        }
+    }
+
+    #[test]
+    fn test_templated_url_after_multibyte_region_keeps_source_columns() {
+        let content = "# Doc\n\n{{ \"é\" }} https://ex.org/{{ é }} x\n";
+        let ctx = crate::lint_context::LintContext::new(content, MarkdownFlavor::Standard, None);
+        let warnings = MD034NoBareUrls::default().check(&ctx).unwrap();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert_eq!((warnings[0].column, warnings[0].end_column), (11, 33));
+        assert!(warnings[0].message.ends_with("'https://ex.org/{{ é }}'"));
+    }
+
+    #[test]
+    fn test_url_inside_a_template_expression_is_still_reported() {
+        let content = "# Doc\n\nA {{ include https://ex.org/x }} b\n";
+        let findings = template_findings(content, MarkdownFlavor::Standard);
+        assert_eq!(
+            findings,
+            vec![(
+                3,
+                "URL without angle brackets or link formatting: 'https://ex.org/x'".to_string(),
+                true
+            )]
+        );
+    }
+
+    #[test]
+    fn test_url_running_out_of_a_template_has_no_fix() {
+        let content = "# Doc\n\nA {{ base https://ex.org}}/path b\n";
+        let findings = template_findings(content, MarkdownFlavor::Standard);
+        assert_eq!(
+            findings,
+            vec![(
+                3,
+                "URL without angle brackets or link formatting: 'https://ex.org}}/path'".to_string(),
+                false
+            )]
+        );
+    }
+
+    #[test]
+    fn test_position_cursor_matches_the_context_conversions() {
+        let content = "# é\r\n\nab日c 🙂 d\n\nlast é";
+        let ctx = crate::lint_context::LintContext::new(content, MarkdownFlavor::Standard, None);
+        let offsets: Vec<usize> = (0..=content.len()).filter(|&i| content.is_char_boundary(i)).collect();
+        let columns: Vec<(usize, usize)> = (1..=7).flat_map(|line| (1..=12).map(move |col| (line, col))).collect();
+        for reverse in [false, true] {
+            let mut cursor = PositionCursor::new(&ctx);
+            let mut ordered = offsets.clone();
+            let mut ordered_columns = columns.clone();
+            if reverse {
+                ordered.reverse();
+                ordered_columns.reverse();
+            }
+            for &offset in &ordered {
+                assert_eq!(
+                    cursor.position_of(offset),
+                    ctx.offset_to_line_col(offset),
+                    "offset {offset}"
+                );
+            }
+            for &(line, col) in &ordered_columns {
+                assert_eq!(
+                    cursor.byte_at(line, col),
+                    ctx.line_column_byte_range(line, col).start,
+                    "line {line} column {col}"
+                );
+            }
+            // Alternating the two queries, including positions on a line
+            // ending, continues from wherever the other one stopped.
+            for &offset in &ordered {
+                let (line, col) = ctx.offset_to_line_col(offset);
+                assert_eq!(cursor.position_of(offset), (line, col), "offset {offset}");
+                for column in [col, col + 1, col + 5] {
+                    assert_eq!(
+                        cursor.byte_at(line, column),
+                        ctx.line_column_byte_range(line, column).start,
+                        "line {line} column {column} after offset {offset}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_url_holding_a_delimiter_inside_a_template_has_no_fix() {
+        // Wrapping either URL would move a delimiter of the enclosing template
+        // into the autolink, changing the template's structure.
+        let content = "# Doc\n\n{{ https://ex.org/{{ a }}\n\n{{ https://ex.org/{{x}} }}\n";
+        let findings = template_findings(content, MarkdownFlavor::Standard);
+        assert_eq!(
+            findings,
+            vec![
+                (
+                    3,
+                    "URL without angle brackets or link formatting: 'https://ex.org/{{'".to_string(),
+                    false
+                ),
+                (
+                    5,
+                    "URL without angle brackets or link formatting: 'https://ex.org/{{x}}'".to_string(),
+                    false
+                ),
+            ]
+        );
+        let ctx = crate::lint_context::LintContext::new(content, MarkdownFlavor::Standard, None);
+        assert_eq!(MD034NoBareUrls::default().fix(&ctx).unwrap(), content);
+    }
+
+    #[test]
+    fn test_templated_url_is_read_through_its_template_except_in_jsx() {
+        let content = "# Doc\n\nBefore https://example.com/{{value}} after\n";
+        let standard = template_findings(content, MarkdownFlavor::Standard);
+        assert_eq!(standard.len(), 1, "{standard:?}");
+        assert!(standard[0].2, "the whole URL fits in an autolink");
+        let ctx = crate::lint_context::LintContext::new(content, MarkdownFlavor::Standard, None);
+        assert_eq!(
+            MD034NoBareUrls::default().fix(&ctx).unwrap(),
+            "# Doc\n\nBefore <https://example.com/{{value}}> after\n"
+        );
+        // MDX reads braces as expressions, not templates, so the document is
+        // checked as written, where a URL next to an expression is not reported.
+        let mdx_content = format!("{content}\nhttps://ex.org/{{{{ a }}}}\n\n[s](https://ex.org/{{{{< a >}}}})\n");
+        let mdx = template_findings(&mdx_content, MarkdownFlavor::MDX);
+        assert_eq!(mdx, Vec::new());
+    }
+
+    #[test]
+    fn test_email_next_to_template_is_unchanged() {
+        let content = "# Doc\n\nMail me@example.org{{< a b >}} now.\n";
+        let findings = template_findings(content, MarkdownFlavor::Quarto);
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert!(findings[0].1.contains("me@example.org"), "{findings:?}");
     }
 }
 

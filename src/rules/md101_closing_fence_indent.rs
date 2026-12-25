@@ -187,41 +187,11 @@ impl MD101ClosingFenceIndent {
 
     /// MyST colon fences: `:::{name}` directives and their closing `:::`.
     fn check_myst(ctx: &LintContext, out: &mut Vec<LintWarning>) {
-        for &(start, end) in ctx.myst_directive_ranges() {
-            let open_line = Self::line_of(ctx, start);
-            let close_line = Self::line_of(ctx, end.saturating_sub(1));
-            if close_line <= open_line {
-                continue;
-            }
-            let (Some(open_info), Some(close_info)) = (ctx.lines.get(open_line), ctx.lines.get(close_line)) else {
-                continue;
-            };
-            // Colon fences are scanned from the line text, so a directive in a
-            // container has no verified extent to realign a closer against.
-            let in_container = |info: &crate::lint_context::LineInfo| {
-                info.in_list_block || info.list_item.is_some() || info.blockquote.is_some()
-            };
-            if in_container(open_info)
-                || in_container(close_info)
-                || !ctx.is_myst_colon_directive_opener_line(open_line + 1)
-            {
-                continue;
-            }
-            let open_text = Self::line_text(ctx, open_line);
-            let close_text = Self::line_text(ctx, close_line).trim_end_matches('\r');
-            let Some((open_colons, _)) = colon_run(open_text) else {
-                continue;
-            };
-            let Some((close_colons, close_indent)) = colon_run(close_text) else {
-                continue;
-            };
-            let open_indent = open_text.len() - open_text.trim_start_matches(' ').len();
-            if close_colons < open_colons
-                || !close_text[close_indent + close_colons..].trim().is_empty()
-                || close_indent == open_indent
-                || close_indent > 3
-                || open_indent > 3
-            {
+        for (open_line, close_line) in ctx.myst_fence_pairs() {
+            let indent = |line| Self::line_text(ctx, line).bytes().take_while(|&b| b == b' ').count();
+            let open_indent = indent(open_line);
+            let close_indent = indent(close_line);
+            if open_indent == close_indent {
                 continue;
             }
             let line_start = ctx.lines[close_line].byte_offset;
@@ -238,13 +208,6 @@ impl MD101ClosingFenceIndent {
             ));
         }
     }
-}
-
-/// Leading spaces and colon count of a bare colon line or colon opener.
-fn colon_run(line: &str) -> Option<(usize, usize)> {
-    let indent = line.len() - line.trim_start_matches(' ').len();
-    let colons = line[indent..].bytes().take_while(|&b| b == b':').count();
-    (colons >= 3).then_some((colons, indent))
 }
 
 fn columns(n: usize) -> String {
@@ -272,8 +235,14 @@ impl Rule for MD101ClosingFenceIndent {
         RuleCategory::CodeBlock
     }
 
+    // A MyST colon directive can be the only fence in a document.
+    fn skippable_by_category(&self) -> bool {
+        false
+    }
+
     fn should_skip(&self, ctx: &LintContext) -> bool {
-        ctx.content.is_empty() || (!ctx.likely_has_code() && !ctx.has_char('~') && !ctx.has_char(':'))
+        let has_colon_fence = ctx.flavor == MarkdownFlavor::MyST && ctx.content.contains(":::");
+        ctx.content.is_empty() || !(ctx.likely_has_code() || ctx.has_char('~') || has_colon_fence)
     }
 
     fn check(&self, ctx: &LintContext) -> LintResult {
@@ -563,6 +532,150 @@ mod tests {
     }
 
     // MyST colon fences.
+
+    #[test]
+    fn myst_colon_fence_runs_without_other_code_syntax() {
+        let content = ":::{note}\ntext\n  :::\n";
+        let rules: Vec<Box<dyn Rule>> = vec![Box::new(MD101ClosingFenceIndent)];
+        let lint = |flavor| crate::lint(content, &rules, false, flavor, None, None).unwrap();
+        assert!(lint(MarkdownFlavor::Standard).is_empty());
+        let warnings = lint(MarkdownFlavor::MyST);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert_eq!(warnings[0].line, 3);
+    }
+
+    #[test]
+    fn myst_colon_fences_in_literal_content_are_left_alone() {
+        for content in [
+            "::::\n:::{note}\nbody\n  :::\n::::\n",
+            "::::python\n:::{note}\nbody\n  :::\n::::\n",
+            ":::{code-block} text\n```\n:::\n```\n  :::\n",
+            ":::{code-block} text\n```\n:::\n```\n:::{note}\nbody\n  :::\n```\n",
+            "<pre>\n:::{note}\n</pre>\n\n::::{code-block} text\n:::\n:::{note}\nbody\n  :::\n::::\n",
+            "::::{csv-table}\n:::{note}\nbody\n  :::\n::::\n",
+            "<pre>\n:::{note}\nbody\n  :::\n</pre>\n",
+            ":::{note}\n<pre>\n  :::\n</pre>\n:::\n",
+            "::::{code-block} text\n:::{note}\nbody\n  :::\n::::\n",
+            "::::{raw} html\n:::{note}\nbody\n  :::\n::::\n",
+        ] {
+            assert!(check_with(content, MarkdownFlavor::MyST).is_empty(), "{content}");
+            assert_eq!(fix_with(content, MarkdownFlavor::MyST), content);
+        }
+    }
+
+    #[test]
+    fn myst_indented_parent_changes_the_nested_indent_base() {
+        let literal = "  ::::{note}\n  Intro.\n  :::{tip}\n  Body\n    :::\n\n   :::\n     literal\n   :::\n  ::::\n";
+        assert!(check_with(literal, MarkdownFlavor::MyST).is_empty());
+        assert_eq!(fix_with(literal, MarkdownFlavor::MyST), literal);
+
+        let child = "::::{note}\n  :::{tip}\n  Body\n :::\n::::\n";
+        assert_eq!(
+            fix_with(child, MarkdownFlavor::MyST),
+            child.replace("\n :::\n", "\n  :::\n")
+        );
+        let options = "  ::::{note}\n  ---\n  title: |\n   ::::{tip}\n  ---\n  Body\n::::\n";
+        assert_eq!(
+            fix_with(options, MarkdownFlavor::MyST),
+            options.replace("\n::::\n", "\n  ::::\n")
+        );
+    }
+
+    #[test]
+    fn myst_options_cannot_escape_their_directive() {
+        let literal = ":::{note}\n---\ntitle: x\n:::\n\n::::python\ntext\n---\n:::{tip}\nbody\n  :::\n::::\n";
+        assert!(check_with(literal, MarkdownFlavor::MyST).is_empty());
+        assert_eq!(fix_with(literal, MarkdownFlavor::MyST), literal);
+        let next = ":::{note}\n---\ntitle: x\n:::\n\n:::{note}\nbody\n  :::\n";
+        let warnings = check_with(next, MarkdownFlavor::MyST);
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0].line, 8);
+        assert_eq!(fix_with(next, MarkdownFlavor::MyST), next.replace("  :::", ":::"));
+    }
+
+    #[test]
+    fn myst_backtick_bodies_and_directive_options_are_opaque() {
+        for content in [
+            "```{note}\nIntro.\n:::{tip}\nBody\n```\n\n  :::\n  literal\n  :::\n",
+            "```{csv-table} Example\n:keepspace:\n\nMarker\n:::{note}\n  :::\n```\n",
+            "::::{figure} example.png\n---\nalt: |\n  :::{note}\n   :::\n---\nCaption\n::::\n",
+            "::::{figure} example.png\n:alt: value\n  :::{note}\n   :::\n\nCaption\n::::\n",
+        ] {
+            assert!(check_with(content, MarkdownFlavor::MyST).is_empty(), "{content}");
+            assert_eq!(fix_with(content, MarkdownFlavor::MyST), content);
+        }
+        let content = "::::{tip}\n---\nclass: example\n---\n:::{note}\nBody\n  :::\n::::\n";
+        assert_eq!(fix_with(content, MarkdownFlavor::MyST), content.replace("  :::", ":::"));
+    }
+
+    #[test]
+    fn myst_literal_fence_can_interrupt_a_list_paragraph() {
+        for (marker, indent) in [("- ", ""), ("- ", " "), ("1. ", "  ")] {
+            let content =
+                format!("{marker}item\n{indent}::::{{code-block}} text\n\n:::{{note}}\nbody\n  :::\n{indent}::::\n");
+            assert!(check_with(&content, MarkdownFlavor::MyST).is_empty(), "{content}");
+            assert_eq!(fix_with(&content, MarkdownFlavor::MyST), content);
+        }
+
+        // A fence at the item's content column stays in the list. The
+        // outdented note that follows the blank line is a separate block.
+        for prefix in ["- item\n  ", "- item\n\n  ", "1. item\n   "] {
+            let content = format!("{prefix}::::{{code-block}} text\n\n:::{{note}}\nbody\n  :::\n::::\n");
+            assert_eq!(
+                fix_with(&content, MarkdownFlavor::MyST),
+                content.replace("  :::\n", ":::\n")
+            );
+        }
+        assert_eq!(
+            fix_with(" :::{note}\n- item\n:::\n", MarkdownFlavor::MyST),
+            " :::{note}\n- item\n :::\n"
+        );
+    }
+
+    #[test]
+    fn myst_conflicting_fence_widths_are_left_alone() {
+        for content in [
+            ":::{tip}\n  :::{note}\n  text\n  :::\n:::\n",
+            ":::{tip}\n  ::::{note}\n  text\n  ::::\n:::\n",
+            "::::{tip}\n:::{note}\n  ::::{note}\n  ::::\n",
+            "::::{tip}\n:::{note}\n:::{note}\n  ::::{note}\n  ::::\n",
+            ":::{code-block} text\n  :::{note}\n  :::\n",
+        ] {
+            assert!(check_with(content, MarkdownFlavor::MyST).is_empty(), "{content}");
+            assert_eq!(fix_with(content, MarkdownFlavor::MyST), content);
+        }
+        let literal = "::::{code-block} text\n  :::{note}\n  :::\n  ::::\n";
+        assert_eq!(
+            fix_with(literal, MarkdownFlavor::MyST),
+            "::::{code-block} text\n  :::{note}\n  :::\n::::\n"
+        );
+    }
+
+    #[test]
+    fn myst_closer_belongs_to_the_outermost_matching_fence() {
+        for content in [
+            "::::{tip}\n  :::{note}\ntext\n::::\n",
+            ":::{tip}\n  :::{note}\ntext\n:::\n:::\n",
+            "::::{code-block} text\n:::{note}\n::::\n\n:::::{code-block} text\n  ::::\n:::::\n",
+        ] {
+            assert!(check_with(content, MarkdownFlavor::MyST).is_empty(), "{content}");
+        }
+        let misaligned = "::::{tip}\n  :::{note}\n ::::\n";
+        assert_eq!(check_with(misaligned, MarkdownFlavor::MyST).len(), 1);
+        assert_eq!(
+            fix_with(misaligned, MarkdownFlavor::MyST),
+            "::::{tip}\n  :::{note}\n::::\n"
+        );
+    }
+
+    #[test]
+    fn myst_literal_opener_does_not_hide_the_next_directive() {
+        let content = "<pre>\n:::{code-block} text\n</pre>\n\n:::{note}\ntext\n  :::\n";
+        let warnings = check_with(content, MarkdownFlavor::MyST);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert_eq!(warnings[0].line, 7);
+        assert_eq!(fix_with(content, MarkdownFlavor::MyST), content.replace("  :::", ":::"));
+    }
 
     #[test]
     fn myst_colon_fence_is_flavor_gated() {

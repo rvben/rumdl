@@ -6,7 +6,7 @@
 use super::position::{byte_ranges_to_lsp_ranges, char_column_to_utf16, utf16_len};
 use crate::config::MarkdownFlavor;
 use crate::lint_context::CodeRanges;
-use crate::rules::md013_line_length::MD013Config;
+use crate::rules::md013_line_length::MD013LineLength;
 use serde::{Deserialize, Serialize};
 use std::cell::LazyCell;
 use std::path::PathBuf;
@@ -289,7 +289,7 @@ fn edit_ranges(
 }
 
 pub(super) struct QuickFixContext<'a> {
-    pub md013: &'a MD013Config,
+    pub config: &'a crate::config::Config,
     pub flavor: MarkdownFlavor,
     pub code: &'a CodeRanges,
 }
@@ -369,10 +369,8 @@ pub(super) fn quick_fix_actions(
             continue;
         };
         if rule_id == "MD013" && warning.fix.is_none() {
-            let groups = reflows.get_or_insert_with(|| {
-                let config = context.map(|ctx| (ctx.md013, ctx.flavor));
-                ReflowEdits::new(document_text, &line_table.0, config).grouped(warnings)
-            });
+            let groups = reflows
+                .get_or_insert_with(|| ReflowEdits::new(document_text, &line_table.0).grouped(warnings, context));
             if let Some((edit, others)) = groups.remove(&index) {
                 let mut reflow = action("Reflow paragraph".to_string(), vec![edit], false);
                 reflow.diagnostics.get_or_insert_default().extend(
@@ -401,15 +399,15 @@ fn front_matter_end(text: &str) -> Option<usize> {
 
 /// Document data shared by manual MD013 edits in one code action request.
 struct ReflowEdits<'a> {
-    source: crate::utils::text_reflow::ReflowSource<'a>,
+    original: &'a str,
+    lines: &'a [&'a str],
     starts: Vec<usize>,
     endings: crate::utils::NormalizedLineEndingMap,
     mark_units: u32,
-    options: Option<crate::utils::text_reflow::ReflowOptions>,
 }
 
 impl<'a> ReflowEdits<'a> {
-    fn new(original: &str, lines: &'a [&'a str], config: Option<(&MD013Config, MarkdownFlavor)>) -> Self {
+    fn new(original: &'a str, lines: &'a [&'a str]) -> Self {
         // The shared lines omit CRLF and LF alike. Count one byte per break
         // and keep the mark to address the normalized line ending map.
         let starts = lines
@@ -420,13 +418,12 @@ impl<'a> ReflowEdits<'a> {
                 Some(start)
             })
             .collect();
-        let flavor = config.map_or(MarkdownFlavor::Standard, |(_, flavor)| flavor);
         Self {
-            source: crate::utils::text_reflow::ReflowSource::new(crate::utils::bom::strip_bom(original), lines, flavor),
+            original,
+            lines,
             starts,
             endings: crate::utils::NormalizedLineEndingMap::new(original),
             mark_units: crate::utils::bom::utf16_len(original),
-            options: config.map(|(config, _)| config.to_reflow_options()),
         }
     }
 
@@ -436,16 +433,40 @@ impl<'a> ReflowEdits<'a> {
     fn grouped(
         &self,
         warnings: &[&crate::rule::LintWarning],
+        context: Option<&QuickFixContext<'_>>,
     ) -> std::collections::HashMap<usize, (TextEdit, Vec<usize>)> {
+        use crate::utils::text_reflow::{ReflowOptions, ReflowSource, reflow_paragraph_in_lines};
+
+        // Callers converting a standalone warning have no document config.
+        // Never consult their fallback for a configured document.
+        let standalone = context.is_none().then(|| {
+            ReflowSource::new(
+                crate::utils::bom::strip_bom(self.original),
+                self.lines,
+                MarkdownFlavor::Standard,
+            )
+        });
+        let (plans, eligible) = context.map_or_default(|ctx| {
+            let selected = warnings
+                .iter()
+                .filter(|w| w.rule_name.as_deref() == Some("MD013") && w.fix.is_none())
+                .map(|w| w.line)
+                .collect();
+            self.document_plans(ctx, &selected)
+        });
+        let mut plans = plans.into_iter().peekable();
         let mut candidates: Vec<_> = warnings
             .iter()
             .enumerate()
-            .filter(|(_, w)| w.rule_name.as_deref() == Some("MD013") && w.fix.is_none())
+            .filter(|(_, w)| {
+                w.rule_name.as_deref() == Some("MD013")
+                    && w.fix.is_none()
+                    && (standalone.is_some() || eligible.contains(&w.line))
+            })
             .map(|(i, w)| {
-                let width = self.options.as_ref().map_or_else(
-                    || extract_line_length_from_message(&w.message).unwrap_or(80),
-                    |options| options.line_length,
-                );
+                let width = standalone
+                    .as_ref()
+                    .map(|_| extract_line_length_from_message(&w.message).unwrap_or(80));
                 (width, w.line, i)
             })
             .collect();
@@ -453,8 +474,21 @@ impl<'a> ReflowEdits<'a> {
         let mut groups = std::collections::HashMap::new();
         let mut pending = candidates.into_iter().peekable();
         while let Some((width, line, index)) = pending.next() {
-            let Some(paragraph) = self.paragraph(line, width) else {
-                continue;
+            let paragraph = if let (Some(source), Some(line_length)) = (&standalone, width) {
+                let options = ReflowOptions {
+                    line_length,
+                    ..Default::default()
+                };
+                let Some(plan) = reflow_paragraph_in_lines(source, line, &options) else {
+                    continue;
+                };
+                plan
+            } else {
+                while plans.next_if(|p| p.lines.end < line).is_some() {}
+                let Some(plan) = plans.next_if(|p| p.lines.start < line) else {
+                    continue;
+                };
+                plan
             };
             let last_line = paragraph.lines.end;
             let mut selected = vec![index];
@@ -471,29 +505,79 @@ impl<'a> ReflowEdits<'a> {
         groups
     }
 
-    fn paragraph(&self, line: usize, width: usize) -> Option<crate::utils::text_reflow::ReflowPlan> {
-        let fallback;
-        let options = if let Some(options) = &self.options {
-            options
-        } else {
-            // Single-warning callers may have no document configuration.
-            fallback = crate::utils::text_reflow::ReflowOptions {
-                line_length: width,
-                ..Default::default()
+    /// Map the rule's whole-line edits back to the selected diagnostics.
+    /// Drop unchanged lines at both ends so a hard break can bound the edit
+    /// without wrapping the selected segment a second time.
+    fn document_plans(
+        &self,
+        ctx: &QuickFixContext<'_>,
+        selected: &std::collections::HashSet<usize>,
+    ) -> (
+        Vec<crate::utils::text_reflow::ReflowPlan>,
+        std::collections::HashSet<usize>,
+    ) {
+        let body = crate::utils::bom::strip_bom(self.original);
+        let text = crate::utils::normalize_line_ending(body, crate::utils::LineEnding::Lf);
+        let mark = crate::utils::bom::bom_len(self.original);
+        let metadata = front_matter_end(body).unwrap_or(0);
+        let mut plans = Vec::new();
+        let (fixes, eligible) = MD013LineLength::manual_reflow(ctx.config, ctx.flavor, &text, selected);
+        for fix in fixes {
+            let Ok(mut start) = self.starts.binary_search(&(mark + fix.range.start)) else {
+                continue;
             };
-            &fallback
-        };
-        crate::utils::text_reflow::reflow_paragraph_in_lines(&self.source, line, options)
+            if !fix.additional_edits.is_empty() || start < metadata {
+                continue;
+            }
+            // A TOML or JSON closing delimiter touches the paragraph if
+            // there is no intervening blank line.
+            if start == metadata && metadata > 0 && matches!(self.lines[start - 1].trim(), "+++" | "}") {
+                continue;
+            }
+            let mut source = &text[fix.range];
+            let mut replacement = fix.replacement.as_str();
+            // Ordinary prose actions address the entire paragraph, including
+            // any line that already happens to fit the proposed layout.
+            let quote_break =
+                source.trim_start().starts_with('>') && source.lines().any(crate::utils::text_reflow::has_hard_break);
+            let mut end = start + source.lines().count();
+            while (quote_break || !eligible.contains(&(start + 1)))
+                && let Some(line) = source.split_inclusive('\n').next()
+                && line.ends_with('\n')
+                && replacement.starts_with(line)
+            {
+                source = &source[line.len()..];
+                replacement = &replacement[line.len()..];
+                start += 1;
+            }
+            while (quote_break || !eligible.contains(&end))
+                && let Some(line) = source.split_inclusive('\n').next_back()
+                && replacement.ends_with(line)
+                && replacement[..replacement.len() - line.len()].ends_with('\n')
+            {
+                source = &source[..source.len() - line.len()];
+                replacement = &replacement[..replacement.len() - line.len()];
+                end -= 1;
+            }
+            if !source.is_empty() && source != replacement && eligible.contains(&(start + 1)) && eligible.contains(&end)
+            {
+                plans.push(crate::utils::text_reflow::ReflowPlan {
+                    lines: start..end,
+                    text: Some(replacement.to_owned()),
+                });
+            }
+        }
+        (plans, eligible)
     }
 
     fn edit(&self, paragraph: crate::utils::text_reflow::ReflowPlan) -> Option<TextEdit> {
         let text = paragraph.text?;
         let span = paragraph.lines;
         let start = Position::new(span.start as u32, if span.start == 0 { self.mark_units } else { 0 });
-        let end = if !self.source.has_newline_after(&span) {
+        let end = if span.end == self.lines.len() && !self.original.ends_with('\n') {
             let last = span.end - 1;
             let mark = if last == 0 { self.mark_units } else { 0 };
-            Position::new(last as u32, utf16_len(self.source.lines[last]) + mark)
+            Position::new(last as u32, utf16_len(self.lines[last]) + mark)
         } else {
             Position::new(span.end as u32, 0)
         };

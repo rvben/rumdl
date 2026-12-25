@@ -1,6 +1,6 @@
 [package]
 name = "rumdl"
-version = "0.4.2"
+version = "0.4.4"
 edition = "2024"
 rust-version = "1.98.0"
 description = "A fast Markdown linter and formatter written in Rust"
@@ -72,9 +72,9 @@ unicase = "2.10"
 unicode-id = { version = "0.3", features = ["no_std"] }
 # MDX JavaScript boundaries. Oxc 0.160 needs Rust 1.98, which sets our minimum;
 # regular-expression validation is unnecessary for boundaries.
-oxc_parser = { version = "0.162.0", default-features = false }
-oxc_allocator = "0.162.0"
-oxc_span = "0.162.0"
+oxc_parser = { version = "0.163.0", default-features = false }
+oxc_allocator = "0.163.0"
+oxc_span = "0.163.0"
 regex = "1.13"
 toml_edit = "0.25"
 dyn-clone = "1"
@@ -159,10 +159,10 @@ proptest = "1.12"
 criterion = { package = "codspeed-criterion-compat", version = "6.1.0", features = ["html_reports"] }
 pretty_assertions = "1.4"
 quick-xml = "0.42"
-unicode-segmentation = "1.13"
+unicode-segmentation = "1.14"
 serial_test = "4.0"
 jsonschema = "0.63"
-ureq = "3.5"
+ureq = "3.6"
 url = "2.5.9"
 # The reflow semantics oracle's third renderer, a port of cmark-gfm, which
 # GitHub renders with. `default-features` would add its CLI and syntect.

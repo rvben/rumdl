@@ -263,9 +263,15 @@ impl Rule for MD001HeadingIncrement {
 
         let mut enclosing = Vec::new();
         let mut exdoc = self.exdoc_headings.then(|| exdoc::Headings::parse(ctx));
+        let mut unlisted = ctx.highlight_neighbors().headings.iter().peekable();
         for valid_heading in ctx.headings() {
             let heading = valid_heading.heading;
             let line_info = valid_heading.line_info;
+            // A heading that shares its line with code is left as written, so the next
+            // one follows the level it has.
+            while let Some(&(_, level)) = unlisted.next_if(|&&(start, _)| start < line_info.byte_offset) {
+                prev_level = Some(level);
+            }
             let marker_idx = valid_heading.line_num - 1
                 + usize::from(matches!(
                     heading.style,
@@ -403,6 +409,19 @@ impl Rule for MD001HeadingIncrement {
 mod tests {
     use super::*;
     use crate::lint_context::LintContext;
+
+    /// Such a heading is fixed itself, so the next one follows the level it gets.
+    #[test]
+    fn test_a_heading_that_opens_a_highlight_shortcode_counts_once() {
+        let content = "# T\n\n#### A {{< highlight c >}}\none\n{{< /highlight >}}\n\n##### B\n";
+        let ctx = LintContext::new(content, crate::config::MarkdownFlavor::Standard, None);
+        let warnings = MD001HeadingIncrement::default().check(&ctx).unwrap();
+        let fixes: Vec<_> = warnings
+            .iter()
+            .map(|warning| (warning.line, warning.fix.as_ref().unwrap().replacement.as_str()))
+            .collect();
+        assert_eq!(fixes, [(3, "##"), (7, "###")]);
+    }
 
     #[test]
     fn test_basic_functionality() {

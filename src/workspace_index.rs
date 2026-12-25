@@ -358,7 +358,7 @@ pub fn extract_cross_file_links(ctx: &LintContext) -> ExtractedCrossFileLinks {
 
 /// Magic bytes identifying a workspace index cache file
 #[cfg(feature = "postcard")]
-const CACHE_MAGIC: &[u8; 4] = b"RWSI";
+pub const CACHE_MAGIC: &[u8; 4] = b"RWSI";
 
 /// Cache format version - increment when WorkspaceIndex serialization changes
 /// or when the meaning of persisted fields changes such that older caches are
@@ -426,7 +426,7 @@ const CACHE_FORMAT_VERSION: u32 = 21;
 
 /// Cache file name within the version directory
 #[cfg(feature = "postcard")]
-const CACHE_FILE_NAME: &str = "workspace_index.bin";
+pub const CACHE_FILE_NAME: &str = "workspace_index.bin";
 
 /// Monotonic counter making cache temp-file names unique per write, mirroring
 /// `cache.rs`. Combined with the process id (where available) it keeps
@@ -987,7 +987,7 @@ impl WorkspaceIndex {
 
         // Write to temp file
         {
-            let mut file = fs::File::create(&temp_path)?;
+            let mut file = crate::utils::atomic_write::create_unlinked(&temp_path)?;
             file.write_all(&cache_data)?;
             file.sync_all()?;
         }
@@ -2001,6 +2001,38 @@ mod tests {
         let _ = fs::remove_dir_all(&temp_dir);
     }
 
+    /// The encoding is positional, so a flavor that is written one way and read
+    /// another either fails to load or shifts every field after it.
+    #[cfg(feature = "native")]
+    #[test]
+    fn a_cached_index_keeps_the_flavor_of_each_file() {
+        use crate::config::{CANONICAL_MARKDOWN_FLAVORS, MarkdownFlavor};
+
+        for name in CANONICAL_MARKDOWN_FLAVORS.split(", ") {
+            let flavor: MarkdownFlavor = name.parse().unwrap();
+            let temp_dir = tempfile::tempdir().unwrap();
+            let mut index = WorkspaceIndex::new();
+            let mut file = FileIndex::for_content("abc123".to_string(), flavor);
+            file.add_heading(HeadingIndex {
+                text: "Test Heading".to_string(),
+                auto_anchor: "test-heading".to_string(),
+                custom_anchor: None,
+                line: 1,
+                text_lines: 1,
+                is_setext: false,
+            });
+            index.update_file(Path::new("docs/file.md"), file);
+            index.save_to_cache(temp_dir.path()).unwrap();
+
+            let loaded = WorkspaceIndex::load_from_cache(temp_dir.path())
+                .unwrap_or_else(|| panic!("an index holding a {name} file does not load"));
+            let file = loaded.get_file(Path::new("docs/file.md")).unwrap();
+            assert_eq!(file.flavor, flavor);
+            assert_eq!(file.content_hash, "abc123");
+            assert!(file.has_anchor("test-heading"), "{name}: the fields after the flavor");
+        }
+    }
+
     #[cfg(feature = "native")]
     #[test]
     fn test_cache_missing_file() {
@@ -2577,5 +2609,29 @@ And another [link](also-missing.md) on this line.
             .map(|l| l.origin.clone())
             .collect();
         assert_eq!(origins, vec![LinkOrigin::HtmlComment, LinkOrigin::Body]);
+    }
+
+    /// Temporary names are predictable, so a link planted under one must not be
+    /// written through. Other tests in this process advance the counter, hence
+    /// a range of names.
+    #[cfg(all(unix, feature = "postcard"))]
+    #[test]
+    fn saving_the_cache_does_not_write_through_planted_symlinks() {
+        use std::fs;
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("outside");
+        fs::write(&outside, "keep").unwrap();
+        let next = CACHE_TEMP_COUNTER.load(std::sync::atomic::Ordering::Relaxed);
+        for counter in next..next + 1000 {
+            let temporary = dir
+                .path()
+                .join(format!("{CACHE_FILE_NAME}.tmp.{}.{counter}", std::process::id()));
+            std::os::unix::fs::symlink(&outside, temporary).unwrap();
+        }
+
+        WorkspaceIndex::new().save_to_cache(dir.path()).unwrap();
+
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "keep");
+        assert!(WorkspaceIndex::load_from_cache(dir.path()).is_some());
     }
 }

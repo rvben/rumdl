@@ -59,7 +59,7 @@ impl MD018NoMissingSpaceAtx {
     }
 
     /// Whether tag patterns should be recognized for the given flavor
-    fn tags_enabled(&self, flavor: MarkdownFlavor) -> bool {
+    pub fn tags_enabled(&self, flavor: MarkdownFlavor) -> bool {
         self.config.tags_enabled(flavor)
     }
 

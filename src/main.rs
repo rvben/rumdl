@@ -153,7 +153,7 @@ enum Commands {
         /// Filter by category (use --list-categories to see options)
         #[arg(long, value_name = "CATEGORY")]
         category: Option<String>,
-        /// Include full documentation in output (for json/json-lines)
+        /// Include full Markdown documentation for one rule or each JSON/JSON Lines result
         #[arg(long)]
         explain: bool,
         /// List available categories and exit
@@ -172,8 +172,8 @@ enum Commands {
         /// Show only the default configuration values
         #[arg(long, help = "Show only the default configuration values")]
         defaults: bool,
-        /// Show only non-default configuration values (exclude defaults)
-        #[arg(long, help = "Show only non-default configuration values (exclude defaults)")]
+        /// Show only explicitly configured settings
+        #[arg(long)]
         no_defaults: bool,
         #[arg(long, help = "Output format (e.g. toml, json)")]
         output: Option<String>,
@@ -243,7 +243,10 @@ enum Commands {
 
 #[derive(Subcommand, Debug)]
 pub enum ConfigSubcommand {
-    /// Query a specific config key (e.g. global.exclude or MD013.line_length)
+    /// Query a section or key (e.g. global, MD013, or MD013.line-length)
+    ///
+    /// TOML sections preserve explicit settings unless --defaults is given.
+    /// A single key reports its effective value unless --no-defaults is given.
     Get { key: String },
     /// Show the absolute path of the configuration file that was loaded
     File {
@@ -470,7 +473,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 commands::completions::handle_completions(shell, list);
             }
             Commands::Clean => {
-                commands::clean::handle_clean(config_path.as_deref(), cli.no_config, cli.isolated);
+                commands::clean::handle_clean(config_path.as_deref(), cli.no_config || cli.isolated, &inline_overrides);
             }
             Commands::Version => {
                 commands::version::handle_version();

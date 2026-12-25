@@ -8,18 +8,18 @@ use crate::utils::list_fix_guard::{
     Allowed, drop_structure_changing_fixes, is_inside_literal_code, protect_literal_code,
 };
 use crate::utils::list_indent_shift::{Nesting, move_owned_lines};
-use crate::utils::range_utils::calculate_match_range;
+use crate::utils::range_utils::{calculate_match_range, visual_column_at_byte};
 
 use crate::lint_context::{ParsedListBlock, ParsedListBlocks, ParsedListItem};
 use crate::rule::{Fix, LintError, LintResult, LintWarning, Rule, RuleCategory, Severity};
 // No regex patterns needed for this rule
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use toml;
 
 /// Type alias for parent content column groups, keyed by (parent_col, is_ordered).
 /// Used by `group_by_parent_content_column` to separate ordered and unordered items.
-type ParentContentGroups<'a> = HashMap<(usize, bool), Vec<(usize, usize, &'a crate::lint_context::LineInfo)>>;
+type ParentContentGroups<'a> = BTreeMap<(usize, bool), Vec<(usize, usize, &'a crate::lint_context::LineInfo)>>;
 
 /// Rule MD005: Inconsistent indentation for list items at the same level
 #[derive(Clone, Default)]
@@ -92,7 +92,7 @@ impl<'a> LineCacheInfo<'a> {
         for (idx, line_info) in ctx.lines.iter().enumerate() {
             let line_content = line_info.content(ctx.content);
             let content = line_content.trim_start();
-            let line_indent = line_info.byte_len - content.len();
+            let line_indent = visual_column_at_byte(line_content, line_info.byte_len - content.len());
 
             indentation.push(line_indent);
 
@@ -111,7 +111,7 @@ impl<'a> LineCacheInfo<'a> {
                 flag |= FLAG_IS_LIST_ITEM;
 
                 let line_num = idx + 1; // Convert to 1-indexed
-                let marker_column = list_item.marker_column();
+                let marker_column = visual_column_at_byte(line_content, list_item.marker_column());
 
                 // Maintain a monotonic stack of indentation levels (O(1) amortized)
                 while let Some(&(indent, popped_line)) = indent_stack.last() {
@@ -328,9 +328,9 @@ impl<'a> LineCacheInfo<'a> {
             .unwrap_or(self.indentation.len() + 1);
         let line = (from_line..end).find(|&line_num| {
             self.is_list_item(line_num - 1)
-                && ctx
-                    .list_item_on_line(line_num)
-                    .is_some_and(|item| item.marker_column() == marker_column)
+                && ctx.list_item_on_line(line_num).is_some_and(|item| {
+                    visual_column_at_byte(item.line_info().content(ctx.content), item.marker_column()) == marker_column
+                })
         });
         self.first_item_at.borrow_mut().insert(key, line);
         line
@@ -354,6 +354,12 @@ impl MD005ListIndent {
     /// Standard continuation list indentation offset from parent content column.
     /// Lists that are continuation content typically indent 2 spaces from parent content.
     const STANDARD_CONTINUATION_OFFSET: usize = 2;
+
+    /// Whether the line is inside a JSX component, where the whitespace before
+    /// a blockquote's `>` is the component's own indentation.
+    fn in_jsx_content(ctx: &crate::lint_context::LintContext, line_info: &crate::lint_context::LineInfo) -> bool {
+        ctx.flavor.supports_jsx() && line_info.in_jsx_block
+    }
 
     /// Creates a warning for an indent mismatch.
     fn create_indent_warning(
@@ -381,7 +387,12 @@ impl MD005ListIndent {
         // Similar to how MD007 handles this case
         let (fix_range, replacement) = if line_info.blockquote.is_some() {
             // Calculate the range from start of line to the list marker position
-            let start_byte = line_info.byte_offset;
+            let quote_start = line_info
+                .blockquote
+                .as_ref()
+                .filter(|_| Self::in_jsx_content(ctx, line_info))
+                .map_or(0, |quote| quote.marker_column);
+            let start_byte = line_info.byte_offset + quote_start;
             let mut end_byte = line_info.byte_offset;
 
             // Get the list marker position from list_item
@@ -517,7 +528,7 @@ impl MD005ListIndent {
             .map(|(ln, _, _, item)| (*ln, item.content_column()))
             .collect();
 
-        let mut parent_content_groups: ParentContentGroups<'a> = HashMap::new();
+        let mut parent_content_groups: ParentContentGroups<'a> = BTreeMap::new();
 
         for (line_num, indent, line_info) in group {
             let item_is_ordered = is_ordered_map.get(line_num).copied().unwrap_or(false);
@@ -538,7 +549,11 @@ impl MD005ListIndent {
     }
 
     /// Group related list blocks that should be treated as one logical list structure
-    fn group_related_list_blocks<'a>(&self, list_blocks: ParsedListBlocks<'a>) -> Vec<Vec<ParsedListBlock<'a>>> {
+    fn group_related_list_blocks<'a>(
+        &self,
+        ctx: &crate::lint_context::LintContext,
+        list_blocks: ParsedListBlocks<'a>,
+    ) -> Vec<Vec<ParsedListBlock<'a>>> {
         let mut blocks = list_blocks.into_iter();
         let Some(first_block) = blocks.next() else {
             return Vec::new();
@@ -561,7 +576,11 @@ impl MD005ListIndent {
             // measures its indentation from its own quote's margin.
             let same_quote = current_block.blockquote_prefix().matches('>').count()
                 == prev_block.blockquote_prefix().matches('>').count();
-            if same_quote && !separate_lists && line_gap <= Self::LIST_GROUP_GAP_TOLERANCE {
+            // A list in a JSX component is measured from its own first item, so it
+            // shares no indentation history with a list outside the component.
+            let same_component = ctx.jsx_list_root(current_block.start_line()).is_some()
+                == ctx.jsx_list_root(prev_block.start_line()).is_some();
+            if same_quote && same_component && !separate_lists && line_gap <= Self::LIST_GROUP_GAP_TOLERANCE {
                 current_group.push(current_block);
             } else {
                 // Start a new group
@@ -591,8 +610,9 @@ impl MD005ListIndent {
             && let Some(parent_list_item) = ctx.list_item_on_line(parent_line)
         {
             let line_info = parent_list_item.line_info();
-            let parent_marker_column = parent_list_item.marker_column();
-            let parent_content_column = parent_list_item.content_column();
+            let parent_line_content = line_info.content(ctx.content);
+            let parent_marker_column = visual_column_at_byte(parent_line_content, parent_list_item.marker_column());
+            let parent_content_column = visual_column_at_byte(parent_line_content, parent_list_item.content_column());
 
             // Get parent's blockquote info for blockquote-aware continuation detection
             let parent_bq_level = line_info.blockquote.as_ref().map_or(0, |bq| bq.nesting_level);
@@ -684,12 +704,21 @@ impl MD005ListIndent {
                 let item_line = list_item.line_num();
                 let line_info = list_item.line_info();
                 // Calculate the effective indentation (considering blockquotes)
+                let visual_marker_col =
+                    visual_column_at_byte(line_info.content(ctx.content), list_item.marker_column());
                 let effective_indent = if let Some(blockquote) = &line_info.blockquote {
-                    // For blockquoted lists, use relative indentation within the blockquote
-                    list_item.marker_column().saturating_sub(blockquote.nesting_level * 2)
+                    // For blockquoted lists, use relative indentation within the blockquote.
+                    // Inside a JSX component the indentation before the `>` belongs to the
+                    // component's content, not to the list.
+                    let quote_start = if Self::in_jsx_content(ctx, line_info) {
+                        visual_column_at_byte(line_info.content(ctx.content), blockquote.marker_column)
+                    } else {
+                        0
+                    };
+                    visual_marker_col.saturating_sub(quote_start + blockquote.nesting_level * 2)
                 } else {
-                    // For normal lists, use the marker column directly
-                    list_item.marker_column()
+                    // For normal lists, use the visual marker column directly
+                    visual_marker_col
                 };
 
                 candidate_items.push((item_line, effective_indent, line_info, list_item));
@@ -819,8 +848,9 @@ impl MD005ListIndent {
             indent_to_level.insert(*indent, (level, *line_num));
         }
 
-        // Now group items by their level
-        let mut level_groups: HashMap<usize, Vec<(usize, usize, &crate::lint_context::LineInfo)>> = HashMap::new();
+        // Now group items by their level. The order of the warnings decides which
+        // fixes are kept when they cannot all be applied, so the groups are ordered.
+        let mut level_groups: BTreeMap<usize, Vec<(usize, usize, &crate::lint_context::LineInfo)>> = BTreeMap::new();
         for (line_num, indent, line_info, _) in &all_list_items {
             let level = level_map[line_num];
             level_groups
@@ -834,12 +864,27 @@ impl MD005ListIndent {
             group.sort_by_key(|(line_num, _, _)| *line_num);
 
             if level == 1 {
-                // Top-level items should have the configured indentation
+                // Top-level items should have the configured indentation, or the
+                // column their component gave the list.
                 for (line_num, indent, line_info) in &group {
-                    if *indent != self.top_level_indent {
+                    // Its parent is an item before this group, so neither applies.
+                    if ctx.jsx_list_item(*line_num).is_some_and(|item| item.nested) {
+                        continue;
+                    }
+                    let expected = ctx
+                        .jsx_list_root(*line_num)
+                        .and_then(|root| {
+                            let item = ctx.list_item_on_line(root)?;
+                            Some(
+                                visual_column_at_byte(item.line_info().content(ctx.content), item.marker_column())
+                                    .saturating_sub(ctx.jsx_list_quote_prefix_width(root)),
+                            )
+                        })
+                        .unwrap_or(self.top_level_indent);
+                    if *indent != expected {
                         warnings.push((
-                            self.create_indent_warning(ctx, *line_num, line_info, *indent, self.top_level_indent),
-                            self.top_level_indent as isize - *indent as isize,
+                            self.create_indent_warning(ctx, *line_num, line_info, *indent, expected),
+                            expected as isize - *indent as isize,
                         ));
                     }
                 }
@@ -879,7 +924,7 @@ impl MD005ListIndent {
 
         // Group consecutive list blocks that should be treated as one logical structure
         // This is needed because mixed list types (ordered/unordered) get split into separate blocks
-        let block_groups = self.group_related_list_blocks(list_blocks);
+        let block_groups = self.group_related_list_blocks(ctx, list_blocks);
 
         for group in block_groups {
             self.check_list_block_group(ctx, &cache, &group, &mut warnings);
@@ -987,6 +1032,28 @@ impl Rule for MD005ListIndent {
 mod tests {
     use super::*;
     use crate::lint_context::LintContext;
+
+    /// Hash maps are seeded per instance, so an order taken from one shows up as
+    /// a difference between runs in the same process.
+    const REPEATS: usize = 40;
+
+    #[test]
+    fn warnings_come_in_the_same_order_on_every_run() {
+        let cases = [
+            // One warning on each of three levels.
+            (" - a\n   - b\n    - c\n      - d\n       - e\n", vec![1, 3, 5]),
+            // Two warnings on one level, under parents of different widths.
+            ("1. a\n   - b\n    - c\n10. d\n    - e\n     - f\n", vec![3, 6]),
+        ];
+        let rule = MD005ListIndent::default();
+        for (content, expected) in cases {
+            for _ in 0..REPEATS {
+                let ctx = LintContext::new(content, crate::config::MarkdownFlavor::Standard, None);
+                let lines: Vec<usize> = rule.check(&ctx).unwrap().iter().map(|w| w.line).collect();
+                assert_eq!(lines, expected, "{content}");
+            }
+        }
+    }
 
     #[test]
     fn test_valid_unordered_list() {
@@ -2004,5 +2071,36 @@ Even more text";
         assert_eq!(fixed, "> > * Nested blockquote list item");
         let fixed_ctx = LintContext::new(&fixed, crate::config::MarkdownFlavor::Standard, None);
         assert!(rule.check(&fixed_ctx).unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_nested_list_with_tabs() {
+        let rule = MD005ListIndent::default();
+
+        let nested = "- Parent\n\t- Child\n\t\t- Grandchild\n";
+        let ctx = LintContext::new(nested, crate::config::MarkdownFlavor::Standard, None);
+        let result = rule.check(&ctx).unwrap();
+        assert!(
+            result.is_empty(),
+            "Expected no warnings for tab-indented nested list, got: {result:?}"
+        );
+
+        let equivalent = "- Parent\n\t- Child 1\n    - Child 2\n";
+        let ctx = LintContext::new(equivalent, crate::config::MarkdownFlavor::Standard, None);
+        let result = rule.check(&ctx).unwrap();
+        assert!(
+            result.is_empty(),
+            "Expected tab (4 cols) and 4 spaces to match, got: {result:?}"
+        );
+
+        let mismatched = "- Parent\n\t- Child 1\n  - Child 2\n";
+        let ctx = LintContext::new(mismatched, crate::config::MarkdownFlavor::Standard, None);
+        let result = rule.check(&ctx).unwrap();
+        assert_eq!(
+            result.len(),
+            1,
+            "Expected mismatch between tab (4 cols) and 2 spaces, got: {result:?}"
+        );
+        assert!(result[0].message.contains("Expected indentation of 4 spaces, found 2"));
     }
 }

@@ -22,9 +22,9 @@
 use super::LineInfo;
 use crate::config::MarkdownFlavor;
 use crate::utils::blockquote::strip_blockquote_prefix;
-use crate::utils::parser_options::rumdl_parser_options_for;
+use crate::utils::parser_options::{document_events, rumdl_parser_options_for};
 use crate::utils::table_utils::TableBlock;
-use pulldown_cmark::{Event, Parser, Tag, TagEnd};
+use pulldown_cmark::{Event, Tag, TagEnd};
 
 /// Largest slice re-parsed to confirm one table.
 const MAX_SLICE_BYTES: usize = 32 * 1024;
@@ -497,7 +497,7 @@ fn parse_structure(text: &str) -> Structure {
         html_blocks: Vec::new(),
     };
     let mut depth = 0usize;
-    for (event, range) in Parser::new_ext(text, rumdl_parser_options_for(text)).into_offset_iter() {
+    for (event, range) in document_events(text, rumdl_parser_options_for(text)) {
         match event {
             Event::Start(tag) => {
                 let block = !matches!(

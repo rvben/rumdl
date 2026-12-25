@@ -19,12 +19,13 @@ pub fn format_codepoint(c: char) -> String {
 /// Parse a single character from a string, returning `Some(char)` if the string contains exactly one character,
 /// or `None` if the string is empty or contains more than one character.
 pub fn parse_single_char(input: &str) -> Option<char> {
-    let mut chars = input.trim().chars();
+    let trimmed = input.trim();
+    let mut chars = trimmed.chars();
     let first = chars.next()?;
     if chars.next().is_some() {
         return None;
     }
-    if first.len_utf8() != input.len() {
+    if first.len_utf8() != trimmed.len() {
         return None;
     }
     Some(first)

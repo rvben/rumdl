@@ -1584,15 +1584,16 @@ flavor = "mkdocs"
 }
 
 #[test]
-fn test_per_file_flavor_standard_alias_none() {
+fn test_per_file_flavor_accepts_the_global_flavor_spellings() {
     use std::path::PathBuf;
 
     let temp_dir = tempdir().unwrap();
     let config_path = temp_dir.path().join(".rumdl.toml");
-    // Test that "none" works as alias for "standard"
     let config_content = r#"
 [per-file-flavor]
 "plain/**/*.md" = "none"
+"empty/**/*.md" = ""
+"cased/**/*.md" = "MkDocs"
 "#;
     fs::write(&config_path, config_content).unwrap();
 
@@ -1602,6 +1603,16 @@ fn test_per_file_flavor_standard_alias_none() {
     // "none" should resolve to Standard
     let flavor = config.get_flavor_for_file(&PathBuf::from("plain/test.md"));
     assert_eq!(flavor, MarkdownFlavor::Standard);
+    let named: Vec<_> = config.per_file_flavor.values().copied().collect();
+    assert_eq!(
+        named,
+        [
+            MarkdownFlavor::Standard,
+            MarkdownFlavor::Standard,
+            MarkdownFlavor::MkDocs
+        ],
+        "per-file flavors load the spellings that the global flavor does"
+    );
 }
 
 #[test]
@@ -2202,11 +2213,11 @@ fn test_schema_accepts_every_spelling_rumdl_accepts() {
         json!({"rules": {"MD033": {"allowed": ["br"]}}}),
         // severity is matched case-insensitively; enabled is not in RuleConfig
         json!({"MD013": {"severity": "WARNING", "enabled": true}}),
-        // nullable and polymorphic options cannot be typed from their default,
-        // so they stay unconstrained rather than rejecting the documented forms
+        // options that take more than one TOML type, or have no default
         json!({"MD013": {"heading_line_length": 100}}),
-        json!({"MD013": {"heading_line_length": "unset"}}),
+        json!({"MD054": {"preferred-style": "inline"}}),
         json!({"MD054": {"preferred-style": ["inline"]}}),
+        json!({"MD022": {"lines-above": [1, 1, 0, 0, -1, 2]}}),
         // unknown global keys are only a warning in rumdl, never a load failure,
         // so an editor must not call this one an error either
         json!({"global": {"exlude": []}}),
@@ -2338,25 +2349,17 @@ fn test_schema_describes_the_options_it_derives() {
     // option does when it is left out.
     assert_eq!(line_length["default"].as_i64(), Some(80));
 
-    // A key the loader deliberately leaves untyped keeps an empty schema — the
-    // derived one would describe whichever variant its `Deserialize` names first —
-    // but it keeps the description, which constrains nothing.
-    let untyped = &options["code-block-line-length"];
-    assert_eq!(
-        untyped.as_object().map(serde_json::Map::len),
-        Some(1),
-        "an untyped option carries its description and nothing else: {untyped}"
-    );
-    assert!(untyped["description"].as_str().is_some());
+    // TOML has no null, so an option without a default publishes the type of its value
+    // and no default.
+    let nullable = &options["code-block-line-length"];
+    assert_eq!(nullable["type"], "integer", "{nullable}");
+    assert!(nullable.get("default").is_none(), "{nullable}");
+    assert!(nullable["description"].as_str().is_some());
 
     // Coverage guard: the descriptions come from `schemars` derives on the rule
     // config structs, so a dropped derive silently degrades the schema to types.
     // `severity` and `enabled` are written by the generator for every rule and are
     // not options, so only the rule's own keys count here.
-    //
-    // MD073 is the one rule left: it has no config struct (it builds its section by
-    // hand), so its options keep the inferred types. Anything else turning up in
-    // `undescribed` means a derive or a doc comment went missing.
     let mut undescribed = Vec::new();
     for definition in schema["$defs"]
         .as_object()
@@ -2378,7 +2381,7 @@ fn test_schema_describes_the_options_it_derives() {
         }
     }
     assert!(
-        undescribed.iter().all(|rule| rule.starts_with("MD073")),
+        undescribed.is_empty(),
         "these rules lost the description of an option: {undescribed:?}"
     );
 }
@@ -2413,45 +2416,201 @@ fn test_schema_accepts_values_the_loader_parses() {
     }
 }
 
-#[test]
-fn test_schema_never_enumerates_option_values() {
-    // `#[serde(alias)]` widens the spellings an enum variant accepts and `schemars`
-    // does not report aliases, so a published `enum` would reject valid config. The
-    // generator rewrites them into a description; this test is what notices when a
-    // new shape (an untagged variant, a nested `$defs`) slips past that rewrite.
-    let schema = super::schema_gen::config_schema_json();
+/// Every string a schema lists under `enum`, at any depth.
+fn listed_strings(value: &serde_json::Value, found: &mut Vec<String>) {
+    match value {
+        serde_json::Value::Object(map) => {
+            for (key, nested) in map {
+                if key == "enum" {
+                    let strings = nested.as_array().into_iter().flatten().filter_map(|v| v.as_str());
+                    found.extend(strings.map(str::to_string));
+                } else {
+                    listed_strings(nested, found);
+                }
+            }
+        }
+        serde_json::Value::Array(items) => items.iter().for_each(|item| listed_strings(item, found)),
+        _ => {}
+    }
+}
 
-    fn find_enumeration(value: &serde_json::Value, path: &str, found: &mut Vec<String>) {
-        match value {
-            serde_json::Value::Object(map) => {
-                for keyword in ["enum", "const"] {
-                    if map.contains_key(keyword) {
-                        found.push(format!("{path}/{keyword}"));
-                    }
-                }
-                for (key, nested) in map {
-                    find_enumeration(nested, &format!("{path}/{key}"), found);
+/// Ways a user can write `spelling`, right and wrong.
+fn spelling_attempts(spelling: &str) -> Vec<String> {
+    let alternating = spelling
+        .chars()
+        .enumerate()
+        .map(|(i, c)| if i % 2 == 0 { c.to_ascii_uppercase() } else { c })
+        .collect();
+    vec![
+        spelling.to_string(),
+        spelling.to_uppercase(),
+        alternating,
+        spelling.replace('-', "_"),
+        spelling.replace('_', "-"),
+        spelling.replacen('-', "_", 1),
+        spelling.replacen('_', "-", 1),
+        spelling.replace(['-', '_'], ""),
+        spelling.replace(['-', '_'], " "),
+        format!(" {spelling}"),
+        format!("{spelling}\t"),
+        format!("{spelling}x"),
+        format!("x{spelling}"),
+        spelling[..spelling.len() - 1].to_string(),
+        String::new(),
+    ]
+}
+
+#[test]
+fn test_schema_and_loader_agree_on_every_option_value() {
+    // The oracle is the loader a lint run uses: a section it cannot read is reported and
+    // discarded. The schema has to reject exactly those values.
+    let schema = super::schema_gen::config_schema_json();
+    let validator = jsonschema::validator_for(&schema).expect("generated schema is itself valid");
+    let rules = crate::rules::all_rules(&Config::default());
+
+    // The loader reads these and then replaces, clamps or ignores the value. Only the
+    // schema tells the user.
+    let stricter_on_purpose = |rule: &str, key: &str| match rule {
+        "MD036" | "MD073" => true,
+        "MD063" | "MD080" => matches!(key, "min-level" | "max-level"),
+        "MD082" => key == "level",
+        _ => false,
+    };
+
+    let (mut accepted, mut rejected) = (0, 0);
+    let mut disagreements = Vec::new();
+    for rule in &rules {
+        let name = rule.name();
+        let Some(properties) = schema["$defs"][name]["properties"].as_object() else {
+            panic!("{name} has a section in the schema");
+        };
+        for (key, option) in properties {
+            if matches!(key.as_str(), "severity" | "enabled") {
+                continue;
+            }
+
+            // Parsing a config file stores each option under this key.
+            let stored_key = super::registry::default_registry()
+                .canonical_config_key(name, key)
+                .unwrap_or_else(|| panic!("the loader knows {name}.{key}"));
+            let mut strings = Vec::new();
+            listed_strings(option, &mut strings);
+            let mut values: Vec<toml::Value> = strings
+                .iter()
+                .flat_map(|spelling| spelling_attempts(spelling))
+                .map(toml::Value::String)
+                .collect();
+            let elements: Vec<toml::Value> = values.iter().map(|value| vec![value.clone()].into()).collect();
+            values.extend(elements);
+            values.extend([-2, -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 80, 255, 256, 70_000].map(toml::Value::Integer));
+            values.extend([
+                toml::Value::Boolean(true),
+                toml::Value::Float(1.5),
+                toml::Value::String("no such value".into()),
+                toml::Value::Array(Vec::new()),
+                toml::Value::Array(vec![toml::Value::Integer(1); 5]),
+                toml::Value::Array(vec![toml::Value::Integer(1); 6]),
+                toml::Value::Array(vec![toml::Value::Integer(-2); 6]),
+                toml::Value::Array(vec![toml::Value::Boolean(true)]),
+                toml::Value::Table(toml::Table::new()),
+            ]);
+
+            for value in values {
+                let mut section = RuleConfig::default();
+                section.values.insert(stored_key.to_string(), value.clone());
+                let mut config = Config::default();
+                config.rules.insert(name.to_string(), section);
+
+                let loads = rule.parsed_config(&config, None).is_some();
+                let mut document = toml::Table::new();
+                document.insert(
+                    name.into(),
+                    toml::Table::from_iter([(key.clone(), value.clone())]).into(),
+                );
+                let valid = validator.is_valid(&serde_json::to_value(document).unwrap());
+
+                if loads == valid {
+                    *(if loads { &mut accepted } else { &mut rejected }) += 1;
+                } else if valid || !stricter_on_purpose(name, stored_key) {
+                    let verdict = if loads { "loads" } else { "does not load" };
+                    disagreements.push(format!("{name}.{key} = {value} {verdict}, but the schema disagrees"));
                 }
             }
-            serde_json::Value::Array(items) => {
-                for (index, nested) in items.iter().enumerate() {
-                    find_enumeration(nested, &format!("{path}/{index}"), found);
-                }
-            }
-            _ => {}
         }
     }
 
-    for (name, definition) in schema["$defs"].as_object().into_iter().flatten() {
-        if !name.starts_with("MD") {
-            continue;
+    assert!(
+        disagreements.is_empty(),
+        "{} disagreements:\n{}",
+        disagreements.len(),
+        disagreements.join("\n")
+    );
+    // Both verdicts have to occur, or the comparison proves nothing.
+    assert!(
+        accepted > 1000 && rejected > 1000,
+        "{accepted} accepted, {rejected} rejected"
+    );
+}
+
+#[test]
+fn test_schema_and_loader_agree_on_global_values() {
+    let schema = super::schema_gen::config_schema_json();
+    let validator = jsonschema::validator_for(&schema).expect("generated schema is itself valid");
+
+    let output_format = &schema["$defs"]["GlobalConfig"]["properties"]["output-format"];
+    let check = |key: &str, definition: &serde_json::Value, loads: &dyn Fn(&str) -> bool| {
+        let mut listed = Vec::new();
+        listed_strings(definition, &mut listed);
+        assert!(listed.len() >= 13, "{key} lists {listed:?}");
+        for value in listed.iter().flat_map(|spelling| spelling_attempts(spelling)) {
+            for document in [
+                serde_json::json!({ "global": { key: value } }),
+                serde_json::json!({ key: value }),
+            ] {
+                assert_eq!(validator.is_valid(&document), loads(&value), "{document}");
+            }
         }
-        let mut found = Vec::new();
-        find_enumeration(definition, name, &mut found);
-        assert!(
-            found.is_empty(),
-            "option values are described, not enumerated: {found:?}"
-        );
+    };
+    check("flavor", &schema["$defs"]["MarkdownFlavor"], &|value| {
+        value.parse::<MarkdownFlavor>().is_ok()
+    });
+    check("output-format", output_format, &|value| {
+        value.parse::<crate::output::OutputFormat>().is_ok()
+    });
+
+    for (severity, valid) in [("error", true), ("WARNING", true), ("Info", true), ("hint", false)] {
+        let document = serde_json::json!({ "MD013": { "severity": severity } });
+        assert_eq!(validator.is_valid(&document), valid, "{severity}");
+    }
+}
+
+#[test]
+fn test_schema_rejects_values_the_loader_replaces() {
+    use serde_json::json;
+
+    // rumdl reads these files and then clamps the level, or leaves the boundary out.
+    let schema = super::schema_gen::config_schema_json();
+    let validator = jsonschema::validator_for(&schema).expect("generated schema is itself valid");
+    for (section, valid) in [
+        (json!({"MD073": {"min-level": 1, "max-level": 6, "indent": 8}}), true),
+        (json!({"MD073": {"min-level": 0}}), false),
+        (json!({"MD073": {"max_level": 7}}), false),
+        (json!({"MD073": {"indent": 9}}), false),
+        (
+            json!({"MD102": {"boundaries": [{"source": ["a/**"], "deny": ["b/**"]}]}}),
+            true,
+        ),
+        (json!({"MD102": {"boundaries": [{"source": ["a/**"]}]}}), false),
+        (
+            json!({"MD102": {"boundaries": [{"source": [], "deny": ["b/**"]}]}}),
+            false,
+        ),
+        (
+            json!({"MD102": {"boundaries": [{"source": ["a/**"], "deny": []}]}}),
+            false,
+        ),
+    ] {
+        assert_eq!(validator.is_valid(&section), valid, "{section}");
     }
 }
 
@@ -2513,9 +2672,8 @@ fn test_schema_accepts_enum_aliases_rumdl_accepts() {
     let temp_dir = tempdir().unwrap();
     let path = temp_dir.path().join("rumdl.toml");
 
-    // `#[serde(alias)]` on an enum variant widens what the loader takes and
-    // `schemars` does not report aliases, which is why option values are
-    // described rather than enumerated. Each pair below is a spelling the loader
+    // `#[serde(alias)]` on an enum variant widens what the loader takes, and
+    // `schemars` does not report aliases. Each pair below is a spelling the loader
     // accepts and the schema therefore has to accept too.
     for (key, value) in [
         ("reflow-mode", "sentence_per_line"),
@@ -2572,7 +2730,7 @@ fn test_schema_rejects_a_rule_section_written_as_a_value() {
 
     // The one deliberate exception to "never stricter than the loader", and the
     // only one pinned here. rumdl warns and then ignores a rule section written
-    // as a value (`parsers.rs`, "Expected table for rule …; ignoring"), which
+    // as a value (`parsers.rs`, "Expected table for rule …"), which
     // leaves the rule running with its defaults while the file reads as if it
     // were switched off. The schema says so instead: the name is one it models,
     // and the shape it accepts is not open to interpretation.
@@ -3415,7 +3573,7 @@ fn test_is_valid_rule_name_invalid() {
     assert!(!is_valid_rule_name("MD002")); // gap in numbering
     assert!(!is_valid_rule_name("MD006")); // gap in numbering
     assert!(!is_valid_rule_name("MD999"));
-    assert!(!is_valid_rule_name("MD102"));
+    assert!(!is_valid_rule_name("MD103"));
 
     // Invalid formats
     assert!(!is_valid_rule_name(""));
@@ -4187,6 +4345,39 @@ disable = ["MD013"]
         err_msg.contains("not found") || err_msg.contains("nonexistent"),
         "Error should mention file not found: {err_msg}"
     );
+}
+
+#[test]
+fn test_extends_that_is_not_a_string_is_an_error() {
+    let temp_dir = tempdir().unwrap();
+    fs::write(temp_dir.path().join("base.toml"), "[global]\ndisable = [\"MD013\"]\n").unwrap();
+
+    for (value, found) in [
+        (r#"["base.toml"]"#, "array"),
+        ("true", "boolean"),
+        (r#"{ path = "base.toml" }"#, "table"),
+    ] {
+        for (name, header) in [(".rumdl.toml", ""), ("pyproject.toml", "[tool.rumdl]\n")] {
+            let path = temp_dir.path().join(name);
+            fs::write(&path, format!("{header}extends = {value}\n")).unwrap();
+            let error = SourcedConfig::load_with_discovery(Some(path.to_str().unwrap()), None, true)
+                .expect_err("a config that cannot inherit what it asks for must not load")
+                .to_string();
+            assert!(
+                error.contains(name)
+                    && error.contains("`extends` takes the path of one config file")
+                    && error.contains(found),
+                "{name} with {value}: {error}"
+            );
+        }
+    }
+
+    // Control: the same target as a string is inherited.
+    let path = temp_dir.path().join(".rumdl.toml");
+    fs::write(&path, "extends = \"base.toml\"\n").unwrap();
+    let sourced = SourcedConfig::load_with_discovery(Some(path.to_str().unwrap()), None, true).unwrap();
+    let config: Config = sourced.into_validated_unchecked().into();
+    assert_eq!(config.global.disable, ["MD013"]);
 }
 
 #[test]
@@ -5366,4 +5557,38 @@ fn a_layered_config_shares_the_site_detection_of_its_base() {
     explicit.share_site_detection(&base);
     assert!(!explicit.detects_docs_projects());
     assert_eq!(explicit.get_flavor_for_file(&page), MarkdownFlavor::Standard);
+}
+
+/// A rule section whose every value an inline `configure-file` override
+/// replaces holds no value from an `extends` target any more, so its values
+/// are not withheld. A section that keeps an extended value stays withheld.
+#[test]
+fn an_inline_override_of_every_value_of_a_rule_stops_the_withholding() {
+    let mut config = Config::default();
+    let mut md013 = RuleConfig::default();
+    md013
+        .values
+        .insert("line-length".to_string(), toml::Value::Integer(100));
+    md013
+        .values
+        .insert("code-blocks".to_string(), toml::Value::Boolean(false));
+    config.rules.insert("MD013".to_string(), md013);
+    let mut md044 = RuleConfig::default();
+    md044.values.insert(
+        "names".to_string(),
+        toml::Value::Array(vec![toml::Value::String("Extended".to_string())]),
+    );
+    config.rules.insert("MD044".to_string(), md044);
+    config.withheld_rule_values.insert("MD013".to_string());
+    config.withheld_rule_values.insert("MD044".to_string());
+    let inline = crate::inline_config::InlineConfig::from_content(
+        "<!-- rumdl-configure-file { \"MD013\": { \"line_length\": 80 }, \"MD044\": { \"names\": [\"Inline\"] } } -->\n",
+    );
+
+    let merged = config.merge_with_inline_config(&inline);
+
+    assert_eq!(
+        merged.withheld_rule_values,
+        std::collections::BTreeSet::from(["MD013".to_string()])
+    );
 }

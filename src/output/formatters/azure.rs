@@ -1,5 +1,7 @@
 //! Azure Pipeline logging format
 
+use std::borrow::Cow;
+
 use crate::output::OutputFormatter;
 use crate::rule::{LintWarning, Severity};
 
@@ -17,11 +19,54 @@ impl AzureFormatter {
     pub fn new() -> Self {
         Self
     }
+
+    /// Escape property values for Azure Pipelines logging commands.
+    ///
+    /// Encodes `%`, `\r`, `\n`, `]`, and `;` as unescaped by the Azure Pipelines agent
+    /// (`%AZP25`, `%0D`, `%0A`, `%5D`, `%3B`).
+    fn escape_property(value: &str) -> Cow<'_, str> {
+        if !value.bytes().any(|b| matches!(b, b'%' | b'\r' | b'\n' | b']' | b';')) {
+            return Cow::Borrowed(value);
+        }
+        let mut escaped = String::with_capacity(value.len());
+        for ch in value.chars() {
+            match ch {
+                '%' => escaped.push_str("%AZP25"),
+                '\r' => escaped.push_str("%0D"),
+                '\n' => escaped.push_str("%0A"),
+                ']' => escaped.push_str("%5D"),
+                ';' => escaped.push_str("%3B"),
+                _ => escaped.push(ch),
+            }
+        }
+        Cow::Owned(escaped)
+    }
+
+    /// Escape message data for Azure Pipelines logging commands.
+    ///
+    /// Encodes `%`, `\r`, and `\n` (`%AZP25`, `%0D`, `%0A`). The agent parses the
+    /// property list before reading the message, so literal `;` and `]` are safe here.
+    fn escape_message(value: &str) -> Cow<'_, str> {
+        if !value.bytes().any(|b| matches!(b, b'%' | b'\r' | b'\n')) {
+            return Cow::Borrowed(value);
+        }
+        let mut escaped = String::with_capacity(value.len());
+        for ch in value.chars() {
+            match ch {
+                '%' => escaped.push_str("%AZP25"),
+                '\r' => escaped.push_str("%0D"),
+                '\n' => escaped.push_str("%0A"),
+                _ => escaped.push(ch),
+            }
+        }
+        Cow::Owned(escaped)
+    }
 }
 
 impl OutputFormatter for AzureFormatter {
     fn format_warnings(&self, warnings: &[LintWarning], file_path: &str) -> String {
         let mut output = String::new();
+        let escaped_file = Self::escape_property(file_path);
 
         for warning in warnings {
             let rule_name = warning.rule_name.as_deref().unwrap_or("unknown");
@@ -32,10 +77,13 @@ impl OutputFormatter for AzureFormatter {
                 Severity::Warning | Severity::Info => "warning",
             };
 
+            let escaped_rule = Self::escape_property(rule_name);
+            let escaped_message = Self::escape_message(&warning.message);
+
             // Azure Pipeline logging command format
             let line = format!(
                 "##vso[task.logissue type={};sourcepath={};linenumber={};columnnumber={};code={}]{}",
-                issue_type, file_path, warning.line, warning.column, rule_name, warning.message
+                issue_type, escaped_file, warning.line, warning.column, escaped_rule, escaped_message
             );
 
             output.push_str(&line);
@@ -209,10 +257,9 @@ mod tests {
         }];
 
         let output = formatter.format_warnings(&warnings, "test.md");
-        // Note: Azure DevOps should handle special characters in messages
         assert_eq!(
             output,
-            "##vso[task.logissue type=warning;sourcepath=test.md;linenumber=1;columnnumber=1;code=MD001]Warning with \"quotes\" and 'apostrophes' and \n newline"
+            "##vso[task.logissue type=warning;sourcepath=test.md;linenumber=1;columnnumber=1;code=MD001]Warning with \"quotes\" and 'apostrophes' and %0A newline"
         );
     }
 
@@ -328,10 +375,10 @@ mod tests {
         }];
 
         let output = formatter.format_warnings(&warnings, "file;with;semicolons.md");
-        // The format should still be parseable by Azure DevOps
+        // Semicolons in properties must be percent-encoded; message semicolons stay literal
         assert_eq!(
             output,
-            "##vso[task.logissue type=warning;sourcepath=file;with;semicolons.md;linenumber=1;columnnumber=1;code=MD;001]Test message; with semicolon"
+            "##vso[task.logissue type=warning;sourcepath=file%3Bwith%3Bsemicolons.md;linenumber=1;columnnumber=1;code=MD%3B001]Test message; with semicolon"
         );
     }
 
@@ -355,6 +402,48 @@ mod tests {
         assert_eq!(
             output,
             "##vso[task.logissue type=warning;sourcepath=test.md;linenumber=1;columnnumber=1;code=MD001]Message with [brackets] and ]unmatched"
+        );
+    }
+
+    #[test]
+    fn test_escape_property_special_characters() {
+        let formatter = AzureFormatter::new();
+        let warnings = vec![LintWarning {
+            line: 2,
+            column: 4,
+            end_line: 2,
+            end_column: 8,
+            rule_name: Some("MD[1];50%".to_string()),
+            message: "Check".to_string(),
+            severity: Severity::Error,
+            fix: None,
+        }];
+
+        let output = formatter.format_warnings(&warnings, "dir/a;b]c%20d\r\ne.md");
+        assert_eq!(
+            output,
+            "##vso[task.logissue type=error;sourcepath=dir/a%3Bb%5Dc%AZP2520d%0D%0Ae.md;linenumber=2;columnnumber=4;code=MD[1%5D%3B50%AZP25]Check"
+        );
+    }
+
+    #[test]
+    fn test_escape_message_percent_and_crlf() {
+        let formatter = AzureFormatter::new();
+        let warnings = vec![LintWarning {
+            line: 3,
+            column: 1,
+            end_line: 3,
+            end_column: 10,
+            rule_name: Some("MD034".to_string()),
+            message: "URL https://example.com/a%20b;c]d\r\nline2".to_string(),
+            severity: Severity::Warning,
+            fix: None,
+        }];
+
+        let output = formatter.format_warnings(&warnings, "doc.md");
+        assert_eq!(
+            output,
+            "##vso[task.logissue type=warning;sourcepath=doc.md;linenumber=3;columnnumber=1;code=MD034]URL https://example.com/a%AZP2520b;c]d%0D%0Aline2"
         );
     }
 }

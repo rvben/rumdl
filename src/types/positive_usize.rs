@@ -7,7 +7,7 @@ use std::fmt;
 /// This type enforces that constraint at deserialization time, preventing invalid configs
 /// like "0 spaces per tab" or "0 character line length".
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, schemars::JsonSchema)]
-pub struct PositiveUsize(usize);
+pub struct PositiveUsize(#[schemars(range(min = 1))] usize);
 
 impl PositiveUsize {
     /// Create a new PositiveUsize, validating it's at least 1.

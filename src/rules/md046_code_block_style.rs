@@ -64,6 +64,15 @@ pub struct MD046CodeBlockStyle {
 }
 
 impl MD046CodeBlockStyle {
+    /// Style required by the flavor before any document-specific detection.
+    pub fn required_style(flavor: crate::config::MarkdownFlavor) -> Option<CodeBlockStyle> {
+        matches!(
+            flavor,
+            crate::config::MarkdownFlavor::MDG | crate::config::MarkdownFlavor::MDX
+        )
+        .then_some(CodeBlockStyle::Fenced)
+    }
+
     /// The fence `fix` opens when it converts an indented block.
     const FENCE: &'static str = "```";
 
@@ -881,9 +890,9 @@ impl MD046CodeBlockStyle {
         ctx: &crate::lint_context::LintContext,
         detect: impl FnOnce() -> CodeBlockStyle,
     ) -> CodeBlockStyle {
-        if ctx.flavor == crate::config::MarkdownFlavor::MDG {
+        if let Some(style) = Self::required_style(ctx.flavor) {
             self.warn_once_about_overridden_style();
-            return CodeBlockStyle::Fenced;
+            return style;
         }
 
         let ambiguity_limit = crate::rules::code_fence_utils::fence_ambiguity_limit(ctx);

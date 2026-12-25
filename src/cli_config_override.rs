@@ -193,6 +193,37 @@ pub fn apply_inline_overrides(sourced: &mut SourcedConfig, overrides: &[toml::Ta
             apply_top_level_entry(sourced, top_key, top_value, registry);
         }
     }
+    update_rule_list_conflicts(sourced);
+}
+
+/// Bring the conflicts recorded while merging the config files in line with the
+/// overrides, so that validation describes the lists as they now stand.
+fn update_rule_list_conflicts(sourced: &mut SourcedConfig) {
+    let global = &mut sourced.global;
+    // An override that replaces either list settles what one file said in both.
+    if global.enable.source == ConfigSource::Cli || global.disable.source == ConfigSource::Cli {
+        global.enabled_and_disabled.clear();
+    }
+    // Validation judges these against the final `disable`, so recording a rule
+    // that nothing cancels is harmless.
+    if global.extend_enable.source == ConfigSource::Cli {
+        global.extended_over_disable_all = global
+            .extend_enable
+            .value
+            .iter()
+            .filter(|name| rumdl_lib::config::is_valid_rule_name(name))
+            .cloned()
+            .collect();
+    }
+    for (name, rule) in &sourced.rules {
+        let enabled_here = rule
+            .values
+            .get("enabled")
+            .is_some_and(|enabled| enabled.source == ConfigSource::Cli);
+        if enabled_here && !global.sections_over_disable_all.contains(name) {
+            global.sections_over_disable_all.push(name.clone());
+        }
+    }
 }
 
 fn apply_top_level_entry(
@@ -207,6 +238,14 @@ fn apply_top_level_entry(
             for (gk, gv) in globals {
                 apply_global_override(sourced, gk, gv);
             }
+        } else {
+            report_unusable_override(
+                sourced,
+                format!(
+                    "--config: expected a table for '{top_key}', got {}. The global settings were left as configured.",
+                    toml_value_kind(top_value)
+                ),
+            );
         }
         return;
     }
@@ -379,7 +418,6 @@ fn apply_per_file_ignores_override(sourced: &mut SourcedConfig, opts: &toml::Tab
 /// override installs are the only ones there are to match.
 fn apply_per_file_flavor_override(sourced: &mut SourcedConfig, opts: &toml::Table) {
     use rumdl_lib::config::MarkdownFlavor;
-    use serde::Deserialize;
 
     let mut map = indexmap::IndexMap::new();
 
@@ -394,7 +432,7 @@ fn apply_per_file_flavor_override(sourced: &mut SourcedConfig, opts: &toml::Tabl
             );
             continue;
         };
-        match MarkdownFlavor::deserialize(toml::Value::String(flavor_str.clone())) {
+        match flavor_str.parse::<MarkdownFlavor>() {
             Ok(flavor) => {
                 map.insert(pattern.clone(), flavor);
             }
@@ -414,6 +452,9 @@ fn apply_per_file_flavor_override(sourced: &mut SourcedConfig, opts: &toml::Tabl
 }
 
 fn apply_rule_override(sourced: &mut SourcedConfig, canonical_rule: &str, opts: &toml::Table) {
+    use rumdl_lib::rule::Severity;
+    use serde::Deserialize;
+
     let entry = sourced
         .rules
         .entry(canonical_rule.to_string())
@@ -421,6 +462,17 @@ fn apply_rule_override(sourced: &mut SourcedConfig, canonical_rule: &str, opts: 
 
     for (opt_key, opt_value) in opts {
         let canonical_opt = canonical_option_key(canonical_rule, opt_key);
+        // Severity belongs to the rule itself. Its option map is flattened
+        // beside this field during serialization.
+        if canonical_opt.eq_ignore_ascii_case("severity") {
+            match Severity::deserialize(opt_value.clone()) {
+                Ok(severity) => entry.severity = Some(SourcedValue::new(severity, ConfigSource::Cli)),
+                Err(_) => sourced.discovery_warnings.push(format!(
+                    "--config: expected error, warning or info for {canonical_rule}.severity. The setting was left as configured."
+                )),
+            }
+            continue;
+        }
 
         // Remove any other variants of this option that might already be
         // present (e.g. `line-length` when overriding `line_length`).
@@ -490,6 +542,47 @@ mod tests {
         let mut sourced = SourcedConfig::default();
         apply_inline_overrides(&mut sourced, &[parse(snippet)]);
         sourced
+    }
+
+    /// Validation warnings for a config file with the overrides applied to it.
+    fn warnings_after(file: &str, overrides: &[&str]) -> Vec<String> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rumdl.toml");
+        std::fs::write(&path, file).unwrap();
+        let mut sourced = SourcedConfig::load_with_discovery(path.to_str(), None, true).unwrap();
+        let tables: Vec<_> = overrides.iter().map(|snippet| parse(snippet)).collect();
+        apply_inline_overrides(&mut sourced, &tables);
+        rumdl_lib::config::validate_config_sourced(&sourced, default_registry())
+            .into_iter()
+            .map(|warning| warning.message)
+            .collect()
+    }
+
+    #[test]
+    fn rule_list_conflicts_follow_the_overridden_lists() {
+        let both = "[global]\nenable = ['MD004']\ndisable = ['MD004']\n";
+        assert_eq!(warnings_after(both, &[]).len(), 1, "control");
+        assert_eq!(warnings_after(both, &["line-length = 100"]).len(), 1);
+        assert!(warnings_after(both, &["enable = ['MD010']"]).is_empty());
+        assert!(warnings_after(both, &["global.disable = []"]).is_empty());
+
+        let cancelled = "[global]\ndisable = ['ALL']\nextend-enable = ['MD004']\n";
+        assert_eq!(warnings_after(cancelled, &[]).len(), 1, "control");
+        assert!(warnings_after(cancelled, &["disable = []"]).is_empty());
+        assert!(warnings_after(cancelled, &["extend-enable = []"]).is_empty());
+
+        let nothing = "[global]\ndisable = ['ALL']\n";
+        for (snippet, expected) in [
+            ("extend-enable = ['ul-style']", "global.extend-enable has no effect"),
+            ("MD004.enabled = true", "MD004.enabled = true has no effect"),
+        ] {
+            let warnings = warnings_after(nothing, &[snippet]);
+            assert!(
+                warnings.len() == 1 && warnings[0].starts_with(expected),
+                "{snippet}: {warnings:?}"
+            );
+        }
+        assert!(warnings_after(nothing, &["MD004.enabled = false"]).is_empty());
     }
 
     #[test]

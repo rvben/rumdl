@@ -43,6 +43,18 @@ fn export_preserves_raw_ranges_and_context_in_nested_code() {
 }
 
 #[test]
+fn a_comment_in_a_highlight_shortcode_is_no_heading() {
+    let source = "# Setup\n\n{{< highlight bash >}}\n# Install\n{{< /highlight >}}\n\nRun `make`.\n";
+    let doc = export("guide.md", source).unwrap();
+    assert_eq!(doc.source, source);
+    let headings: Vec<_> = doc.nodes.iter().filter(|n| n.kind == "heading").collect();
+    assert_eq!(headings.len(), 1);
+    let span = doc.nodes.iter().find(|n| n.kind == "code_span").unwrap();
+    assert_eq!(&source[span.range[0]..span.range[1]], "`make`");
+    assert_eq!(span.heading_path.len(), 1);
+}
+
+#[test]
 fn unclosed_fences_and_multibyte_inline_ranges_are_original_bytes() {
     let source = "café 😀 `python run.py`\r\n\r\n~~~bash\r\npython x.py";
     let doc = export("guide.md", source).unwrap();

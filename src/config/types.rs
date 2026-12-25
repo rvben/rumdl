@@ -69,6 +69,7 @@ pub struct Config {
     pub cli2_ignores: Vec<super::Cli2Ignore>,
 
     /// Per-file rule ignores: maps file patterns to lists of rules to ignore.
+    /// The keyword "ALL" ignores every rule.
     /// Patterns are relative to the project root; a leading `~/` expands to the
     /// home directory and absolute paths are matched as written.
     ///
@@ -134,6 +135,12 @@ pub struct Config {
     #[serde(skip)]
     pub project_root: Option<std::path::PathBuf>,
 
+    /// The root of a discovered markdownlint config: the nearest `.git` above
+    /// the config file, else its directory. Discovery leaves `project_root`
+    /// unset for such a config (CLI2 semantics), and MD102 anchors its globs here.
+    #[serde(skip)]
+    pub markdownlint_root: Option<std::path::PathBuf>,
+
     #[serde(skip)]
     #[schemars(skip)]
     pub(super) per_file_ignores_cache: Arc<OnceLock<PerFileIgnoreCache>>,
@@ -198,6 +205,7 @@ impl PartialEq for Config {
             && self.code_block_tools == other.code_block_tools
             && self.rules == other.rules
             && self.project_root == other.project_root
+            && self.markdownlint_root == other.markdownlint_root
     }
 }
 
@@ -391,7 +399,9 @@ impl Config {
     }
 
     /// Get the set of rules that should be ignored for a specific file based on per-file-ignores configuration
-    /// Returns a HashSet of rule names (uppercase, e.g., "MD033") that match the given file path
+    /// Returns a HashSet of rule names (uppercase, e.g., "MD033") that match the given file path.
+    /// The keyword "ALL" gives the name of every built-in rule and "ALL" itself. A set
+    /// that holds "ALL" covers every rule, including a caller's own.
     pub fn get_ignored_rules_for_file(&self, file_path: &Path) -> HashSet<String> {
         let mut ignored_rules = HashSet::new();
 
@@ -611,14 +621,24 @@ impl Config {
         for (rule_name, json_override) in overrides {
             // Get or create the rule config entry
             let rule_config = merged.rules.entry(rule_name.clone()).or_default();
+            // The values that the document writes, keyed as the rule's config keys them.
+            let mut written = RuleConfig::default();
 
             // Merge JSON values into the rule's config
             if let Some(obj) = json_override.as_object() {
                 for (key, value) in obj {
                     if let Some(toml_value) = json_to_toml(value) {
-                        rule_config.set_option(rule_name, &key.replace('_', "-"), toml_value);
+                        let key = key.replace('_', "-");
+                        written.set_option(rule_name, &key, toml_value.clone());
+                        rule_config.set_option(rule_name, &key, toml_value);
                     }
                 }
+            }
+
+            // A section that holds only values the document writes holds no
+            // value from an `extends` target, so a message can quote it.
+            if rule_config.values.keys().all(|key| written.values.contains_key(key)) {
+                merged.withheld_rule_values.remove(rule_name);
             }
         }
 
@@ -765,6 +785,15 @@ pub(super) fn json_to_toml(json: &serde_json::Value) -> Option<toml::Value> {
     }
 }
 
+/// The keyword that stands for every rule in a list of rule names.
+const ALL_RULES: &str = "ALL";
+
+/// Whether `ignored`, the result of [`Config::get_ignored_rules_for_file`], covers the
+/// rule called `name`. "ALL" covers every rule, including one rumdl does not know.
+pub(crate) fn ignores_rule(ignored: &HashSet<String>, name: &str) -> bool {
+    ignored.contains(name) || ignored.contains(ALL_RULES)
+}
+
 impl PerFileIgnoreCache {
     fn new(per_file_ignores: &BTreeMap<String, Vec<String>>) -> Self {
         let mut builder = GlobSetBuilder::new();
@@ -781,12 +810,15 @@ impl PerFileIgnoreCache {
                 // has reached this cache directly from a few code paths
                 // historically, so we re-canonicalize here to keep the cache
                 // sound regardless of caller discipline.
-                rules.push(
-                    rules_list
-                        .iter()
-                        .map(|rule| super::registry::resolve_rule_name(rule))
-                        .collect(),
-                );
+                let mut names: Vec<String> = rules_list
+                    .iter()
+                    .map(|rule| super::registry::resolve_rule_name(rule))
+                    .collect();
+                if rules_list.iter().any(|rule| rule.eq_ignore_ascii_case(ALL_RULES)) {
+                    names.extend(super::registry::default_registry().rule_names());
+                    names.push(ALL_RULES.to_string());
+                }
+                rules.push(names);
             } else {
                 log::warn!("Invalid glob pattern in per-file-ignores: {pattern}");
             }
@@ -865,8 +897,9 @@ pub struct GlobalConfig {
     #[serde(default, alias = "line_length")]
     pub line_length: LineLength,
 
-    /// Output format for linting results (e.g., "text", "json", "pylint", etc.)
+    /// Output format for linting results, in any case.
     #[serde(skip_serializing_if = "Option::is_none", alias = "output_format")]
+    #[schemars(extend("default" = "text"))]
     pub output_format: Option<String>,
 
     /// Rules allowed to apply automatic fixes. An empty list allows all otherwise eligible fixes.
@@ -894,7 +927,8 @@ pub struct GlobalConfig {
 
     /// Directory to store cache files (default: .rumdl_cache).
     /// A leading `~/` expands to the home directory; a relative path resolves
-    /// against the project root.
+    /// against the project root. A project's configuration can only name a
+    /// directory inside the project; user configuration can name any.
     /// Can also be set via --cache-dir CLI flag or RUMDL_CACHE_DIR environment variable
     #[serde(default, alias = "cache_dir", skip_serializing_if = "Option::is_none")]
     pub cache_dir: Option<String>,
@@ -904,11 +938,13 @@ pub struct GlobalConfig {
     #[serde(default = "default_true")]
     pub cache: bool,
 
-    /// Additional rules to enable on top of the base set (additive)
+    /// Additional rules to enable on top of the base set (additive).
+    /// The keyword "ALL" enables every rule, opt-in rules included.
     #[serde(default, alias = "extend_enable")]
     pub extend_enable: Vec<String>,
 
-    /// Additional rules to disable on top of the base set (additive)
+    /// Additional rules to disable on top of the base set (additive).
+    /// The keyword "ALL" disables every rule.
     #[serde(default, alias = "extend_disable")]
     pub extend_disable: Vec<String>,
 

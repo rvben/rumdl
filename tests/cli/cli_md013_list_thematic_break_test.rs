@@ -210,33 +210,33 @@ fn md013_reflow_keeps_text_after_a_block_in_a_task_item_a_paragraph() {
     let cases = [
         (
             "- [x] Text that is long enough to need wrapping here\n  * * *\n  tail\n",
-            "- [x] Text that is long enough to\n  need wrapping here\n  * * *\n  tail\n",
+            "- [x] Text that is long enough\n  to need wrapping here\n  * * *\n  tail\n",
         ),
         (
             "- [x] Text that is long enough to need wrapping here\n  # Head\n  tail\n",
-            "- [x] Text that is long enough to\n  need wrapping here\n  # Head\n  tail\n",
+            "- [x] Text that is long enough\n  to need wrapping here\n  # Head\n  tail\n",
         ),
         (
             "- [x] Text that is long enough to need wrapping here\n  ```\n  code\n  ```\n  tail\n",
-            "- [x] Text that is long enough to\n  need wrapping here\n  ```\n  code\n  ```\n  tail\n",
+            "- [x] Text that is long enough\n  to need wrapping here\n  ```\n  code\n  ```\n  tail\n",
         ),
         (
             "1. [x] Text that is long enough to need wrapping here\n   ***\n   tail\n",
-            "1. [x] Text that is long enough to\n   need wrapping here\n   ***\n   tail\n",
+            "1. [x] Text that is long\n   enough to need wrapping\n   here\n   ***\n   tail\n",
         ),
         // A semantic line after the break is such text as well.
         (
             "- [x] Text that is long enough to need wrapping here\n  * * *\n  NOTE: words here\n",
-            "- [x] Text that is long enough to\n  need wrapping here\n  * * *\n  NOTE: words here\n",
+            "- [x] Text that is long enough\n  to need wrapping here\n  * * *\n  NOTE: words here\n",
         ),
         // A wide marker keeps its spacing, which is where the item's blocks sit.
         (
             "-   [x] One two three four five six seven eight nine ten.\n    # Head\n    tail words go here and on and on\n",
-            "-   [x] One two three four five\n    six seven eight nine ten.\n    # Head\n    tail words go here and on\n    and on\n",
+            "-   [x] One two three four\n    five six seven eight nine\n    ten.\n    # Head\n    tail words go here and on\n    and on\n",
         ),
         (
             "1.  [x] One two three four five six seven eight nine ten.\n    # Head\n    tail words go here and on and on\n",
-            "1.  [x] One two three four five\n    six seven eight nine ten.\n    # Head\n    tail words go here and on\n    and on\n",
+            "1.  [x] One two three four\n    five six seven eight nine\n    ten.\n    # Head\n    tail words go here and on\n    and on\n",
         ),
         // With one paragraph only, its lines align under the checkbox text.
         (
@@ -317,7 +317,7 @@ fn md013_reflow_keeps_a_deep_line_of_a_task_item_as_written() {
         // Literal stars, which would be a break four columns to the left.
         (
             "- [x] Text that is long enough to need wrapping here\n  # Head\n  | x |\n      ***\n",
-            "- [x] Text that is long enough to\n  need wrapping here\n  # Head\n  | x |\n      ***\n",
+            "- [x] Text that is long enough\n  to need wrapping here\n  # Head\n  | x |\n      ***\n",
         ),
         // A pipe-bordered line no table holds leaves the paragraph open too.
         (
@@ -403,7 +403,7 @@ fn md013_reflow_keeps_a_paragraph_after_a_task_item_outside_the_list() {
     let cases = [
         (
             "-   [x] Text that is long enough to need wrapping here\n\n  tail\n",
-            "-   [x] Text that is long enough\n    to need wrapping here\n\n  tail\n",
+            "-   [x] Text that is long\n    enough to need wrapping\n    here\n\n  tail\n",
         ),
         // At the margin the paragraph is outside either way, and the marker
         // takes its normal spacing.
@@ -471,4 +471,160 @@ fn md013_reflow_joins_a_marker_run_ending_in_a_no_break_space() {
         "- Text that is long enough to\n  need wrapping here __ __ __\u{a0}\n"
     );
     assert_eq!(blocks(&fixed), blocks(source));
+}
+
+const NORMALIZE_80: &str = "[MD013]\nreflow = true\nreflow-mode = \"normalize\"\n";
+
+/// Whether `rumdl check` reports MD013 for `content` under `config`.
+fn md013_warnings(config: &str, content: &str) -> String {
+    let dir = tempdir().unwrap();
+    let file = dir.path().join("doc.md");
+    let config_file = dir.path().join(".rumdl.toml");
+    fs::write(&file, content).unwrap();
+    fs::write(&config_file, config).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_rumdl"))
+        .args(["check", "--no-cache", "--enable", "MD013", "--config"])
+        .arg(&config_file)
+        .arg(&file)
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter(|line| line.contains("MD013"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+const TASK_PROSE: &str = "Given a request missing first name, last name, username, or password, when the request is submitted, then the request is rejected with an error response:";
+
+/// A task item that fits and owns a nested code block is already normalized,
+/// and one that does not fit is wrapped so that no line passes the limit.
+#[test]
+fn md013_normalize_fits_a_task_item_that_holds_a_code_block() {
+    let fitting = "- [ ] Given a request missing first name, last name, username, or password, when\n      the request is submitted, then the request is rejected with an error\n      response:\n\n    ```json\n    {}\n    ```\n";
+    assert_eq!(
+        md013_warnings(NORMALIZE_80, fitting),
+        "",
+        "an item that fits is flagged"
+    );
+    assert_eq!(fmt(NORMALIZE_80, "MD013", fitting), fitting);
+
+    // The same item hand-wrapped at two columns is rewritten to fit.
+    let narrow = "- [ ] Given a request missing first name, last name, username, or password, when the\n  request is submitted, then the request is rejected with an error response:\n\n    ```json\n    {}\n    ```\n";
+    assert!(md013_warnings(NORMALIZE_80, narrow).contains("MD013"));
+    assert_eq!(fmt(NORMALIZE_80, "MD013", narrow), fitting);
+}
+
+/// Whatever follows the paragraph of a task item, the wrapped first line, which
+/// carries the checkbox, stays within the limit and the item keeps its structure.
+#[test]
+fn md013_normalize_never_overflows_the_first_line_of_a_task_item() {
+    let tails = [
+        "\n    ```json\n    {}\n    ```\n",
+        "\n  ```json\n  {}\n  ```\n",
+        "\n  | a | b |\n  |---|---|\n  | 1 | 2 |\n",
+        "  - sub\n",
+        "\n  <div>\n  x\n  </div>\n",
+        "\n  second paragraph here.\n",
+        "\n  # Head\n",
+    ];
+    for marker in ["- [ ] ", "* [x] ", "+ [X] ", "-   [ ] "] {
+        for tail in tails {
+            let source = format!("{marker}{TASK_PROSE}\n{tail}");
+            let fixed = fmt(NORMALIZE_80, "MD013", &source);
+            for line in fixed.lines() {
+                assert!(
+                    line.chars().count() <= 80,
+                    "overlong {line:?} for {source:?} -> {fixed:?}"
+                );
+            }
+            assert_eq!(
+                blocks(&fixed),
+                blocks(&source),
+                "structure changed for {source:?}: {fixed:?}"
+            );
+            assert_eq!(md013_warnings(NORMALIZE_80, &fixed), "", "still flagged for {source:?}");
+        }
+    }
+    for tail in ["\n   ```json\n   {}\n   ```\n", "   - sub\n"] {
+        let source = format!("1. [ ] {TASK_PROSE}\n{tail}");
+        let fixed = fmt(NORMALIZE_80, "MD013", &source);
+        assert!(fixed.lines().all(|line| line.chars().count() <= 80), "{fixed:?}");
+        assert_eq!(blocks(&fixed), blocks(&source), "structure changed for {source:?}");
+    }
+}
+
+/// The wrapped shapes that differ by their continuation column.
+#[test]
+fn md013_normalize_task_item_wrap_shapes() {
+    let cases = [
+        // Code blocks keep their own column; the paragraph aligns under the checkbox text.
+        (
+            format!("* [x] {TASK_PROSE}\n\n    ```json\n    {{}}\n    ```\n"),
+            "* [x] Given a request missing first name, last name, username, or password, when\n      the request is submitted, then the request is rejected with an error\n      response:\n\n    ```json\n    {}\n    ```\n",
+        ),
+        // A padded marker keeps its column, so the paragraph stays at the item's content.
+        (
+            format!("-   [ ] {TASK_PROSE}\n\n    ```json\n    {{}}\n    ```\n"),
+            "-   [ ] Given a request missing first name, last name, username, or password,\n    when the request is submitted, then the request is rejected with an error\n    response:\n\n    ```json\n    {}\n    ```\n",
+        ),
+        // An ordered marker is one column wider.
+        (
+            format!("1. [ ] {TASK_PROSE}\n\n   ```json\n   {{}}\n   ```\n"),
+            "1. [ ] Given a request missing first name, last name, username, or password,\n       when the request is submitted, then the request is rejected with an error\n       response:\n\n   ```json\n   {}\n   ```\n",
+        ),
+    ];
+    for (source, expected) in cases {
+        assert_eq!(fmt(NORMALIZE_80, "MD013", &source), expected, "for {source:?}");
+    }
+}
+
+/// An item without a checkbox is untouched by the width handling.
+#[test]
+fn md013_normalize_plain_item_with_a_code_block_keeps_its_wrap() {
+    let source = format!("- {TASK_PROSE}\n\n  ```json\n  {{}}\n  ```\n");
+    let expected = "- Given a request missing first name, last name, username, or password, when the\n  request is submitted, then the request is rejected with an error response:\n\n  ```json\n  {}\n  ```\n";
+    assert_eq!(fmt(NORMALIZE_80, "MD013", &source), expected);
+}
+
+/// The first line of a task item that cannot hold the marker's extra width
+/// still fits, in every mode that wraps a sentence by width.
+#[test]
+fn md013_task_item_first_line_fits_in_every_wrapping_mode() {
+    for mode in ["default", "normalize", "semantic-line-breaks"] {
+        let config = format!("[MD013]\nreflow = true\nline-length = 40\nreflow-mode = \"{mode}\"\n");
+        let source = "- [ ] Alpha beta gamma delta epsilon zeta eta theta iota.\n\n  ```\n  x\n  ```\n";
+        let fixed = fmt(&config, "MD013", source);
+        for line in fixed.lines() {
+            assert!(line.chars().count() <= 40, "overlong {line:?} in {mode}: {fixed:?}");
+        }
+        assert_eq!(blocks(&fixed), blocks(source), "structure changed in {mode}");
+    }
+}
+
+/// The first line of a padded task item lands exactly on the limit, one more
+/// column wraps, and a continuation line may reach the limit too.
+#[test]
+fn md013_normalize_task_item_first_line_boundary() {
+    let config = "[MD013]\nreflow = true\nline-length = 30\n";
+    let code = "\n    ```\n    x\n    ```\n";
+    let cases = [
+        // `-   [ ] ` is 8 columns, so 22 columns of text fill the first line.
+        (
+            format!("-   [ ] aaaaaaaaaaa bbbbbbbbbb ccc dddd\n{code}"),
+            format!("-   [ ] aaaaaaaaaaa bbbbbbbbbb\n    ccc dddd\n{code}"),
+        ),
+        (
+            format!("-   [ ] aaaaaaaaaaa bbbbbbbbbbb ccc dddd\n{code}"),
+            format!("-   [ ] aaaaaaaaaaa\n    bbbbbbbbbbb ccc dddd\n{code}"),
+        ),
+        // A continuation line is 4 + 26 columns, exactly the limit.
+        (
+            format!("-   [ ] aaaaaaaaaaa bbbbbbbbbb ccccccccccc dddddddddddddd e\n{code}"),
+            format!("-   [ ] aaaaaaaaaaa bbbbbbbbbb\n    ccccccccccc dddddddddddddd\n    e\n{code}"),
+        ),
+    ];
+    for (source, expected) in cases {
+        assert_eq!(fmt(config, "MD013", &source), expected, "for {source:?}");
+    }
 }

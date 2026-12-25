@@ -489,7 +489,7 @@ fn test_invalid_per_file_flavor_warning_lists_all_canonical_flavors() {
     let output = Command::new(env!("CARGO_BIN_EXE_rumdl"))
         .current_dir(temp_dir.path())
         .args(["check", "--no-cache", "test.md"])
-        .env("RUST_LOG", "warn")
+        .env_remove("RUST_LOG")
         .output()
         .expect("Failed to execute rumdl");
     let stderr = String::from_utf8_lossy(&output.stderr);

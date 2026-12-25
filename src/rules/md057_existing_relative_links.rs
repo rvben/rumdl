@@ -17,11 +17,12 @@ use std::cell::{LazyCell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::env;
 use std::ffi::{OsStr, OsString};
+use std::marker::PhantomData;
 use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
 use std::sync::LazyLock;
 use std::sync::{Arc, Mutex};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 use unicode_normalization::UnicodeNormalization;
 
 mod link_candidates;
@@ -30,8 +31,8 @@ mod md057_config;
 use crate::utils::mkdocs_config::resolve_docs_dir;
 use crate::utils::obsidian_config::resolve_attachment_folder;
 use crate::utils::project_root::project_root;
-pub(crate) use link_candidates::contribute_link_targets;
-use link_candidates::{CandidateKind, link_candidates};
+use link_candidates::CandidateKind;
+pub(crate) use link_candidates::{contribute_link_targets, link_candidates};
 #[cfg(test)]
 use link_resolver::is_external_url;
 pub use link_resolver::{DocumentLinks, LinkResolution, LinkResolver, TargetOrigin};
@@ -44,18 +45,37 @@ thread_local! {
     /// nor clear each other's answers.
     static FILE_EXISTENCE_CACHE: RefCell<HashMap<PathBuf, bool>> = RefCell::new(HashMap::new());
     // A single check observes each directory once, just as it observes each
-    // target once above. No snapshot survives into another document check.
-    static CHECK_DIRECTORY_LISTINGS: RefCell<Option<HashMap<PathBuf, Arc<DirectoryListing>>>> = const { RefCell::new(None) };
+    // target once above, and once more if it borrowed a listing that could be out
+    // of date. No snapshot survives into another document check.
+    static CHECK_DIRECTORY_LISTINGS: RefCell<Option<HashMap<PathBuf, CheckedListing>>> = const { RefCell::new(None) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many directories this thread has read.
+    static LISTING_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// A directory listing as one check uses it.
+#[derive(Clone)]
+struct CheckedListing {
+    listing: Arc<DirectoryListing>,
+    /// Whether a name missing from the listing is missing from the directory. Not
+    /// so for a listing an earlier check read before the directory [`settled`].
+    conclusive: bool,
 }
 
 struct DirectoryCheck {
-    previous: Option<HashMap<PathBuf, Arc<DirectoryListing>>>,
+    previous: Option<HashMap<PathBuf, CheckedListing>>,
+    /// Keeps the guard on the thread whose view it restores.
+    _not_send: PhantomData<*const ()>,
 }
 
 impl DirectoryCheck {
     fn begin() -> Self {
         Self {
             previous: CHECK_DIRECTORY_LISTINGS.with_borrow_mut(|cache| cache.replace(HashMap::new())),
+            _not_send: PhantomData,
         }
     }
 }
@@ -86,6 +106,34 @@ fn reset_file_existence_cache() {
     FILE_EXISTENCE_CACHE.with_borrow_mut(HashMap::clear);
 }
 
+/// Starts a fresh view of the filesystem for the next link resolutions on this
+/// thread. Then they do not read what an earlier document learned. The view
+/// lasts until the returned guard is dropped.
+///
+/// MD057 `check` calls it, and so must any other code that resolves the links of
+/// a document. Without it, a directory can be read once per link into it. Guards
+/// that overlap must be dropped in the reverse of the order they were made in.
+#[must_use = "the view ends when the guard is dropped"]
+pub fn begin_resolution_scope() -> impl Drop {
+    reset_file_existence_cache();
+    DirectoryCheck::begin()
+}
+
+/// The coarsest step in which a supported filesystem records modification
+/// times: two seconds on FAT.
+const COARSEST_TIMESTAMP_STEP: Duration = Duration::from_secs(2);
+
+/// Whether a directory last modified at `modified` is certain to report another
+/// time once it changes after `now`.
+///
+/// A filesystem records times in steps, so a change right after a read can leave
+/// the directory with the time it had before. A time ahead of `now` comes from a
+/// clock that disagrees with this one, and says nothing about the next change.
+fn settled(modified: SystemTime, now: SystemTime) -> bool {
+    now.duration_since(modified)
+        .is_ok_and(|age| age > COARSEST_TIMESTAMP_STEP)
+}
+
 /// The entry names of one directory, in the spelling the filesystem stores,
 /// together with the moment they were read at.
 struct DirectoryListing {
@@ -93,6 +141,9 @@ struct DirectoryListing {
     /// the directory's metadata could not be read. A lookup keeps this listing
     /// only while the directory still reports this time.
     modified: Option<SystemTime>,
+    /// Whether that time had [`settled`] when the read began. Until then, the
+    /// directory can gain an entry and still report the same time.
+    settled: bool,
     /// Whether the directory could be read in full. One that could not says
     /// nothing about how its entries are spelled.
     listed: bool,
@@ -110,6 +161,8 @@ impl DirectoryListing {
     fn unlisted(modified: Option<SystemTime>) -> Self {
         Self {
             modified,
+            // It accepts every name, so there is no missing one to look up again.
+            settled: true,
             listed: false,
             names: HashSet::new(),
             composed: HashSet::new(),
@@ -117,12 +170,15 @@ impl DirectoryListing {
     }
 
     fn read(directory: &Path) -> Self {
+        #[cfg(test)]
+        LISTING_READS.set(LISTING_READS.get() + 1);
         // The time is taken before the entries are, so a change landing during
         // the read leaves this listing behind the directory's own time and the
         // next lookup reads again.
         let modified = std::fs::metadata(directory)
             .and_then(|metadata| metadata.modified())
             .ok();
+        let settled = modified.is_some_and(|modified| settled(modified, SystemTime::now()));
         let mut names = HashSet::new();
         let mut composed = HashSet::new();
         let Ok(entries) = std::fs::read_dir(directory) else {
@@ -145,6 +201,7 @@ impl DirectoryListing {
         }
         Self {
             modified,
+            settled,
             listed: true,
             names,
             composed,
@@ -175,66 +232,80 @@ impl DirectoryListing {
     }
 }
 
-/// The listing of `directory`, reused for every link naming an entry in it
-/// until the directory's modification time moves.
+/// Whether `directory` holds an entry spelled `name`, for a name the filesystem
+/// already says is there.
 ///
-/// The first lookup in a check stats the directory and keeps a stored listing
-/// only while its recorded time is the one the directory reports, so a directory of many
+/// One listing answers for every link naming an entry in the directory. The first
+/// lookup in a check stats the directory and keeps a stored listing only while its
+/// recorded time is the one the directory reports, so a directory of many
 /// documents linking to their siblings is read once rather than once per
-/// document. Creating, deleting or renaming an entry moves that time on APFS,
-/// ext4 and NTFS, so a process that lints the same tree repeatedly sees the
-/// change at its next lookup. Where the filesystem keeps the time coarsely,
-/// one second on HFS+ and two on FAT, a change inside the same tick as the
-/// read is seen once the directory next changes. A long-lived process holds
-/// one listing per directory its links reach.
+/// document. Creating, deleting or renaming an entry moves that time on APFS, ext4
+/// and NTFS, so a process that lints the same tree repeatedly sees the change at
+/// its next lookup.
+///
+/// The time moves in steps, so an entry created right after the read can leave it
+/// where it was. A name missing from a listing that could be out of date in this
+/// way is looked up in a new one, at most once per directory in a check. Names
+/// that are found cause no further read, so a directory of files written moments
+/// ago is not read again for each document in it. A long-lived process holds one
+/// listing per directory its links reach.
 ///
 /// The read happens with no lock held, so one slow directory does not stop
 /// other threads answering from the cache. Two threads reaching the same
 /// directory both read it and store the same names.
-fn directory_listing(directory: &Path) -> Arc<DirectoryListing> {
-    if let Some(listing) =
-        CHECK_DIRECTORY_LISTINGS.with_borrow(|cache| cache.as_ref().and_then(|cache| cache.get(directory).cloned()))
-    {
-        return listing;
-    }
-    let listing = fresh_directory_listing(directory);
-    CHECK_DIRECTORY_LISTINGS.with_borrow_mut(|cache| {
-        if let Some(cache) = cache {
-            cache.insert(directory.to_path_buf(), Arc::clone(&listing));
-        }
-    });
-    listing
+fn directory_holds(directory: &Path, name: &OsStr) -> bool {
+    let known =
+        CHECK_DIRECTORY_LISTINGS.with_borrow(|cache| cache.as_ref().and_then(|cache| cache.get(directory).cloned()));
+    let checked = known.unwrap_or_else(|| remember_for_check(directory, current_listing(directory)));
+    checked.listing.holds(name)
+        || (!checked.conclusive
+            && remember_for_check(directory, read_listing(directory))
+                .listing
+                .holds(name))
 }
 
-fn fresh_directory_listing(directory: &Path) -> Arc<DirectoryListing> {
-    let Ok(modified) = std::fs::metadata(directory).and_then(|metadata| metadata.modified()) else {
-        // With no time to compare against, a stored listing cannot be told
-        // from one the directory has outgrown.
-        return Arc::new(DirectoryListing::read(directory));
-    };
-    match DIRECTORY_LISTING_CACHE.lock() {
-        Ok(cache) => {
-            if let Some(listing) = cache.get(directory)
-                && listing.modified == Some(modified)
-            {
-                return Arc::clone(listing);
-            }
+fn remember_for_check(directory: &Path, checked: CheckedListing) -> CheckedListing {
+    CHECK_DIRECTORY_LISTINGS.with_borrow_mut(|cache| {
+        if let Some(cache) = cache {
+            cache.insert(directory.to_path_buf(), checked.clone());
         }
-        Err(_) => return Arc::new(DirectoryListing::read(directory)), // Fallback to an uncached listing on mutex poison
+    });
+    checked
+}
+
+/// The stored listing of `directory` while its time stands, or a new one.
+fn current_listing(directory: &Path) -> CheckedListing {
+    // With no time to compare against, a stored listing cannot be told from one
+    // the directory has outgrown.
+    if let Ok(modified) = std::fs::metadata(directory).and_then(|metadata| metadata.modified())
+        && let Ok(cache) = DIRECTORY_LISTING_CACHE.lock()
+        && let Some(listing) = cache.get(directory)
+        && listing.modified == Some(modified)
+    {
+        return CheckedListing {
+            conclusive: listing.settled,
+            listing: Arc::clone(listing),
+        };
     }
+    read_listing(directory)
+}
+
+/// Reads `directory` and stores the listing for later checks.
+///
+/// Two threads that raced on an unchanged directory store the same names. If the
+/// directory changed between their reads, the slower thread can store the older
+/// listing over the newer one. The next lookup then finds a time that no longer
+/// matches, or a listing that has not settled, and reads again where it matters.
+fn read_listing(directory: &Path) -> CheckedListing {
     let listing = Arc::new(DirectoryListing::read(directory));
-    match DIRECTORY_LISTING_CACHE.lock() {
-        Ok(mut cache) => {
-            // Two threads that raced on an unchanged directory store the same
-            // names. If the directory changed between their reads, the slower
-            // thread can store the older listing over the newer one; the next
-            // lookup's stat then finds a time that no longer matches and reads
-            // again, so a stale insert costs one extra read and never a wrong
-            // answer.
-            cache.insert(directory.to_path_buf(), Arc::clone(&listing));
-            listing
-        }
-        Err(_) => listing, // Fallback to an uncached listing on mutex poison
+    if listing.modified.is_some()
+        && let Ok(mut cache) = DIRECTORY_LISTING_CACHE.lock()
+    {
+        cache.insert(directory.to_path_buf(), Arc::clone(&listing));
+    }
+    CheckedListing {
+        listing,
+        conclusive: true,
     }
 }
 
@@ -288,7 +359,7 @@ fn has_exact_case_components(anchor: &Path, path: &Path) -> bool {
                 }
             }
             Component::Normal(name) => {
-                if !directory_listing(&directory).holds(name) {
+                if !directory_holds(&directory, name) {
                     return false;
                 }
                 directory.push(name);
@@ -1518,6 +1589,7 @@ impl MD057ExistingRelativeLinks {
             return hasher.finalize().to_hex().to_string();
         }
 
+        let _resolution_scope = begin_resolution_scope();
         let explicit_base = self.base_path.lock().ok().and_then(|guard| guard.clone());
         let project_root = explicit_base.clone().unwrap_or_else(|| project_root().to_path_buf());
         // Only a relative destination needs the document's own location, so a
@@ -1801,9 +1873,7 @@ impl Rule for MD057ExistingRelativeLinks {
             return Ok(Vec::new());
         }
 
-        // Reset the filesystem caches for a fresh run
-        reset_file_existence_cache();
-        let _directory_check = DirectoryCheck::begin();
+        let _resolution_scope = begin_resolution_scope();
 
         let mut warnings = Vec::new();
 
@@ -6166,6 +6236,7 @@ mod exact_case_tests {
     fn seed_listing(directory: &Path, modified: SystemTime) {
         let listing = DirectoryListing {
             modified: Some(modified),
+            settled: true,
             listed: true,
             names: HashSet::from([OsString::from("Other.md")]),
             composed: HashSet::new(),
@@ -6193,6 +6264,78 @@ mod exact_case_tests {
             .unwrap();
     }
 
+    #[test]
+    fn test_a_time_vouches_for_a_listing_once_the_clock_has_moved_on() {
+        let modified = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+        let instant = Duration::from_millis(1);
+        for (now, expected) in [
+            (modified - instant, false),
+            (modified, false),
+            (modified + COARSEST_TIMESTAMP_STEP, false),
+            (modified + COARSEST_TIMESTAMP_STEP + instant, true),
+        ] {
+            assert_eq!(settled(modified, now), expected, "{now:?}");
+        }
+    }
+
+    /// A file created in the same clock tick as the read before it leaves the
+    /// directory's modification time where it was, so that time cannot vouch for
+    /// the listing. The directory is dated ahead of the clock to hold it still
+    /// inside the uncertain period however slowly this test runs.
+    #[test]
+    fn test_a_file_created_in_the_same_tick_as_the_read_is_seen() {
+        let temp_dir = tempdir().unwrap();
+        let anchor = temp_dir.path();
+        std::fs::write(anchor.join("README.md"), "# Readme\n").unwrap();
+        std::fs::write(anchor.join("test.md"), "").unwrap();
+        let tick = SystemTime::now() + Duration::from_secs(3600);
+        set_directory_modified(anchor, tick);
+        let read_at = std::fs::metadata(anchor).unwrap().modified().unwrap();
+        let content = "[a](README.md) [b](Another.md)\n";
+
+        let reported = check_as_file(anchor, "test.md", content, MD057Config::default());
+        let messages: Vec<&str> = reported.iter().map(|warning| warning.message.as_str()).collect();
+        assert_eq!(messages, vec!["Relative link 'Another.md' does not exist"], "control");
+
+        std::fs::write(anchor.join("Another.md"), "# Another\n").unwrap();
+        set_directory_modified(anchor, tick);
+        assert_eq!(
+            std::fs::metadata(anchor).unwrap().modified().unwrap(),
+            read_at,
+            "the fixture must report one time for both states of the directory"
+        );
+
+        let accepted = check_as_file(anchor, "test.md", content, MD057Config::default());
+        assert!(accepted.is_empty(), "the new file is seen. Got: {accepted:?}");
+    }
+
+    /// Fingerprinting a document's links reads a directory once, however many of
+    /// them name an entry in another case. Only a filesystem that ignores case
+    /// looks such a name up in a listing.
+    #[cfg(feature = "blake3")]
+    #[test]
+    fn test_a_fingerprint_reads_a_directory_once() {
+        let temp_dir = tempdir().unwrap();
+        let source_file = temp_dir.path().join("test.md");
+        let content = "[a](one.md) [b](two.md) [c](three.md)\n";
+        std::fs::write(&source_file, content).unwrap();
+        for name in ["One.md", "Two.md", "Three.md"] {
+            std::fs::write(temp_dir.path().join(name), "").unwrap();
+        }
+        set_directory_modified(temp_dir.path(), SystemTime::now() + Duration::from_secs(3600));
+        let ignores_case = temp_dir.path().join("one.md").exists();
+
+        let rule = MD057ExistingRelativeLinks::default();
+        let flavor = crate::config::MarkdownFlavor::Standard;
+        let ctx = crate::lint_context::LintContext::new(content, flavor, Some(source_file.clone()));
+        let mut file_index = FileIndex::new();
+        rule.contribute_to_index(&ctx, &mut file_index);
+
+        let before = LISTING_READS.get();
+        rule.link_target_fingerprint(&source_file, flavor, &file_index);
+        assert_eq!(LISTING_READS.get() - before, usize::from(ignores_case));
+    }
+
     /// A listing answers for as long as the directory's modification time
     /// stands, so checking many documents in one directory reads it once; and
     /// it is read again as soon as that time moves, so a file appearing
@@ -6205,7 +6348,7 @@ mod exact_case_tests {
         // The document is written before the time is taken, so the check's own
         // write of it does not move the directory on.
         std::fs::write(anchor.join("test.md"), "").unwrap();
-        let initial_time = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+        let initial_time = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
         set_directory_modified(anchor, initial_time);
         let read_at = std::fs::metadata(anchor).unwrap().modified().unwrap();
         seed_listing(anchor, read_at);
@@ -6220,7 +6363,7 @@ mod exact_case_tests {
         );
 
         std::fs::write(anchor.join("Another.md"), "# Another\n").unwrap();
-        set_directory_modified(anchor, initial_time + std::time::Duration::from_secs(10));
+        set_directory_modified(anchor, initial_time + Duration::from_secs(10));
         assert_ne!(
             std::fs::metadata(anchor).unwrap().modified().unwrap(),
             read_at,

@@ -64,8 +64,58 @@ pub(crate) fn list_item_nesting_level(line: &str, item: &ListItemInfo) -> usize 
 /// it. The tracker keeps consecutive items of both kinds in one block, so this
 /// is decided here for every level, the block's own included.
 pub(crate) fn item_lines_by_list(content: &str, lines: &[LineInfo], block: &ListBlock) -> Vec<Vec<usize>> {
+    lists_in_block(content, lines, block)
+        .into_iter()
+        .map(|list| list.items)
+        .collect()
+}
+
+/// One list inside a block: its item lines, and how many lists enclose it.
+pub(crate) struct BlockList {
+    pub(crate) items: Vec<usize>,
+    /// The lists the list is nested in: 0 for a list that sits in no list item.
+    /// Ordered lists count, so the depth is how deep the list sits in the
+    /// document's list structure, whatever the indentation is written with.
+    pub(crate) depth: usize,
+}
+
+/// The depth of every item line of `blocks` as `(line, depth)`, with the
+/// depth of the list the item belongs to. The blocks are walked as one span, so
+/// a list the tracker put in a block of its own still sees the items around it.
+pub(crate) fn item_depths(content: &str, lines: &[LineInfo], blocks: &[ListBlock]) -> Vec<(usize, usize)> {
+    let (Some(first), Some(last)) = (
+        blocks.iter().map(|b| b.start_line).min(),
+        blocks.iter().map(|b| b.end_line).max(),
+    ) else {
+        return Vec::new();
+    };
+    let mut item_lines: Vec<usize> = blocks.iter().flat_map(|b| b.item_lines.iter().copied()).collect();
+    item_lines.sort_unstable();
+    item_lines.dedup();
+    let span = ListBlock {
+        start_line: first,
+        end_line: last,
+        is_ordered: false,
+        marker: None,
+        blockquote_prefix: String::new(),
+        item_lines,
+        nesting_level: 0,
+        max_marker_width: 0,
+    };
+    lists_in_block(content, lines, &span)
+        .into_iter()
+        .flat_map(|list| {
+            let depth = list.depth;
+            list.items.into_iter().map(move |line| (line, depth))
+        })
+        .collect()
+}
+
+fn lists_in_block(content: &str, lines: &[LineInfo], block: &ListBlock) -> Vec<BlockList> {
     struct OpenList {
         kind: u8,
+        /// Lists open around this one when it opened.
+        depth: usize,
         /// The content column of the list's latest item, measured from the
         /// content of the blockquote the list sits in.
         content_column: usize,
@@ -73,6 +123,10 @@ pub(crate) fn item_lines_by_list(content: &str, lines: &[LineInfo], block: &List
         items: Vec<usize>,
     }
 
+    let finish = |list: OpenList| BlockList {
+        items: list.items,
+        depth: list.depth,
+    };
     // Each open list is nested in the latest item of the list before it (the
     // first sits at the block's own level), so the open lists' latest items
     // are the chain of containers a line has to continue, outermost first.
@@ -82,10 +136,17 @@ pub(crate) fn item_lines_by_list(content: &str, lines: &[LineInfo], block: &List
     // blockquote inside the item. The first item a line does not continue
     // ends every list nested in that item.
     let mut open: Vec<OpenList> = Vec::new();
-    let mut lists: Vec<Vec<usize>> = Vec::new();
+    let mut lists: Vec<BlockList> = Vec::new();
     // Whether the previous line left a paragraph open that the next line
     // could continue lazily, however far left it starts.
     let mut paragraph_open = false;
+    // The line parser keeps an HTML block open across a later list item, but
+    // the item closes the container the block was in, so the lines after it
+    // are no longer HTML. `html_run` is set while counted HTML lines go on;
+    // `html_stale` once an item has cut such a run, until a line outside the
+    // flagged range ends it.
+    let mut html_run = false;
+    let mut html_stale = false;
     for line_num in block.start_line..=block.end_line {
         let Some(info) = line_num.checked_sub(1).and_then(|index| lines.get(index)) else {
             break;
@@ -112,11 +173,11 @@ pub(crate) fn item_lines_by_list(content: &str, lines: &[LineInfo], block: &List
             // as a blockquote there does not carry the list on.
             let mut joins_open_list = false;
             if let Some(index) = open.iter().position(|list| !continues(list)) {
-                lists.extend(open.drain(index + 1..).map(|list| list.items));
+                lists.extend(open.drain(index + 1..).map(finish));
                 let list = &open[index];
                 joins_open_list = quote_depth == list.quote_depth && list.kind == kind;
                 if !joins_open_list {
-                    lists.extend(open.pop().map(|list| list.items));
+                    lists.extend(open.pop().map(finish));
                 }
             }
             match open.last_mut() {
@@ -126,12 +187,15 @@ pub(crate) fn item_lines_by_list(content: &str, lines: &[LineInfo], block: &List
                 }
                 _ => open.push(OpenList {
                     kind,
+                    depth: open.len(),
                     content_column,
                     quote_depth,
                     items: vec![line_num],
                 }),
             }
             paragraph_open = !info.in_table_block && item_opens_paragraph(line, item);
+            html_stale |= html_run;
+            html_run = false;
             continue;
         }
         // A line with nothing after its quote markers, or nothing at all.
@@ -150,14 +214,37 @@ pub(crate) fn item_lines_by_list(content: &str, lines: &[LineInfo], block: &List
             .as_ref()
             .map_or(line, |bq| bq.content.as_str())
             .trim_start();
-        let starts_a_block = info.in_code_block
-            || info.heading.is_some()
-            || info.is_horizontal_rule
-            || info.in_html_block
-            || info.in_table_block
-            || crate::utils::html_block::opens_untagged_html_block(text)
-            || info.in_math_block
-            || info.is_div_marker;
+        // A line indented four or more columns from the container it sits in
+        // (the innermost open item it reaches, else the margin) opens no block,
+        // so right after a paragraph it is that paragraph's lazy continuation
+        // whatever it looks like.
+        let indent_in_container = match open.iter().rev().find(|list| {
+            quote_depth >= list.quote_depth && column_in_quote(line, list.quote_depth) >= list.content_column
+        }) {
+            Some(list) => column_in_quote(line, list.quote_depth) - list.content_column,
+            None => column_in_quote(line, open.first().map_or(0, |list| list.quote_depth).min(quote_depth)),
+        };
+        let lazy_text = paragraph_open && indent_in_container >= 4;
+        if !info.in_html_block {
+            html_stale = false;
+        }
+        // A closing `</pre>`-style tag alone is not an HTML block start that
+        // can interrupt a paragraph; it and the lines the parser groups with
+        // it are the paragraph's lazy text.
+        if info.in_html_block && !html_run && paragraph_open && closes_raw_text_tag(text) {
+            html_stale = true;
+        }
+        let in_html = info.in_html_block && !html_stale;
+        html_run = in_html;
+        let starts_a_block = !lazy_text
+            && (info.in_code_block
+                || info.heading.is_some()
+                || info.is_horizontal_rule
+                || in_html
+                || info.in_table_block
+                || crate::utils::html_block::opens_untagged_html_block(text)
+                || info.in_math_block
+                || info.is_div_marker);
         // A paragraph line directly after another continues that paragraph
         // wherever it sits (lazy continuation), even with fewer quote markers
         // than the item; anything else that starts left of an item's content
@@ -176,13 +263,13 @@ pub(crate) fn item_lines_by_list(content: &str, lines: &[LineInfo], block: &List
             if quote_depth < list.quote_depth {
                 return !paragraph_open || starts_a_block || quoted_content_blank;
             }
-            let interrupts = !paragraph_open || starts_a_block || quote_depth > list.quote_depth;
+            let interrupts = !paragraph_open || starts_a_block || (quote_depth > list.quote_depth && !lazy_text);
             (quote_depth > list.quote_depth || !quoted_content_blank)
                 && interrupts
                 && column_in_quote(line, list.quote_depth) < list.content_column
         };
         if let Some(index) = open.iter().position(ends_item) {
-            lists.extend(open.drain(index..).map(|list| list.items));
+            lists.extend(open.drain(index..).map(finish));
         }
         // A blank line, a block opener and a bare quote marker each leave no
         // paragraph for the next line to continue; any other text is a
@@ -190,9 +277,24 @@ pub(crate) fn item_lines_by_list(content: &str, lines: &[LineInfo], block: &List
         // lazily like an unquoted one.
         paragraph_open = !starts_a_block && !quoted_content_blank;
     }
-    lists.extend(open.into_iter().map(|list| list.items));
-    lists.sort_by_key(|items| items[0]);
+    lists.extend(open.into_iter().map(finish));
+    lists.sort_by_key(|list| list.items[0]);
     lists
+}
+
+/// Whether `text` starts with the closing tag of an element whose opening tag
+/// begins a raw-text HTML block (`</pre>`, `</script>`, `</style>`,
+/// `</textarea>`). Only the opening tag of these starts a block that may
+/// interrupt a paragraph; the closing tag alone is an ordinary line.
+fn closes_raw_text_tag(text: &str) -> bool {
+    let Some(rest) = text.strip_prefix("</") else {
+        return false;
+    };
+    ["pre", "script", "style", "textarea"].iter().any(|name| {
+        rest.get(..name.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(name))
+            && rest[name.len()..].starts_with(|c: char| c == '>' || c.is_ascii_whitespace())
+    })
 }
 
 /// The byte that decides whether two items at one level are in the same list:
