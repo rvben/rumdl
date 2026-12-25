@@ -5,7 +5,9 @@ use std::fs;
 use std::path::Path;
 
 use clap::ValueEnum;
+use indexmap::IndexMap;
 
+use rumdl_lib::config::{ConfigSource, SourcedConfigFragment};
 use rumdl_lib::exit_codes::exit;
 use rumdl_lib::rule::Severity;
 
@@ -30,7 +32,16 @@ pub fn handle_import(file: String, output: Option<String>, format: Format, dry_r
     };
 
     // Convert to rumdl config format
-    let fragment = ml_config.map_to_sourced_rumdl_config_fragment(Some(&file));
+    let mut fragment = ml_config.map_to_sourced_rumdl_config_fragment(Some(&file));
+
+    // The patterns of markdownlint-cli2 do not mean the same as those of `exclude`.
+    if markdownlint_config::read_cli2_ignores(&file)
+        .map_or(true, |ignores| ignores.is_some_and(|list| !list.is_empty()))
+    {
+        fragment.load_warnings.push(format!(
+            "Not importing 'ignores' from {file}: use the 'exclude' setting of rumdl to skip files"
+        ));
+    }
 
     for warning in &fragment.load_warnings {
         eprintln!("{} {warning}", rumdl_lib::utils::warning_label("config warning"));
@@ -75,62 +86,38 @@ pub fn handle_import(file: String, output: Option<String>, format: Format, dry_r
     }
 }
 
-pub(crate) fn generate_toml_output(fragment: &rumdl_lib::config::SourcedConfigFragment, is_pyproject: bool) -> String {
-    let mut output = String::new();
+/// The sections of the rumdl config, in the order in which they are written.
+type Sections = IndexMap<String, IndexMap<String, toml::Value>>;
 
-    // For pyproject.toml, wrap everything in [tool.rumdl]
-    let section_prefix = if is_pyproject { "tool.rumdl." } else { "" };
+fn sections(fragment: &SourcedConfigFragment) -> Sections {
+    let mut sections = Sections::new();
 
-    // Add global settings if any
-    if !fragment.global.enable.value.is_empty()
-        || !fragment.global.disable.value.is_empty()
-        || !fragment.global.exclude.value.is_empty()
-        || !fragment.global.include.value.is_empty()
-        || fragment.global.line_length.value.get() != 80
-    {
-        output.push_str(&format!("[{section_prefix}global]\n"));
-        if !fragment.global.enable.value.is_empty() {
-            output.push_str(&format!("enable = {:?}\n", fragment.global.enable.value));
-        }
-        if !fragment.global.disable.value.is_empty() {
-            output.push_str(&format!("disable = {:?}\n", fragment.global.disable.value));
-        }
-        if !fragment.global.exclude.value.is_empty() {
-            output.push_str(&format!("exclude = {:?}\n", fragment.global.exclude.value));
-        }
-        if !fragment.global.include.value.is_empty() {
-            output.push_str(&format!("include = {:?}\n", fragment.global.include.value));
-        }
-        if fragment.global.line_length.value.get() != 80 {
-            output.push_str(&format!("line_length = {}\n", fragment.global.line_length.value.get()));
-        }
-        output.push('\n');
-    }
-
-    // Add rule-specific settings
-    for (rule_name, rule_config) in &fragment.rules {
-        if !rule_config.values.is_empty() || rule_config.severity.is_some() {
-            let display = fragment
-                .rule_display_names
-                .get(rule_name)
-                .map(String::as_str)
-                .unwrap_or(rule_name);
-            output.push_str(&format!("[{section_prefix}{display}]\n"));
-            if let Some(severity) = &rule_config.severity {
-                output.push_str(&format!("severity = \"{}\"\n", severity_text(severity.value)));
-            }
-            for (key, sourced_value) in &rule_config.values {
-                format_toml_value_line(&mut output, key, &sourced_value.value);
-            }
-            output.push('\n');
+    // An empty list that was set has a meaning of its own: `enable = []` turns every rule off.
+    let lists = [
+        ("enable", &fragment.global.enable),
+        ("disable", &fragment.global.disable),
+    ];
+    for (name, list) in lists {
+        if list.source != ConfigSource::Default {
+            let global = sections.entry("global".to_string()).or_default();
+            global.insert(name.to_string(), list.value.clone().into());
         }
     }
 
-    // Remove trailing blank line, keep exactly one trailing newline
-    let trimmed = output.trim_end_matches('\n');
-    let mut result = trimmed.to_string();
-    result.push('\n');
-    result
+    for (rule, config) in &fragment.rules {
+        let mut section = IndexMap::new();
+        if let Some(severity) = &config.severity {
+            section.insert("severity".to_string(), severity_text(severity.value).into());
+        }
+        for (option, value) in &config.values {
+            section.insert(option.clone(), value.value.clone());
+        }
+        if !section.is_empty() {
+            let name = fragment.rule_display_names.get(rule).unwrap_or(rule);
+            sections.insert(name.clone(), section);
+        }
+    }
+    sections
 }
 
 fn severity_text(severity: Severity) -> &'static str {
@@ -141,138 +128,21 @@ fn severity_text(severity: Severity) -> &'static str {
     }
 }
 
-fn format_toml_value_line(output: &mut String, key: &str, value: &toml::Value) {
-    match value {
-        toml::Value::String(s) => output.push_str(&format!("{key} = \"{s}\"\n")),
-        toml::Value::Integer(i) => output.push_str(&format!("{key} = {i}\n")),
-        toml::Value::Float(f) => output.push_str(&format!("{key} = {f}\n")),
-        toml::Value::Boolean(b) => output.push_str(&format!("{key} = {b}\n")),
-        toml::Value::Array(arr) => {
-            // Format arrays properly for TOML
-            let arr_str = arr
-                .iter()
-                .map(|v| match v {
-                    toml::Value::String(s) => format!("\"{s}\""),
-                    _ => format!("{v}"),
-                })
-                .collect::<Vec<_>>()
-                .join(", ");
-            output.push_str(&format!("{key} = [{arr_str}]\n"));
-        }
-        _ => {
-            // Use proper TOML serialization for complex values
-            if let Ok(toml_str) = toml::to_string_pretty(value) {
-                let clean_value = toml_str.trim();
-                if !clean_value.starts_with('[') {
-                    output.push_str(&format!("{key} = {clean_value}"));
-                } else {
-                    output.push_str(&format!("{key} = {value:?}\n"));
-                }
-            } else {
-                output.push_str(&format!("{key} = {value:?}\n"));
-            }
-        }
-    }
+fn generate_toml_output(fragment: &SourcedConfigFragment, is_pyproject: bool) -> String {
+    let sections = sections(fragment);
+    let output = if is_pyproject {
+        toml::to_string(&IndexMap::from([("tool", IndexMap::from([("rumdl", sections)]))]))
+    } else {
+        toml::to_string(&sections)
+    };
+    output.unwrap_or_else(|e| {
+        eprintln!("{}: Failed to serialize to TOML: {}", "Error".red().bold(), e);
+        exit::tool_error();
+    })
 }
 
-pub(crate) fn generate_json_output(fragment: &rumdl_lib::config::SourcedConfigFragment) -> String {
-    let mut json_config = serde_json::Map::new();
-
-    // Add global settings
-    if !fragment.global.enable.value.is_empty()
-        || !fragment.global.disable.value.is_empty()
-        || !fragment.global.exclude.value.is_empty()
-        || !fragment.global.include.value.is_empty()
-        || fragment.global.line_length.value.get() != 80
-    {
-        let mut global = serde_json::Map::new();
-        if !fragment.global.enable.value.is_empty() {
-            global.insert(
-                "enable".to_string(),
-                serde_json::Value::Array(
-                    fragment
-                        .global
-                        .enable
-                        .value
-                        .iter()
-                        .map(|s| serde_json::Value::String(s.clone()))
-                        .collect(),
-                ),
-            );
-        }
-        if !fragment.global.disable.value.is_empty() {
-            global.insert(
-                "disable".to_string(),
-                serde_json::Value::Array(
-                    fragment
-                        .global
-                        .disable
-                        .value
-                        .iter()
-                        .map(|s| serde_json::Value::String(s.clone()))
-                        .collect(),
-                ),
-            );
-        }
-        if !fragment.global.exclude.value.is_empty() {
-            global.insert(
-                "exclude".to_string(),
-                serde_json::Value::Array(
-                    fragment
-                        .global
-                        .exclude
-                        .value
-                        .iter()
-                        .map(|s| serde_json::Value::String(s.clone()))
-                        .collect(),
-                ),
-            );
-        }
-        if !fragment.global.include.value.is_empty() {
-            global.insert(
-                "include".to_string(),
-                serde_json::Value::Array(
-                    fragment
-                        .global
-                        .include
-                        .value
-                        .iter()
-                        .map(|s| serde_json::Value::String(s.clone()))
-                        .collect(),
-                ),
-            );
-        }
-        if fragment.global.line_length.value.get() != 80 {
-            global.insert(
-                "line_length".to_string(),
-                serde_json::Value::Number(serde_json::Number::from(fragment.global.line_length.value.get())),
-            );
-        }
-        json_config.insert("global".to_string(), serde_json::Value::Object(global));
-    }
-
-    // Add rule-specific settings
-    for (rule_name, rule_config) in &fragment.rules {
-        if !rule_config.values.is_empty() || rule_config.severity.is_some() {
-            let mut rule_obj = serde_json::Map::new();
-            if let Some(severity) = &rule_config.severity {
-                rule_obj.insert("severity".to_string(), severity_text(severity.value).into());
-            }
-            for (key, sourced_value) in &rule_config.values {
-                if let Ok(json_value) = serde_json::to_value(&sourced_value.value) {
-                    rule_obj.insert(key.clone(), json_value);
-                }
-            }
-            let display = fragment
-                .rule_display_names
-                .get(rule_name)
-                .map(String::as_str)
-                .unwrap_or(rule_name);
-            json_config.insert(display.to_string(), serde_json::Value::Object(rule_obj));
-        }
-    }
-
-    let mut json = serde_json::to_string_pretty(&json_config).unwrap_or_else(|e| {
+fn generate_json_output(fragment: &SourcedConfigFragment) -> String {
+    let mut json = serde_json::to_string_pretty(&sections(fragment)).unwrap_or_else(|e| {
         eprintln!("{}: Failed to serialize to JSON: {}", "Error".red().bold(), e);
         exit::tool_error();
     });
@@ -283,7 +153,6 @@ pub(crate) fn generate_json_output(fragment: &rumdl_lib::config::SourcedConfigFr
 #[cfg(test)]
 mod tests {
     use super::*;
-    use indexmap::IndexMap;
     use rumdl_lib::markdownlint_config::MarkdownlintConfig;
 
     #[test]
@@ -448,5 +317,31 @@ mod tests {
         let json: serde_json::Value = serde_json::from_str(&generate_json_output(&fragment)).unwrap();
         assert_eq!(json["global"]["disable"], serde_json::json!(["MD027", "MD028"]));
         assert_eq!(json["MD033"]["allowed-elements"], serde_json::json!(["br"]));
+    }
+
+    #[test]
+    fn a_rule_without_settings_gets_no_section() {
+        let config: MarkdownlintConfig = serde_json::from_str(r#"{"MD013": {}, "MD009": false}"#).unwrap();
+        let fragment = config.map_to_sourced_rumdl_config_fragment(Some("test.json"));
+
+        assert_eq!(
+            generate_toml_output(&fragment, false),
+            "[global]\ndisable = [\"MD009\"]\n"
+        );
+    }
+
+    /// Without the empty list, every rule would be on.
+    #[test]
+    fn default_false_is_imported_as_an_empty_enable_list() {
+        let config: MarkdownlintConfig = serde_json::from_str(r#"{"default": false}"#).unwrap();
+        let fragment = config.map_to_sourced_rumdl_config_fragment(Some("test.json"));
+
+        assert_eq!(generate_toml_output(&fragment, false), "[global]\nenable = []\n");
+        assert_eq!(
+            generate_toml_output(&fragment, true),
+            "[tool.rumdl.global]\nenable = []\n"
+        );
+        let json: serde_json::Value = serde_json::from_str(&generate_json_output(&fragment)).unwrap();
+        assert_eq!(json, serde_json::json!({"global": {"enable": []}}));
     }
 }

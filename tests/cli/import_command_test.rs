@@ -1,5 +1,7 @@
 use assert_cmd::cargo::cargo_bin_cmd;
 use std::fs;
+use std::path::Path;
+use std::process::{Command, Output};
 use tempfile::tempdir;
 
 /// Test that `rumdl import` does not generate a trailing blank line in the output file.
@@ -132,4 +134,113 @@ fn test_import_jsonc_with_comments() {
     cmd.assert()
         .success()
         .stdout(predicates::str::contains("disable = [\"MD013\"]"));
+}
+
+/// Has a problem for MD009 (line 3), MD033 (line 5), MD010 (line 7) and, once `"` counts
+/// as punctuation, MD026 (line 9).
+const DOC: &str = "# Title\n\nTrailing \n\n<b>x</b>\n\nA\ttab\n\n## Say \"x\"\n\nEnd.\n";
+
+fn rumdl(dir: &Path, args: &[&str]) -> Output {
+    let output = Command::new(env!("CARGO_BIN_EXE_rumdl"))
+        .current_dir(dir)
+        .env_remove("RUST_LOG")
+        .args(args)
+        .output()
+        .unwrap();
+    assert_ne!(output.status.code(), Some(2), "{args:?}: {output:?}");
+    output
+}
+
+/// The rules that report a problem in [`DOC`].
+fn rules_that_report(dir: &Path, config: &[&str]) -> Vec<String> {
+    fs::write(dir.join("doc.md"), DOC).unwrap();
+    let mut args = vec!["check", "--no-cache", "--output-format", "json", "doc.md"];
+    args.extend(config);
+    let found: serde_json::Value = serde_json::from_slice(&rumdl(dir, &args).stdout).unwrap();
+    let rules = found.as_array().unwrap().iter();
+    rules
+        .map(|problem| problem["rule"].as_str().unwrap().to_string())
+        .collect()
+}
+
+/// A markdownlint config, and the rules that report a problem in [`DOC`] under it.
+const CONFIGS: &[(&str, &[&str])] = &[
+    ("{}", &["MD009", "MD033", "MD010"]),
+    // Without `default`, a rule is on unless the file turns it off.
+    (r#"{"MD009": false}"#, &["MD033", "MD010"]),
+    (r#"{"default": true, "MD009": {"enabled": false}}"#, &["MD033", "MD010"]),
+    (r#"{"whitespace": false}"#, &["MD033"]),
+    (r#"{"extends": "./base.json", "MD010": false}"#, &["MD009", "MD033"]),
+    // With `default` off, only the rules that the file turns on are.
+    (r#"{"default": false}"#, &[]),
+    (r#"{"default": false, "MD009": false}"#, &[]),
+    (r#"{"default": false, "MD009": {"enabled": false}}"#, &[]),
+    (r#"{"default": false, "MD009": true}"#, &["MD009"]),
+    (r#"{"default": false, "no-hard-tabs": "warning"}"#, &["MD010"]),
+    (r#"{"default": false, "whitespace": true, "MD010": false}"#, &["MD009"]),
+    (r#"{"default": false, "html": {"allowed_elements": ["b"]}}"#, &[]),
+    // Text that has to be escaped, and an option name that has to be quoted.
+    (r#"{"default": false, "MD026": {"punctuation": "\"\\"}}"#, &["MD026"]),
+    (
+        r#"{"default": false, "MD044": {"names": ["\"X\"", "\\T"]}}"#,
+        &["MD044"],
+    ),
+    (
+        r#"{"MD041": {"front_matter_title": "^\\s*title\\s*[:=]"}}"#,
+        &["MD009", "MD033", "MD010"],
+    ),
+    (
+        r#"{"default": false, "MD009": {"an option": 1, "group": {"a": "\"", "b": 2}}}"#,
+        &["MD009"],
+    ),
+];
+
+/// Imports each of [`CONFIGS`] and compares it with its source.
+fn assert_import_keeps_the_meaning(import: &[&str], check: &[&str]) {
+    for (config, expected) in CONFIGS {
+        let source = tempdir().unwrap();
+        fs::write(source.path().join(".markdownlint.json"), config).unwrap();
+        assert_eq!(rules_that_report(source.path(), &[]), *expected, "source: {config}");
+
+        let imported = tempdir().unwrap();
+        fs::write(imported.path().join("source.json"), config).unwrap();
+        let mut args = vec!["import", "source.json"];
+        args.extend(import);
+        assert!(rumdl(imported.path(), &args).status.success(), "{config}");
+        assert_eq!(
+            rules_that_report(imported.path(), check),
+            *expected,
+            "imported with {import:?}: {config}"
+        );
+    }
+}
+
+#[test]
+fn an_import_as_rumdl_toml_keeps_the_meaning() {
+    assert_import_keeps_the_meaning(&[], &[]);
+}
+
+#[test]
+fn an_import_into_pyproject_toml_keeps_the_meaning() {
+    assert_import_keeps_the_meaning(&["--output", "pyproject.toml"], &[]);
+}
+
+/// rumdl skips the files in `ignores` as long as it reads the markdownlint-cli2 file itself.
+#[test]
+fn an_import_reports_ignores_it_leaves_out() {
+    let import = |name: &str, config: &str| {
+        let dir = tempdir().unwrap();
+        fs::write(dir.path().join(name), config).unwrap();
+        let output = rumdl(dir.path(), &["import", "--dry-run", name]);
+        assert!(output.status.success());
+        String::from_utf8(output.stderr).unwrap()
+    };
+    assert_eq!(
+        import(".markdownlint-cli2.jsonc", r#"{"ignores": ["vendor/**"]}"#),
+        "[config warning] Not importing 'ignores' from .markdownlint-cli2.jsonc: use the 'exclude' setting of rumdl \
+         to skip files\n"
+    );
+    assert!(import(".markdownlint-cli2.yaml", "ignores: vendor\n").contains("Not importing 'ignores'"));
+    assert_eq!(import(".markdownlint-cli2.jsonc", r#"{"ignores": []}"#), "");
+    assert_eq!(import(".markdownlint-cli2.yaml", "globs: ['**/*.md']\n"), "");
 }

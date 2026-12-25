@@ -181,7 +181,7 @@ pub(crate) fn declares_cli2_config(path: &str) -> bool {
 }
 
 /// Read the CLI2 file-selection option without treating it as a lint rule.
-pub(crate) fn read_cli2_ignores(path: &str) -> Result<Option<Vec<String>>, String> {
+pub fn read_cli2_ignores(path: &str) -> Result<Option<Vec<String>>, String> {
     let options = read_markdownlint_options(path)?;
     options
         .get("ignores")

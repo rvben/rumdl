@@ -295,7 +295,9 @@ rumdl import --dry-run .markdownlint.json
 rumdl import --format json .markdownlint.yaml --output rumdl-config.json
 ```
 
-A value that cannot be converted is left out and reported as a `[config warning]` on stderr.
+A setting that cannot be converted is left out and reported as a `[config warning]`
+on stderr. That includes `ignores` in a markdownlint-cli2 file: add an
+[`exclude`](../global-settings.md#exclude) list for those files.
 
 **Options:**
 
