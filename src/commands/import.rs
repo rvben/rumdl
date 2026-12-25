@@ -283,12 +283,12 @@ pub(crate) fn generate_json_output(fragment: &rumdl_lib::config::SourcedConfigFr
 #[cfg(test)]
 mod tests {
     use super::*;
+    use indexmap::IndexMap;
     use rumdl_lib::markdownlint_config::MarkdownlintConfig;
-    use std::collections::HashMap;
 
     #[test]
     fn test_generate_toml_output_with_display_names() {
-        let mut config_map = HashMap::new();
+        let mut config_map = IndexMap::new();
         config_map.insert(
             "line-length".to_string(),
             serde_json::Value::Object({
@@ -317,7 +317,7 @@ mod tests {
 
     #[test]
     fn test_generate_toml_output_with_canonical_ids() {
-        let mut config_map = HashMap::new();
+        let mut config_map = IndexMap::new();
         config_map.insert(
             "MD013".to_string(),
             serde_json::Value::Object({
@@ -342,7 +342,7 @@ mod tests {
 
     #[test]
     fn test_generate_toml_output_pyproject_with_display_names() {
-        let mut config_map = HashMap::new();
+        let mut config_map = IndexMap::new();
         config_map.insert(
             "line-length".to_string(),
             serde_json::Value::Object({
@@ -367,7 +367,7 @@ mod tests {
 
     #[test]
     fn test_generate_json_output_with_display_names() {
-        let mut config_map = HashMap::new();
+        let mut config_map = IndexMap::new();
         config_map.insert(
             "line-length".to_string(),
             serde_json::Value::Object({
@@ -396,7 +396,7 @@ mod tests {
 
     #[test]
     fn test_generate_toml_output_disable_list_with_aliases() {
-        let mut config_map = HashMap::new();
+        let mut config_map = IndexMap::new();
         config_map.insert("line-length".to_string(), serde_json::Value::Bool(false));
         config_map.insert("no-bare-urls".to_string(), serde_json::Value::Bool(false));
 
@@ -416,7 +416,7 @@ mod tests {
 
     #[test]
     fn test_generate_json_output_disable_list_with_aliases() {
-        let mut config_map = HashMap::new();
+        let mut config_map = IndexMap::new();
         config_map.insert("line-length".to_string(), serde_json::Value::Bool(false));
         config_map.insert("no-bare-urls".to_string(), serde_json::Value::Bool(false));
 
@@ -432,5 +432,21 @@ mod tests {
             !json_output.contains("MD013") && !json_output.contains("MD034"),
             "JSON disable list should NOT contain canonical IDs, got:\n{json_output}"
         );
+    }
+
+    /// rumdl knows no rule by the name of a tag, so an import writes the IDs of its rules.
+    #[test]
+    fn a_tag_is_imported_as_the_ids_of_its_rules() {
+        let config: MarkdownlintConfig =
+            serde_json::from_str(r#"{"blockquote": false, "html": {"allowed_elements": ["br"]}}"#).unwrap();
+        let fragment = config.map_to_sourced_rumdl_config_fragment(Some("test.json"));
+
+        let toml: toml::Value = toml::from_str(&generate_toml_output(&fragment, false)).unwrap();
+        assert_eq!(toml["global"]["disable"], toml::Value::from(vec!["MD027", "MD028"]));
+        assert_eq!(toml["MD033"]["allowed-elements"], toml::Value::from(vec!["br"]));
+
+        let json: serde_json::Value = serde_json::from_str(&generate_json_output(&fragment)).unwrap();
+        assert_eq!(json["global"]["disable"], serde_json::json!(["MD027", "MD028"]));
+        assert_eq!(json["MD033"]["allowed-elements"], serde_json::json!(["br"]));
     }
 }

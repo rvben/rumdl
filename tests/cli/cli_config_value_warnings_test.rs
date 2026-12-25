@@ -915,6 +915,22 @@ fn a_markdownlint_config_reports_what_it_cannot_use() {
             r#"{"MD054": {"style": "inline"}}"#,
             "Unknown option for rule MD054: style",
         ),
+        (
+            r#"{"no-trailing-space": false}"#,
+            "Unknown rule in .markdownlint.json: no-trailing-space (did you mean: no-trailing-spaces?)",
+        ),
+        (
+            r#"{"whitespace": 0}"#,
+            "for tag 'whitespace' in .markdownlint.json, found 0",
+        ),
+        (
+            r#"{"headings": {"style": "atx"}}"#,
+            "Ignoring option 'style' for tag 'headings' in .markdownlint.json",
+        ),
+        (
+            r#"{"extends": "./base.json"}"#,
+            "Ignoring 'extends' in .markdownlint.json: rumdl does not apply the settings of './base.json'",
+        ),
     ] {
         let check = |extra: &[&str]| run("check", extra, ".markdownlint.json", config, "# Title\n").0;
         let text = stderr(&check(&[]));
@@ -930,6 +946,7 @@ fn a_usable_markdownlint_config_reports_nothing() {
     let config = r#"{
         "$schema": "https://example.com/schema.json", "extends": null, "default": true,
         "MD001": "error", "MD003": {"style": "atx", "severity": "warning"}, "MD009": false,
+        "links": true, "Table": "warning", "html": {"allowed_elements": ["br"]},
         "MD013": {"line_length": 90, "heading_line_length": 60, "code_block_line_length": 100, "stern": false}
     }"#;
     let (output, _) = run(
@@ -974,6 +991,66 @@ fn a_markdownlint_config_applies_severities_and_length_limits() {
             assert_eq!(output.status.code(), Some(code), "{config}");
         }
     }
+}
+
+/// markdownlint applies the entries from top to bottom, and a tag stands for each
+/// of its rules.
+#[test]
+fn a_tag_in_a_markdownlint_config_sets_all_its_rules() {
+    let doc = "# Title\n\n\nTrailing \n\nA\ttab\n\n<b>x</b>\n";
+    for (config, expected) in [
+        (
+            r#"{"default": false, "whitespace": true}"#,
+            &["MD009", "MD010", "MD012"][..],
+        ),
+        (
+            r#"{"default": false, "WhiteSpace": true}"#,
+            &["MD009", "MD010", "MD012"],
+        ),
+        (r#"{"whitespace": false}"#, &["MD033"]),
+        (r#"{"whitespace": false, "MD010": true}"#, &["MD010", "MD033"]),
+        (r#"{"MD010": true, "whitespace": false}"#, &["MD033"]),
+        (
+            r#"{"no-inline-html": true, "html": false, "code": false, "whitespace": false}"#,
+            &[],
+        ),
+        (
+            r#"{"default": false, "blank_lines": true, "whitespace": false, "hard_tab": "warning"}"#,
+            &["MD010"],
+        ),
+    ] {
+        let (output, _) = run("check", &[], ".markdownlint.json", config, doc);
+        let text = String::from_utf8_lossy(&output.stdout);
+        let mut found: Vec<&str> = text
+            .split('[')
+            .filter_map(|part| part.split(']').next())
+            .filter(|name| name.starts_with("MD"))
+            .collect();
+        found.sort_unstable();
+        found.dedup();
+        assert_eq!(found, expected, "{config}\n{text}");
+        assert_eq!(stderr(&output), "", "{config}");
+    }
+}
+
+/// A file with only settings of markdownlint-cli2 itself names no rules.
+#[test]
+fn the_options_of_markdownlint_cli2_are_no_unknown_rules() {
+    let config = r#"{
+        "$schema": "https://example.com/schema.json", "customRules": [], "fix": true, "frontMatter": "x",
+        "gitignore": true, "globs": ["*.md"], "ignores": [], "markdownItPlugins": [], "modulePaths": [],
+        "noBanner": true, "noInlineConfig": false, "noProgress": true, "outputFormatters": [],
+        "overrides": [], "showFound": true
+    }"#;
+    let (output, _) = run(
+        "check",
+        &["--deny-config-warnings"],
+        ".markdownlint-cli2.jsonc",
+        config,
+        "# Title\n",
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(stderr(&output), "");
 }
 
 #[test]

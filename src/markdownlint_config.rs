@@ -2,16 +2,87 @@
 //! This module handles parsing and mapping markdownlint config files (JSON/YAML) to rumdl's internal config format.
 //! It provides mapping from markdownlint rule keys to rumdl rule keys and provenance tracking for configuration values.
 
-use crate::config::{ConfigOrigin, ConfigRef, ConfigSource, SourcedConfig, SourcedConfigFragment, SourcedValue};
+use crate::config::{
+    ConfigOrigin, ConfigRef, ConfigSource, RULE_ALIAS_MAP, SourcedConfig, SourcedConfigFragment, SourcedValue,
+    suggest_similar_key,
+};
 use crate::rule::Severity;
 use indexmap::IndexMap;
 use serde::Deserialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 
-/// Represents a generic markdownlint config (rule keys to values)
+/// A markdownlint config: rule names, aliases and tags with their values. The
+/// order counts, because a later entry overrides an earlier one for the same rule.
 #[derive(Debug, Deserialize)]
-pub struct MarkdownlintConfig(pub HashMap<String, serde_json::Value>);
+pub struct MarkdownlintConfig(pub IndexMap<String, serde_json::Value>);
+
+/// The rules each tag of markdownlint stands for.
+const TAGS: &[(&str, &[&str])] = &[
+    ("accessibility", &["MD045", "MD059"]),
+    ("atx", &["MD018", "MD019"]),
+    ("atx_closed", &["MD020", "MD021"]),
+    ("blank_lines", &["MD012", "MD022", "MD031", "MD032", "MD047"]),
+    ("blockquote", &["MD027", "MD028"]),
+    ("bullet", &["MD004", "MD005", "MD007", "MD032"]),
+    ("code", &["MD014", "MD031", "MD038", "MD040", "MD046", "MD048"]),
+    ("emphasis", &["MD036", "MD037", "MD049", "MD050"]),
+    ("hard_tab", &["MD010"]),
+    (
+        "headings",
+        &[
+            "MD001", "MD003", "MD018", "MD019", "MD020", "MD021", "MD022", "MD023", "MD024", "MD025", "MD026", "MD036",
+            "MD041", "MD043",
+        ],
+    ),
+    ("hr", &["MD035"]),
+    ("html", &["MD033"]),
+    ("images", &["MD045", "MD052", "MD053", "MD054"]),
+    ("indentation", &["MD005", "MD007", "MD027"]),
+    ("language", &["MD040"]),
+    ("line_length", &["MD013"]),
+    (
+        "links",
+        &[
+            "MD011", "MD034", "MD039", "MD042", "MD051", "MD052", "MD053", "MD054", "MD059",
+        ],
+    ),
+    ("ol", &["MD029", "MD030", "MD032"]),
+    ("spaces", &["MD018", "MD019", "MD020", "MD021", "MD023"]),
+    ("spelling", &["MD044"]),
+    ("table", &["MD055", "MD056", "MD058", "MD060"]),
+    ("ul", &["MD004", "MD005", "MD007", "MD030", "MD032"]),
+    ("url", &["MD034"]),
+    (
+        "whitespace",
+        &[
+            "MD009", "MD010", "MD012", "MD027", "MD028", "MD030", "MD037", "MD038", "MD039",
+        ],
+    ),
+];
+
+/// Names that set no rule: those of markdownlint itself, and the options of
+/// markdownlint-cli2, which stand beside `config` in its files and are read as
+/// entries where such a file has no `config`.
+const OTHER_NAMES: &[&str] = &[
+    "$schema",
+    "config",
+    "customRules",
+    "extends",
+    "fix",
+    "frontMatter",
+    "gitignore",
+    "globs",
+    "ignores",
+    "markdownItPlugins",
+    "modulePaths",
+    "noBanner",
+    "noInlineConfig",
+    "noProgress",
+    "outputFormatters",
+    "overrides",
+    "showFound",
+];
 
 fn strip_jsonc_comments(content: &str) -> String {
     let mut result = String::with_capacity(content.len());
@@ -118,10 +189,11 @@ pub(crate) fn read_cli2_ignores(path: &str) -> Result<Option<Vec<String>>, Strin
         .transpose()
 }
 
-/// Resolve literal property overwrites first, then aliases in insertion order,
-/// retaining the spelling and source of each winning rule entry.
+/// Merge the files in order, a later one overwriting the entries it repeats.
+/// Also returns the file each entry comes from.
 fn resolve_markdownlint_chain(paths: &[&str]) -> Result<(MarkdownlintConfig, HashMap<String, String>), String> {
-    let mut properties = IndexMap::new();
+    let mut entries = IndexMap::new();
+    let mut origins = HashMap::new();
     for path in paths {
         let options = read_markdownlint_options(path)?;
         let rules = if let Some(mapping) = options.get("config").and_then(|v| v.as_object()) {
@@ -130,21 +202,11 @@ fn resolve_markdownlint_chain(paths: &[&str]) -> Result<(MarkdownlintConfig, Has
             options
         };
         for (key, value) in rules {
-            properties.insert(key, (value, (*path).to_string()));
+            origins.insert(key.clone(), (*path).to_string());
+            entries.insert(key, value);
         }
     }
-    let mut winners = IndexMap::new();
-    for (key, (value, origin)) in properties {
-        let canonical = markdownlint_to_rumdl_rule_key(&key).unwrap_or(&key).to_string();
-        winners.insert(canonical, (key, value, origin));
-    }
-    let mut rules = HashMap::new();
-    let mut origins = HashMap::new();
-    for (canonical, (key, value, origin)) in winners {
-        rules.insert(key, value);
-        origins.insert(canonical, origin);
-    }
-    Ok((MarkdownlintConfig(rules), origins))
+    Ok((MarkdownlintConfig(entries), origins))
 }
 
 /// Load CLI2 rule maps using shallow, ordered JavaScript object-spread semantics.
@@ -154,28 +216,7 @@ pub fn load_markdownlint_cli2_chain(paths: &[&str]) -> Result<MarkdownlintConfig
 
 pub(crate) fn load_sourced_markdownlint_chain(paths: &[&str]) -> Result<SourcedConfigFragment, String> {
     let (config, origins) = resolve_markdownlint_chain(paths)?;
-    let mut fragment = config.map_to_fragment(paths.last().copied(), &origins);
-    // Enable/disable are aggregate lists. Only attribute a list to one file if
-    // all its entries came from that file; otherwise leave the origin unset.
-    for list in [&mut fragment.global.enable, &mut fragment.global.disable] {
-        let mut sources = list
-            .value
-            .iter()
-            .filter_map(|key| origins.get(markdownlint_to_rumdl_rule_key(key).unwrap_or(key)));
-        let origin = sources.next().cloned();
-        list.origin = if sources.all(|source| Some(source) == origin.as_ref()) {
-            origin
-        } else {
-            None
-        };
-    }
-    if let Some((key, value)) = config.default_entry()
-        && !is_truthy(value)
-        && let Some(origin) = origins.get(key)
-    {
-        fragment.global.enable.origin = Some(origin.clone());
-    }
-    Ok(fragment)
+    Ok(config.map_to_fragment(paths.last().copied(), &origins))
 }
 
 /// Mapping table from markdownlint rule keys/aliases to rumdl rule keys
@@ -184,6 +225,48 @@ pub(crate) fn load_sourced_markdownlint_chain(paths: &[&str]) -> Result<SourcedC
 pub fn markdownlint_to_rumdl_rule_key(key: &str) -> Option<&'static str> {
     // Use the shared alias resolution function from config module
     crate::config::resolve_rule_name_alias(key)
+}
+
+/// The rules an entry of a markdownlint config sets: the one it names, or all
+/// rules of the tag it names.
+fn rules_set_by(key: &str) -> Vec<&'static str> {
+    match markdownlint_to_rumdl_rule_key(key) {
+        Some(rule) => vec![rule],
+        None => TAGS
+            .iter()
+            .find(|(tag, _)| key.eq_ignore_ascii_case(tag))
+            .map_or_else(Vec::new, |(_, rules)| rules.to_vec()),
+    }
+}
+
+/// The warning about an entry that names no rule and no tag.
+fn unknown_rule_warning(key: &str, file: &str) -> String {
+    let warning = format!("Unknown rule in {file}: {key}");
+    // IDs that look alike belong to unrelated rules. MD002, for one, is a rule that
+    // markdownlint has removed, not a misspelled MD001.
+    if let Some((prefix, number)) = key.split_at_checked(2)
+        && prefix.eq_ignore_ascii_case("MD")
+        && number.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return warning;
+    }
+    // Any short name is within two edits of a tag like `ol`.
+    let tags = TAGS.iter().map(|(tag, _)| *tag).filter(|tag| tag.len() > 3);
+    let names: Vec<String> = RULE_ALIAS_MAP
+        .keys()
+        .map(|name| {
+            if name.starts_with("MD") {
+                (*name).to_string()
+            } else {
+                name.to_lowercase()
+            }
+        })
+        .chain(tags.chain(["default"]).map(str::to_string))
+        .collect();
+    match suggest_similar_key(key, &names) {
+        Some(name) => format!("{warning} (did you mean: {name}?)"),
+        None => warning,
+    }
 }
 
 fn normalize_toml_table_keys(val: toml::Value) -> toml::Value {
@@ -234,6 +317,131 @@ fn severity_name(value: &serde_json::Value) -> Option<Severity> {
     }
 }
 
+/// What one entry of a markdownlint config sets for each of its rules.
+struct Setting {
+    enabled: bool,
+    severity: Option<Severity>,
+    /// The options with their rumdl names, or `None` when the entry only turns its
+    /// rules on or off.
+    options: Option<Vec<(String, toml::Value)>>,
+}
+
+impl Setting {
+    /// Read `value`, the entry `key` in `file`, whose rules are `rules`.
+    fn read(key: &str, value: &serde_json::Value, rules: &[&str], file: &str, warnings: &mut Vec<String>) -> Self {
+        // An option belongs to one rule, so a tag of several rules takes none.
+        let single = match rules {
+            [rule] => Some(*rule),
+            _ => None,
+        };
+        let subject = single.map_or_else(|| format!("tag '{key}'"), |rule| format!("rule {rule}"));
+        let state = |enabled: bool| {
+            let subject = if single.is_some() {
+                "The rule is"
+            } else {
+                "Its rules are"
+            };
+            format!("{subject} {}", if enabled { "enabled" } else { "disabled" })
+        };
+
+        let table = match value {
+            serde_json::Value::Bool(_) => None,
+            serde_json::Value::Object(table) => Some(table.clone()),
+            // A bare number for MD013 is its line length.
+            serde_json::Value::Number(number) if single == Some("MD013") && number.is_i64() => {
+                Some(serde_json::Map::from_iter([("line-length".to_string(), value.clone())]))
+            }
+            // A severity on its own is short for a table that has only a severity.
+            _ if severity_name(value).is_some() => {
+                Some(serde_json::Map::from_iter([("severity".to_string(), value.clone())]))
+            }
+            _ => {
+                let (expected, defaults) = match single {
+                    Some(_) => (
+                        "true, false, \"error\", \"warning\" or a table of options",
+                        " with its default options",
+                    ),
+                    None => ("true, false, \"error\" or \"warning\"", " with their default options"),
+                };
+                let enabled = is_truthy(value);
+                warnings.push(format!(
+                    "Expected {expected} for {subject} in {file}, found {}. {}{}, as in markdownlint",
+                    describe(value),
+                    state(enabled),
+                    if enabled { defaults } else { "" }
+                ));
+                None
+            }
+        };
+        let Some(table) = table else {
+            return Self {
+                enabled: is_truthy(value),
+                severity: None,
+                options: None,
+            };
+        };
+
+        let mut enabled = true;
+        let mut severity = None;
+        let mut options = Vec::new();
+        for (option, value) in table {
+            if option == "enabled" {
+                enabled = is_truthy(&value);
+                if !value.is_boolean() {
+                    warnings.push(format!(
+                        "Expected true or false for option 'enabled' of {subject} in {file}, found {}. {}, as in \
+                         markdownlint",
+                        describe(&value),
+                        state(enabled)
+                    ));
+                }
+                options.push((option, toml::Value::Boolean(enabled)));
+                continue;
+            }
+            let Ok(toml_value) = serde_json::from_value::<toml::Value>(value.clone()) else {
+                warnings.push(format!(
+                    "Ignoring option '{option}' for {subject} in {file}: its value is or contains {}",
+                    if value.is_number() {
+                        "a number that is too large"
+                    } else {
+                        "null"
+                    }
+                ));
+                continue;
+            };
+            let normalized = crate::config::normalize_key(&option);
+            if normalized == "severity" {
+                match Severity::deserialize(value) {
+                    Ok(value) => severity = Some(value),
+                    Err(_) => warnings.push(crate::config::severity_warning(
+                        &subject,
+                        toml_value.as_str(),
+                        toml_value.type_str(),
+                        ConfigRef::new(file, ConfigOrigin::Direct),
+                    )),
+                }
+                continue;
+            }
+            let Some(rule) = single else {
+                warnings.push(format!(
+                    "Ignoring option '{option}' for {subject} in {file}: set it for the rule it belongs to"
+                ));
+                continue;
+            };
+            let option = crate::config::default_registry()
+                .canonical_config_key(rule, &normalized)
+                .unwrap_or(&normalized)
+                .to_string();
+            options.push((option, normalize_toml_table_keys(toml_value)));
+        }
+        Self {
+            enabled,
+            severity,
+            options: Some(options),
+        }
+    }
+}
+
 /// Map a MarkdownlintConfig to rumdl's internal Config format
 impl MarkdownlintConfig {
     /// Map to a SourcedConfig, tracking provenance as Markdownlint for all values.
@@ -265,7 +473,7 @@ impl MarkdownlintConfig {
         self.0.iter().find(|(key, _)| key.eq_ignore_ascii_case("default"))
     }
 
-    /// Map the settings, attributing each to the file `origins` has for its rule
+    /// Map the settings, attributing each to the file `origins` has for its entry
     /// and otherwise to `file_path`.
     fn map_to_fragment(&self, file_path: Option<&str>, origins: &HashMap<String, String>) -> SourcedConfigFragment {
         let mut fragment = SourcedConfigFragment::default();
@@ -300,142 +508,105 @@ impl MarkdownlintConfig {
             }
         };
 
-        let mut disabled_rules = Vec::new();
-        let mut enabled_rules = Vec::new();
-
-        // The map has no order of its own, and warnings are read in the order given.
-        let mut entries: Vec<_> = self.0.iter().collect();
-        entries.sort_by_key(|(key, _)| *key);
-
-        for (key, value) in entries {
-            let Some(rule) = markdownlint_to_rumdl_rule_key(key) else {
-                continue;
-            };
-
-            // Preserve the original key as the display name for import output.
-            // If the user wrote "line-length", output [line-length] not [MD013].
-            let display_name = if key.eq_ignore_ascii_case(rule) {
-                rule.to_string()
-            } else {
-                key.to_lowercase().replace('_', "-")
-            };
-            fragment
-                .rule_display_names
-                .insert(rule.to_string(), display_name.clone());
-
-            let origin = origin_of(rule);
-            let file = display(&origin);
-            let mut enabled = is_truthy(value);
-
-            let options = match value {
-                serde_json::Value::Bool(_) => None,
-                serde_json::Value::Object(options) => Some(options.clone()),
-                // A bare number for MD013 is its line length.
-                serde_json::Value::Number(number) if rule == "MD013" && number.is_i64() => {
-                    enabled = true;
-                    Some(serde_json::Map::from_iter([("line-length".to_string(), value.clone())]))
-                }
-                // A severity on its own is short for a table that has only a severity.
-                _ if severity_name(value).is_some() => {
-                    Some(serde_json::Map::from_iter([("severity".to_string(), value.clone())]))
-                }
-                _ => {
-                    fragment.load_warnings.push(format!(
-                        "Expected true, false, \"error\", \"warning\" or a table of options for rule {rule} in \
-                         {file}, found {}. The rule is {}, as in markdownlint",
-                        describe(value),
-                        if enabled {
-                            "enabled with its default options"
-                        } else {
-                            "disabled"
-                        }
-                    ));
-                    None
-                }
-            };
-
-            if let Some(options) = options {
-                enabled = true;
-                let rule_config = fragment.rules.entry(rule.to_string()).or_default();
-                for (option, value) in options {
-                    if option == "enabled" {
-                        enabled = is_truthy(&value);
-                        if !value.is_boolean() {
-                            fragment.load_warnings.push(format!(
-                                "Expected true or false for option 'enabled' of rule {rule} in {file}, found {}. The \
-                                 rule is {}, as in markdownlint",
-                                describe(&value),
-                                if enabled { "enabled" } else { "disabled" }
-                            ));
-                        }
-                        rule_config
-                            .values
-                            .insert(option, sourced(toml::Value::Boolean(enabled), &origin));
-                        continue;
-                    }
-                    let Ok(toml_value) = serde_json::from_value::<toml::Value>(value.clone()) else {
-                        fragment.load_warnings.push(format!(
-                            "Ignoring option '{option}' for rule {rule} in {file}: its value is or contains {}",
-                            if value.is_number() {
-                                "a number that is too large"
-                            } else {
-                                "null"
-                            }
-                        ));
-                        continue;
-                    };
-                    let option = crate::config::normalize_key(&option);
-                    if option == "severity" {
-                        match Severity::deserialize(value) {
-                            Ok(severity) => rule_config.severity = Some(sourced(severity, &origin)),
-                            Err(_) => fragment.load_warnings.push(crate::config::severity_warning(
-                                rule,
-                                toml_value.as_str(),
-                                toml_value.type_str(),
-                                ConfigRef::new(&file, ConfigOrigin::Direct),
-                            )),
-                        }
-                        continue;
-                    }
-                    let option = crate::config::default_registry()
-                        .canonical_config_key(rule, &option)
-                        .unwrap_or(&option)
-                        .to_string();
-                    rule_config
-                        .values
-                        .insert(option, sourced(normalize_toml_table_keys(toml_value), &origin));
-                }
-
-                // markdownlint indents by a fixed amount, which is not rumdl's default.
-                if rule == "MD007" {
-                    rule_config
-                        .values
-                        .entry("style".to_string())
-                        .or_insert_with(|| sourced(toml::Value::String("fixed".to_string()), &origin));
-                }
-            }
-
-            // A setting that repeats `default` adds nothing to either list.
-            match (default_enabled, enabled) {
-                (true, false) if !value.is_object() => disabled_rules.push(display_name),
-                (false, true) => enabled_rules.push(display_name),
-                _ => {}
+        // The last entry that sets a rule decides about it.
+        let mut deciding = HashMap::new();
+        for key in self.0.keys() {
+            for rule in rules_set_by(key) {
+                deciding.insert(rule, key);
             }
         }
 
-        let file = file_path.map(str::to_string);
+        let mut disabled_rules = Vec::new();
+        let mut disabled_by = HashSet::new();
+        let mut enabled_rules = Vec::new();
+
+        for (key, value) in &self.0 {
+            let origin = origin_of(key);
+            let file = display(&origin);
+            let rules = rules_set_by(key);
+            if rules.is_empty() {
+                if key == "extends" && is_truthy(value) {
+                    fragment.load_warnings.push(format!(
+                        "Ignoring 'extends' in {file}: rumdl does not apply the settings of {}",
+                        value
+                            .as_str()
+                            .map_or_else(|| describe(value), |target| format!("'{target}'"))
+                    ));
+                } else if !key.eq_ignore_ascii_case("default") && !OTHER_NAMES.contains(&key.as_str()) {
+                    fragment.load_warnings.push(unknown_rule_warning(key, &file));
+                }
+                continue;
+            }
+
+            let own_rules: Vec<_> = rules.iter().filter(|rule| deciding[*rule] == key).collect();
+            if own_rules.is_empty() {
+                continue;
+            }
+            let setting = Setting::read(key, value, &rules, &file, &mut fragment.load_warnings);
+
+            for rule in own_rules {
+                // Keep the spelling of the file for the output of `rumdl import`: a
+                // rule the user calls "line-length" is written as [line-length].
+                let display_name = if markdownlint_to_rumdl_rule_key(key).is_none() || key.eq_ignore_ascii_case(rule) {
+                    rule.to_string()
+                } else {
+                    key.to_lowercase().replace('_', "-")
+                };
+                fragment
+                    .rule_display_names
+                    .insert(rule.to_string(), display_name.clone());
+
+                if let Some(options) = &setting.options {
+                    let rule_config = fragment.rules.entry(rule.to_string()).or_default();
+                    rule_config.severity = setting.severity.map(|severity| sourced(severity, &origin));
+                    for (option, value) in options {
+                        rule_config
+                            .values
+                            .insert(option.clone(), sourced(value.clone(), &origin));
+                    }
+                    // markdownlint indents by a fixed amount, which is not rumdl's default.
+                    // An entry without options of the rule means the same as `true`, which
+                    // leaves the default in place.
+                    if *rule == "MD007" && options.iter().any(|(option, _)| option != "enabled") {
+                        rule_config
+                            .values
+                            .entry("style".to_string())
+                            .or_insert_with(|| sourced(toml::Value::String("fixed".to_string()), &origin));
+                    }
+                }
+
+                // A setting that repeats `default` adds nothing to either list.
+                match (default_enabled, setting.enabled) {
+                    (true, false) if !value.is_object() => {
+                        disabled_rules.push(display_name);
+                        disabled_by.insert(origin.clone());
+                    }
+                    (false, true) => enabled_rules.push(display_name),
+                    _ => {}
+                }
+            }
+        }
+
         if !disabled_rules.is_empty() {
-            fragment
-                .global
-                .disable
-                .push_override(disabled_rules, SOURCE, file.clone());
+            // The list belongs to a file only when all its entries do.
+            let origin = match disabled_by.len() {
+                1 => disabled_by.into_iter().next().flatten(),
+                _ => None,
+            };
+            fragment.global.disable.push_override(disabled_rules, SOURCE, origin);
         }
 
         // When rules are off by default, always push the enable override (even if
         // empty) so the source changes from Default to ProjectConfig, signaling
-        // that the enable list is authoritative.
-        if !enabled_rules.is_empty() || !default_enabled {
-            fragment.global.enable.push_override(enabled_rules, SOURCE, file);
+        // that the enable list is authoritative. It is there because of `default`,
+        // whichever files add rules to it.
+        if let Some((key, _)) = self.default_entry()
+            && !default_enabled
+        {
+            fragment
+                .global
+                .enable
+                .push_override(enabled_rules, SOURCE, origin_of(key));
         }
         fragment
     }
@@ -688,7 +859,7 @@ ul-style:
 
     #[test]
     fn test_map_to_sourced_rumdl_config() {
-        let mut config_map = HashMap::new();
+        let mut config_map = IndexMap::new();
         config_map.insert(
             "MD013".to_string(),
             serde_json::Value::Object({
@@ -720,7 +891,7 @@ ul-style:
 
     #[test]
     fn test_fragment_reads_null_as_a_disabled_rule() {
-        let mut config_map = HashMap::new();
+        let mut config_map = IndexMap::new();
         config_map.insert("MD013".to_string(), serde_json::Value::Null);
 
         let mdl_config = MarkdownlintConfig(config_map);
@@ -737,7 +908,7 @@ ul-style:
 
     #[test]
     fn test_map_reads_null_as_a_disabled_rule() {
-        let mut config_map = HashMap::new();
+        let mut config_map = IndexMap::new();
         config_map.insert("MD013".to_string(), serde_json::Value::Null);
 
         let mdl_config = MarkdownlintConfig(config_map);
@@ -747,7 +918,7 @@ ul-style:
 
     #[test]
     fn test_map_to_sourced_rumdl_config_fragment() {
-        let mut config_map = HashMap::new();
+        let mut config_map = IndexMap::new();
 
         // Test line-length alias for MD013 with numeric value
         config_map.insert(
@@ -798,25 +969,26 @@ ul-style:
 
     #[test]
     fn test_edge_cases() {
-        let mut config_map = HashMap::new();
+        let mut config_map = IndexMap::new();
 
         // Test empty config
-        let empty_config = MarkdownlintConfig(HashMap::new());
+        let empty_config = MarkdownlintConfig(IndexMap::new());
         let sourced = empty_config.map_to_sourced_rumdl_config(None);
         assert!(sourced.rules.is_empty());
 
-        // Test unknown rule (should be ignored)
+        // An unknown rule sets nothing, and is reported
         config_map.insert("unknown-rule".to_string(), serde_json::Value::Bool(true));
         config_map.insert("MD999".to_string(), serde_json::Value::Bool(true));
 
         let config = MarkdownlintConfig(config_map);
         let sourced = config.map_to_sourced_rumdl_config(None);
-        assert!(sourced.rules.is_empty()); // Unknown rules should be ignored
+        assert!(sourced.rules.is_empty());
+        assert_eq!(sourced.discovery_warnings.len(), 2, "{:?}", sourced.discovery_warnings);
     }
 
     #[test]
     fn test_complex_rule_configurations() {
-        let mut config_map = HashMap::new();
+        let mut config_map = IndexMap::new();
 
         // Test MD044 with array configuration
         config_map.insert(
@@ -864,7 +1036,7 @@ ul-style:
 
     #[test]
     fn test_value_types() {
-        let mut config_map = HashMap::new();
+        let mut config_map = IndexMap::new();
 
         // Test different value types
         config_map.insert(
@@ -987,7 +1159,7 @@ ul-style:
     fn test_default_true_with_boolean_rules() {
         // default: true + MD001: true + MD013: { line_length: 120 }
         // Expected: no enable list (all rules already on), no disable list, MD013 config preserved
-        let mut config_map = HashMap::new();
+        let mut config_map = IndexMap::new();
         config_map.insert("default".to_string(), serde_json::Value::Bool(true));
         config_map.insert("MD001".to_string(), serde_json::Value::Bool(true));
         config_map.insert(
@@ -1024,7 +1196,7 @@ ul-style:
     fn test_default_false_with_boolean_and_config_rules() {
         // default: false + MD001: true + MD013: { line_length: 120 }
         // Expected: enable list contains both MD001 and MD013
-        let mut config_map = HashMap::new();
+        let mut config_map = IndexMap::new();
         config_map.insert("default".to_string(), serde_json::Value::Bool(false));
         config_map.insert("MD001".to_string(), serde_json::Value::Bool(true));
         config_map.insert(
@@ -1061,7 +1233,7 @@ ul-style:
     #[test]
     fn test_default_absent_with_boolean_rules() {
         // No `default` key + MD001: true → same as default: true (no enable list)
-        let mut config_map = HashMap::new();
+        let mut config_map = IndexMap::new();
         config_map.insert("MD001".to_string(), serde_json::Value::Bool(true));
         config_map.insert("MD009".to_string(), serde_json::Value::Bool(false));
 
@@ -1081,7 +1253,7 @@ ul-style:
     fn test_default_false_only_booleans() {
         // default: false + MD001: true + MD009: false
         // Expected: enable list = [MD001], no disable list (false is no-op when default: false)
-        let mut config_map = HashMap::new();
+        let mut config_map = IndexMap::new();
         config_map.insert("default".to_string(), serde_json::Value::Bool(false));
         config_map.insert("MD001".to_string(), serde_json::Value::Bool(true));
         config_map.insert("MD009".to_string(), serde_json::Value::Bool(false));
@@ -1099,7 +1271,7 @@ ul-style:
     #[test]
     fn test_default_true_with_boolean_rules_legacy() {
         // Test the legacy map_to_sourced_rumdl_config path
-        let mut config_map = HashMap::new();
+        let mut config_map = IndexMap::new();
         config_map.insert("default".to_string(), serde_json::Value::Bool(true));
         config_map.insert("MD001".to_string(), serde_json::Value::Bool(true));
         config_map.insert("MD009".to_string(), serde_json::Value::Bool(false));
@@ -1133,7 +1305,7 @@ ul-style:
     #[test]
     fn test_default_false_with_config_rules_legacy() {
         // Test the legacy path with default: false
-        let mut config_map = HashMap::new();
+        let mut config_map = IndexMap::new();
         config_map.insert("default".to_string(), serde_json::Value::Bool(false));
         config_map.insert("MD001".to_string(), serde_json::Value::Bool(true));
         config_map.insert(
@@ -1160,7 +1332,7 @@ ul-style:
     #[test]
     fn test_default_false_no_rules_disables_everything() {
         // default: false with no other rules should result in an empty-but-explicit enable list
-        let mut config_map = HashMap::new();
+        let mut config_map = IndexMap::new();
         config_map.insert("default".to_string(), serde_json::Value::Bool(false));
 
         let mdl_config = MarkdownlintConfig(config_map);
@@ -1178,7 +1350,7 @@ ul-style:
     #[test]
     fn test_default_false_only_false_rules_disables_everything() {
         // default: false + MD001: false → no rules enabled, enable list is explicit
-        let mut config_map = HashMap::new();
+        let mut config_map = IndexMap::new();
         config_map.insert("default".to_string(), serde_json::Value::Bool(false));
         config_map.insert("MD001".to_string(), serde_json::Value::Bool(false));
 
@@ -1194,7 +1366,7 @@ ul-style:
 
     #[test]
     fn test_import_preserves_aliases_in_rules() {
-        let mut config_map = HashMap::new();
+        let mut config_map = IndexMap::new();
         config_map.insert(
             "line-length".to_string(),
             serde_json::Value::Object({
@@ -1217,7 +1389,7 @@ ul-style:
 
     #[test]
     fn test_import_preserves_canonical_ids() {
-        let mut config_map = HashMap::new();
+        let mut config_map = IndexMap::new();
         config_map.insert(
             "MD013".to_string(),
             serde_json::Value::Object({
@@ -1241,7 +1413,7 @@ ul-style:
 
     #[test]
     fn test_import_mixed_aliases_and_ids() {
-        let mut config_map = HashMap::new();
+        let mut config_map = IndexMap::new();
         config_map.insert(
             "line-length".to_string(),
             serde_json::Value::Object({
@@ -1266,7 +1438,7 @@ ul-style:
 
     #[test]
     fn test_import_disable_list_uses_aliases() {
-        let mut config_map = HashMap::new();
+        let mut config_map = IndexMap::new();
         config_map.insert("line-length".to_string(), serde_json::Value::Bool(false));
         config_map.insert("no-bare-urls".to_string(), serde_json::Value::Bool(false));
 
@@ -1280,7 +1452,7 @@ ul-style:
 
     #[test]
     fn test_import_enable_list_uses_aliases_when_default_false() {
-        let mut config_map = HashMap::new();
+        let mut config_map = IndexMap::new();
         config_map.insert("default".to_string(), serde_json::Value::Bool(false));
         config_map.insert("line-length".to_string(), serde_json::Value::Bool(true));
         config_map.insert("no-bare-urls".to_string(), serde_json::Value::Bool(true));
@@ -1295,7 +1467,7 @@ ul-style:
 
     #[test]
     fn test_import_underscore_aliases_normalized_to_kebab() {
-        let mut config_map = HashMap::new();
+        let mut config_map = IndexMap::new();
         config_map.insert("no_bare_urls".to_string(), serde_json::Value::Bool(false));
 
         let mdl_config = MarkdownlintConfig(config_map);
@@ -1445,7 +1617,7 @@ MD013:
 
     #[test]
     fn test_import_case_insensitive_alias_preserved_lowercase() {
-        let mut config_map = HashMap::new();
+        let mut config_map = IndexMap::new();
         config_map.insert("Line-Length".to_string(), serde_json::Value::Bool(false));
 
         let mdl_config = MarkdownlintConfig(config_map);
@@ -1499,7 +1671,7 @@ MD013:
     }
 
     #[test]
-    fn a_value_that_cannot_be_used_is_reported_in_key_order() {
+    fn a_value_that_cannot_be_used_is_reported_in_file_order() {
         let fragment = map(serde_json::json!({
             "MD009": "yes",
             "MD003": {"style": null, "severity": "loud"},
@@ -1509,13 +1681,13 @@ MD013:
         assert_eq!(
             fragment.load_warnings,
             [
-                "Expected true, false, \"error\", \"warning\" or a table of options for rule MD001 in test.json, found 0. \
-                 The rule is disabled, as in markdownlint",
-                "Ignoring option 'style' for rule MD003 in test.json: its value is or contains null",
-                "Invalid severity 'loud' for rule MD003 in test.json. Valid values: error, warning, info",
-                "Expected string for severity of rule MD004 in test.json, found integer",
                 "Expected true, false, \"error\", \"warning\" or a table of options for rule MD009 in test.json, found \
                  \"yes\". The rule is enabled with its default options, as in markdownlint",
+                "Ignoring option 'style' for rule MD003 in test.json: its value is or contains null",
+                "Invalid severity 'loud' for rule MD003 in test.json. Valid values: error, warning, info",
+                "Expected true, false, \"error\", \"warning\" or a table of options for rule MD001 in test.json, found 0. \
+                 The rule is disabled, as in markdownlint",
+                "Expected string for severity of rule MD004 in test.json, found integer",
             ]
         );
         assert_eq!(fragment.global.disable.value, ["MD001"]);
@@ -1532,9 +1704,37 @@ MD013:
                 assert_eq!(fragment.load_warnings, Vec::<String>::new());
                 let rule = &fragment.rules["MD007"];
                 assert_eq!(rule.severity.as_ref().unwrap().value, expected);
-                assert_eq!(rule.values["style"].value.as_str(), Some("fixed"));
-                assert_eq!(rule.values.len(), 1);
+                assert!(rule.values.is_empty(), "{:?}", rule.values);
             }
+        }
+    }
+
+    /// markdownlint has one meaning for all entries that turn MD007 on without an
+    /// option of its own, so none of them may choose an indentation style.
+    #[test]
+    fn only_an_option_of_md007_brings_the_indentation_of_markdownlint() {
+        for (config, style) in [
+            (serde_json::json!({"MD007": true}), None),
+            (serde_json::json!({"MD007": "error"}), None),
+            (serde_json::json!({"MD007": {}}), None),
+            (
+                serde_json::json!({"MD007": {"enabled": true, "severity": "warning"}}),
+                None,
+            ),
+            (serde_json::json!({"ul": "error"}), None),
+            (serde_json::json!({"MD007": {"indent": 2}}), Some("fixed")),
+            (
+                serde_json::json!({"ul-indent": {"start_indented": true}}),
+                Some("fixed"),
+            ),
+            (
+                serde_json::json!({"MD007": {"indent": 2, "style": "text-aligned"}}),
+                Some("text-aligned"),
+            ),
+        ] {
+            let fragment = map(config.clone());
+            let set = fragment.rules.get("MD007").and_then(|rule| rule.values.get("style"));
+            assert_eq!(set.and_then(|style| style.value.as_str()), style, "{config}");
         }
     }
 
@@ -1600,5 +1800,207 @@ MD013:
         assert_eq!(values["code-block-line-length"].value.as_integer(), Some(100));
         assert_eq!(values["stern"].value.as_bool(), Some(true));
         assert!(!values.contains_key("strict"));
+    }
+
+    #[test]
+    fn the_last_entry_for_a_rule_wins_over_a_tag_or_name_before_it() {
+        for (config, enabled) in [
+            (
+                serde_json::json!({"default": false, "blockquote": true}),
+                &["MD027", "MD028"][..],
+            ),
+            (
+                serde_json::json!({"default": false, "BlockQuote": true, "no-blanks-blockquote": false}),
+                &["MD027"],
+            ),
+            (
+                serde_json::json!({"default": false, "MD028": false, "blockquote": true}),
+                &["MD027", "MD028"],
+            ),
+            (
+                serde_json::json!({"default": false, "whitespace": true, "blockquote": false, "MD028": "error"}),
+                &["MD009", "MD010", "MD012", "MD030", "MD037", "MD038", "MD039", "MD028"],
+            ),
+            // `hard_tab` has one rule, and is not a name rumdl knows that rule by.
+            (serde_json::json!({"default": false, "hard_tab": true}), &["MD010"]),
+        ] {
+            let fragment = map(config.clone());
+            assert_eq!(fragment.global.enable.value, enabled, "{config}");
+            assert_eq!(fragment.load_warnings, Vec::<String>::new(), "{config}");
+        }
+        let fragment = map(serde_json::json!({"blockquote": false, "MD028": true}));
+        assert_eq!(fragment.global.disable.value, ["MD027"]);
+    }
+
+    /// Options an earlier entry sets for a rule are gone once a later one sets the
+    /// rule, and so are the warnings about them.
+    #[test]
+    fn an_overridden_entry_sets_and_reports_nothing() {
+        let fragment = map(serde_json::json!({"MD009": {"br_spaces": null, "strict": true}, "whitespace": true}));
+        assert!(fragment.rules.is_empty(), "{:?}", fragment.rules);
+        assert_eq!(fragment.load_warnings, Vec::<String>::new());
+        let fragment = map(serde_json::json!({"hard_tab": 0, "MD010": true}));
+        assert_eq!(fragment.load_warnings, Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_tag_sets_the_severity_of_its_rules() {
+        for value in [serde_json::json!("warning"), serde_json::json!({"severity": "warning"})] {
+            let fragment = map(serde_json::json!({"default": false, "table": value}));
+            assert_eq!(fragment.global.enable.value, ["MD055", "MD056", "MD058", "MD060"]);
+            for rule in &fragment.global.enable.value {
+                let config = &fragment.rules[rule];
+                assert_eq!(config.severity.as_ref().unwrap().value, Severity::Warning);
+                assert!(config.values.is_empty(), "{:?}", config.values);
+            }
+            assert_eq!(fragment.load_warnings, Vec::<String>::new());
+        }
+    }
+
+    #[test]
+    fn a_tag_of_one_rule_takes_the_options_of_that_rule() {
+        let fragment = map(serde_json::json!({"html": {"allowed_elements": ["br"]}, "Line_Length": {"tables": false}}));
+        assert_eq!(fragment.load_warnings, Vec::<String>::new());
+        assert!(fragment.rules["MD033"].values.contains_key("allowed-elements"));
+        assert_eq!(fragment.rules["MD013"].values["tables"].value.as_bool(), Some(false));
+        // rumdl has no rule named "html", so `rumdl import` writes the ID.
+        assert_eq!(fragment.rule_display_names["MD033"], "MD033");
+    }
+
+    #[test]
+    fn a_tag_of_several_rules_reports_each_problem_once() {
+        let expected = |found: &str, state: &str| {
+            format!(
+                "Expected true, false, \"error\" or \"warning\" for tag 'Bullet' in test.json, found {found}. Its rules \
+                 are {state}, as in markdownlint"
+            )
+        };
+        for (value, enabled, warnings) in [
+            (serde_json::json!(null), false, vec![expected("null", "disabled")]),
+            (
+                serde_json::json!(1),
+                true,
+                vec![expected("1", "enabled with their default options")],
+            ),
+            (
+                serde_json::json!({"style": "dash", "indent": 4}),
+                true,
+                ["style", "indent"]
+                    .map(|option| {
+                        format!(
+                            "Ignoring option '{option}' for tag 'Bullet' in test.json: set it for the rule it belongs to"
+                        )
+                    })
+                    .to_vec(),
+            ),
+            (
+                serde_json::json!({"enabled": 0, "severity": "loud"}),
+                false,
+                vec![
+                    "Expected true or false for option 'enabled' of tag 'Bullet' in test.json, found 0. Its rules are \
+                     disabled, as in markdownlint"
+                        .to_string(),
+                    "Invalid severity 'loud' for tag 'Bullet' in test.json. Valid values: error, warning, info"
+                        .to_string(),
+                ],
+            ),
+        ] {
+            let fragment = map(serde_json::json!({"default": false, "Bullet": value}));
+            assert_eq!(fragment.load_warnings, warnings, "{value}");
+            let rules: &[&str] = if enabled { &["MD004", "MD005", "MD007", "MD032"] } else { &[] };
+            assert_eq!(fragment.global.enable.value, rules, "{value}");
+            assert!(!fragment.rules.contains_key("MD004") || fragment.rules["MD004"].values.keys().all(|k| k == "enabled"));
+        }
+        // Without `default`, a table that turns its rules off does so in their sections only.
+        let fragment = map(serde_json::json!({"blockquote": {"enabled": false}}));
+        for rule in ["MD027", "MD028"] {
+            assert_eq!(fragment.rules[rule].values["enabled"].value.as_bool(), Some(false));
+        }
+        assert!(fragment.global.disable.value.is_empty());
+    }
+
+    #[test]
+    fn a_name_that_means_nothing_is_reported() {
+        for (key, suggestion) in [
+            ("no-trailing-space", " (did you mean: no-trailing-spaces?)"),
+            // A rule that markdownlint has removed, and a number that no rule has.
+            ("MD002", ""),
+            ("md0013", ""),
+            ("MD03x", " (did you mean: MD030?)"),
+            ("blank-lines", " (did you mean: blank_lines?)"),
+            ("defualt", " (did you mean: default?)"),
+            // Two edits away from the tag `ol`, as is any name this short.
+            ("foo", ""),
+            ("extended-ascii-only", ""),
+            ("Extends", ""),
+            ("", ""),
+        ] {
+            let fragment = map(serde_json::json!({key: false}));
+            assert_eq!(
+                fragment.load_warnings,
+                [format!("Unknown rule in test.json: {key}{suggestion}")]
+            );
+            assert!(fragment.global.disable.value.is_empty());
+        }
+        let known =
+            map(serde_json::json!({"$schema": "x", "DEFAULT": true, "extends": "", "globs": [], "config": null}));
+        assert_eq!(known.load_warnings, Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_config_to_extend_is_reported_as_not_applied() {
+        for (value, target) in [
+            (
+                serde_json::json!("markdownlint/style/relaxed"),
+                "'markdownlint/style/relaxed'",
+            ),
+            (serde_json::json!(["a", "b"]), "an array"),
+        ] {
+            assert_eq!(
+                map(serde_json::json!({"extends": value})).load_warnings,
+                [format!(
+                    "Ignoring 'extends' in test.json: rumdl does not apply the settings of {target}"
+                )]
+            );
+        }
+    }
+
+    /// The entries of all files count as one config, in which each entry and each
+    /// warning still belongs to the file it comes from.
+    #[test]
+    fn a_merged_config_attributes_entries_and_warnings_to_their_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |name: &str, config: serde_json::Value| {
+            let path = dir.path().join(name);
+            fs::write(&path, serde_json::json!({"config": config}).to_string()).unwrap();
+            path.to_str().unwrap().to_string()
+        };
+        let parent = write("parent.jsonc", serde_json::json!({"blockquote": false, "headng": true}));
+        let child = write("child.jsonc", serde_json::json!({"MD028": true, "MD001": false}));
+        let same = write("same.jsonc", serde_json::json!({"MD028": true}));
+        let off = write("off.jsonc", serde_json::json!({"default": false}));
+
+        let load = |paths: &[&str]| load_sourced_markdownlint_chain(paths).unwrap();
+        let fragment = load(&[&parent, &child]);
+        assert_eq!(fragment.global.disable.value, ["MD027", "MD001"]);
+        assert_eq!(
+            fragment.global.disable.origin, None,
+            "the list has entries of two files"
+        );
+        assert_eq!(fragment.load_warnings.len(), 1);
+        assert!(
+            fragment.load_warnings[0].contains("parent.jsonc: headng (did you mean: headings?)"),
+            "{:?}",
+            fragment.load_warnings
+        );
+
+        let fragment = load(&[&parent, &same]);
+        assert_eq!(fragment.global.disable.value, ["MD027"]);
+        assert_eq!(fragment.global.disable.origin, Some(parent));
+
+        // Only `default` makes the enable list count, so the list belongs to its file.
+        let fragment = load(&[&off, &same]);
+        assert_eq!(fragment.global.enable.value, ["MD028"]);
+        assert_eq!(fragment.global.enable.origin, Some(off));
     }
 }

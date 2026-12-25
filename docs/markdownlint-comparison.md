@@ -228,6 +228,13 @@ reapplied relative to each nested configuration directory. A nested `ignores`
 list replaces that inherited list; `ignores: []` clears it without
 undoing the root's exclusions.
 
+In all of these files, a key can be a rule ID, a rule alias or a markdownlint tag
+such as `whitespace`, in any letter case. Entries apply from top to bottom, and the
+last entry for a rule replaces the ones before it. A tag takes `true`, `false`,
+`"error"` or `"warning"` for all its rules. Only a tag with a single rule, such as
+`line_length`, also takes the options of that rule. rumdl warns about a key that is
+not a rule, alias or tag, and about `extends`, which it does not apply.
+
 **Conversion Tool:**
 
 ```bash

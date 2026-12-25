@@ -522,13 +522,14 @@ fn per_file_type_warning(
     format!("Expected {expected} for {section} pattern '{pattern}' in {display_path}, found {found}")
 }
 
-pub(crate) fn severity_warning(rule: &str, value: Option<&str>, found: &str, display_path: ConfigRef<'_>) -> String {
+/// `subject` is what the severity is set for, such as `rule MD001`.
+pub(crate) fn severity_warning(subject: &str, value: Option<&str>, found: &str, display_path: ConfigRef<'_>) -> String {
     match value {
         Some(value) => {
             let value = display_path.quote(value);
-            format!("Invalid severity '{value}' for rule {rule} in {display_path}. Valid values: error, warning, info")
+            format!("Invalid severity '{value}' for {subject} in {display_path}. Valid values: error, warning, info")
         }
-        None => format!("Expected string for severity of rule {rule} in {display_path}, found {found}"),
+        None => format!("Expected string for severity of {subject} in {display_path}, found {found}"),
     }
 }
 
@@ -779,7 +780,7 @@ fn apply_rule_table_toml(
                 }
             } else {
                 fragment.load_warnings.push(severity_warning(
-                    norm_rule_name,
+                    &format!("rule {norm_rule_name}"),
                     rv.as_str(),
                     rv.type_str(),
                     display_path,
@@ -1186,7 +1187,7 @@ fn apply_rule_table_toml_edit(
                 }
             } else {
                 fragment.load_warnings.push(severity_warning(
-                    norm_rule_name,
+                    &format!("rule {norm_rule_name}"),
                     rv_item.as_str(),
                     rv_item.type_name(),
                     display_path,

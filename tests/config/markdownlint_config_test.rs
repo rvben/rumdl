@@ -1,6 +1,5 @@
 use rumdl_lib::config::{Config, ConfigSource, SourcedConfig, normalize_key};
 use rumdl_lib::markdownlint_config::MarkdownlintConfig;
-use std::collections::HashMap;
 use std::fs;
 use tempfile::tempdir;
 
@@ -223,9 +222,7 @@ MD046: false
 MD060: false
 "#;
 
-    let config_map: HashMap<String, serde_json::Value> =
-        serde_saphyr::from_str(config_str).expect("Failed to parse YAML");
-    let ml_config = MarkdownlintConfig(config_map);
+    let ml_config: MarkdownlintConfig = serde_saphyr::from_str(config_str).expect("Failed to parse YAML");
     let fragment = ml_config.map_to_sourced_rumdl_config_fragment(Some("test.yaml"));
 
     // Check that all disabled rules are in the disable list
