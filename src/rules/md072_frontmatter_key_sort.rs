@@ -658,6 +658,12 @@ impl MD072FrontmatterKeySort {
 
         let mut result = String::new();
         result.push_str("---\n");
+        // Lines before the first key (e.g. a blank line after the opening
+        // fence) belong to no key block; keep them verbatim.
+        for line in &frontmatter_lines[..keys[0].0] {
+            result.push_str(line);
+            result.push('\n');
+        }
         for (_, lines) in &key_blocks {
             for line in lines {
                 result.push_str(line);
@@ -691,6 +697,17 @@ impl MD072FrontmatterKeySort {
             return content.to_string();
         }
 
+        // extract_toml_keys stops at the first table header, so only the lines
+        // before it may be reordered. Keep the header and everything below it
+        // verbatim, along with the blank line separating it from the root keys.
+        let mut nested_start = frontmatter_lines
+            .iter()
+            .position(|line| line.trim().starts_with('['))
+            .unwrap_or(frontmatter_lines.len());
+        while nested_start > 0 && frontmatter_lines[nested_start - 1].trim().is_empty() {
+            nested_start -= 1;
+        }
+
         // Line-based reordering to preserve original formatting
         // Each key owns all lines until the next top-level key
         let mut key_blocks: Vec<(String, Vec<&str>)> = Vec::new();
@@ -700,7 +717,7 @@ impl MD072FrontmatterKeySort {
             let end = if i + 1 < keys.len() {
                 keys[i + 1].0
             } else {
-                frontmatter_lines.len()
+                nested_start
             };
 
             let block_lines: Vec<&str> = frontmatter_lines[start..end].to_vec();
@@ -715,11 +732,21 @@ impl MD072FrontmatterKeySort {
 
         let mut result = String::new();
         result.push_str("+++\n");
+        // Lines before the first key (e.g. a blank line after the opening
+        // fence) belong to no key block; keep them verbatim.
+        for line in &frontmatter_lines[..keys[0].0] {
+            result.push_str(line);
+            result.push('\n');
+        }
         for (_, lines) in &key_blocks {
             for line in lines {
                 result.push_str(line);
                 result.push('\n');
             }
+        }
+        for line in &frontmatter_lines[nested_start..] {
+            result.push_str(line);
+            result.push('\n');
         }
         result.push_str("+++");
 
@@ -1011,6 +1038,33 @@ mod tests {
     }
 
     #[test]
+    fn test_fix_preserves_lines_before_first_key() {
+        // extract_yaml_keys/extract_toml_keys only report lines holding a key,
+        // so the fixer's blocks start at the first key. Reassembling the
+        // frontmatter from those blocks alone dropped any line before it, such
+        // as the blank line right after the opening fence.
+        let rule = create_enabled_rule();
+        let cases = [
+            ("yaml", "---\n\nb: 2\na: 1\n---\n", "---\n\na: 1\nb: 2\n---\n"),
+            ("toml", "+++\n\nb = 2\na = 1\n+++\n", "+++\n\na = 1\nb = 2\n+++\n"),
+        ];
+        for (label, content, expected) in cases {
+            let ctx = LintContext::new(content, MarkdownFlavor::Standard, None);
+            let warnings = rule.check(&ctx).unwrap();
+            assert_eq!(warnings.len(), 1, "{label} must report the unsorted keys");
+
+            let replacement = &warnings[0].fix.as_ref().unwrap().replacement;
+            let fence = &content[..3];
+            assert!(
+                replacement.starts_with(&format!("{fence}\n\n")),
+                "{label} replacement must keep the leading blank line, got {replacement:?}"
+            );
+
+            assert_eq!(rule.fix(&ctx).unwrap(), expected, "{label} fix");
+        }
+    }
+
+    #[test]
     fn test_yaml_quoted_keys_sort_by_content() {
         let rule = create_enabled_rule();
         // A quoted key must sort by its unquoted content, not by the leading
@@ -1191,6 +1245,33 @@ mod tests {
         // Message shows first out-of-order pair: 'sort_by' should come before 'title'
         assert!(result[0].message.contains("'sort_by' should come before 'title'"));
         assert!(!result[0].message.contains("we_have_extra"));
+    }
+
+    #[test]
+    fn test_toml_fix_keeps_table_headers_in_place() {
+        // Fixing root keys must not place them below a table header, which
+        // would silently turn them into keys of that table.
+        let rule = create_enabled_rule();
+        let content = "+++\ntitle = \"Programming\"\nsort_by = \"weight\"\n\n[extra]\nwe_have_extra = \"variables\"\n+++\n\n# Heading";
+        let ctx = LintContext::new(content, MarkdownFlavor::Standard, None);
+
+        assert_eq!(rule.check(&ctx).unwrap().len(), 1);
+
+        let fixed = rule.fix(&ctx).unwrap();
+        assert_eq!(
+            fixed,
+            "+++\nsort_by = \"weight\"\ntitle = \"Programming\"\n\n[extra]\nwe_have_extra = \"variables\"\n+++\n\n# Heading"
+        );
+
+        let lines: Vec<&str> = fixed.lines().collect();
+        let fm_end = lines.iter().skip(1).position(|l| *l == "+++").unwrap() + 1;
+        let fm_content = lines[1..fm_end].join("\n");
+        let parsed: toml::Value = toml::from_str(&fm_content).unwrap();
+        assert!(parsed.get("title").is_some(), "root `title` was lost: {fm_content}");
+        assert!(
+            parsed.get("extra").and_then(|v| v.get("title")).is_none(),
+            "root `title` moved under [extra]: {fm_content}"
+        );
     }
 
     #[test]
