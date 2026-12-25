@@ -1544,6 +1544,7 @@ pub fn process_file_with_index(
             let inline_warnings = rumdl_lib::inline_config::validate_inline_configuration(
                 strip_bom(content),
                 flavor,
+                config,
                 &active_rules,
                 &ignored_rules_for_file,
             );

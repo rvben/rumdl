@@ -132,12 +132,13 @@ impl RumdlLanguageServer {
         }
 
         // Resolve configuration for this specific file
-        let (file_path, file_config) = self.document_config(uri).await;
+        let document_config = self.document_config_with_warnings(uri).await;
+        let file_path = document_config.path.clone();
 
         // Merge LSP settings with file config based on configuration_preference
-        let rumdl_config = self.merge_lsp_settings(file_config, &lsp_config);
+        let rumdl_config = self.merge_lsp_settings(document_config.config.clone(), &lsp_config);
         if let Some(path) = &file_path {
-            self.report_site_config_problem(&rumdl_config, path).await;
+            self.note_site_config_problem(&rumdl_config, path);
         }
 
         let document = EditorText::new(text);
@@ -148,15 +149,6 @@ impl RumdlLanguageServer {
 
         // Apply LSP config overrides (select_rules, ignore_rules from VSCode settings)
         filtered_rules = self.apply_lsp_config_overrides(filtered_rules, &lsp_config);
-
-        if let Some(conflict) = crate::merge_conflict::detect_for_rules(
-            text,
-            &filtered_rules,
-            &rumdl_config,
-            super::match_path(uri).as_deref(),
-        ) {
-            return Ok(warnings_to_diagnostics(&[conflict], text));
-        }
 
         // The rule set configuration left enabled, which together with
         // per-file-ignores below decides whether an inline enable can take
@@ -170,6 +162,21 @@ impl RumdlLanguageServer {
             Some(path) => rumdl_config.get_ignored_rules_for_file(&path),
             None => std::collections::HashSet::new(),
         };
+
+        self.note_document_problems(document_config, &rumdl_config, &lsp_config, |rule| {
+            active_rules.contains(rule) && !crate::config::ignores_rule(&ignored_for_file, rule)
+        });
+        self.send_config_problems();
+
+        if let Some(conflict) = crate::merge_conflict::detect_for_rules(
+            text,
+            &filtered_rules,
+            &rumdl_config,
+            super::match_path(uri).as_deref(),
+        ) {
+            return Ok(warnings_to_diagnostics(&[conflict], text));
+        }
+
         if !ignored_for_file.is_empty() {
             filtered_rules.retain(|rule| !crate::config::ignores_rule(&ignored_for_file, rule.name()));
         }
@@ -238,7 +245,13 @@ impl RumdlLanguageServer {
         // Report inline config comments that name something rumdl does not know,
         // the same set the CLI prints, so an editor shows a directive that silently
         // does nothing instead of leaving the user to wonder why it had no effect.
-        all_warnings.extend(inline_config_warnings(text, flavor, &active_rules, &ignored_for_file));
+        all_warnings.extend(inline_config_warnings(
+            text,
+            flavor,
+            &rumdl_config,
+            &active_rules,
+            &ignored_for_file,
+        ));
 
         // Run external code-block-tools only when requested (skip on keystroke events)
         if run_external_tools && rumdl_config.code_block_tools.enabled {
@@ -319,26 +332,13 @@ impl RumdlLanguageServer {
         crate::merge_conflict::detect_for_rules(text, &selected, &config, super::match_path(uri).as_deref()).is_some()
     }
 
-    /// Tell the client, once per configuration load, that the MkDocs or
-    /// Zensical config of the document's site could not be read, so the page
-    /// is linted as standard Markdown. The CLI reports the same problem as a
-    /// config warning; an editor has no exit code, so it goes to the log.
-    pub(super) async fn report_site_config_problem(&self, config: &crate::config::Config, path: &std::path::Path) {
-        if !config.detects_docs_projects() {
-            return;
-        }
-        let Some(problem) = config.resolve_flavor(path).site_problem else {
-            return;
-        };
-        let message = format!("rumdl: {problem}");
-        let newly_seen = self
-            .reported_site_problems
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(message.clone());
-        if newly_seen {
-            log::warn!("{message}");
-            self.client.log_message(MessageType::WARNING, message).await;
+    /// Record that the MkDocs or Zensical config of the document's site could
+    /// not be read, so the page is linted as standard Markdown.
+    fn note_site_config_problem(&self, config: &crate::config::Config, path: &std::path::Path) {
+        if config.detects_docs_projects()
+            && let Some(problem) = config.resolve_flavor(path).site_problem
+        {
+            self.config_resolver.problems.add(format!("rumdl: {problem}"));
         }
     }
 
@@ -788,17 +788,19 @@ impl RumdlLanguageServer {
 /// unknown rule or option, and an inline enable that rule selection leaves with
 /// nothing to do. `active_rules` is the set configuration left enabled and
 /// `ignored_for_file` the set per-file-ignores then takes away, which together
-/// decide the second one.
+/// decide the second one. `config` is the one the document is linted with.
 fn inline_config_warnings(
     text: &str,
     flavor: crate::config::MarkdownFlavor,
+    config: &crate::config::Config,
     active_rules: &std::collections::HashSet<String>,
     ignored_for_file: &std::collections::HashSet<String>,
 ) -> Vec<crate::rule::LintWarning> {
     // Directives are validated in the text after the byte order mark, so the
     // warnings' lines and columns agree with every other finding.
     let text = crate::utils::bom::strip_bom(text);
-    let warnings = crate::inline_config::validate_inline_configuration(text, flavor, active_rules, ignored_for_file);
+    let warnings =
+        crate::inline_config::validate_inline_configuration(text, flavor, config, active_rules, ignored_for_file);
     warnings.iter().map(|w| w.to_lint_warning(text)).collect()
 }
 

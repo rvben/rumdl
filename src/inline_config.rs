@@ -23,7 +23,7 @@
 //! options object to turn it off (`false`) or on (`true`) for the whole file.
 //! Directives inside fenced code blocks are ignored.
 
-use crate::config::MarkdownFlavor;
+use crate::config::{Config, MarkdownFlavor};
 use crate::markdownlint_config::markdownlint_to_rumdl_rule_key;
 use crate::utils::code_block_utils::CodeBlockUtils;
 use serde_json::Value as JsonValue;
@@ -464,8 +464,11 @@ impl InlineConfig {
                 }
                 // Store under the canonical rule id so lookups by `MDxxx` also
                 // find configs written with an alias, e.g.
-                // `{ "line-length": { "line_length": 70 } }`.
-                config.file_rule_config.insert(normalized, rule_config.clone());
+                // `{ "line-length": { "line_length": 70 } }`. Anything but options
+                // is reported and changes nothing.
+                if rule_config.is_object() {
+                    config.file_rule_config.insert(normalized, rule_config.clone());
+                }
             }
         }
 
@@ -1388,6 +1391,11 @@ pub enum InlineConfigProblem {
     /// A recognized rule carrying an unrecognized option key inside a
     /// configure-file config object.
     UnknownOption { key: String },
+    /// The options a configure-file comment gives a rule cannot be used as
+    /// written. The message is the rule's own.
+    RejectedOptions { message: String },
+    /// A configure-file comment holds a value that sets nothing.
+    IgnoredValue { message: String },
     /// An inline directive tries to enable a rule that will not run over this
     /// document. rumdl treats config-level rule selection as final, so the
     /// enable has no effect; this makes that silent no-op visible.
@@ -1435,6 +1443,9 @@ impl InlineConfigWarning {
                 ),
                 None => format!("Unknown option for rule {}: {}", self.rule_name, key),
             },
+            InlineConfigProblem::RejectedOptions { message } | InlineConfigProblem::IgnoredValue { message } => {
+                message.clone()
+            }
             InlineConfigProblem::UnknownRule => match self.suggestion {
                 Some(ref suggestion) => format!(
                     "Unknown rule in inline {} comment: {} (did you mean: {}?)",
@@ -1509,9 +1520,11 @@ pub const INLINE_CONFIG_DIAGNOSTIC_NAME: &str = "inline-config";
 /// and validates them against the known rule alias map. Comments inside code
 /// blocks or inline code spans are documentation rather than configuration, so
 /// they are left alone, matching what `InlineConfig` applies. `flavor` is the
-/// document's own, which decides what its indentation means.
+/// document's own, which decides what its indentation means. Options are
+/// read by themselves; [`validate_inline_configuration`] reads them together with
+/// the config they change.
 pub fn validate_inline_config_rules(content: &str, flavor: MarkdownFlavor) -> Vec<InlineConfigWarning> {
-    let (warnings, _) = collect_inline_config_warnings(content, flavor, true, None);
+    let (warnings, _) = collect_inline_config_warnings(content, flavor, Some(&Config::default()), None);
     drop_warnings_inside_code(content, flavor, warnings)
 }
 
@@ -1525,31 +1538,67 @@ pub fn validate_inline_enables_against_active_rules(
     active_rules: &HashSet<String>,
     ignored_for_file: &HashSet<String>,
 ) -> Vec<InlineConfigWarning> {
-    let (_, warnings) = collect_inline_config_warnings(content, flavor, false, Some((active_rules, ignored_for_file)));
+    let (_, warnings) = collect_inline_config_warnings(content, flavor, None, Some((active_rules, ignored_for_file)));
     drop_warnings_inside_code(content, flavor, warnings)
 }
 
 /// Validate names, options, and ineffective enables in one source scan and one
 /// flavor-aware code reading. Name/option warnings precede enable warnings,
 /// matching the separate validators' concatenated reports.
+///
+/// `config` is the one the document is linted with, before its inline options.
 pub fn validate_inline_configuration(
     content: &str,
     flavor: MarkdownFlavor,
+    config: &Config,
     active_rules: &HashSet<String>,
     ignored_for_file: &HashSet<String>,
 ) -> Vec<InlineConfigWarning> {
     let (mut warnings, enables) =
-        collect_inline_config_warnings(content, flavor, true, Some((active_rules, ignored_for_file)));
+        collect_inline_config_warnings(content, flavor, Some(config), Some((active_rules, ignored_for_file)));
     warnings.extend(enables);
     drop_warnings_inside_code(content, flavor, warnings)
 }
 
+/// What the options that one configure-file comment sets for `rule` get wrong
+/// in a document that is otherwise linted with `base`.
+///
+/// A comment replaces what an earlier one set for the rule, so each is read on
+/// its own. What `base` gets wrong without the comment is reported for the config
+/// file, not here.
+fn inline_option_problems(
+    registry: &crate::config::RuleRegistry,
+    base: &Config,
+    rule: &str,
+    options: &JsonValue,
+) -> Vec<String> {
+    let comment = InlineConfig {
+        file_rule_config: HashMap::from([(rule.to_string(), options.clone())]),
+        ..InlineConfig::new()
+    };
+    let merged = base.merge_with_inline_config(&comment);
+    registry.added_problems(rule, base, &merged, |alone| {
+        *alone = alone.merge_with_inline_config(&comment);
+    })
+}
+
+/// Whether `value` is `null` or an array or table with one, which no option takes.
+fn holds_null(value: &JsonValue) -> bool {
+    match value {
+        JsonValue::Null => true,
+        JsonValue::Array(values) => values.iter().any(holds_null),
+        JsonValue::Object(values) => values.values().any(holds_null),
+        _ => false,
+    }
+}
+
 /// Keep the original offsets until all warnings can share code filtering.
-/// Each directive and multiline JSON payload is parsed only once.
+/// Each directive and multiline JSON payload is parsed only once. Names and
+/// options are validated when there is a `config` to read them with.
 fn collect_inline_config_warnings(
     content: &str,
     flavor: MarkdownFlavor,
-    validate_names: bool,
+    config: Option<&Config>,
     active: Option<(&HashSet<String>, &HashSet<String>)>,
 ) -> (Vec<LocatedWarning>, Vec<LocatedWarning>) {
     use crate::config::{RULE_ALIAS_MAP, is_valid_rule_name, suggest_similar_key};
@@ -1593,6 +1642,12 @@ fn collect_inline_config_warnings(
         ));
     };
 
+    // Only a comment with options needs the config as this document sees it.
+    let base = std::cell::OnceCell::<Config>::new();
+    // Every (rule, offset) at which a comment gives a rule options, with the number
+    // of warnings found before it.
+    let mut options_at: Vec<(String, usize, usize)> = Vec::new();
+
     // The scanner emits increasing offsets. Count only the new prefix between
     // comments instead of recounting the document for every configuration.
     let mut previous_offset = 0;
@@ -1604,7 +1659,7 @@ fn collect_inline_config_warnings(
         line_number += content[previous_offset..offset].bytes().filter(|&b| b == b'\n').count();
         previous_offset = offset;
         for (rule_name, rule_config) in obj {
-            if validate_names {
+            if let Some(config) = config {
                 if !is_valid_rule_name(rule_name) {
                     warnings.push((
                         InlineConfigWarning {
@@ -1618,8 +1673,19 @@ fn collect_inline_config_warnings(
                     ));
                     continue;
                 }
+                let canonical = normalize_rule_name(rule_name);
+                let ignored = |message: String| {
+                    let warning = InlineConfigWarning {
+                        line_number,
+                        rule_name: canonical.clone(),
+                        comment_type: "configure-file".to_string(),
+                        suggestion: None,
+                        problem: InlineConfigProblem::IgnoredValue { message },
+                    };
+                    (warning, offset)
+                };
                 if let Some(options) = rule_config.as_object() {
-                    let canonical = normalize_rule_name(rule_name);
+                    options_at.push((canonical.clone(), offset, warnings.len()));
                     // Do not initialize the schema registry for enable/disable
                     // comments or boolean configure-file entries.
                     let registry = crate::config::default_registry();
@@ -1662,6 +1728,32 @@ fn collect_inline_config_warnings(
                             }
                         }
                     }
+                    for (key, _) in options.iter().filter(|(_, value)| holds_null(value)) {
+                        warnings.push(ignored(format!("Ignoring null in option '{key}' for rule {canonical}")));
+                    }
+                    let base = base.get_or_init(|| {
+                        let mut base = config.clone();
+                        base.global.flavor = flavor;
+                        base.per_file_flavor.clear();
+                        base
+                    });
+                    for message in inline_option_problems(registry, base, &canonical, rule_config) {
+                        warnings.push((
+                            InlineConfigWarning {
+                                line_number,
+                                rule_name: canonical.clone(),
+                                comment_type: "configure-file".to_string(),
+                                suggestion: None,
+                                problem: InlineConfigProblem::RejectedOptions { message },
+                            },
+                            offset,
+                        ));
+                    }
+                } else if !rule_config.is_boolean() {
+                    warnings.push(ignored(format!(
+                        "Expected true, false or a table of options for rule {canonical}, found {}. It is ignored",
+                        crate::markdownlint_config::describe(rule_config)
+                    )));
                 }
             }
             if rule_config.as_bool() == Some(true) {
@@ -1688,10 +1780,10 @@ fn collect_inline_config_warnings(
         line_start += line.len() + 1;
     }
     // The document's code ranges cost a parse, so they are read only once a
-    // directive spanning lines needs them.
+    // comment needs them.
     let code = std::cell::OnceCell::new();
     let code_test = std::cell::OnceCell::new();
-    let multiline_in_code = |open: usize| {
+    let in_code = |open: usize| {
         code_test
             .get_or_init(|| {
                 let ranges = code.get_or_init(|| crate::lint_context::directive_ranges(content, flavor));
@@ -1699,7 +1791,17 @@ fn collect_inline_config_warnings(
             })
             .contains(open)
     };
-    for directive in scan_multiline_directives(content, multiline_in_code) {
+    // Options that a comment gives a rule replace those it was given before, which
+    // then cannot put the rule back on its defaults.
+    let mut found = 0;
+    warnings.retain(|(warning, _)| {
+        found += 1;
+        !matches!(warning.problem, InlineConfigProblem::RejectedOptions { .. })
+            || !options_at
+                .iter()
+                .any(|(rule, offset, before)| *before >= found && *rule == warning.rule_name && !in_code(*offset))
+    });
+    for directive in scan_multiline_directives(content, in_code) {
         named.push((directive.kind, directive.rules, directive.start_line, directive.open));
     }
     for (kind, rules, line_number, offset) in named {
@@ -1707,7 +1809,7 @@ fn collect_inline_config_warnings(
             continue;
         };
         for rule_name in rules {
-            if validate_names && !is_valid_rule_name(rule_name) {
+            if config.is_some() && !is_valid_rule_name(rule_name) {
                 warnings.push((
                     InlineConfigWarning {
                         line_number,
@@ -1849,7 +1951,7 @@ mod tests {
                 separate.extend(validate_inline_enables_against_active_rules(
                     &content, flavor, &active, &ignored,
                 ));
-                let combined = validate_inline_configuration(&content, flavor, &active, &ignored);
+                let combined = validate_inline_configuration(&content, flavor, &Config::default(), &active, &ignored);
                 assert_eq!(format!("{combined:?}"), format!("{separate:?}"), "{flavor:?}");
                 assert_eq!(
                     combined

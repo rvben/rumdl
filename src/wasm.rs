@@ -319,6 +319,12 @@ impl LinterConfig {
                     config.rules.insert(canonical, rule_config);
                 }
             }
+            warnings.extend(
+                registry
+                    .section_problems(&config)
+                    .into_iter()
+                    .map(|(_, problem)| problem),
+            );
         }
 
         // Apply per-rule `enabled = true/false` to global enable/disable lists
@@ -1967,10 +1973,31 @@ mod tests {
         // Config should still be applied for valid values
         assert!(internal.rules.contains_key("MD013"));
 
-        // Should have a warning about invalid value type
-        assert_eq!(warnings.len(), 1);
+        // The first names the field, the second says that the whole section is unused.
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
         assert!(warnings[0].contains("[MD013]"), "Warning should include rule name");
         assert!(warnings[0].contains("line-length"), "Warning should mention field name");
+        assert!(
+            warnings[1].ends_with("Using default values for rule MD013."),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn test_config_warnings_value_the_rule_rejects() {
+        let config = LinterConfig {
+            rules: Some(std::collections::HashMap::from([(
+                "MD035".to_string(),
+                serde_json::json!({"style": "dash"}),
+            )])),
+            ..Default::default()
+        };
+        let (_, warnings) = config.to_config_with_warnings();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("Invalid configuration for rule MD035"),
+            "{warnings:?}"
+        );
     }
 
     #[test]

@@ -8,21 +8,87 @@ use std::sync::Arc;
 
 use tower_lsp::lsp_types::*;
 
+use crate::config::editorconfig::{self, EditorConfigWarning};
 use crate::config::{
-    Config, ConfigValidated, DiscoveredConfigError, MARKDOWNLINT_CONFIG_FILES, RUMDL_CONFIG_FILES, SourcedConfig,
-    editorconfig,
+    Config, ConfigLoaded, ConfigValidated, DiscoveredConfigError, MARKDOWNLINT_CONFIG_FILES, RUMDL_CONFIG_FILES,
+    SourcedConfig,
 };
+use crate::inline_config::normalize_rule_name;
 use crate::rule::Rule;
 
 use super::config_info::{CONFIG_CHANGED_NOTIFICATION, ConfigInfo, ConfigInfoParams};
 use super::server::{ConfigCacheEntry, ConfigResolver, RumdlLanguageServer};
 use super::types::{ConfigurationPreference, LspRuleSettings, RumdlLspConfig};
 
+/// The configuration that the files of one directory share.
+#[derive(Clone, Debug)]
+pub(crate) struct ResolvedConfig {
+    pub(super) config: Config,
+    /// The same configuration with provenance intact, kept only when it opts
+    /// into `.editorconfig` reading: layering that in needs to know which
+    /// settings a rumdl config set, and does so per file, because a section glob
+    /// can match one file in a directory and not its neighbour. Every other
+    /// server drops it rather than hold a second copy for its whole session.
+    pub(super) sourced: Option<Arc<SourcedConfig<ConfigValidated>>>,
+    /// Where `config` came from, answered by `rumdl/configInfo`.
+    pub(super) info: ConfigInfo,
+}
+
+impl ResolvedConfig {
+    fn new(sourced: SourcedConfig<ConfigLoaded>, info: ConfigInfo) -> Self {
+        let sourced = sourced.into_validated_unchecked();
+        let config: Config = sourced.clone().into();
+        Self {
+            sourced: config.global.editorconfig.then(|| Arc::new(sourced)),
+            config,
+            info,
+        }
+    }
+
+    /// The built-in defaults, for a file that no config file governs.
+    fn defaults(info: ConfigInfo) -> Self {
+        Self {
+            config: Config::default(),
+            sourced: None,
+            info,
+        }
+    }
+
+    /// The configuration of `file_path`, with the `.editorconfig` properties that
+    /// apply to it layered in, and what those properties ask for in vain. An
+    /// indent among them is checked with [`editorconfig::indent_problems`], once
+    /// the editor's settings are known.
+    fn for_file(self, file_path: &Path) -> (Config, Vec<EditorConfigWarning>) {
+        let Self { config, sourced, .. } = self;
+        let Some(sourced) = sourced else {
+            return (config, Vec::new());
+        };
+        let resolution = editorconfig::resolve(file_path);
+        if resolution.settings.is_empty() {
+            return (config, resolution.warnings);
+        }
+        let mut sourced = Arc::unwrap_or_clone(sourced);
+        editorconfig::apply(&mut sourced, &resolution.settings, resolution.origin.as_deref());
+        let mut layered: Config = sourced.into();
+        layered.share_site_detection(&config);
+        (layered, resolution.warnings)
+    }
+}
+
+/// The configuration of one document, before the editor's settings.
+pub(super) struct DocumentConfig {
+    /// The path the server identifies the document by, when it names a file.
+    pub(super) path: Option<PathBuf>,
+    pub(super) config: Config,
+    /// `config` without what `.editorconfig` supplied.
+    pub(super) base: Config,
+    /// What `.editorconfig` asks for in vain, apart from an unsuitable indent.
+    pub(super) warnings: Vec<EditorConfigWarning>,
+}
+
 /// A project config that loaded, and where it came from.
 struct LoadedProjectConfig {
-    config: Config,
-    /// Present only when the config opts into `.editorconfig` reading.
-    sourced: Option<Arc<SourcedConfig<ConfigValidated>>>,
+    resolved: ResolvedConfig,
     path: PathBuf,
 }
 
@@ -86,13 +152,13 @@ fn apply_lsp_settings_to_config(config: &mut Config, settings: &LspRuleSettings)
     if let Some(enable) = &settings.enable {
         config.global.enable.extend(enable.iter().cloned());
     }
-    for (rule_name, rule_config) in &settings.rules {
+    for (rule_name, rule_config) in rule_settings(settings) {
         apply_rule_config(config, rule_name, rule_config);
     }
     config.canonicalize_rule_lists();
 }
 
-fn apply_lsp_settings_if_absent(config: &mut Config, settings: &LspRuleSettings) {
+pub(super) fn apply_lsp_settings_if_absent(config: &mut Config, settings: &LspRuleSettings) {
     if config.global.line_length.get() == 80
         && let Some(line_length) = settings.line_length
     {
@@ -104,69 +170,99 @@ fn apply_lsp_settings_if_absent(config: &mut Config, settings: &LspRuleSettings)
     if let Some(enable) = &settings.enable {
         config.global.enable.extend(enable.iter().cloned());
     }
-    for (rule_name, rule_config) in &settings.rules {
-        apply_rule_config_if_absent(config, rule_name, rule_config);
+    // What the config says about a rule stands. The settings can name a rule more
+    // than once, and are put together before they are compared with it.
+    let mut editor = Config::default();
+    for (rule_name, rule_config) in rule_settings(settings) {
+        apply_rule_config(&mut editor, rule_name, rule_config);
+    }
+    for (rule, section) in editor.rules {
+        let existing = config.rules.entry(rule.clone()).or_default();
+        existing.severity = existing.severity.or(section.severity);
+        if existing.values.is_empty() {
+            config.set_own_options(&rule, section.values);
+        }
     }
     config.canonicalize_rule_lists();
 }
 
-pub(super) fn apply_rule_config(config: &mut Config, rule_name: &str, rule_config: &serde_json::Value) {
-    let rule_key = rule_name.to_uppercase();
-    let rule_entry = config.rules.entry(rule_key.clone()).or_default();
+/// The editor's settings for rules, each before those that overrule it. A setting
+/// under the ID of a rule overrules one under an alias.
+fn rule_settings(settings: &LspRuleSettings) -> Vec<(&String, &serde_json::Value)> {
+    let mut rules: Vec<_> = settings.rules.iter().collect();
+    rules.sort_by_key(|(name, _)| (normalize_rule_name(name).eq_ignore_ascii_case(name), *name));
+    rules
+}
 
-    if let Some(obj) = rule_config.as_object() {
-        for (key, value) in obj {
+pub(super) fn apply_rule_config(config: &mut Config, rule_name: &str, rule_config: &serde_json::Value) {
+    let Some(options) = rule_config.as_object() else {
+        return;
+    };
+    let rule_key = normalize_rule_name(rule_name);
+    let mut severity = None;
+    config.set_own_options(
+        &rule_key,
+        options.iter().filter_map(|(key, value)| {
             let config_key = camel_to_snake(key);
             if config_key == "severity" {
-                if let Some(severity_str) = value.as_str() {
-                    match serde_json::from_value::<crate::rule::Severity>(serde_json::Value::String(
-                        severity_str.to_string(),
-                    )) {
-                        Ok(severity) => rule_entry.severity = Some(severity),
-                        Err(_) => log::warn!(
-                            "Invalid severity '{severity_str}' for rule {rule_key}. Valid values: error, warning, info"
-                        ),
-                    }
-                }
-                continue;
+                severity = editor_severity(value);
+                return None;
             }
-
-            if let Some(toml_value) = json_to_toml(value) {
-                rule_entry.set_option(&rule_key, &config_key, toml_value);
-            }
-        }
+            Some((config_key, json_to_toml(value)?))
+        }),
+    );
+    if severity.is_some() {
+        config.rules.entry(rule_key).or_default().severity = severity;
     }
 }
 
-pub(super) fn apply_rule_config_if_absent(config: &mut Config, rule_name: &str, rule_config: &serde_json::Value) {
-    let rule_key = rule_name.to_uppercase();
-    let existing_rule = config.rules.get(&rule_key);
-    let has_existing_values = existing_rule.is_some_and(|rule| !rule.values.is_empty());
-    let has_existing_severity = existing_rule.and_then(|rule| rule.severity).is_some();
+/// The severity an editor setting names. [`setting_problems`] reports a value
+/// that names none.
+fn editor_severity(value: &serde_json::Value) -> Option<crate::rule::Severity> {
+    serde::Deserialize::deserialize(value).ok()
+}
 
-    if let Some(obj) = rule_config.as_object() {
-        let rule_entry = config.rules.entry(rule_key.clone()).or_default();
-        for (key, value) in obj {
-            let config_key = camel_to_snake(key);
-            if config_key == "severity" {
-                if !has_existing_severity && let Some(severity_str) = value.as_str() {
-                    match serde_json::from_value::<crate::rule::Severity>(serde_json::Value::String(
-                        severity_str.to_string(),
-                    )) {
-                        Ok(severity) => rule_entry.severity = Some(severity),
-                        Err(_) => log::warn!(
-                            "Invalid severity '{severity_str}' for rule {rule_key}. Valid values: error, warning, info"
-                        ),
-                    }
-                }
-                continue;
-            }
+/// What the editor's settings ask of a rule in vain. `merged` is `base` with those
+/// settings. Anything in them that is `null` counts as not set.
+fn setting_problems(lsp_config: &RumdlLspConfig, base: &Config, merged: &Config) -> Vec<String> {
+    let mut problems = Vec::new();
+    let mut rules = std::collections::BTreeSet::new();
+    for (name, value) in lsp_config.settings.iter().flat_map(rule_settings) {
+        if value.is_null() || !crate::config::is_valid_rule_name(name) {
+            continue;
+        }
+        let rule = normalize_rule_name(name);
+        let Some(options) = value.as_object() else {
+            problems.push(format!(
+                "Expected a table of options for rule {rule} in the editor settings, found {}. It is ignored",
+                crate::markdownlint_config::describe(value)
+            ));
+            continue;
+        };
+        for (_, severity) in options
+            .iter()
+            .filter(|(key, value)| camel_to_snake(key) == "severity" && !value.is_null())
+            .filter(|(_, value)| editor_severity(value).is_none())
+        {
+            problems.push(format!(
+                "Invalid severity {severity} for rule {rule}. Valid values: error, warning, info"
+            ));
+        }
+        rules.insert(rule);
+    }
 
-            if !has_existing_values && let Some(toml_value) = json_to_toml(value) {
-                rule_entry.set_option(&rule_key, &config_key, toml_value);
-            }
+    let registry = crate::config::default_registry();
+    for rule in rules {
+        // The config can overrule the options in the settings, which then do nothing.
+        let before = base.rules.get(&rule).map(|section| &section.values);
+        let after = merged.rules.get(&rule).map(|section| &section.values);
+        if before != after {
+            problems.extend(registry.added_problems(&rule, base, merged, |alone| {
+                *alone = merge_lsp_settings(std::mem::take(alone), lsp_config, true);
+            }));
         }
     }
+    problems
 }
 
 fn camel_to_snake(s: &str) -> String {
@@ -260,6 +356,23 @@ impl RumdlLanguageServer {
         merge_lsp_settings(file_config, lsp_config, explicit_config)
     }
 
+    /// Tell the client what was found wrong with the configuration since the last call.
+    ///
+    /// A message is only sent once the client has room for it, and neither linting
+    /// nor starting up has to wait for its log, so a task of its own sends them.
+    pub(super) fn send_config_problems(&self) {
+        let problems = self.config_resolver.problems.take_unsent();
+        if problems.is_empty() {
+            return;
+        }
+        let client = self.client.clone();
+        tokio::spawn(async move {
+            for problem in problems {
+                client.log_message(MessageType::WARNING, problem).await;
+            }
+        });
+    }
+
     /// Load or reload rumdl configuration from files.
     ///
     /// A server that reads no config file (`--no-config`, or `editorOnly`
@@ -285,17 +398,12 @@ impl RumdlLanguageServer {
         user_config_dir: Option<&Path>,
         home_dir: Option<&Path>,
     ) {
-        // A reload can fix a site config or break another, so every problem is
-        // worth reporting again.
-        self.reported_site_problems
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clear();
+        let problems = &self.config_resolver.problems;
+        problems.clear();
         if self.config_resolver.reads_no_config_file().await {
             log::info!("Using the built-in defaults (--no-config or editorOnly): no config file is read");
-            *self.rumdl_sourced.write().await = None;
-            *self.rumdl_config.write().await = crate::config::Config::default();
-            *self.rumdl_config_info.write().await = ConfigInfo::none();
+            self.set_server_config(ResolvedConfig::defaults(ConfigInfo::none()))
+                .await;
             self.config_resolver.invalidate_cache().await;
             return;
         }
@@ -319,18 +427,11 @@ impl RumdlLanguageServer {
             Ok(sourced_config) => {
                 let info = ConfigInfo::from_trace(&sourced_config.discovery_trace);
                 let loaded_files = sourced_config.loaded_files.clone();
+                // They go to the client's log, not into the diagnostics of a document.
                 for warning in config_warnings(&sourced_config) {
-                    log::warn!("{warning}");
-                    if notify_client {
-                        self.client.log_message(MessageType::WARNING, warning).await;
-                    }
+                    problems.add(warning);
                 }
-                // Configuration warnings stay in the server log, not document diagnostics.
-                let validated = sourced_config.into_validated_unchecked();
-                let config: crate::config::Config = validated.clone().into();
-                *self.rumdl_sourced.write().await = sourced_for_editorconfig(&config, validated);
-                *self.rumdl_config.write().await = config;
-                *self.rumdl_config_info.write().await = info;
+                self.set_server_config(ResolvedConfig::new(sourced_config, info)).await;
 
                 if !loaded_files.is_empty() {
                     let message = format!("Loaded rumdl config from: {}", loaded_files.join(", "));
@@ -343,20 +444,24 @@ impl RumdlLanguageServer {
                 }
             }
             Err(e) => {
-                let message = format!("Failed to load rumdl config: {e}");
-                log::warn!("{message}");
-                if notify_client {
-                    self.client.log_message(MessageType::WARNING, &message).await;
-                }
+                problems.add(format!("Failed to load rumdl config: {e}"));
                 // Use default configuration
-                *self.rumdl_sourced.write().await = None;
-                *self.rumdl_config.write().await = crate::config::Config::default();
-                *self.rumdl_config_info.write().await = ConfigInfo::unknown();
+                self.set_server_config(ResolvedConfig::defaults(ConfigInfo::unknown()))
+                    .await;
             }
         }
         // Entries resolved while the old configuration was in place can hold
         // it (a fallback copies it), so none of them may outlive the reload.
         self.config_resolver.invalidate_cache().await;
+        if notify_client {
+            self.send_config_problems();
+        }
+    }
+
+    async fn set_server_config(&self, ResolvedConfig { config, sourced, info }: ResolvedConfig) {
+        *self.rumdl_sourced.write().await = sourced;
+        *self.rumdl_config.write().await = config;
+        *self.rumdl_config_info.write().await = info;
     }
 
     /// Reload rumdl configuration from files (with client notification)
@@ -377,7 +482,7 @@ impl RumdlLanguageServer {
             .read()
             .await
             .values()
-            .any(|entry| entry.sourced.is_some())
+            .any(|entry| entry.resolved.sourced.is_some())
     }
 
     /// Whether `path`, resolved, is a MkDocs/Zensical config file some
@@ -395,7 +500,7 @@ impl RumdlLanguageServer {
             .read()
             .await
             .values()
-            .any(|entry| holds(entry.config.site_config_sources()))
+            .any(|entry| holds(entry.resolved.config.site_config_sources()))
     }
 
     /// Load the workspace-level configuration, the way the CLI would inside `start_dir`.
@@ -450,14 +555,68 @@ impl RumdlLanguageServer {
     /// directory a directory symlink leads through. Site detection is told the
     /// path the editor named, so the page is still a page of that site.
     pub(crate) async fn document_config(&self, uri: &Url) -> (Option<PathBuf>, Config) {
+        let DocumentConfig { path, config, .. } = self.document_config_with_warnings(uri).await;
+        (path, config)
+    }
+
+    /// [`Self::document_config`] together with what [`Self::note_document_problems`]
+    /// needs to know about it.
+    pub(super) async fn document_config_with_warnings(&self, uri: &Url) -> DocumentConfig {
         let Some(path) = super::resolve_uri(uri) else {
-            return (None, self.rumdl_config.read().await.clone());
+            let config = self.rumdl_config.read().await.clone();
+            return DocumentConfig {
+                path: None,
+                base: config.clone(),
+                config,
+                warnings: Vec::new(),
+            };
         };
-        let mut config = self.resolve_config_for_file(&path).await;
+        let resolved = self.config_resolver.resolve_directory_config(&path, None, None).await;
+        let base = resolved.config.clone();
+        let (mut config, warnings) = resolved.for_file(&path);
         if let Ok(named) = uri.to_file_path() {
             config.name_file(&path, &named);
         }
-        (Some(path), config)
+        DocumentConfig {
+            path: Some(path),
+            config,
+            base,
+            warnings,
+        }
+    }
+
+    /// Record what the editor's settings and `.editorconfig` ask of a document in
+    /// vain. `config` is what `document` becomes with the editor's settings, and
+    /// `runs` whether a rule runs for the document, without which no property can
+    /// contradict it.
+    pub(super) fn note_document_problems(
+        &self,
+        document: DocumentConfig,
+        config: &Config,
+        lsp_config: &RumdlLspConfig,
+        runs: impl Fn(&str) -> bool,
+    ) {
+        let DocumentConfig {
+            path,
+            base,
+            mut warnings,
+            ..
+        } = document;
+        let without_editorconfig = self.merge_lsp_settings(base.clone(), lsp_config);
+
+        for problem in setting_problems(lsp_config, &base, &without_editorconfig) {
+            self.config_resolver.problems.add(problem);
+        }
+
+        if let Some(path) = path.filter(|_| config.global.editorconfig) {
+            let mkdocs = editorconfig::is_mkdocs(config, &path);
+            warnings.extend(editorconfig::indent_problems(&without_editorconfig, config, mkdocs));
+        }
+        for warning in warnings {
+            if warning.rule.is_none_or(&runs) {
+                self.config_resolver.problems.add(warning.message);
+            }
+        }
     }
 
     /// Answer `rumdl/configInfo`: where the configuration the document is
@@ -600,19 +759,31 @@ impl ConfigResolver {
         user_config_dir: Option<&std::path::Path>,
         home_dir_override: Option<&std::path::Path>,
     ) -> (Config, ConfigInfo) {
+        let resolved = self
+            .resolve_directory_config(file_path, user_config_dir, home_dir_override)
+            .await;
+        let info = resolved.info.clone();
+        (resolved.for_file(file_path).0, info)
+    }
+
+    /// The configuration for every file in the directory of `file_path`, before
+    /// `.editorconfig`, which can tell those files apart.
+    async fn resolve_directory_config(
+        &self,
+        file_path: &std::path::Path,
+        user_config_dir: Option<&std::path::Path>,
+        home_dir_override: Option<&std::path::Path>,
+    ) -> ResolvedConfig {
         let epoch = self.config_cache_epoch.load(std::sync::atomic::Ordering::SeqCst);
         if self.reads_no_config_file().await {
-            return (Config::default(), ConfigInfo::none());
+            return ResolvedConfig::defaults(ConfigInfo::none());
         }
         if self.cli_config_path.is_some() || self.config.read().await.config_path.is_some() {
             log::debug!(
                 "Explicit config path set; bypassing per-file discovery for {}",
                 file_path.display()
             );
-            let config = self.rumdl_config.read().await.clone();
-            let sourced = self.rumdl_sourced.read().await.clone();
-            let info = self.rumdl_config_info.read().await.clone();
-            return (with_editorconfig(config, sourced.as_deref(), file_path), info);
+            return self.server_config().await;
         }
 
         // Get the directory to start searching from
@@ -641,10 +812,7 @@ impl ConfigResolver {
                             "Config cache hit for directory: {} (loaded from: global/user fallback)",
                             search_dir.display(),
                         );
-                        return (
-                            with_editorconfig(entry.config.clone(), entry.sourced.as_deref(), file_path),
-                            entry.info.clone(),
-                        );
+                        return entry.resolved.clone();
                     }
                 } else {
                     let source_owned: String;
@@ -659,10 +827,7 @@ impl ConfigResolver {
                         search_dir.display(),
                         source
                     );
-                    return (
-                        with_editorconfig(entry.config.clone(), entry.sourced.as_deref(), file_path),
-                        entry.info.clone(),
-                    );
+                    return entry.resolved.clone();
                 }
             }
         }
@@ -719,26 +884,23 @@ impl ConfigResolver {
                 Ok(sourced) => {
                     log::debug!("Found config file: {}", config_path.display());
                     for warning in config_warnings(&sourced) {
-                        log::warn!("{warning}");
+                        self.problems.add(warning);
                     }
-                    let validated = sourced.into_validated_unchecked();
-                    let config: Config = validated.clone().into();
+                    let info = ConfigInfo::discovered(&config_path);
                     resolution = ResolvedProjectConfig::Loaded(Box::new(LoadedProjectConfig {
-                        sourced: sourced_for_editorconfig(&config, validated),
-                        config,
+                        resolved: ResolvedConfig::new(sourced, info),
                         path: config_path,
                     }));
                     break;
                 }
                 Err(DiscoveredConfigError::ProjectConfig(e)) => {
-                    log::debug!("Skipping unloadable config {}: {e}", config_path.display());
+                    self.problems.add(format!("Failed to load rumdl config: {e}"));
                 }
                 Err(DiscoveredConfigError::UserConfig(e)) => {
-                    log::warn!(
-                        "Cannot resolve {} for {}: {e}. Using default rules until the user config is fixed.",
-                        config_path.display(),
-                        file_path.display()
-                    );
+                    self.problems.add(format!(
+                        "Cannot resolve {}: {e}. Using default rules until the user config is fixed.",
+                        config_path.display()
+                    ));
                     resolution = ResolvedProjectConfig::Unresolvable;
                     break;
                 }
@@ -749,16 +911,12 @@ impl ConfigResolver {
         // changes when it is repaired. Answering with defaults and skipping the cache
         // keeps the file linting on the next resolution instead of for the session.
         if matches!(resolution, ResolvedProjectConfig::Unresolvable) {
-            return (Config::default(), ConfigInfo::unknown());
+            return ResolvedConfig::defaults(ConfigInfo::unknown());
         }
 
         // Use found config or fall back to global/user config loaded at initialization
-        let (config, sourced, config_file, info) = match resolution {
-            ResolvedProjectConfig::Loaded(loaded) => {
-                let LoadedProjectConfig { config, sourced, path } = *loaded;
-                let info = ConfigInfo::discovered(&path);
-                (config, sourced, Some(path), info)
-            }
+        let (resolved, config_file) = match resolution {
+            ResolvedProjectConfig::Loaded(loaded) => (loaded.resolved, Some(loaded.path)),
             _ => {
                 let fallback = self
                     .fallback_config_for(
@@ -771,21 +929,19 @@ impl ConfigResolver {
                 // The config this root cannot resolve lies outside it, so nothing this
                 // server watches changes when it is repaired. Answering with defaults
                 // and skipping the cache keeps the file resolving on the next request.
-                let Some((fallback, sourced, info)) = fallback else {
-                    return (Config::default(), ConfigInfo::unknown());
+                let Some(fallback) = fallback else {
+                    return ResolvedConfig::defaults(ConfigInfo::unknown());
                 };
-                (fallback, sourced, None, info)
+                (fallback, None)
             }
         };
 
         // Cache the result
         let from_global = config_file.is_none();
         let entry = ConfigCacheEntry {
-            config: config.clone(),
-            sourced: sourced.clone(),
+            resolved: resolved.clone(),
             config_file,
             from_global_fallback: from_global,
-            info: info.clone(),
         };
 
         let mut cache = self.config_cache.write().await;
@@ -794,7 +950,16 @@ impl ConfigResolver {
         }
         drop(cache);
 
-        (with_editorconfig(config, sourced.as_deref(), file_path), info)
+        resolved
+    }
+
+    /// The configuration the server loaded for itself.
+    async fn server_config(&self) -> ResolvedConfig {
+        ResolvedConfig {
+            config: self.rumdl_config.read().await.clone(),
+            sourced: self.rumdl_sourced.read().await.clone(),
+            info: self.rumdl_config_info.read().await.clone(),
+        }
     }
 
     /// The configuration for a file whose own scope holds no config file.
@@ -817,7 +982,7 @@ impl ConfigResolver {
         in_primary_root: bool,
         user_config_dir: Option<&Path>,
         home_dir: Option<&Path>,
-    ) -> Option<(Config, Option<Arc<SourcedConfig<ConfigValidated>>>, ConfigInfo)> {
+    ) -> Option<ResolvedConfig> {
         if let Some(root) = workspace_root.filter(|_| !in_primary_root) {
             match crate::config::SourcedConfig::load_for_workspace(root, None, user_config_dir, home_dir) {
                 Ok(sourced) => {
@@ -826,30 +991,23 @@ impl ConfigResolver {
                         root.display()
                     );
                     for warning in config_warnings(&sourced) {
-                        log::warn!("{warning}");
+                        self.problems.add(warning);
                     }
                     let info = ConfigInfo::from_trace(&sourced.discovery_trace);
-                    let validated = sourced.into_validated_unchecked();
-                    let config: Config = validated.clone().into();
-                    let sourced = sourced_for_editorconfig(&config, validated);
-                    return Some((config, sourced, info));
+                    return Some(ResolvedConfig::new(sourced, info));
                 }
                 Err(e) => {
-                    log::warn!(
+                    self.problems.add(format!(
                         "Cannot resolve the configuration of workspace root {}: {e}. Using default rules until it is fixed.",
                         root.display()
-                    );
+                    ));
                     return None;
                 }
             }
         }
 
         log::debug!("No project config found; using global/user fallback config");
-        Some((
-            self.rumdl_config.read().await.clone(),
-            self.rumdl_sourced.read().await.clone(),
-            self.rumdl_config_info.read().await.clone(),
-        ))
+        Some(self.server_config().await)
     }
 }
 
@@ -861,44 +1019,6 @@ pub(super) fn config_warnings(sourced: &SourcedConfig<crate::config::ConfigLoade
         .map(|warning| warning.message)
         .chain(sourced.discovery_warnings.iter().cloned())
         .collect()
-}
-
-/// Keep a config's sourced form only when it opts into `.editorconfig` reading.
-///
-/// Layering `.editorconfig` in needs to know which settings a rumdl config set,
-/// which only the sourced form records. Every other server drops it rather than
-/// hold a second copy of the configuration for its whole session.
-fn sourced_for_editorconfig(
-    config: &Config,
-    sourced: SourcedConfig<ConfigValidated>,
-) -> Option<Arc<SourcedConfig<ConfigValidated>>> {
-    config.global.editorconfig.then(|| Arc::new(sourced))
-}
-
-/// Layer the `.editorconfig` properties that apply to `file_path` onto a config.
-///
-/// A `sourced` of `None` means the configuration never opted in, so this is the
-/// identity. Properties rumdl read but does not act on are logged rather than
-/// sent to the client: a divergence is a property of the project's settings, not
-/// of the file being edited, so it would otherwise repeat on every keystroke.
-fn with_editorconfig(config: Config, sourced: Option<&SourcedConfig<ConfigValidated>>, file_path: &Path) -> Config {
-    let Some(sourced) = sourced else {
-        return config;
-    };
-
-    let resolution = editorconfig::resolve(file_path);
-    for warning in &resolution.warnings {
-        log::warn!("{}", warning.message);
-    }
-    if resolution.settings.is_empty() {
-        return config;
-    }
-
-    let mut sourced = sourced.clone();
-    editorconfig::apply(&mut sourced, &resolution.settings, resolution.origin.as_deref());
-    let mut layered: Config = sourced.into();
-    layered.share_site_detection(&config);
-    layered
 }
 
 #[cfg(test)]
@@ -956,6 +1076,40 @@ mod preference_tests {
             };
             let merged = merge_lsp_settings(file_config(), &lsp_config, false);
             assert_eq!(merged.global.line_length.get(), 40, "{preference:?}");
+        }
+    }
+
+    /// A rule can be named by its ID and by an alias at once. The settings are kept
+    /// in no particular order, so this looks at several copies.
+    #[test]
+    fn settings_under_a_rule_id_overrule_those_under_an_alias() {
+        for preference in [
+            ConfigurationPreference::EditorFirst,
+            ConfigurationPreference::FilesystemFirst,
+            ConfigurationPreference::EditorOnly,
+        ] {
+            for (id, alias) in [("MD034", "NO-BARE-URLS"), ("md034", "no-bare-urls")] {
+                for _ in 0..32 {
+                    let settings = serde_json::json!({
+                        id: {"first": 1, "severity": "error"},
+                        alias: {"first": 2, "second": 2, "severity": "info"},
+                    });
+                    let lsp_config = RumdlLspConfig {
+                        configuration_preference: preference,
+                        settings: Some(serde_json::from_value(settings).unwrap()),
+                        ..Default::default()
+                    };
+                    let merged = merge_lsp_settings(file_config(), &lsp_config, false);
+                    let rule = &merged.rules["MD034"];
+                    let options = serde_json::to_value(&rule.values).unwrap();
+                    assert_eq!(
+                        options,
+                        serde_json::json!({"first": 1, "second": 2}),
+                        "{preference:?} {id}"
+                    );
+                    assert_eq!(rule.severity, Some(crate::rule::Severity::Error), "{preference:?} {id}");
+                }
+            }
         }
     }
 }

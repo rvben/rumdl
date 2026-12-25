@@ -1,4 +1,5 @@
-use crate::rule_config_serde::RuleConfig;
+use crate::config::{Config, MarkdownFlavor};
+use crate::rule_config_serde::{RuleConfig, option_is_explicit, read_rule_config};
 use crate::types::IndentSize;
 use serde::{Deserialize, Serialize};
 
@@ -72,6 +73,69 @@ impl Default for MD007Config {
 
 impl RuleConfig for MD007Config {
     const RULE_NAME: &'static str = "MD007";
+
+    fn config_problems(config: &Config) -> Vec<String> {
+        problems(config, mentions_mkdocs(config))
+    }
+}
+
+/// Whether `config` gives any file the MkDocs flavor.
+pub(crate) fn mentions_mkdocs(config: &Config) -> bool {
+    config.markdown_flavor() == MarkdownFlavor::MkDocs
+        || config
+            .per_file_flavor
+            .values()
+            .any(|flavor| *flavor == MarkdownFlavor::MkDocs)
+}
+
+/// What is wrong with the MD007 settings in `config`, for the files that are
+/// MkDocs ones or for those that are not.
+pub(crate) fn problems(config: &Config, mkdocs: bool) -> Vec<String> {
+    let settings = match read_rule_config::<MD007Config>(config) {
+        Ok(settings) => settings,
+        Err(problem) => return vec![problem],
+    };
+    let indent = settings.indent.get();
+    let sets_indent = option_is_explicit(config, MD007Config::RULE_NAME, "indent");
+    let sets_text_aligned =
+        option_is_explicit(config, MD007Config::RULE_NAME, "style") && settings.style == IndentStyle::TextAligned;
+    let mut problems = Vec::new();
+
+    // The number is text out of the file that set it, which a message leaves out
+    // when that is a file reached through `extends`.
+    let (amount, instead) = if config.withheld_rule_values.contains(MD007Config::RULE_NAME) {
+        (String::new(), String::new())
+    } else {
+        (format!("{indent} space "), format!(" instead of indent={indent}"))
+    };
+
+    // `indent` asks for fixed increments, which text-aligned never uses.
+    if sets_indent && sets_text_aligned {
+        problems.push(format!(
+            "MD007: 'indent' has no effect when 'style = \"text-aligned\"'. \
+                 Text-aligned style ignores indent and aligns nested items with parent text. \
+                 To use fixed {amount}increments, either remove 'style' or set 'style = \"fixed\"'."
+        ));
+    }
+
+    // MkDocs/Python-Markdown requires 4-space indentation for nested list content,
+    // which `check` enforces for every MkDocs file.
+    if mkdocs && sets_indent && indent < 4 {
+        problems.push(format!(
+            "MD007: MkDocs flavor requires indent >= 4 \
+                 (Python-Markdown enforces 4-space indentation). \
+                 MkDocs files use indent=4{instead}."
+        ));
+    }
+    if mkdocs && sets_text_aligned {
+        problems.push(
+            "MD007: MkDocs flavor requires style=\"fixed\" \
+                 (Python-Markdown uses fixed 4-space indentation). \
+                 MkDocs files use style=\"fixed\" instead of style=\"text-aligned\"."
+                .to_string(),
+        );
+    }
+    problems
 }
 
 #[cfg(test)]

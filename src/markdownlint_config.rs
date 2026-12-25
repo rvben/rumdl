@@ -528,6 +528,15 @@ impl MarkdownlintConfig {
 
 // NOTE: 'code-block-style' (MD046) and 'code-fence-style' (MD048) are distinct and must not be merged. See markdownlint docs for details.
 
+/// A value as a warning about it names it.
+pub(crate) fn describe(value: &serde_json::Value) -> String {
+    match value {
+        serde_json::Value::Array(_) => "an array".to_string(),
+        serde_json::Value::Object(_) => "a table".to_string(),
+        value => value.to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

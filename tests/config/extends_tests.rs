@@ -1703,8 +1703,7 @@ fn test_extends_invalid_rule_option_value_is_withheld() {
     let doc = dir.path().join("doc.md");
     fs::write(&doc, "# Title\n").unwrap();
 
-    // No RUST_LOG: the rule prints straight to stderr, so the message standing
-    // in for it has to be as visible as the one it replaces.
+    // No RUST_LOG: only what every user sees counts.
     let run = |config: &std::path::Path| -> String {
         let output = std::process::Command::new(env!("CARGO_BIN_EXE_rumdl"))
             .args(["check", "--no-cache", "--config"])
@@ -1733,6 +1732,59 @@ fn test_extends_invalid_rule_option_value_is_withheld() {
         directly.contains(SECRET),
         "a directly named config should still name the invalid value, got: {directly}"
     );
+}
+
+/// A rule can also name a value it did read, or report its options one by one.
+/// Neither message repeats text out of the extends target.
+#[test]
+fn test_extends_values_stay_out_of_the_messages_rules_write_themselves() {
+    let dir = tempdir().unwrap();
+    let target_dir = dir.path().join("secrets");
+    fs::create_dir(&target_dir).unwrap();
+
+    let base = target_dir.join("base.rumdl.toml");
+    fs::write(
+        &base,
+        format!(
+            "[global]\nflavor = \"mkdocs\"\n[MD007]\nindent = 3\nstyle = \"text-aligned\"\n\
+             [MD036]\nheading-level = \"{SECRET}\"\n"
+        ),
+    )
+    .unwrap();
+    let child = dir.path().join("child.rumdl.toml");
+    fs::write(&child, "extends = '$RUMDL_TEST_EXTENDS_VALUE4_DIR/base.rumdl.toml'\n").unwrap();
+    let doc = dir.path().join("doc.md");
+    fs::write(&doc, "# Title\n").unwrap();
+
+    let run = |config: &std::path::Path| -> String {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_rumdl"))
+            .args(["check", "--no-cache", "--config"])
+            .arg(config)
+            .arg(&doc)
+            .env("RUMDL_TEST_EXTENDS_VALUE4_DIR", &target_dir)
+            .output()
+            .expect("failed to run the rumdl binary");
+        String::from_utf8_lossy(&output.stderr).into_owned()
+    };
+
+    let through_extends = run(&child);
+    for expected in [
+        "To use fixed increments, either remove 'style'",
+        "MkDocs files use indent=4.",
+        "Invalid configuration for rule MD036: <withheld>. Using the default value of 'heading-level'.",
+    ] {
+        assert!(through_extends.contains(expected), "{expected}\n{through_extends}");
+    }
+    assert!(!through_extends.contains(SECRET), "{through_extends}");
+
+    let directly = run(&base);
+    for expected in [
+        "To use fixed 3 space increments, either remove 'style'",
+        "MkDocs files use indent=4 instead of indent=3.",
+        SECRET,
+    ] {
+        assert!(directly.contains(expected), "{expected}\n{directly}");
+    }
 }
 
 /// Marking a rule option's value is not dropping it: the rule still reads what

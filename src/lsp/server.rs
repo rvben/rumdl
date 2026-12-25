@@ -3,7 +3,7 @@
 //! This module implements the core LSP server following Ruff's architecture.
 //! It provides real-time markdown linting, diagnostics, and code actions.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -17,6 +17,8 @@ use crate::config::{
 };
 use crate::discovery::{ExcludeMatchers, is_markdown_extension};
 use crate::lsp::config_info::{ConfigInfo, EXPERIMENTAL_KEY};
+use crate::lsp::config_problems::ConfigProblems;
+use crate::lsp::configuration::ResolvedConfig;
 use crate::lsp::index_worker::{IndexWorker, SharedIndexState};
 use crate::lsp::types::{IndexState, IndexUpdate, LspRuleSettings, RelintRequest, RumdlLspConfig};
 use crate::workspace_index::WorkspaceIndex;
@@ -80,18 +82,11 @@ pub(crate) struct DocumentEntry {
 #[derive(Clone, Debug)]
 pub(crate) struct ConfigCacheEntry {
     /// The resolved configuration
-    pub(crate) config: Config,
-    /// The same configuration with provenance intact, kept only when it opts
-    /// into `.editorconfig` reading. That layering is per file (a section glob
-    /// can match one file in a directory and not its neighbour) while this cache
-    /// is per directory, so the sourced form has to survive the cache hit.
-    pub(crate) sourced: Option<Arc<SourcedConfig<ConfigValidated>>>,
+    pub(crate) resolved: ResolvedConfig,
     /// Config file path that was loaded (for invalidation)
     pub(crate) config_file: Option<PathBuf>,
     /// True if this entry came from the global/user fallback (no project config)
     pub(crate) from_global_fallback: bool,
-    /// Where `config` came from, answered by `rumdl/configInfo`.
-    pub(crate) info: ConfigInfo,
 }
 
 /// Shared per-file configuration resolution used by request handlers and the
@@ -118,6 +113,9 @@ pub(crate) struct ConfigResolver {
     /// defaults and the editor's settings, as `rumdl check --no-config` lints
     /// them. Immutable, like `cli_config_path`.
     pub(super) no_config: bool,
+    /// What is wrong with the configurations resolved here and with the editor's
+    /// settings. Cleared when the configuration reloads.
+    pub(super) problems: ConfigProblems,
 }
 
 /// Main LSP server for rumdl
@@ -197,10 +195,6 @@ pub struct RumdlLanguageServer {
     /// it outranks both client-supplied `configPath` and per-file discovery, mirroring
     /// the CLI semantics where an explicit `--config` is standalone.
     pub(crate) cli_config_path: Option<String>,
-    /// The MkDocs/Zensical site config problems already logged to the client,
-    /// so a document linted on every keystroke reports its site once. Cleared
-    /// when the configuration reloads.
-    pub(crate) reported_site_problems: Arc<std::sync::Mutex<HashSet<String>>>,
 }
 
 /// The config files the client is asked to report changes to.
@@ -267,6 +261,7 @@ impl RumdlLanguageServer {
             config_cache_epoch: Arc::default(),
             cli_config_path: cli_config_path.clone(),
             no_config,
+            problems: ConfigProblems::default(),
         };
 
         // Create channels for index worker communication
@@ -292,7 +287,6 @@ impl RumdlLanguageServer {
             client_wants_config_changed: Arc::new(RwLock::new(false)),
             client_supports_relative_watch: Arc::new(RwLock::new(false)),
             cli_config_path,
-            reported_site_problems: Arc::default(),
         };
 
         // Spawn the background index worker after every shared configuration
@@ -695,6 +689,9 @@ impl LanguageServer for RumdlLanguageServer {
         self.client
             .log_message(MessageType::INFO, format!("rumdl v{version} Language Server started"))
             .await;
+
+        // The configuration was loaded for `initialize`, while no message could be sent.
+        self.send_config_problems();
 
         // Trigger initial workspace indexing for cross-file analysis
         if !self.queue_index_update(IndexUpdate::FullRescan).await {
@@ -1103,11 +1100,12 @@ impl LanguageServer for RumdlLanguageServer {
         // (handled by the parser branches above) takes effect on the next
         // resolve. Without this, `resolve_config_for_file` would keep returning
         // the previously-loaded `rumdl_config`, silently ignoring the new path.
-        // Skip the client notification: the diagnostics refresh below already
+        // Only what is wrong with it is told: the diagnostics refresh below already
         // surfaces the result, and notifying here can stall when a test or
         // misbehaving client isn't draining the LSP message channel.
         if config_applied {
             self.load_configuration(false).await;
+            self.send_config_problems();
             self.notify_config_changed().await;
 
             // Rebuild the workspace index under the reloaded config: a new

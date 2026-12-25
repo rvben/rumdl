@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use rumdl_lib::config as rumdl_config;
-use rumdl_lib::config::editorconfig::{self, EditorConfigSettings, EditorConfigWarning};
+use rumdl_lib::config::editorconfig::{self, EditorConfigSettings, EditorConfigWarning, indent_problems};
 use rumdl_lib::rule::Rule;
 
 use crate::cache::LintCache;
@@ -355,6 +355,7 @@ pub fn resolve_config_groups(
                         // (as the global config does), then convert and apply the
                         // flavor / gitignore overrides that take effect everywhere.
                         crate::cli_config_override::apply_inline_overrides(&mut sourced, inline_overrides);
+                        crate::cli_utils::apply_cli_flavor(&mut sourced, args);
                         let validation =
                             rumdl_config::validate_config_sourced(&sourced, rumdl_config::default_registry());
                         if reports_problems {
@@ -491,8 +492,23 @@ impl Grouping {
             group.files.push(file);
         }
 
-        for ((settings, origin), group) in by_settings {
+        for ((settings, origin), mut group) in by_settings {
             let config = config_with_editorconfig(base, &base_config, &settings, origin.as_deref(), args);
+            // A project can have MkDocs files and others, so an indent that suits one
+            // file of the group can be a problem for the next.
+            let [other, mkdocs] = [false, true].map(|mkdocs| indent_problems(&base_config, &config, mkdocs));
+            if !(other.is_empty() && mkdocs.is_empty()) {
+                for file in group.files.iter().filter(|file| is_lintable_target(file)) {
+                    let problems = if other != mkdocs && editorconfig::is_mkdocs(&config, Path::new(file)) {
+                        &mkdocs
+                    } else {
+                        &other
+                    };
+                    group
+                        .warnings
+                        .extend(problems.iter().map(|problem| (file.clone(), problem.clone())));
+                }
+            }
             let built = build_group(config, group.files, args, cache);
             self.config_warning |= report_editorconfig_warnings(
                 &group.warnings,
@@ -704,9 +720,11 @@ fn resolve_stdin_editorconfig(root: &RootConfig<'_>, args: &crate::CheckArgs) ->
     );
     let rules = crate::file_processor::get_enabled_rules_from_checkargs(args, &config);
 
+    let mkdocs = editorconfig::is_mkdocs(&config, &rumdl_lib::discovery::resolve_for_matching(Path::new(file)));
     let warnings: Vec<(String, EditorConfigWarning)> = resolution
         .warnings
         .into_iter()
+        .chain(indent_problems(root.config, &config, mkdocs))
         .map(|warning| (file.to_string(), warning))
         .collect();
     let relevant_rules: HashSet<String> = rules.iter().map(|rule| rule.name().to_string()).collect();

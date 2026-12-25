@@ -235,6 +235,61 @@ async fn test_valid_inline_config_is_not_a_diagnostic() {
     );
 }
 
+/// An inline option is read together with what the project's config sets for the
+/// rule: an indent is fine by itself, and does nothing next to that style.
+#[tokio::test]
+async fn test_inline_option_that_the_config_defeats_is_a_diagnostic() {
+    let uri = Url::parse("file:///test.md").unwrap();
+    let text = "# Title\n\n<!-- rumdl-configure-file { \"MD007\": { \"indent\": 4 } } -->\n";
+    let inline = async |style: Option<&str>| {
+        let server = create_test_server();
+        if let Some(style) = style {
+            server.rumdl_config.write().await.rules.insert(
+                "MD007".to_string(),
+                crate::config::RuleConfig {
+                    severity: None,
+                    values: [("style".to_string(), toml::Value::from(style))].into(),
+                },
+            );
+        }
+        let mut diagnostics = server.lint_document(&uri, text, false).await.unwrap();
+        diagnostics.retain(|d| d.code == Some(NumberOrString::String("inline-config".to_string())));
+        diagnostics
+    };
+
+    let told = inline(Some("text-aligned")).await;
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(told[0].message.contains("'indent' has no effect"), "{told:?}");
+    assert_eq!(told[0].range.start, Position { line: 2, character: 0 });
+    assert_eq!(inline(None).await, []);
+}
+
+/// Linting goes on while the client leaves what it was told about the
+/// configuration unread.
+#[tokio::test]
+async fn test_linting_does_not_wait_for_the_clients_log() {
+    let (service, _unread) = LspService::new(|client| RumdlLanguageServer::new(client, None));
+    let server = service.inner();
+    let settings = serde_json::json!({
+        "settings": {
+            "MD003": { "style": "hunter1" },
+            "MD004": { "style": "hunter2" },
+            "MD035": { "severity": "hunter3" }
+        }
+    });
+    *server.config.write().await = serde_json::from_value(settings).unwrap();
+    let uri = Url::parse("file:///test.md").unwrap();
+
+    let lint = server.lint_document(&uri, "#Title\n", false);
+    let diagnostics = tokio::time::timeout(std::time::Duration::from_secs(20), lint)
+        .await
+        .expect("linting should not wait for the client")
+        .unwrap();
+
+    assert!(!diagnostics.is_empty());
+    assert_eq!(server.config_resolver.problems.recorded().len(), 3);
+}
+
 /// Configuration decides the rule set, and an inline enable cannot bring back a
 /// rule it disabled. The server reports that no-op the way the CLI does.
 #[tokio::test]
@@ -2320,7 +2375,7 @@ fn test_lsp_toml_config_parity_generic() {
     }
 }
 
-/// Test apply_rule_config_if_absent preserves all existing config
+/// Under `filesystemFirst`, the config keeps the severity and the options it has.
 #[test]
 fn test_lsp_config_if_absent_preserves_existing() {
     use crate::config::RuleConfig;
@@ -2339,11 +2394,12 @@ fn test_lsp_config_if_absent_preserves_existing() {
     );
 
     // LSP tries to override with different values
-    let lsp_json = serde_json::json!({
+    let settings = serde_json::json!({"MD013": {
         "severity": "info",
         "lineLength": 120
-    });
-    crate::lsp::configuration::apply_rule_config_if_absent(&mut config, "MD013", &lsp_json);
+    }});
+    let settings = serde_json::from_value(settings).unwrap();
+    crate::lsp::configuration::apply_lsp_settings_if_absent(&mut config, &settings);
 
     let rule = config.rules.get("MD013").expect("Rule should exist");
 
@@ -4707,6 +4763,107 @@ async fn test_link_navigation_disabled_rename_returns_none() {
         result.is_none(),
         "Rename should be suppressed when link navigation is disabled"
     );
+}
+
+/// The server records what it drops from the project config, the editor's settings
+/// and `.editorconfig` for the document it lints, each problem once.
+#[tokio::test]
+async fn a_setting_that_cannot_be_used_for_a_document_is_reported() {
+    use crate::lsp::types::ConfigurationPreference::{EditorFirst, EditorOnly, FilesystemFirst};
+
+    let nothing = serde_json::Value::Null;
+    let dash = serde_json::json!({"MD035": {"style": "dash"}, "MD003": {"style": "atx"}});
+    let usable = serde_json::json!({"MD013": {"lineLength": 120}});
+    let fatal = serde_json::json!({"MD035": {"severity": "fatal"}});
+    let unset = serde_json::json!({"MD035": {"severity": null}});
+    let indent = |indent: i64| serde_json::json!({"MD007": {"indent": indent}});
+    let aligned = serde_json::json!({"MD007": {"style": "text-aligned"}});
+    let disabled = serde_json::json!({"disable": ["MD007"]});
+
+    let bad_project = "[MD035]\nstyle = \"dash\"\n";
+    let good_project = "[MD035]\nstyle = \"---\"\n";
+    let mkdocs = "[global]\nflavor = \"mkdocs\"\n";
+    let mkdocs_elsewhere = "[per-file-flavor]\n\"other.md\" = \"mkdocs\"\n";
+    let reads = |config: &str| format!("editorconfig = true\n{config}");
+    let ignored = reads(&format!("{mkdocs}[per-file-ignores]\n\"doc.md\" = [\"MD007\"]\n"));
+
+    let unusable: &[&str] = &["Invalid configuration for rule MD035"];
+    let too_small: &[&str] = &["MkDocs flavor requires indent >= 4"];
+    let too_small_there: &[&str] = &["MkDocs flavor requires indent >= 4", ".editorconfig"];
+    let no_effect_there: &[&str] = &["'indent' has no effect", ".editorconfig"];
+    let none: &[&str] = &[];
+    // (project config, `indent_size` in `.editorconfig`, preference, editor settings,
+    // the text of the one problem)
+    let rows = [
+        ("", 4, EditorFirst, &dash, unusable),
+        ("", 4, EditorFirst, &usable, none),
+        ("", 4, EditorFirst, &nothing, none),
+        (
+            "",
+            4,
+            EditorFirst,
+            &fatal,
+            &["Invalid severity \"fatal\" for rule MD035", "error, warning, info"],
+        ),
+        ("", 4, EditorFirst, &unset, none),
+        // The same problem in both places is one problem.
+        (bad_project, 4, EditorFirst, &nothing, unusable),
+        (bad_project, 4, EditorFirst, &dash, unusable),
+        // Only the one that applies counts.
+        (good_project, 4, FilesystemFirst, &dash, none),
+        (good_project, 4, EditorFirst, &dash, unusable),
+        (bad_project, 4, EditorOnly, &nothing, none),
+        // Whether this one is a problem depends on the project's flavor.
+        ("", 4, EditorFirst, &indent(2), none),
+        (mkdocs, 4, EditorFirst, &indent(2), too_small),
+        (mkdocs, 4, EditorOnly, &indent(2), none),
+        // The same from `.editorconfig`, for a project that reads it.
+        (mkdocs, 2, EditorFirst, &nothing, none),
+        (&reads(mkdocs), 2, EditorFirst, &nothing, too_small_there),
+        (&reads(mkdocs), 4, EditorFirst, &nothing, none),
+        (&reads(mkdocs_elsewhere), 2, EditorFirst, &nothing, none),
+        (&reads(mkdocs), 2, EditorFirst, &indent(4), none),
+        (&reads(""), 4, EditorFirst, &aligned, no_effect_there),
+        // It is nobody's problem where MD007 does not run.
+        (&reads(mkdocs), 2, EditorFirst, &disabled, none),
+        (&ignored, 2, EditorFirst, &nothing, none),
+    ];
+    for (project_config, indent_size, preference, settings, expected) in rows {
+        let row = format!("{project_config}indent_size = {indent_size}\n{preference:?} {settings}");
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().resolve_like_server();
+        std::fs::write(project.join(".rumdl.toml"), project_config).unwrap();
+        std::fs::write(
+            project.join(".editorconfig"),
+            format!("root = true\n[*]\nindent_size = {indent_size}\n"),
+        )
+        .unwrap();
+        let isolated = project.join(".isolated");
+        std::fs::create_dir(&isolated).unwrap();
+
+        let server = create_test_server();
+        server.workspace_roots.write().await.push(project.clone());
+        {
+            let mut config = server.config.write().await;
+            config.settings = serde_json::from_value(settings.clone()).unwrap();
+            config.configuration_preference = preference;
+        }
+        server
+            .load_configuration_impl(false, Some(&isolated), Some(&isolated))
+            .await;
+
+        let page = Url::from_file_path(project.join("doc.md")).unwrap();
+        for _ in 0..2 {
+            server.lint_document(&page, "# Title\n", false).await.unwrap();
+        }
+        let problems = &server.config_resolver.problems;
+        let recorded = problems.recorded();
+        assert_eq!(recorded.len(), usize::from(!expected.is_empty()), "{row}\n{recorded:?}");
+        for text in expected {
+            assert!(recorded[0].contains(text), "{row}\n{recorded:?}");
+        }
+        assert!(problems.take_unsent().is_empty(), "{row}: linting tells the client");
+    }
 }
 
 #[tokio::test]
@@ -17477,16 +17634,14 @@ async fn an_unreadable_site_config_is_reported_once_per_configuration_load() {
         "an unreadable config means standard"
     );
     md007_count(&server, &page).await;
-    let reported: Vec<String> = server.reported_site_problems.lock().unwrap().iter().cloned().collect();
+    let problems = &server.config_resolver.problems;
+    let reported = problems.recorded();
     assert_eq!(reported.len(), 1, "{reported:?}");
     assert!(reported[0].contains("mkdocs.yml"), "{reported:?}");
     assert!(reported[0].contains("standard Markdown"), "{reported:?}");
 
     server.reload_configuration().await;
-    assert!(
-        server.reported_site_problems.lock().unwrap().is_empty(),
-        "a reload reports every problem again"
-    );
+    assert!(problems.recorded().is_empty(), "a reload reports every problem again");
 }
 
 /// The client only sends the events it was asked for, so the registered

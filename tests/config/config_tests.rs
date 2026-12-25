@@ -412,8 +412,15 @@ line_length = "not a number""#;
     let rules = rumdl_lib::all_rules(&rumdl_lib::config::Config::default()); // Use all_rules instead of get_rules
     let registry = RuleRegistry::from_rules(&rules);
     let warnings = rumdl_lib::config::validate_config_sourced(&sourced, &registry); // Use validate_config_sourced
-    assert_eq!(warnings.len(), 1);
-    assert!(warnings[0].message.contains("Type mismatch"));
+    // The first names the key, the second says that the whole section is unused.
+    let messages: Vec<&str> = warnings.iter().map(|warning| warning.message.as_str()).collect();
+    assert_eq!(messages.len(), 2, "{messages:?}");
+    assert!(messages[0].contains("Type mismatch"), "{messages:?}");
+    assert!(
+        messages[1].starts_with("Invalid configuration for rule MD013:")
+            && messages[1].ends_with("Using default values for rule MD013."),
+        "{messages:?}"
+    );
 }
 
 #[test]

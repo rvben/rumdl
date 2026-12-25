@@ -508,6 +508,7 @@ pub fn process_stdin(
         let inline_warnings = rumdl_lib::inline_config::validate_inline_configuration(
             rumdl_lib::utils::bom::strip_bom(&content),
             flavor,
+            config,
             &active_rules,
             &ignored_for_file,
         );

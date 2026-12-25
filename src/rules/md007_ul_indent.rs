@@ -1166,51 +1166,8 @@ impl Rule for MD007ULIndent {
         if let Some(rule_cfg) = config.rules.get("MD007") {
             rule_config.style_explicit = rule_cfg.values.contains_key("style");
             rule_config.indent_explicit = rule_cfg.values.contains_key("indent");
-
-            // Warn if both indent and text-aligned style are explicitly set
-            // This combination is contradictory: indent implies fixed increments,
-            // but text-aligned ignores the indent value and aligns with parent text
-            if rule_config.indent_explicit
-                && rule_config.style_explicit
-                && rule_config.style == md007_config::IndentStyle::TextAligned
-            {
-                eprintln!(
-                    "{} MD007: 'indent' has no effect when 'style = \"text-aligned\"'. \
-                     Text-aligned style ignores indent and aligns nested items with parent text. \
-                     To use fixed {} space increments, either remove 'style' or set 'style = \"fixed\"'.",
-                    crate::utils::warning_label("config warning"),
-                    rule_config.indent.get()
-                );
-            }
         }
 
-        // MkDocs/Python-Markdown requires 4-space indentation for nested list content,
-        // which `check` enforces for every MkDocs file. Warn once here when a configured
-        // flavor is MkDocs and the rule config asks for something else.
-        let mkdocs_configured = config.markdown_flavor() == crate::config::MarkdownFlavor::MkDocs
-            || config
-                .per_file_flavor
-                .values()
-                .any(|flavor| *flavor == crate::config::MarkdownFlavor::MkDocs);
-        if mkdocs_configured {
-            if rule_config.indent_explicit && rule_config.indent.get() < 4 {
-                eprintln!(
-                    "{} MD007: MkDocs flavor requires indent >= 4 \
-                     (Python-Markdown enforces 4-space indentation). \
-                     MkDocs files use indent=4 instead of indent={}.",
-                    crate::utils::warning_label("config warning"),
-                    rule_config.indent.get()
-                );
-            }
-            if rule_config.style_explicit && rule_config.style == md007_config::IndentStyle::TextAligned {
-                eprintln!(
-                    "{} MD007: MkDocs flavor requires style=\"fixed\" \
-                     (Python-Markdown uses fixed 4-space indentation). \
-                     MkDocs files use style=\"fixed\" instead of style=\"text-aligned\".",
-                    crate::utils::warning_label("config warning")
-                );
-            }
-        }
         // The global flavor settles the config here, so `rumdl config` shows it.
         if config.markdown_flavor() == crate::config::MarkdownFlavor::MkDocs {
             rule_config = Self::mkdocs_config(rule_config);

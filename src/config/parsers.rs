@@ -3,7 +3,7 @@ use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 use toml_edit::DocumentMut;
 
-use super::flavor::{MarkdownFlavor, normalize_key, warn_comma_without_brace_in_pattern};
+use super::flavor::{MarkdownFlavor, comma_without_brace_warning, normalize_key};
 use super::source_tracking::{ConfigSource, SourcedConfigFragment, SourcedValue};
 use super::types::{ConfigError, ConfigOrigin, ConfigRef, WITHHELD};
 use super::validation::to_relative_display_path;
@@ -234,7 +234,9 @@ pub(super) fn parse_pyproject_toml(
         {
             let mut per_file_map = BTreeMap::new();
             for (pattern, rules_value) in per_file_table {
-                warn_comma_without_brace_in_pattern(pattern, display_path);
+                fragment
+                    .load_warnings
+                    .extend(comma_without_brace_warning(pattern, display_path));
                 if let Ok(rules) = Vec::<String>::deserialize(rules_value.clone()) {
                     let normalized_rules = rules
                         .into_iter()
@@ -942,7 +944,9 @@ pub(super) fn parse_rumdl_toml(
     {
         let mut per_file_map = BTreeMap::new();
         for (pattern, value_item) in per_file_table {
-            warn_comma_without_brace_in_pattern(pattern, display_path);
+            fragment
+                .load_warnings
+                .extend(comma_without_brace_warning(pattern, display_path));
             if let Some(toml_edit::Value::Array(formatted_array)) = value_item.as_value() {
                 let rules: Vec<String> = formatted_array
                     .iter()

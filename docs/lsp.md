@@ -65,9 +65,10 @@ Some text.<!-- rumdl-disable-line asdf -->
 These are the same problems `rumdl check` prints as `[inline config warning]`, and
 [`--deny-config-warnings`](usage/cli.md#exit-codes) makes them fail a run.
 
-Problems in a config *file* (an unknown rule or option, a config that could not be
-loaded) are not attached to a document, so they go to the server log instead. Start
-the server with `--verbose` to see them.
+Problems in a config *file* (an unknown rule or option, a value that cannot be used,
+a config that could not be loaded) are not attached to a document. The server sends
+each one once to the editor's log for language servers instead, together with values
+in the editor's own settings that it cannot use.
 
 ### Code block language completion
 

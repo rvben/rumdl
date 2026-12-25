@@ -5,7 +5,7 @@ use colored::*;
 use rumdl_lib::config as rumdl_config;
 use rumdl_lib::exit_codes::exit;
 
-use crate::cli_utils::{apply_cli_overrides, load_config_with_cli_error_handling_with_dir};
+use crate::cli_utils::{apply_cli_flavor, apply_cli_overrides, load_config_with_cli_error_handling_with_dir};
 use crate::{CheckArgs, CodeBlockToolsMode, FailOn, FixMode};
 
 /// Run the check/lint/fmt command.
@@ -161,6 +161,7 @@ pub fn run_check(args: &CheckArgs, global_config_path: Option<&str>, isolated: b
     }
 
     // 3. Validate configuration
+    apply_cli_flavor(&mut sourced, args);
     let registry = rumdl_config::default_registry();
     let validation_warnings = rumdl_config::validate_config_sourced(&sourced, registry);
     if !validation_warnings.is_empty() && !args.silent {

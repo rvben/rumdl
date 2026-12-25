@@ -619,30 +619,29 @@ impl Config {
         let mut merged = self.clone();
 
         for (rule_name, json_override) in overrides {
-            // Get or create the rule config entry
-            let rule_config = merged.rules.entry(rule_name.clone()).or_default();
-            // The values that the document writes, keyed as the rule's config keys them.
-            let mut written = RuleConfig::default();
-
-            // Merge JSON values into the rule's config
-            if let Some(obj) = json_override.as_object() {
-                for (key, value) in obj {
-                    if let Some(toml_value) = json_to_toml(value) {
-                        let key = key.replace('_', "-");
-                        written.set_option(rule_name, &key, toml_value.clone());
-                        rule_config.set_option(rule_name, &key, toml_value);
-                    }
-                }
-            }
-
-            // A section that holds only values the document writes holds no
-            // value from an `extends` target, so a message can quote it.
-            if rule_config.values.keys().all(|key| written.values.contains_key(key)) {
-                merged.withheld_rule_values.remove(rule_name);
-            }
+            let options = json_override.as_object().into_iter().flatten();
+            merged.set_own_options(
+                rule_name,
+                options.filter_map(|(key, value)| Some((key.replace('_', "-"), json_to_toml(value)?))),
+            );
         }
 
         merged
+    }
+
+    /// Set options of `rule` that the document or the editor's settings hold. A
+    /// message can quote a section that holds nothing else.
+    pub(crate) fn set_own_options(&mut self, rule: &str, options: impl IntoIterator<Item = (String, toml::Value)>) {
+        let section = self.rules.entry(rule.to_string()).or_default();
+        // The same options on their own, under the keys that the section has them by.
+        let mut own = RuleConfig::default();
+        for (key, value) in options {
+            own.set_option(rule, &key, value.clone());
+            section.set_option(rule, &key, value);
+        }
+        if section.values.keys().all(|key| own.values.contains_key(key)) {
+            self.withheld_rule_values.remove(rule);
+        }
     }
 }
 

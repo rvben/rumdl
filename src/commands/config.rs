@@ -114,6 +114,7 @@ fn rule_query_settings(
                     .unwrap_or(name)
             });
             let Some(parsed) = rule.parsed_config(config, canonical) else {
+                print_section_problems(rule_name, config);
                 eprintln!("Cannot resolve settings for {rule_name}. Use --no-defaults to see the raw values.");
                 exit::tool_error();
             };
@@ -125,6 +126,15 @@ fn rule_query_settings(
         _ => toml::Table::new(),
     };
     (defaults, parsed)
+}
+
+/// Prints what is wrong with a section that has no resolved settings.
+fn print_section_problems(rule_name: &str, config: &rumdl_config::Config) {
+    for (rule, problem) in rumdl_config::default_registry().section_problems(config) {
+        if rule == rule_name {
+            eprintln!("{} {problem}", rumdl_lib::utils::warning_label("config warning"));
+        }
+    }
 }
 
 /// Linting ignores an invalid pattern after deserialization. Refuse to
@@ -297,6 +307,7 @@ fn table_width(config: &rumdl_config::Config, sourced: &rumdl_config::SourcedCon
         return QueryValue::Context("unlimited");
     }
     if rumdl_lib::rule_config_serde::try_load_rule_config::<MD013Config>(config).is_none() {
+        print_section_problems("MD013", config);
         eprintln!("Cannot resolve MD060.max-width because MD013 settings are invalid.");
         exit::tool_error();
     }

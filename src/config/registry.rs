@@ -36,6 +36,8 @@ pub struct RuleRegistry {
     /// struct derives `schemars::JsonSchema`. Collected here, next to the other per-rule
     /// metadata, so building the published schema never has to construct a rule.
     pub rule_json_schemas: std::collections::BTreeMap<String, serde_json::Value>,
+    /// Map of rule name to the check of its config section, for rules with a typed one
+    rule_config_checks: std::collections::BTreeMap<String, crate::rule_config_serde::ConfigCheck>,
 }
 
 impl RuleRegistry {
@@ -45,6 +47,7 @@ impl RuleRegistry {
         let mut rule_aliases = std::collections::BTreeMap::new();
         let mut rule_descriptions = std::collections::BTreeMap::new();
         let mut rule_json_schemas = std::collections::BTreeMap::new();
+        let mut rule_config_checks = std::collections::BTreeMap::new();
 
         for rule in rules {
             let norm_name = if let Some((name, toml::Value::Table(mut table))) = rule.config_schema() {
@@ -79,6 +82,10 @@ impl RuleRegistry {
                 rule_json_schemas.insert(normalize_key(&name), json_schema);
             }
 
+            if let Some(check) = rule.config_check() {
+                rule_config_checks.insert(norm_name.clone(), check);
+            }
+
             // Store aliases if the rule provides them
             if let Some(aliases) = rule.config_aliases() {
                 rule_aliases.insert(norm_name, aliases);
@@ -90,7 +97,64 @@ impl RuleRegistry {
             rule_aliases,
             rule_descriptions,
             rule_json_schemas,
+            rule_config_checks,
         }
+    }
+
+    /// What is wrong with the rule sections of `config`, as (rule name, message).
+    ///
+    /// A section can have the right keys and types and still be refused, such as a
+    /// style that no variant spells. The rule then runs with its defaults and
+    /// without a word, so whatever takes in the settings reports this.
+    pub fn section_problems(&self, config: &super::types::Config) -> Vec<(String, String)> {
+        config
+            .rules
+            .keys()
+            .flat_map(|rule| {
+                self.rule_problems(rule, config)
+                    .into_iter()
+                    .map(|message| (rule.clone(), message))
+            })
+            .collect()
+    }
+
+    /// What is wrong with the section of one rule in `config`.
+    /// See [`Self::section_problems`].
+    pub fn rule_problems(&self, rule: &str, config: &super::types::Config) -> Vec<String> {
+        self.rule_config_checks.get(rule).map_or_default(|check| check(config))
+    }
+
+    /// What is wrong with the section of `rule` in `merged` that is not already
+    /// wrong in `base`. `merged` is `base` with the settings of a document or an
+    /// editor, and `apply` makes those settings in another config.
+    pub(crate) fn added_problems(
+        &self,
+        rule: &str,
+        base: &super::types::Config,
+        merged: &super::types::Config,
+        apply: impl FnOnce(&mut super::types::Config),
+    ) -> Vec<String> {
+        let mut problems = self.rule_problems(rule, merged);
+        if problems.is_empty() {
+            return problems;
+        }
+        let known = self.rule_problems(rule, base);
+        problems.retain(|problem| !known.contains(problem));
+
+        // A section reports one unusable value at a time, and withholds it when the
+        // section also holds text that may not be quoted. The added settings by
+        // themselves hold no such text.
+        if problems.is_empty() || merged.withheld_rule_values.contains(rule) {
+            let mut alone = super::types::Config::default();
+            alone.global.flavor = merged.global.flavor;
+            alone.per_file_flavor.clone_from(&merged.per_file_flavor);
+            apply(&mut alone);
+            let own = self.rule_problems(rule, &alone);
+            if !own.is_empty() {
+                return own;
+            }
+        }
+        problems
     }
 
     /// Get all known rule names

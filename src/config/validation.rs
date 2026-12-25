@@ -68,6 +68,27 @@ pub fn validate_cli_rule_names(
     warnings
 }
 
+/// Reports the rule sections that the rules themselves refuse or override.
+fn validate_rule_sections<S>(sourced: &SourcedConfig<S>, registry: &RuleRegistry) -> Vec<ConfigValidationWarning> {
+    let (rules, withheld_rule_values) = super::loading::effective_rules(&sourced.rules);
+    let mut config = super::types::Config {
+        rules,
+        withheld_rule_values,
+        per_file_flavor: sourced.per_file_flavor.value.clone(),
+        ..Default::default()
+    };
+    config.global.flavor = sourced.global.flavor.value;
+    registry
+        .section_problems(&config)
+        .into_iter()
+        .map(|(rule, message)| ConfigValidationWarning {
+            message,
+            rule: Some(rule),
+            key: None,
+        })
+        .collect()
+}
+
 /// Internal validation function that works with any SourcedConfig state.
 /// This is used by both the public `validate_config_sourced` and the typestate `validate()` method.
 pub(super) fn validate_config_sourced_internal<S>(
@@ -75,6 +96,7 @@ pub(super) fn validate_config_sourced_internal<S>(
     registry: &RuleRegistry,
 ) -> Vec<ConfigValidationWarning> {
     let mut warnings = validate_config_sourced_impl(&sourced.rules, &sourced.unknown_keys, registry);
+    warnings.extend(validate_rule_sections(sourced, registry));
 
     // Validate enable/disable arrays in [global] section
     let all_rule_names: Vec<String> = RULE_ALIAS_MAP.keys().map(std::string::ToString::to_string).collect();

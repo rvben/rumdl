@@ -8,6 +8,7 @@
 
 mod completion;
 pub mod config_info;
+mod config_problems;
 mod configuration;
 pub mod index_worker;
 mod line_endings;

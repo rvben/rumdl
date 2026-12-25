@@ -11,7 +11,8 @@ use super::flavor::ConfigValidated;
 use super::parsers;
 use super::registry::RuleRegistry;
 use super::source_tracking::{
-    ConfigSource, ConfigValidationWarning, SourcedConfig, SourcedConfigFragment, SourcedGlobalConfig, SourcedValue,
+    ConfigSource, ConfigValidationWarning, SourcedConfig, SourcedConfigFragment, SourcedGlobalConfig,
+    SourcedRuleConfig, SourcedValue,
 };
 use super::types::{
     Config, ConfigError, ConfigOrigin, DiscoveredConfigError, GlobalConfig, MARKDOWNLINT_CONFIG_FILES,
@@ -1982,27 +1983,39 @@ impl From<SourcedGlobalConfig> for GlobalConfig {
     }
 }
 
+/// The rule sections as rules read them, and the rules whose section holds a value
+/// that a message may not quote.
+pub(super) fn effective_rules(
+    sourced: &BTreeMap<String, SourcedRuleConfig>,
+) -> (BTreeMap<String, RuleConfig>, std::collections::BTreeSet<String>) {
+    let mut rules = BTreeMap::new();
+    let mut withheld = std::collections::BTreeSet::new();
+    for (rule_name, section) in sourced {
+        // Normalize rule name to uppercase for case-insensitive lookup
+        let rule_name = rule_name.to_ascii_uppercase();
+        if section.values.keys().any(|key| section.withheld_keys.contains(key)) {
+            withheld.insert(rule_name.clone());
+        }
+        let rule_config = RuleConfig {
+            severity: section.severity.as_ref().map(|severity| severity.value),
+            values: section
+                .values
+                .iter()
+                .map(|(key, value)| (key.clone(), value.value.clone()))
+                .collect(),
+        };
+        rules.insert(rule_name, rule_config);
+    }
+    (rules, withheld)
+}
+
 /// Convert a validated configuration to the final Config type.
 ///
 /// This implementation only exists for `SourcedConfig<ConfigValidated>`,
 /// ensuring that validation must occur before conversion.
 impl From<SourcedConfig<ConfigValidated>> for Config {
     fn from(sourced: SourcedConfig<ConfigValidated>) -> Self {
-        let mut rules = BTreeMap::new();
-        let mut withheld_rule_values = std::collections::BTreeSet::new();
-        for (rule_name, sourced_rule_cfg) in sourced.rules {
-            // Normalize rule name to uppercase for case-insensitive lookup
-            let normalized_rule_name = rule_name.to_ascii_uppercase();
-            let severity = sourced_rule_cfg.severity.map(|sv| sv.value);
-            let mut values = BTreeMap::new();
-            for (key, sourced_val) in sourced_rule_cfg.values {
-                values.insert(key, sourced_val.value);
-            }
-            if values.keys().any(|key| sourced_rule_cfg.withheld_keys.contains(key)) {
-                withheld_rule_values.insert(normalized_rule_name.clone());
-            }
-            rules.insert(normalized_rule_name, RuleConfig { severity, values });
-        }
+        let (rules, withheld_rule_values) = effective_rules(&sourced.rules);
         // A site decides the flavor of its pages only when nothing else was asked
         // for: a `flavor` set anywhere, even to `standard`, is the user's choice.
         // Sites are read from the filesystem, so only the builds that have one

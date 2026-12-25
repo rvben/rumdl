@@ -124,6 +124,11 @@ const UNUSABLE: &[(&str, &str, &[&str])] = &[
         "[tool.rumdl.per-file-ignores]\n\"*.md\" = [\"MD013\", 3]\n",
         &["Expected", "per-file-ignores pattern '*.md'", "integer"],
     ),
+    (
+        "[per-file-ignores]\n\"a.md,b.md\" = [\"MD013\"]\n",
+        "[tool.rumdl.per-file-ignores]\n\"a.md,b.md\" = [\"MD013\"]\n",
+        &["Pattern \"a.md,b.md\"", "contains a comma but no braces"],
+    ),
 ];
 
 /// An inline table is a section in `pyproject.toml` and is not read in `.rumdl.toml`.
@@ -249,80 +254,1000 @@ fn md035_writes_only_a_divider_into_the_document() {
     assert_eq!(stderr(&output), "");
 }
 
-/// The server resolves the config nearest to each document on its own, after the
-/// workspace config, and its log has to name what either one dropped.
+/// A problem inside a rule's section, `(config, extra arguments, text that names it)`.
+/// The rule itself finds it, and it is reported like any other config problem.
+const RULE_PROBLEMS: &[(&str, &[&str], &str)] = &[
+    (
+        "[MD035]\nstyle = \"dash\"\n",
+        &[],
+        "Invalid configuration for rule MD035",
+    ),
+    (
+        "[MD003]\nstyle = \"bogus\"\n",
+        &[],
+        "Invalid configuration for rule MD003",
+    ),
+    (
+        "flavor = \"mkdocs\"\n[MD007]\nindent = 2\n",
+        &[],
+        "MD007: MkDocs flavor requires indent >= 4",
+    ),
+    (
+        "[MD007]\nindent = 2\n",
+        &["--flavor", "mkdocs"],
+        "MD007: MkDocs flavor requires indent >= 4",
+    ),
+    (
+        "[per-file-flavor]\n\"docs/**\" = \"mkdocs\"\n[MD007]\nindent = 2\n",
+        &[],
+        "MD007: MkDocs flavor requires indent >= 4",
+    ),
+    (
+        "flavor = \"mkdocs\"\n[MD007]\nstyle = \"text-aligned\"\n",
+        &[],
+        "MD007: MkDocs flavor requires style=\"fixed\"",
+    ),
+    (
+        "[MD007]\nindent = 3\nstyle = \"text-aligned\"\n",
+        &[],
+        "MD007: 'indent' has no effect when 'style = \"text-aligned\"'",
+    ),
+    (
+        "[MD036]\nheading-level = 9\n",
+        &[],
+        "Using the default value of 'heading-level'.",
+    ),
+    (
+        "[per-file-ignores]\n\"a.md,b.md\" = [\"MD013\"]\n",
+        &[],
+        "contains a comma but no braces",
+    ),
+];
+
 #[test]
-fn the_server_logs_an_unusable_value_from_a_nested_config() {
-    use std::io::{BufRead, BufReader, Read, Write};
-    use std::process::Stdio;
-    use std::sync::mpsc;
-    use std::time::{Duration, Instant};
+fn a_problem_in_a_rule_section_is_reported_once_counted_and_silenced() {
+    for (config, extra, expected) in RULE_PROBLEMS {
+        let check = |more: &[&str]| run("check", &[*extra, more].concat(), ".rumdl.toml", config, "# Title\n").0;
 
-    let dir = tempdir().unwrap();
-    let root = dir.path().canonicalize().unwrap();
-    fs::create_dir(root.join("sub")).unwrap();
-    fs::write(root.join(".rumdl.toml"), "flavor = \"rootbogus\"\n").unwrap();
-    fs::write(root.join("sub/.rumdl.toml"), "flavor = \"subbogus\"\n").unwrap();
-    fs::write(root.join("sub/doc.md"), "# Title\n").unwrap();
+        let shown = check(&[]);
+        assert!(shown.status.success(), "{config}\n{}", stderr(&shown));
+        let text = stderr(&shown);
+        assert_eq!(text.matches(expected).count(), 1, "{config}\n{text}");
+        assert!(text.lines().all(|line| line.starts_with("[config warning]")), "{text}");
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_rumdl"))
-        .arg("server")
-        .current_dir(&root)
-        .env("RUST_LOG", "warn")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
+        let denied = check(&["--deny-config-warnings"]);
+        assert_eq!(denied.status.code(), Some(2), "{config}\n{}", stderr(&denied));
+
+        let silent = check(&["--silent"]);
+        assert!(silent.status.success(), "{config}");
+        assert_eq!(stderr(&silent), "", "{config}");
+    }
+}
+
+/// MD036 reads its options one by one, so a bad one leaves the others in effect,
+/// and the report says so.
+#[test]
+fn md036_reports_the_option_it_cannot_use_and_applies_the_others() {
+    let doc = "# Title\n\n**Not a heading**\n\nText.\n";
+    let config = "[MD036]\nfix = true\nheading-level = 9\npunctuation = 5\n";
+    let (output, after) = run("fmt", &[], ".rumdl.toml", config, doc);
+    assert_eq!(after, doc.replace("**Not a heading**", "## Not a heading"));
+    let text = stderr(&output);
+    for option in ["heading-level", "punctuation"] {
+        let expected = format!("Using the default value of '{option}'.");
+        assert_eq!(text.matches(&expected).count(), 1, "{text}");
+    }
+    assert!(
+        !text.contains("'fix'") && !text.contains("Using default values"),
+        "{text}"
+    );
+}
+
+/// The indent can come from `.editorconfig`, which is read per file. It then is as
+/// much of a problem as one from the rumdl config, for the files MD007 runs on.
+#[test]
+fn an_indent_from_editorconfig_is_checked_as_well() {
+    let mkdocs = "flavor = \"mkdocs\"\neditorconfig = true\n";
+    let aligned = "editorconfig = true\n[MD007]\nstyle = \"text-aligned\"\n";
+    let ignored = "[per-file-ignores]\n\"**/*.md\" = [\"MD007\"]\n";
+    let rows = [
+        (mkdocs.to_string(), 2, Some("MkDocs flavor requires indent >= 4")),
+        (mkdocs.to_string(), 4, None),
+        (aligned.to_string(), 4, Some("'indent' has no effect")),
+        (aligned.replace("true", "false"), 4, None),
+        (format!("disable = [\"MD007\"]\n{mkdocs}"), 2, None),
+        (format!("{mkdocs}{ignored}"), 2, None),
+    ];
+    for (config, indent, expected) in &rows {
+        let dir = tempdir().unwrap();
+        fs::write(dir.path().join(".rumdl.toml"), config).unwrap();
+        fs::write(
+            dir.path().join(".editorconfig"),
+            format!("root = true\n[*]\nindent_size = {indent}\n"),
+        )
         .unwrap();
+        for file in ["a.md", "b.md"] {
+            fs::write(dir.path().join(file), "# Title\n").unwrap();
+        }
+        for input in [&["."][..], &["--stdin-filename", "a.md", "-"]] {
+            let check = |extra: &[&str]| {
+                Command::new(env!("CARGO_BIN_EXE_rumdl"))
+                    .current_dir(dir.path())
+                    .env_remove("RUST_LOG")
+                    .stdin(fs::File::open(dir.path().join("a.md")).unwrap())
+                    .args(["check", "--no-cache"])
+                    .args(extra)
+                    .args(input)
+                    .output()
+                    .unwrap()
+            };
+            let text = stderr(&check(&[]));
+            let lines = text.lines().filter(|line| line.starts_with("[config warning]")).count();
+            assert_eq!(lines, usize::from(expected.is_some()), "{config}{input:?}\n{text}");
+            if let Some(expected) = expected {
+                assert!(text.contains(expected) && text.contains(".editorconfig"), "{text}");
+            }
+            let silent = check(&["--silent"]);
+            assert_eq!(stderr(&silent), "", "{config}{input:?}");
+            let code = if expected.is_some() { 2 } else { 0 };
+            let denied = check(&["--deny-config-warnings"]);
+            assert_eq!(denied.status.code(), Some(code), "{config}{input:?}");
+        }
+    }
+}
 
-    let (sender, lines) = mpsc::channel();
-    let log = BufReader::new(child.stderr.take().unwrap());
-    std::thread::spawn(move || {
-        for line in log.lines().map_while(Result::ok) {
-            if sender.send(line).is_err() {
-                break;
+/// A project can lint some of its files as MkDocs. An indent only those cannot use is
+/// a problem when one of them is linted, whichever other file is.
+#[test]
+fn an_indent_from_editorconfig_is_checked_with_the_flavor_of_the_file() {
+    for config in [
+        "editorconfig = true\n[per-file-flavor]\n\"guide.md\" = \"mkdocs\"\n",
+        "editorconfig = true\nflavor = \"mkdocs\"\n[per-file-flavor]\n\"notes.md\" = \"standard\"\n",
+    ] {
+        let dir = tempdir().unwrap();
+        fs::write(dir.path().join(".rumdl.toml"), config).unwrap();
+        fs::write(dir.path().join(".editorconfig"), "root = true\n[*]\nindent_size = 2\n").unwrap();
+        for file in ["guide.md", "notes.md"] {
+            fs::write(dir.path().join(file), "# Title\n").unwrap();
+        }
+        for (input, expected) in [
+            (&["guide.md"][..], 1),
+            (&["notes.md"], 0),
+            (&["."], 1),
+            (&["--stdin-filename", "guide.md", "-"], 1),
+            (&["--stdin-filename", "notes.md", "-"], 0),
+        ] {
+            let output = Command::new(env!("CARGO_BIN_EXE_rumdl"))
+                .current_dir(dir.path())
+                .env_remove("RUST_LOG")
+                .stdin(fs::File::open(dir.path().join("notes.md")).unwrap())
+                .args(["check", "--no-cache", "--deny-config-warnings"])
+                .args(input)
+                .output()
+                .unwrap();
+            let text = stderr(&output);
+            assert_eq!(
+                text.matches("MkDocs flavor requires indent >= 4").count(),
+                expected,
+                "{config}{input:?}\n{text}"
+            );
+            let code = if expected == 0 { 0 } else { 2 };
+            assert_eq!(output.status.code(), Some(code), "{config}{input:?}\n{text}");
+        }
+    }
+}
+
+/// A project that says nothing about MkDocs is not told how its indent differs from
+/// it, also when rumdl recognizes the site by itself.
+#[test]
+fn an_indent_from_editorconfig_is_no_problem_for_a_site_that_rumdl_recognizes() {
+    for (flavor, expected) in [("", 0), ("flavor = \"mkdocs\"\n", 1)] {
+        let dir = tempdir().unwrap();
+        fs::write(dir.path().join(".rumdl.toml"), format!("editorconfig = true\n{flavor}")).unwrap();
+        fs::write(dir.path().join(".editorconfig"), "root = true\n[*]\nindent_size = 2\n").unwrap();
+        fs::write(dir.path().join("mkdocs.yml"), "site_name: x\n").unwrap();
+        fs::create_dir(dir.path().join("docs")).unwrap();
+        fs::write(dir.path().join("docs/index.md"), "# Title\n").unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_rumdl"))
+            .current_dir(dir.path())
+            .env_remove("RUST_LOG")
+            .args(["check", "--no-cache", "docs"])
+            .output()
+            .unwrap();
+        let text = stderr(&output);
+        assert!(output.status.success(), "{text}");
+        assert_eq!(
+            text.matches("MkDocs flavor requires indent >= 4").count(),
+            expected,
+            "{flavor}: {text}"
+        );
+    }
+}
+
+/// What the rumdl config itself gets wrong is reported as that, and `.editorconfig`
+/// only answers for what it adds.
+#[test]
+fn editorconfig_is_not_blamed_for_a_problem_of_the_rumdl_config() {
+    let dir = tempdir().unwrap();
+    let config = "flavor = \"mkdocs\"\neditorconfig = true\n[MD007]\nstyle = \"text-aligned\"\n";
+    fs::write(dir.path().join(".rumdl.toml"), config).unwrap();
+    fs::write(dir.path().join(".editorconfig"), "root = true\n[*]\nindent_size = 4\n").unwrap();
+    fs::write(dir.path().join("a.md"), "# Title\n").unwrap();
+    for input in [&["a.md"][..], &["--stdin-filename", "a.md", "-"]] {
+        let output = Command::new(env!("CARGO_BIN_EXE_rumdl"))
+            .current_dir(dir.path())
+            .env_remove("RUST_LOG")
+            .stdin(fs::File::open(dir.path().join("a.md")).unwrap())
+            .args(["check", "--no-cache"])
+            .args(input)
+            .output()
+            .unwrap();
+        let text = stderr(&output);
+        let (from_editorconfig, own): (Vec<&str>, Vec<&str>) = text
+            .lines()
+            .filter(|line| line.starts_with("[config warning]"))
+            .partition(|line| line.contains(".editorconfig"));
+        assert_eq!((from_editorconfig.len(), own.len()), (1, 1), "{input:?}\n{text}");
+        assert!(from_editorconfig[0].contains("'indent' has no effect"), "{text}");
+        assert!(own[0].contains("MkDocs flavor requires style=\"fixed\""), "{text}");
+    }
+}
+
+/// Without the flavor the option is fine, so the flag alone decides.
+#[test]
+fn md007_indent_is_only_a_problem_under_mkdocs() {
+    let config = "[MD007]\nindent = 2\n";
+    let (output, _) = run("check", &["--deny-config-warnings"], ".rumdl.toml", config, "# Title\n");
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(stderr(&output), "");
+}
+
+#[test]
+fn a_nested_config_with_a_bad_rule_section_is_reported() {
+    let dir = tempdir().unwrap();
+    fs::create_dir(dir.path().join("sub")).unwrap();
+    fs::write(dir.path().join(".rumdl.toml"), "[MD003]\nstyle = \"atx\"\n").unwrap();
+    fs::write(dir.path().join("sub/.rumdl.toml"), "[MD035]\nstyle = \"dash\"\n").unwrap();
+    fs::write(dir.path().join("sub/doc.md"), "# Title\n").unwrap();
+    let check = |extra: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_rumdl"))
+            .current_dir(dir.path())
+            .env_remove("RUST_LOG")
+            .args(["check", "--no-cache"])
+            .args(extra)
+            .arg(".")
+            .output()
+            .unwrap()
+    };
+    let shown = check(&[]);
+    assert_eq!(
+        stderr(&shown).matches("Invalid configuration for rule MD035").count(),
+        1,
+        "{}",
+        stderr(&shown)
+    );
+    assert_eq!(stderr(&check(&["--silent"])), "");
+    assert_eq!(check(&["--deny-config-warnings"]).status.code(), Some(2));
+
+    // Whether this one is a problem depends on the flavor the run uses.
+    fs::write(dir.path().join("sub/.rumdl.toml"), "[MD007]\nindent = 2\n").unwrap();
+    assert_eq!(stderr(&check(&[])), "");
+    let shown = check(&["--flavor", "mkdocs"]);
+    assert_eq!(
+        stderr(&shown).matches("MkDocs flavor requires indent >= 4").count(),
+        1,
+        "{}",
+        stderr(&shown)
+    );
+}
+
+/// A setting that has no value to print is an error, and the output says why.
+#[test]
+fn config_get_explains_a_section_that_cannot_be_read() {
+    let dir = tempdir().unwrap();
+    fs::write(
+        dir.path().join(".rumdl.toml"),
+        "[MD035]\nstyle = \"dash\"\n[MD013]\nreflow-mode = \"bogus\"\n",
+    )
+    .unwrap();
+    for (key, problem, refusal) in [
+        ("MD035.style", "rule MD035", "Cannot resolve settings for MD035"),
+        ("MD060.max-width", "rule MD013", "Cannot resolve MD060.max-width"),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_rumdl"))
+            .current_dir(dir.path())
+            .env_remove("RUST_LOG")
+            .args(["config", "get", key])
+            .output()
+            .unwrap();
+        let text = stderr(&output);
+        assert_eq!(output.status.code(), Some(2), "{key}\n{text}");
+        assert!(output.stdout.is_empty(), "{key}");
+        let expected = format!("[config warning] Invalid configuration for {problem}");
+        assert_eq!(text.matches(&expected).count(), 1, "{key}\n{text}");
+        assert!(text.contains(refusal), "{key}\n{text}");
+    }
+}
+
+#[test]
+fn a_bad_value_in_an_inline_comment_is_reported_with_its_line() {
+    let doc = "# Title\n\n<!-- rumdl-configure-file { \"MD035\": { \"style\": \"dash\" } } -->\n";
+    let (shown, _) = run("check", &[], ".rumdl.toml", "", doc);
+    let text = stderr(&shown);
+    assert_eq!(
+        text.matches("Invalid configuration for rule MD035").count(),
+        1,
+        "{text}"
+    );
+    assert!(text.contains("[inline config warning] doc.md:3:"), "{text}");
+
+    let (silent, _) = run("check", &["--silent"], ".rumdl.toml", "", doc);
+    assert_eq!(stderr(&silent), "");
+    let (denied, _) = run("check", &["--deny-config-warnings"], ".rumdl.toml", "", doc);
+    assert_eq!(denied.status.code(), Some(2));
+}
+
+/// An inline option is read together with the options the config sets for the rule,
+/// and with the flavor of the document, wherever the document comes from.
+#[test]
+fn an_inline_option_is_checked_together_with_the_config() {
+    let aligned = "[MD007]\nstyle = \"text-aligned\"\n";
+    let page_is = |flavor: &str| format!("flavor = \"mkdocs\"\n[per-file-flavor]\n\"doc.md\" = \"{flavor}\"\n");
+    let broken = "[MD007]\nindent = \"config-typo\"\n";
+    let rows: [(String, &str, &[&str]); 11] = [
+        (aligned.into(), r#""indent": 4"#, &["'indent' has no effect"]),
+        (aligned.into(), r#""indent": 4, "style": "fixed""#, &[]),
+        (
+            "flavor = \"mkdocs\"\n".into(),
+            r#""indent": 2"#,
+            &["MkDocs flavor requires indent >= 4"],
+        ),
+        (page_is("standard"), r#""indent": 2"#, &[]),
+        (
+            "[per-file-flavor]\n\"other.md\" = \"mkdocs\"\n".into(),
+            r#""indent": 2"#,
+            &[],
+        ),
+        (
+            page_is("mkdocs"),
+            r#""indent": 2"#,
+            &["MkDocs flavor requires indent >= 4"],
+        ),
+        // What the config gets wrong is not the comment's problem.
+        (broken.into(), r#""style": "fixed""#, &[]),
+        (broken.into(), r#""indent": 4"#, &[]),
+        // The value of the config is the first one a section fails on.
+        (broken.into(), r#""style": "comment-typo""#, &["comment-typo"]),
+        (
+            "flavor = \"mkdocs\"\n[MD007]\nstyle = \"config-typo\"\n".into(),
+            r#""indent": 2"#,
+            &["MkDocs flavor requires indent >= 4"],
+        ),
+        (
+            format!("flavor = \"mkdocs\"\n{aligned}"),
+            r#""indent": 2"#,
+            &["'indent' has no effect", "MkDocs flavor requires indent >= 4"],
+        ),
+    ];
+    for (config, options, expected) in &rows {
+        let dir = tempdir().unwrap();
+        let doc = format!("# Title\n\n<!-- rumdl-configure-file {{ \"MD007\": {{ {options} }} }} -->\n");
+        fs::write(dir.path().join(".rumdl.toml"), config).unwrap();
+        fs::write(dir.path().join("batch"), format!("doc.md\0{doc}\0")).unwrap();
+        fs::write(dir.path().join("doc.md"), doc).unwrap();
+        for (stdin, input) in [
+            ("batch", &["doc.md"][..]),
+            ("doc.md", &["--stdin-filename", "doc.md", "-"]),
+            ("batch", &["--stdin-batch"]),
+        ] {
+            let output = Command::new(env!("CARGO_BIN_EXE_rumdl"))
+                .current_dir(dir.path())
+                .env_remove("RUST_LOG")
+                .stdin(fs::File::open(dir.path().join(stdin)).unwrap())
+                .args(["check", "--no-cache"])
+                .args(input)
+                .output()
+                .unwrap();
+            let text = stderr(&output);
+            let told: Vec<_> = text
+                .lines()
+                .filter(|line| line.starts_with("[inline config warning] doc.md:3:"))
+                .collect();
+            assert_eq!(told.len(), expected.len(), "{config}{options} {input:?}\n{text}");
+            for (line, expected) in told.iter().zip(*expected) {
+                assert!(line.contains(expected), "{config}{options} {input:?}\n{text}");
             }
         }
-    });
+    }
+}
 
-    let root_uri = url::Url::from_directory_path(&root).unwrap();
-    let doc_uri = url::Url::from_file_path(root.join("sub/doc.md")).unwrap();
-    let mut stdin = child.stdin.take().unwrap();
-    let mut send = |message: serde_json::Value| {
-        let body = message.to_string();
-        write!(stdin, "Content-Length: {}\r\n\r\n{body}", body.len()).unwrap();
-        stdin.flush().unwrap();
+/// A rule in a comment takes `true`, `false` or options. Anything else sets
+/// nothing, and neither does an option that is `null`.
+#[test]
+fn an_inline_value_that_sets_nothing_is_reported() {
+    let long = format!("{}\n", "word ".repeat(30).trim_end());
+    let check = |comments: &str| {
+        let dir = tempdir().unwrap();
+        fs::write(dir.path().join("doc.md"), format!("# Title\n\n{comments}\n\n{long}")).unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_rumdl"))
+            .current_dir(dir.path())
+            .env_remove("RUST_LOG")
+            .args(["check", "--no-cache", "doc.md"])
+            .output()
+            .unwrap();
+        (stderr(&output), String::from_utf8_lossy(&output.stdout).into_owned())
     };
-    send(
-        serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
-            "capabilities": {}, "processId": null, "rootUri": root_uri,
+    let comment = |rules: &str| format!("<!-- rumdl-configure-file {{ {rules} }} -->");
+    let expected = "Expected true, false or a table of options for rule";
+    for (rules, message) in [
+        (r#""MD013": 200"#, format!("{expected} MD013, found 200. ")),
+        (r#""line-length": "off""#, format!("{expected} MD013, found \"off\". ")),
+        (r#""MD013": null"#, format!("{expected} MD013, found null. ")),
+        (r#""MD013": [200]"#, format!("{expected} MD013, found an array. ")),
+        (
+            r#""MD013": { "line-length": null }"#,
+            "Ignoring null in option 'line-length' for rule MD013\n".to_string(),
+        ),
+        (
+            r#""MD044": { "names": ["rumdl", null] }"#,
+            "Ignoring null in option 'names' for rule MD044\n".to_string(),
+        ),
+        (
+            r#""MD040": { "preferred-aliases": { "Rust": null } }"#,
+            "Ignoring null in option 'preferred-aliases' for rule MD040\n".to_string(),
+        ),
+    ] {
+        let (told, issues) = check(&comment(rules));
+        assert_eq!(told.matches("[inline config warning]").count(), 1, "{rules}\n{told}");
+        assert!(
+            told.contains(&format!("[inline config warning] doc.md:3: {message}")),
+            "{rules}\n{told}"
+        );
+        assert!(issues.contains("MD013"), "{rules}\n{issues}");
+    }
+    for rules in [r#""MD013": true"#, r#""MD013": { "line-length": 80 }"#] {
+        let (told, _) = check(&comment(rules));
+        assert!(!told.contains("[inline config warning]"), "{rules}\n{told}");
+    }
+
+    // A value that sets nothing leaves what an earlier comment set.
+    let options = comment(r#""MD013": { "line-length": 200 }"#);
+    let (_, issues) = check(&format!("{options}\n{}", comment(r#""MD013": 80"#)));
+    assert!(!issues.contains("MD013"), "{issues}");
+}
+
+/// A later comment replaces the options of an earlier one, so the rule does not
+/// run with the defaults that the message would speak of. A value that sets nothing
+/// is reported all the same.
+#[test]
+fn an_inline_problem_counts_until_a_later_comment_replaces_it() {
+    let bad = r#"<!-- rumdl-configure-file { "MD035": { "style": "dash" } } -->"#;
+    let good = r#"<!-- rumdl-configure-file { "hr-style": { "style": "***" } } -->"#;
+    let other = r#"<!-- rumdl-configure-file { "MD013": { "line-length": 90 } } -->"#;
+    let fenced = format!("```html\n{good}\n```");
+    let twice = |first: &str, second: &str| {
+        format!(
+            "<!-- rumdl-configure-file {{ \"MD035\": {{ \"style\": \"{first}\" }}, \"hr-style\": {{ \"style\": \"{second}\" }} }} -->\n"
+        )
+    };
+    for (doc, expected) in [
+        (twice("dash", "***"), 0),
+        (twice("***", "dash"), 1),
+        (twice("dash", "stars"), 1),
+        (format!("{bad}\n\n{good}\n"), 0),
+        (format!("{good}\n\n{bad}\n"), 1),
+        (format!("{bad}\n\n{other}\n"), 1),
+        (format!("{bad}\n\n{fenced}\n"), 1),
+        (format!("{}\n\n{good}\n", bad.replace("\"dash\"", "null")), 1),
+        (
+            format!("{}\n\n{good}\n", bad.replace("{ \"style\": \"dash\" }", "\"dash\"")),
+            1,
+        ),
+    ] {
+        let dir = tempdir().unwrap();
+        fs::write(dir.path().join("doc.md"), format!("# Title\n\n{doc}")).unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_rumdl"))
+            .current_dir(dir.path())
+            .env_remove("RUST_LOG")
+            .args(["check", "--no-cache", "doc.md"])
+            .output()
+            .unwrap();
+        let text = stderr(&output);
+        let told = text.matches("[inline config warning] doc.md:").count();
+        assert_eq!(told, expected, "{doc}\n{text}");
+    }
+}
+
+/// The document may be told about its own text, and not about that of a config
+/// that is only pointed at.
+#[test]
+fn an_inline_problem_quotes_the_document_and_not_the_extended_config() {
+    let dir = tempdir().unwrap();
+    fs::create_dir(dir.path().join("shared")).unwrap();
+    fs::write(dir.path().join(".rumdl.toml"), "extends = \"shared/base.toml\"\n").unwrap();
+    let check = |extended: &str, options: &str| {
+        fs::write(dir.path().join("shared/base.toml"), format!("[MD007]\n{extended}\n")).unwrap();
+        let doc = format!("# Title\n\n<!-- rumdl-configure-file {{ \"MD007\": {{ {options} }} }} -->\n");
+        fs::write(dir.path().join("doc.md"), doc).unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_rumdl"))
+            .current_dir(dir.path())
+            .env_remove("RUST_LOG")
+            .args(["check", "--no-cache", "doc.md"])
+            .output()
+            .unwrap();
+        stderr(&output)
+    };
+    let aligned = "style = \"text-aligned\"";
+    let unusable = format!("{aligned}\nindent = \"hunter2secret\"");
+    for (extended, options, expected) in [
+        (unusable.as_str(), r#""start_indent": "comment-typo""#, "comment-typo"),
+        (&unusable, r#""indent": 3"#, "'indent' has no effect"),
+        // Nothing is wrong with the extended config here.
+        (aligned, r#""indent": "comment-typo""#, "comment-typo"),
+    ] {
+        let text = check(extended, options);
+        assert!(!text.contains("hunter2secret"), "{text}");
+        let told: Vec<_> = text.lines().filter(|line| line.contains("doc.md:3:")).collect();
+        assert_eq!(told.len(), 1, "{extended} {options}\n{text}");
+        assert!(told[0].contains(expected), "{extended} {options}\n{text}");
+    }
+}
+
+/// A language server and what it sends to the client.
+struct Server {
+    child: std::process::Child,
+    stdin: std::process::ChildStdin,
+    messages: std::sync::mpsc::Receiver<serde_json::Value>,
+    /// The warnings in the client's log that [`Self::warnings`] has not returned.
+    warnings: Vec<String>,
+}
+
+impl Server {
+    /// Starts the server for the workspace folder `root`.
+    fn start(root: &std::path::Path, options: serde_json::Value) -> Self {
+        Self::start_for(&[root], options)
+    }
+
+    /// Starts the server in the first of `roots`, with all of them as workspace
+    /// folders, and sends it `initialize` and `initialized`. `RUST_LOG` is removed,
+    /// so only what every client receives counts.
+    fn start_for(roots: &[&std::path::Path], options: serde_json::Value) -> Self {
+        use std::io::{BufRead, BufReader, Read};
+        use std::process::Stdio;
+
+        let mut child = Command::new(env!("CARGO_BIN_EXE_rumdl"))
+            .arg("server")
+            .current_dir(roots[0])
+            .env_remove("RUST_LOG")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut output = BufReader::new(child.stdout.take().unwrap());
+        let (sender, messages) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut length = 0;
+            let mut header = String::new();
+            while output.read_line(&mut header).is_ok_and(|read| read > 0) {
+                if let Some(value) = header.trim().strip_prefix("Content-Length:") {
+                    length = value.trim().parse().unwrap();
+                } else if header.trim().is_empty() {
+                    let mut body = vec![0; length];
+                    if output.read_exact(&mut body).is_err()
+                        || sender.send(serde_json::from_slice(&body).unwrap()).is_err()
+                    {
+                        break;
+                    }
+                }
+                header.clear();
+            }
+        });
+        let stdin = child.stdin.take().unwrap();
+        let mut server = Self {
+            child,
+            stdin,
+            messages,
+            warnings: Vec::new(),
+        };
+        let folders: Vec<_> = roots
+            .iter()
+            .map(|root| serde_json::json!({"uri": url::Url::from_directory_path(root).unwrap(), "name": "folder"}))
+            .collect();
+        server.send(
+            &serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+                "capabilities": {}, "processId": null, "rootUri": folders[0]["uri"],
+                "workspaceFolders": folders, "initializationOptions": options,
+            }}),
+        );
+        // The server refuses every other message until it has answered `initialize`.
+        server.receive_until(|message, _| message["id"] == 1);
+        server.send(&serde_json::json!({"jsonrpc": "2.0", "method": "initialized", "params": {}}));
+        server
+    }
+
+    fn send(&mut self, message: &serde_json::Value) {
+        use std::io::Write;
+        let body = message.to_string();
+        write!(self.stdin, "Content-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+        self.stdin.flush().unwrap();
+    }
+
+    /// Opens `path` as a document and waits for its diagnostics.
+    fn open(&mut self, path: &std::path::Path) {
+        let uri = url::Url::from_file_path(path).unwrap();
+        self.send(
+            &serde_json::json!({"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {
+                "textDocument": {"uri": uri, "languageId": "markdown", "version": 1, "text": "# Title\n"},
+            }}),
+        );
+        self.receive_until(|message, _| {
+            message["method"] == "textDocument/publishDiagnostics" && message["params"]["uri"] == uri.as_str()
+        });
+    }
+
+    /// The warnings in the client's log since the last call. The server sends them
+    /// apart from the diagnostics, so this waits for `expected` of them, and then
+    /// a moment for any that should not come.
+    fn warnings(&mut self, expected: usize) -> Vec<String> {
+        if self.warnings.len() < expected {
+            self.receive_until(|_, warnings| warnings.len() == expected);
+        }
+        while let Ok(message) = self.messages.recv_timeout(std::time::Duration::from_millis(300)) {
+            self.keep_warning(&message);
+        }
+        std::mem::take(&mut self.warnings)
+    }
+
+    /// Receives messages up to the first one that `is_last` accepts, given the
+    /// warnings so far, which has to come within a minute.
+    fn receive_until(&mut self, is_last: impl Fn(&serde_json::Value, &[String]) -> bool) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            let Ok(message) = self.messages.recv_timeout(left) else {
+                panic!("the message did not come after {:?}", self.warnings);
+            };
+            self.keep_warning(&message);
+            if is_last(&message, &self.warnings) {
+                return;
+            }
+        }
+    }
+
+    fn keep_warning(&mut self, message: &serde_json::Value) {
+        const WARNING: i64 = 2;
+        if message["method"] == "window/logMessage" && message["params"]["type"] == WARNING {
+            self.warnings
+                .push(message["params"]["message"].as_str().unwrap().to_string());
+        }
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// The server resolves the config nearest to each document on its own, after the
+/// workspace config, and tells the client what either one dropped, once.
+#[test]
+fn the_server_tells_what_it_drops_from_each_config() {
+    let dir = tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    fs::write(root.join(".rumdl.toml"), "flavor = \"rootbogus\"\n").unwrap();
+    for (folder, config) in [
+        ("sub", "flavor = \"subbogus\"\n"),
+        ("rule", "[MD035]\nstyle = \"dash\"\n"),
+        ("broken", "[global\nbroken"),
+    ] {
+        fs::create_dir(root.join(folder)).unwrap();
+        fs::write(root.join(folder).join(".rumdl.toml"), config).unwrap();
+    }
+
+    let mut server = Server::start(&root, serde_json::Value::Null);
+    for page in [
+        "a.md",
+        "sub/a.md",
+        "sub/b.md",
+        "rule/a.md",
+        "rule/b.md",
+        "broken/a.md",
+        "broken/b.md",
+    ] {
+        server.open(&root.join(page));
+    }
+    let warnings = server.warnings(4);
+    for expected in [
+        "rootbogus",
+        "subbogus",
+        "Invalid configuration for rule MD035",
+        "Failed to load rumdl config: Failed to parse config: broken",
+    ] {
+        let told = warnings.iter().filter(|text| text.contains(expected)).count();
+        assert_eq!(told, 1, "{expected}: {warnings:#?}");
+    }
+    assert_eq!(warnings.len(), 4, "{warnings:#?}");
+}
+
+/// A config that lies outside the workspace is not found from the document: the
+/// editor names it, or it lies above a workspace folder.
+#[test]
+fn the_server_tells_what_it_drops_from_a_config_outside_the_workspace() {
+    let dir = tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let first = root.join("first");
+    let second = root.join("outer/second");
+    fs::create_dir(&first).unwrap();
+    fs::create_dir_all(&second).unwrap();
+    fs::write(root.join("outer/.rumdl.toml"), "flavor = \"outerbogus\"\n").unwrap();
+    let named = root.join("named.toml");
+    fs::write(&named, "flavor = \"namedbogus\"\n").unwrap();
+    let broken = root.join("broken.toml");
+    fs::write(&broken, "[global\n").unwrap();
+
+    for (options, expected) in [
+        (serde_json::json!({"configPath": named}), "namedbogus"),
+        (serde_json::json!({"configPath": broken}), "Failed to load rumdl config"),
+        (serde_json::Value::Null, "outerbogus"),
+    ] {
+        let mut server = Server::start_for(&[&first, &second], options);
+        server.open(&first.join("a.md"));
+        server.open(&second.join("a.md"));
+        let warnings = server.warnings(1);
+        assert_eq!(warnings.len(), 1, "{expected}: {warnings:#?}");
+        assert!(warnings[0].contains(expected), "{expected}: {warnings:#?}");
+    }
+}
+
+/// What is wrong with a config the server loads is told then, not once a document
+/// is opened.
+#[test]
+fn the_server_tells_what_it_drops_before_a_document_is_opened() {
+    let dir = tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    fs::write(root.join(".rumdl.toml"), "flavor = \"mkdoks\"\n").unwrap();
+    fs::write(root.join("other.toml"), "flavor = \"other\"\n").unwrap();
+    let mut server = Server::start(&root, serde_json::Value::Null);
+    let warnings = server.warnings(1);
+    assert_eq!(warnings.len(), 1, "{warnings:#?}");
+    assert!(warnings[0].contains("mkdoks"), "{warnings:#?}");
+
+    server.send(
+        &serde_json::json!({"jsonrpc": "2.0", "method": "workspace/didChangeConfiguration", "params": {
+            "settings": {"rumdl": {"configPath": root.join("other.toml")}},
         }}),
     );
-    // The server refuses every other message until it has answered `initialize`.
-    let mut replies = child.stdout.take().unwrap();
-    replies.read_exact(&mut [0]).unwrap();
-    std::thread::spawn(move || std::io::copy(&mut replies, &mut std::io::sink()));
-    for message in [
-        serde_json::json!({"jsonrpc": "2.0", "method": "initialized", "params": {}}),
-        serde_json::json!({"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {
-            "textDocument": {"uri": doc_uri, "languageId": "markdown", "version": 1, "text": "# Title\n"},
-        }}),
-    ] {
-        send(message);
-    }
+    let warnings = server.warnings(1);
+    assert_eq!(warnings.len(), 1, "{warnings:#?}");
+    assert!(warnings[0].contains("'other'"), "{warnings:#?}");
+}
 
-    let deadline = Instant::now() + Duration::from_secs(60);
-    let mut seen = String::new();
-    while !(seen.contains("rootbogus") && seen.contains("subbogus")) {
-        let Ok(line) = lines.recv_timeout(deadline.saturating_duration_since(Instant::now())) else {
-            break;
-        };
-        seen.push_str(&line);
-        seen.push('\n');
+/// Rule settings reach the server from the editor as well, at the start and on
+/// every change.
+#[test]
+fn the_server_tells_what_it_drops_from_the_editor_settings() {
+    let dir = tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let options = serde_json::json!({"settings": {"MD035": {"style": "dash"}}});
+    let mut server = Server::start(&root, options);
+    server.open(&root.join("a.md"));
+    let warnings = server.warnings(1);
+    assert_eq!(warnings.len(), 1, "{warnings:#?}");
+    assert!(
+        warnings[0].contains("Invalid configuration for rule MD035"),
+        "{warnings:#?}"
+    );
+
+    server.send(
+        &serde_json::json!({"jsonrpc": "2.0", "method": "workspace/didChangeConfiguration", "params": {
+            "settings": {"rumdl": {"MD003": {"style": "bogus"}, "MD013": {"severity": "fatal"}}},
+        }}),
+    );
+    server.open(&root.join("b.md"));
+    let warnings = server.warnings(2);
+    for expected in [
+        "Invalid configuration for rule MD003",
+        "Invalid severity \"fatal\" for rule MD013",
+    ] {
+        let told = warnings.iter().filter(|text| text.contains(expected)).count();
+        assert_eq!(told, 1, "{expected}: {warnings:#?}");
     }
-    let _ = child.kill();
-    let _ = child.wait();
-    assert!(seen.contains("rootbogus") && seen.contains("subbogus"), "{seen}");
+}
+
+#[test]
+fn the_server_tells_which_editor_setting_is_no_table_of_options() {
+    let dir = tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    // `null` is how an editor sends a setting that is not set.
+    let options = serde_json::json!({"settings": {
+        "MD013": 100, "MD009": false, "MD003": null, "MD004": {"style": null, "severity": null},
+    }});
+    let mut server = Server::start(&root, options);
+    server.open(&root.join("a.md"));
+    let warnings = server.warnings(2);
+    assert_eq!(warnings.len(), 2, "{warnings:#?}");
+    for expected in [
+        "rule MD009 in the editor settings, found false.",
+        "rule MD013 in the editor settings, found 100.",
+    ] {
+        assert!(warnings.iter().any(|text| text.contains(expected)), "{warnings:#?}");
+    }
+}
+
+/// The user reads about the text in their own settings, and an unusable value that
+/// the project's config took from another one does not stand in for it.
+#[test]
+fn the_server_quotes_the_editor_and_not_an_extended_config() {
+    // An indent that is no number is a value of the wrong type as well.
+    for (extended, expected) in [("style = \"hunter2secret\"", 2), ("indent = \"hunter2secret\"", 3)] {
+        let dir = tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        fs::create_dir(root.join("shared")).unwrap();
+        fs::write(root.join("shared/base.toml"), format!("[MD007]\n{extended}\n")).unwrap();
+        fs::write(root.join(".rumdl.toml"), "extends = \"shared/base.toml\"\n").unwrap();
+        // The setting names the rule by its alias.
+        let mut server = Server::start(
+            &root,
+            serde_json::json!({"settings": {"ul-indent": {"style": "editor-typo"}}}),
+        );
+        server.open(&root.join("a.md"));
+        let warnings = server.warnings(expected);
+        assert_eq!(warnings.len(), expected, "{extended}: {warnings:#?}");
+        let quoted = warnings.iter().filter(|text| text.contains("editor-typo")).count();
+        assert_eq!(quoted, 1, "{extended}: {warnings:#?}");
+        assert!(
+            warnings.iter().all(|text| !text.contains("hunter2secret")),
+            "{extended}: {warnings:#?}"
+        );
+    }
+}
+
+/// A setting that the config overrules is not in use, and a setting can name its
+/// rule by an alias.
+#[test]
+fn the_server_checks_the_editor_settings_that_are_in_use() {
+    let usable = "[MD035]\nstyle = \"---\"\n";
+    let broken = "[MD035]\nstyle = \"file-typo\"\n";
+    let own_severity = "[MD035]\nseverity = \"warning\"\n";
+    let rows: [(&str, &str, &[&str]); 6] = [
+        ("", "filesystemFirst", &["editor-typo"]),
+        (own_severity, "filesystemFirst", &["editor-typo"]),
+        (usable, "filesystemFirst", &[]),
+        (broken, "filesystemFirst", &["file-typo"]),
+        (usable, "editorFirst", &["editor-typo"]),
+        (broken, "editorFirst", &["editor-typo", "file-typo"]),
+    ];
+    for (config, preference, expected) in rows {
+        let dir = tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        fs::write(root.join(".rumdl.toml"), config).unwrap();
+        let options = serde_json::json!({
+            "configurationPreference": preference,
+            "settings": {"hr-style": {"style": "editor-typo", "severity": "error"}},
+        });
+        let mut server = Server::start(&root, options);
+        server.open(&root.join("a.md"));
+        let warnings = server.warnings(expected.len());
+        assert_eq!(warnings.len(), expected.len(), "{preference} {config}: {warnings:#?}");
+        for typo in expected {
+            assert!(
+                warnings.iter().any(|text| text.contains(typo)),
+                "{preference} {config}: {warnings:#?}"
+            );
+        }
+    }
+}
+
+/// The editor's settings are read without the text of an extended config, and
+/// still for the flavors that the project gives its files.
+#[test]
+fn the_server_checks_editor_settings_over_an_extended_config_for_every_flavor() {
+    let dir = tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    fs::write(root.join("base.toml"), "[MD007]\nstart-indented = true\n").unwrap();
+    fs::write(
+        root.join(".rumdl.toml"),
+        "extends = \"base.toml\"\n[per-file-flavor]\n\"docs/**\" = \"mkdocs\"\n",
+    )
+    .unwrap();
+    let options = serde_json::json!({"settings": {
+        "MD007": {"indent": 2},
+        "ul-indent": {"indent": 4, "style": "text-aligned"},
+    }});
+    let mut server = Server::start(&root, options);
+    server.open(&root.join("a.md"));
+    let warnings = server.warnings(3);
+    assert_eq!(warnings.len(), 3, "{warnings:#?}");
+    for expected in [
+        "'indent' has no effect",
+        "MkDocs flavor requires indent >= 4",
+        "MkDocs flavor requires style=\"fixed\"",
+    ] {
+        assert!(
+            warnings.iter().any(|text| text.contains(expected)),
+            "{expected}: {warnings:#?}"
+        );
+    }
+}
+
+/// Whether an indent is a problem depends on the flavor, which is the project's
+/// unless the file has its own.
+#[test]
+fn the_server_checks_an_indent_with_the_flavor_of_the_file() {
+    let editor = serde_json::json!({"settings": {"MD007": {"indent": 2}}});
+    let nothing = serde_json::Value::Null;
+    for (config, indent_size, options, expected) in [
+        ("flavor = \"mkdocs\"\n", 4, &editor, 1),
+        ("flavor = \"mkdocs\"\neditorconfig = true\n", 2, &nothing, 1),
+        ("flavor = \"mkdocs\"\neditorconfig = true\n", 4, &nothing, 0),
+        (
+            "editorconfig = true\n[per-file-flavor]\n\"b.md\" = \"mkdocs\"\n",
+            2,
+            &nothing,
+            1,
+        ),
+        (
+            "flavor = \"mkdocs\"\neditorconfig = true\n[per-file-flavor]\n\"*.md\" = \"standard\"\n",
+            2,
+            &nothing,
+            0,
+        ),
+        (
+            "flavor = \"mkdocs\"\neditorconfig = true\ndisable = [\"MD007\"]\n",
+            2,
+            &nothing,
+            0,
+        ),
+    ] {
+        let dir = tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        fs::write(root.join(".rumdl.toml"), config).unwrap();
+        fs::write(
+            root.join(".editorconfig"),
+            format!("root = true\n[*]\nindent_size = {indent_size}\n"),
+        )
+        .unwrap();
+        let mut server = Server::start(&root, options.clone());
+        server.open(&root.join("a.md"));
+        server.open(&root.join("b.md"));
+        let warnings = server.warnings(expected);
+        assert_eq!(warnings.len(), expected, "{config}{indent_size}: {warnings:#?}");
+        assert!(
+            warnings
+                .iter()
+                .all(|text| text.contains("MkDocs flavor requires indent >= 4")),
+            "{warnings:#?}"
+        );
+    }
+}
+
+/// A problem of the editor's settings is theirs, also when `.editorconfig` adds one.
+#[test]
+fn the_server_does_not_blame_editorconfig_for_the_editor_settings() {
+    let dir = tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    fs::write(root.join(".rumdl.toml"), "flavor = \"mkdocs\"\neditorconfig = true\n").unwrap();
+    fs::write(root.join(".editorconfig"), "root = true\n[*]\nindent_size = 4\n").unwrap();
+    let editor = serde_json::json!({"settings": {"MD007": {"style": "text-aligned"}}});
+    let mut server = Server::start(&root, editor);
+    server.open(&root.join("a.md"));
+    let (from_editorconfig, own): (Vec<String>, Vec<String>) = server
+        .warnings(2)
+        .into_iter()
+        .partition(|text| text.contains(".editorconfig"));
+    assert_eq!(
+        (from_editorconfig.len(), own.len()),
+        (1, 1),
+        "{from_editorconfig:#?} {own:#?}"
+    );
+    assert!(
+        from_editorconfig[0].contains("'indent' has no effect"),
+        "{from_editorconfig:#?}"
+    );
+    assert!(own[0].contains("MkDocs flavor requires style=\"fixed\""), "{own:#?}");
 }
 
 /// The asset scan reads the config for its flavor, so a flavor it dropped matters.

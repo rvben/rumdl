@@ -18,7 +18,10 @@ use ec4rs::property::{
 };
 use ec4rs::rawvalue::RawValue;
 
+use super::flavor::MarkdownFlavor;
 use super::source_tracking::{ConfigSource, SourcedConfig, SourcedValue};
+use super::types::Config;
+use crate::rules::md007_ul_indent::md007_config;
 use crate::types::{IndentSize, LineLength};
 
 /// Decides whether hard tabs are allowed.
@@ -148,6 +151,30 @@ pub fn apply<S>(sourced: &mut SourcedConfig<S>, settings: &EditorConfigSettings,
             .or_insert_with(|| SourcedValue::new(value.clone(), ConfigSource::Default))
             .merge_override(value, ConfigSource::EditorConfig, origin());
     }
+}
+
+/// Whether `file` is one that `config` lints as MkDocs. A site that rumdl detected
+/// by itself does not count: a project that says nothing about MkDocs is not told
+/// how its settings differ from it.
+pub fn is_mkdocs(config: &Config, file: &Path) -> bool {
+    md007_config::mentions_mkdocs(config) && config.get_flavor_for_file(file) == MarkdownFlavor::MkDocs
+}
+
+/// What MD007 says about an indent that `.editorconfig` supplied: the problems of
+/// `layered` that `base`, the same config without those values, does not have.
+/// The value is for one file, so `mkdocs` has to tell whether it is an MkDocs one.
+pub fn indent_problems(base: &Config, layered: &Config, mkdocs: bool) -> Vec<EditorConfigWarning> {
+    let known = md007_config::problems(base, mkdocs);
+    md007_config::problems(layered, mkdocs)
+        .into_iter()
+        .filter(|problem| !known.contains(problem))
+        .map(|problem| {
+            EditorConfigWarning::diverges(
+                UL_INDENT_RULE,
+                format!("{problem} The indent comes from `indent_size` in .editorconfig."),
+            )
+        })
+        .collect()
 }
 
 /// Whether a rumdl config or the CLI gave MD013 a line length of its own, which
