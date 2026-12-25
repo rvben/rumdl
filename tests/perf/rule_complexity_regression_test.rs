@@ -2130,6 +2130,23 @@ fn generate_single_line_code_spans(num_spans: usize) -> String {
     content
 }
 
+/// Generate one line of code spans that each end in a space MD038 would trim
+/// (tests MD038)
+///
+/// Every span on the line is a candidate for the trailing-space check, which
+/// asks whether only indentation and quote markers come before the space.
+fn generate_single_line_trailing_space_spans(num_repeats: usize) -> String {
+    let mut content = String::with_capacity(num_repeats * 12 + 32);
+    content.push_str("# Inline Code\n\n");
+
+    for _ in 0..num_repeats {
+        content.push_str("`a ``b ```c ");
+    }
+    content.push('\n');
+
+    content
+}
+
 /// Generate mixed document for structural rules (tests MD012, MD041, MD047)
 fn generate_mixed_document(num_sections: usize) -> String {
     let mut content = String::with_capacity(num_sections * 300);
@@ -3848,6 +3865,26 @@ fn test_md038_same_line_spans_linear_complexity() {
         .collect();
 
     assert_linear_complexity("MD038 (same-line spans)", &durations, 6.0);
+}
+
+/// Whether the space before a closing backtick follows only layout is answered
+/// from the space backwards, not by reading the line again from its start for
+/// every span on it.
+#[test]
+fn test_md038_trailing_spaces_on_one_long_line_linear_complexity() {
+    let sizes = [1000, 2000, 4000];
+    let iterations = 3;
+    let rule = MD038NoSpaceInCode::new();
+
+    let durations: Vec<_> = sizes
+        .iter()
+        .map(|&size| {
+            let content = generate_single_line_trailing_space_spans(size);
+            measure_rule_time(&rule, &content, iterations)
+        })
+        .collect();
+
+    assert_linear_complexity("MD038 (trailing spaces on one long line)", &durations, 3.0);
 }
 
 #[test]
