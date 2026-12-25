@@ -137,10 +137,13 @@ mod md018 {
         assert_becomes_heading("> > ##Bad\n", "> > ## Bad\n", &["quote quote > heading2: Bad"]);
         assert_becomes_heading(">#Bad\n", "># Bad\n", &["quote > heading1: Bad"]);
         assert_becomes_heading(
-            "> text\n> ###Bad\n",
-            "> text\n> ### Bad\n",
+            "> text\n>\n> ###Bad\n",
+            "> text\n>\n> ### Bad\n",
             &["quote > text: text", "quote > heading3: Bad"],
         );
+        // Directly under quoted text the line continues that paragraph, and
+        // adding the space would split it, so the fix leaves it as written.
+        assert_eq!(fixed("MD018", "> text\n> ###Bad\n"), "> text\n> ###Bad\n");
     }
 
     #[test]

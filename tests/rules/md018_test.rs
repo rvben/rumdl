@@ -223,7 +223,11 @@ fn test_visible_heading_with_template_expression_remains_lintable() {
 fn test_md018_preserves_crlf_when_applying_or_withholding_fixes() {
     let rule = MD018NoMissingSpaceAtx::new();
     for (source, expected) in [
-        ("first\r\n#Visible\r\nlast\r\n", "first\r\n# Visible\r\nlast\r\n"),
+        (
+            "first\r\n\r\n#Visible\r\nlast\r\n",
+            "first\r\n\r\n# Visible\r\nlast\r\n",
+        ),
+        ("first\r\n#Visible\r\nlast\r\n", "first\r\n#Visible\r\nlast\r\n"),
         ("first\r\n# Visible\r\nlast\r\n", "first\r\n# Visible\r\nlast\r\n"),
     ] {
         let ctx = LintContext::new(source, rumdl_lib::config::MarkdownFlavor::Standard, None);
@@ -304,20 +308,23 @@ fn test_md018_preserves_native_multiline_inline_literals() {
 #[test]
 fn test_md018_incomplete_inline_syntax_does_not_hide_malformed_headings() {
     let rule = MD018NoMissingSpaceAtx::new();
-    for source in [
-        "`first\n#Visible\nlast\n",
-        "[first\n#Visible\nlast](unfinished\n",
-        "[first\n#Visible\nlast][missing]\n",
-        "[first\n\n#Visible\n\nlast](https://example.org)\n",
-        "`first\n\n#Visible\n\nlast`\n",
+    // Directly under the opening line, the candidate continues that line's
+    // paragraph, so it is reported but not rewritten.
+    for (source, fixed) in [
+        ("`first\n#Visible\nlast\n", false),
+        ("[first\n#Visible\nlast](unfinished\n", false),
+        ("[first\n#Visible\nlast][missing]\n", false),
+        ("[first\n\n#Visible\n\nlast](https://example.org)\n", true),
+        ("`first\n\n#Visible\n\nlast`\n", true),
     ] {
         let ctx = LintContext::new(source, rumdl_lib::config::MarkdownFlavor::Standard, None);
         assert_eq!(rule.check(&ctx).unwrap().len(), 1, "{source}");
-        assert_eq!(
-            rule.fix(&ctx).unwrap(),
-            source.replace("#Visible", "# Visible"),
-            "{source}"
-        );
+        let expected = if fixed {
+            source.replace("#Visible", "# Visible")
+        } else {
+            source.to_string()
+        };
+        assert_eq!(rule.fix(&ctx).unwrap(), expected, "{source}");
     }
 }
 
@@ -336,4 +343,53 @@ fn test_md018_quote_markers_after_a_closed_nested_list_are_paragraph_text() {
     let source = "- x\n  - y\n\n  parent\n     > #Bad\n";
     let ctx = LintContext::new(source, rumdl_lib::config::MarkdownFlavor::Standard, None);
     assert_eq!(rule.check(&ctx).unwrap().len(), 1, "{source:?}");
+}
+
+/// A line continuing a paragraph is text of that paragraph however it starts, and
+/// an ATX heading may interrupt a paragraph, so adding the space would cut the
+/// paragraph in two. The line is still reported, as markdownlint does, but left
+/// as written.
+#[test]
+fn test_md018_paragraph_continuation_is_reported_but_not_rewritten() {
+    let rule = MD018NoMissingSpaceAtx::new();
+    for source in [
+        "This release fixes the crash reported in\n#123 and the leak from #124.\n",
+        "See the discussion in\n#todo-list later.\n",
+        "- An item whose text\n#wraps lazily.\n",
+        "> Quoted text that\n> #wraps inside the quote.\n",
+        "> Quoted text that\n#wraps lazily.\n",
+        "> > Nested quote that\n> #wraps lazily.\n",
+        "- - > A quote opened in nested items that\n    > #wraps inside the quote.\n",
+        "> Quoted text that\nruns on lazily and\n> #wraps inside the quote.\n",
+        "| a | b |\n|---|---|\n#row\n",
+        "Text\n#one\n#two\n",
+    ] {
+        let ctx = LintContext::new(source, rumdl_lib::config::MarkdownFlavor::Standard, None);
+        let warnings = rule.check(&ctx).unwrap();
+        assert!(!warnings.is_empty(), "{source:?}");
+        assert!(warnings.iter().all(|w| w.fix.is_none()), "{source:?}: {warnings:?}");
+        assert_eq!(rule.fix(&ctx).unwrap(), source, "{source:?}");
+    }
+}
+
+/// A line that starts a block is still fixed: below a blank line, a heading, a
+/// setext underline, a closing fence or a line this rule fixes, and after a
+/// container marker opened on the line itself.
+#[test]
+fn test_md018_line_starting_a_block_is_still_fixed() {
+    let rule = MD018NoMissingSpaceAtx::new();
+    for (source, expected) in [
+        ("Text\n\n#Heading\n", "Text\n\n# Heading\n"),
+        ("# Title\n#Heading\n", "# Title\n# Heading\n"),
+        ("Title\n=====\n#Heading\n", "Title\n=====\n# Heading\n"),
+        ("```\nx\n```\n#Heading\n", "```\nx\n```\n# Heading\n"),
+        ("#One\n##Two\n###Three\n", "# One\n## Two\n### Three\n"),
+        ("Text\n> #Heading\n", "Text\n> # Heading\n"),
+        ("> Quote\n> > #Heading\n", "> Quote\n> > # Heading\n"),
+        ("- Item\n- > #Heading\n", "- Item\n- > # Heading\n"),
+        ("- Item\n  text\n> #Heading\n", "- Item\n  text\n> # Heading\n"),
+    ] {
+        let ctx = LintContext::new(source, rumdl_lib::config::MarkdownFlavor::Standard, None);
+        assert_eq!(rule.fix(&ctx).unwrap(), expected, "{source:?}");
+    }
 }

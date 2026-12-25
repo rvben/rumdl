@@ -1265,3 +1265,22 @@ fn a_title_with_lines_and_code_is_not_rewritten() {
         );
     }
 }
+
+/// A hard-wrapped line starting with an issue reference or a hashtag continues
+/// its paragraph. A heading may interrupt a paragraph, so adding a space would
+/// split it and hand the rest to the heading rules.
+#[test]
+fn a_paragraph_line_starting_with_a_hash_stays_in_its_paragraph() {
+    for source in [
+        "# Release notes\n\nThis release fixes the crash reported in\n#123 and the leak from #124.\n",
+        "# Notes\n\nSee the discussion in\n#todo-list later.\n",
+        "# Notes\n\n- An item whose text wraps\n  #onto-a-tag here.\n",
+    ] {
+        assert_eq!(stable(source, &[]), source);
+    }
+    // Control: a malformed heading that starts its own block is still fixed.
+    assert_eq!(
+        stable("# Release notes\n\nText.\n\n#Changes\n", &[]),
+        "# Release notes\n\nText.\n\n## Changes\n"
+    );
+}
