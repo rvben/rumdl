@@ -176,6 +176,53 @@ fn detect_full_link_target(text: &str, position: Position) -> Option<FullLinkTar
     }
 }
 
+/// Detect the full link target when the cursor is on the text of an inline
+/// link `[text](target)`, from its opening `[` up to the `(`.
+///
+/// The text is a balanced pair of brackets followed by `(`. Brackets nest, as
+/// in `[see [1]](notes.md)`, a backslash-escaped bracket is ordinary text, and
+/// the innermost link around the cursor wins: on the alt text of
+/// `[![alt](img.png)](page.md)` that is the image. The target is the one
+/// `detect_full_link_target` reads from just inside the `(`.
+///
+/// The reference-style forms are tried before this, so a `[1]` with a
+/// definition, in the example above, still leads to that definition.
+fn detect_link_text_target(text: &str, position: Position) -> Option<FullLinkTarget> {
+    let line = text.lines().nth(position.line as usize)?;
+    let byte_cursor = utf16_to_byte_offset(line, position.character as usize)?;
+
+    let mut open_brackets = Vec::new();
+    let mut chars = line.char_indices();
+    while let Some((i, ch)) = chars.next() {
+        match ch {
+            '\\' => {
+                chars.next();
+            }
+            '[' => open_brackets.push(i),
+            ']' => {
+                if let Some(open) = open_brackets.pop()
+                    && (open..=i + 1).contains(&byte_cursor)
+                    && line[i + 1..].starts_with('(')
+                {
+                    // The line is passed as a document of its own, so that a
+                    // pair that is not a link costs one line to try.
+                    let inside_paren = Position {
+                        line: 0,
+                        character: byte_to_utf16_offset(line, i + 2),
+                    };
+                    // Brackets that are not a link, as in a code span, may
+                    // still be inside the text of one.
+                    if let Some(link) = detect_full_link_target(line, inside_paren) {
+                        return Some(link);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 /// The location of an indexed link in `source_lines`, the lines of the file
 /// that holds it. The index counts 1-indexed lines and characters, as
 /// `LintWarning` does; LSP counts 0-indexed lines and UTF-16 code units.
@@ -530,8 +577,9 @@ impl RumdlLanguageServer {
         let text = self.get_analysis_content(uri).await?;
         let flavor = self.resolve_flavor_for_uri(uri).await;
 
-        let link =
-            detect_full_link_target(&text, position).or_else(|| detect_ref_link_target(&text, position, flavor))?;
+        let link = detect_full_link_target(&text, position)
+            .or_else(|| detect_ref_link_target(&text, position, flavor))
+            .or_else(|| detect_link_text_target(&text, position))?;
 
         // External URLs have no local file to navigate to
         if is_external_url(&link.file_path) {
@@ -570,8 +618,9 @@ impl RumdlLanguageServer {
         let text = self.get_analysis_content(uri).await?;
         let flavor = self.resolve_flavor_for_uri(uri).await;
 
-        let link =
-            detect_full_link_target(&text, position).or_else(|| detect_ref_link_target(&text, position, flavor))?;
+        let link = detect_full_link_target(&text, position)
+            .or_else(|| detect_ref_link_target(&text, position, flavor))
+            .or_else(|| detect_link_text_target(&text, position))?;
 
         // External URLs: show the URL itself
         if is_external_url(&link.file_path) {
@@ -774,8 +823,9 @@ impl RumdlLanguageServer {
         }
 
         // Check if cursor is on a link (inline or reference-style)
-        if let Some(link) =
-            detect_full_link_target(&text, position).or_else(|| detect_ref_link_target(&text, position, flavor))
+        if let Some(link) = detect_full_link_target(&text, position)
+            .or_else(|| detect_ref_link_target(&text, position, flavor))
+            .or_else(|| detect_link_text_target(&text, position))
         {
             // External URLs have no local file to find references for
             if is_external_url(&link.file_path) {
@@ -1788,6 +1838,119 @@ mod tests {
         assert!(result.is_some(), "Should handle double-nested parens");
         let link = result.unwrap();
         assert_eq!(link.file_path, "a(b(c)).md");
+    }
+
+    // =========================================================================
+    // Cursor on the link text
+    // =========================================================================
+
+    /// The runs of UTF-16 columns of a one-line document where the text of an
+    /// inline link is detected, as `first-last target`. The columns go up to
+    /// the one after the last character.
+    fn link_text_runs(line: &str) -> Vec<String> {
+        let mut runs: Vec<(u32, u32, String)> = Vec::new();
+        for character in 0..=line.encode_utf16().count() as u32 {
+            let Some(link) = detect_link_text_target(line, Position { line: 0, character }) else {
+                continue;
+            };
+            let target = if link.anchor.is_empty() {
+                link.file_path
+            } else {
+                format!("{}#{}", link.file_path, link.anchor)
+            };
+            match runs.last_mut() {
+                Some((_, last, run_target)) if *last + 1 == character && *run_target == target => *last = character,
+                _ => runs.push((character, character, target)),
+            }
+        }
+        runs.into_iter()
+            .map(|(first, last, target)| format!("{first}-{last} {target}"))
+            .collect()
+    }
+
+    #[test]
+    fn test_detect_link_text_target_cursor_on_text() {
+        // Issue #1127: `Link` is columns 1 to 4. The text is detected from its
+        // `[` (column 0) to the `(` (column 6), where the target takes over.
+        assert_eq!(link_text_runs("[Link](./file.md)"), ["0-6 ./file.md"]);
+    }
+
+    #[test]
+    fn test_detect_link_text_target_with_anchor_and_title() {
+        assert_eq!(
+            link_text_runs("See [link](guide.md#install) here."),
+            ["4-10 guide.md#install"]
+        );
+        assert_eq!(link_text_runs(r#"[text](guide.md "Title")"#), ["0-6 guide.md"]);
+        assert_eq!(link_text_runs("[below](#configuration)"), ["0-7 #configuration"]);
+        assert_eq!(
+            link_text_runs("[site](https://example.com)"),
+            ["0-6 https://example.com"]
+        );
+    }
+
+    #[test]
+    fn test_detect_link_text_target_formatted_text() {
+        assert_eq!(link_text_runs("[**bold** text](file.md)"), ["0-15 file.md"]);
+        assert_eq!(link_text_runs("[`code`](file.md)"), ["0-8 file.md"]);
+        // `[int](` is in a code span, so it is no link, but it is in the text of one.
+        assert_eq!(link_text_runs("[`list[int]()`](types.md)"), ["0-15 types.md"]);
+    }
+
+    #[test]
+    fn test_detect_link_text_target_image() {
+        // The `!` (column 0) is not part of the alt text.
+        assert_eq!(link_text_runs("![alt](img.png)"), ["1-6 img.png"]);
+        // The image (columns 2 to 15) is the innermost link around its alt
+        // text, and its target (columns 8 to 15) is in the text of the outer link.
+        assert_eq!(
+            link_text_runs("[![alt](img.png)](guide.md)"),
+            ["0-1 guide.md", "2-7 img.png", "8-17 guide.md"]
+        );
+    }
+
+    #[test]
+    fn test_detect_link_text_target_brackets_in_text() {
+        assert_eq!(link_text_runs("[see [1]](notes.md)"), ["0-9 notes.md"]);
+        assert_eq!(link_text_runs(r"[a \] b](file.md)"), ["0-8 file.md"]);
+        // An unclosed `[` before the link does not take its closing bracket.
+        assert_eq!(link_text_runs("[todo [Link](file.md)"), ["6-12 file.md"]);
+        // An escaped `[` opens no link text.
+        assert!(link_text_runs(r"\[not a link\](file.md)").is_empty());
+    }
+
+    #[test]
+    fn test_detect_link_text_target_among_other_links() {
+        assert_eq!(
+            link_text_runs("[x](file.md) and [y](guide.md)"),
+            ["0-3 file.md", "17-20 guide.md"]
+        );
+        assert_eq!(
+            link_text_runs("[x](file.md)[y](guide.md)"),
+            ["0-3 file.md", "12-15 guide.md"]
+        );
+    }
+
+    #[test]
+    fn test_detect_link_text_target_after_multibyte_chars() {
+        // Positions are UTF-16 code units: `á` is one and the emoji is two.
+        assert_eq!(link_text_runs("Olá 🎉 [Link](./file.md)"), ["7-13 ./file.md"]);
+        assert_eq!(link_text_runs("[日本語 🎉](file.md)"), ["0-8 file.md"]);
+    }
+
+    #[test]
+    fn test_detect_link_text_target_brackets_that_are_not_an_inline_link() {
+        for text in [
+            "[text] (file.md)",
+            "[text][ref]",
+            "[text][]",
+            "[text]",
+            "[ref]: guide.md",
+            "[link](guide.md",
+            "See `[link](guide.md)` here.",
+        ] {
+            assert!(link_text_runs(text).is_empty(), "{text}");
+        }
     }
 
     // =========================================================================
