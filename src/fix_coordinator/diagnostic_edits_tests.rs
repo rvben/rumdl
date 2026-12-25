@@ -772,49 +772,77 @@ fn fresh_custom_fix_uses_checked_diagnostics_without_calling_the_standalone_fixe
     }
 }
 
-#[test]
-fn native_regressions_preserve_native_formatter_contracts() {
-    for flavor in crate::format_proof::ALL_FLAVORS {
-        for explicit_break_style in [false, true] {
-            let mut config = Config::default();
-            config.global.flavor = flavor;
-            if explicit_break_style {
-                config.rules.insert(
-                    "MD035".into(),
-                    crate::config::RuleConfig {
-                        values: [("style".into(), toml::Value::String("---".into()))].into(),
-                        severity: None,
-                    },
+macro_rules! native_regressions_per_flavor {
+    ($($name:ident: $flavor:ident,)*) => {
+        const _: fn(MarkdownFlavor) = |flavor| match flavor {
+            $(MarkdownFlavor::$flavor => (),)*
+        };
+
+        mod native_regressions_preserve_native_formatter_contracts {
+            use super::*;
+            $(#[test]
+            fn $name() {
+                check_native_regressions(MarkdownFlavor::$flavor);
+            })*
+        }
+    };
+}
+
+native_regressions_per_flavor! {
+    standard: Standard,
+    hugo: Hugo,
+    kramdown: Kramdown,
+    obsidian: Obsidian,
+    mkdocs: MkDocs,
+    pandoc: Pandoc,
+    quarto: Quarto,
+    myst: MyST,
+    azure_devops: AzureDevOps,
+    mdx: MDX,
+    mdg: MDG,
+    gh_aw: GhAw,
+}
+
+fn check_native_regressions(flavor: MarkdownFlavor) {
+    for explicit_break_style in [false, true] {
+        let mut config = Config::default();
+        config.global.flavor = flavor;
+        if explicit_break_style {
+            config.rules.insert(
+                "MD035".into(),
+                crate::config::RuleConfig {
+                    values: [("style".into(), toml::Value::String("---".into()))].into(),
+                    severity: None,
+                },
+            );
+        }
+        let rules = crate::rules::all_rules(&config);
+        let original: Vec<Box<dyn Rule>> = rules
+            .iter()
+            .map(|rule| Box::new(OriginalFixer(rule.clone())) as Box<dyn Rule>)
+            .collect();
+        for input in crate::format_proof::native_regressions::SOURCES {
+            for ending in ["\n", "\r\n", "\r", "\n\r\n"] {
+                let source = input.replace('\n', ending);
+                let (expected, expected_result) = DocumentRun::new(&source, &original, &config).fix(100).unwrap();
+                let (direct, direct_result) = DocumentRun::new(&source, &rules, &config).fix(100).unwrap();
+                assert_eq!(
+                    direct, expected,
+                    "direct / {flavor} / style={explicit_break_style}: {source:?}"
                 );
-            }
-            let rules = crate::rules::all_rules(&config);
-            let original: Vec<Box<dyn Rule>> = rules
-                .iter()
-                .map(|rule| Box::new(OriginalFixer(rule.clone())) as Box<dyn Rule>)
-                .collect();
-            for input in crate::format_proof::native_regressions::SOURCES {
-                for ending in ["\n", "\r\n", "\r", "\n\r\n"] {
-                    let source = input.replace('\n', ending);
-                    let (expected, expected_result) = DocumentRun::new(&source, &original, &config).fix(100).unwrap();
-                    let (direct, direct_result) = DocumentRun::new(&source, &rules, &config).fix(100).unwrap();
-                    assert_eq!(
-                        direct, expected,
-                        "direct / {flavor} / style={explicit_break_style}: {source:?}"
-                    );
-                    assert_fix_results(&direct_result, &expected_result);
-                    let (formatted, formatted_result) = DocumentRun::new(&source, &rules, &config)
-                        .fix_for_formatter(100)
-                        .unwrap();
-                    assert_eq!(
-                        formatted, expected,
-                        "formatter / {flavor} / style={explicit_break_style}: {source:?}"
-                    );
-                    let differences = fix_result_differences(&formatted_result, &expected_result);
-                    assert!(
-                        differences.iter().all(|field| *field == "context_creations"),
-                        "{flavor} / style={explicit_break_style}: {source:?}: {differences:?}"
-                    );
-                }
+                assert_fix_results(&direct_result, &expected_result);
+                let (formatted, formatted_result) = DocumentRun::new(&source, &rules, &config)
+                    .fix_for_formatter(100)
+                    .unwrap();
+                assert_eq!(
+                    formatted, expected,
+                    "formatter / {flavor} / style={explicit_break_style}: {source:?}"
+                );
+                let differences = fix_result_differences(&formatted_result, &expected_result);
+                assert!(
+                    differences.iter().all(|field| *field == "context_creations"),
+                    "{flavor} / style={explicit_break_style}: {source:?}: {differences:?}"
+                );
             }
         }
     }
