@@ -835,7 +835,7 @@ mod tests {
     fn test_issue_refs_skipped_but_real_headings_caught() {
         let rule = MD023HeadingStartLeft;
 
-        // Issue refs should NOT be flagged (starts with number)
+        // An issue ref has no space after the `#`, so it is not a heading
         let content = "- fix: issue\n  #29039)";
         let ctx = LintContext::new(content, crate::config::MarkdownFlavor::Standard, None);
         let result = rule.check(&ctx).unwrap();
@@ -844,7 +844,7 @@ mod tests {
             "#29039) should not be flagged as indented heading. Got: {result:?}"
         );
 
-        // Hashtags should NOT be flagged (starts with lowercase)
+        // A hashtag has no space after the `#` either
         let content = "Some text\n  #hashtag";
         let ctx = LintContext::new(content, crate::config::MarkdownFlavor::Standard, None);
         let result = rule.check(&ctx).unwrap();
