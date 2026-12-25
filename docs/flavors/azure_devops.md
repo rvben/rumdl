@@ -28,10 +28,13 @@ allowed on both lines; four or more leading spaces disqualify the opener.
 **Treated as opaque code blocks**: All content between the opener and closer
 is treated as a code block. Lint rules that inspect prose (MD013 for line
 length, MD034 for bare URLs, link validation, and all similar rules) do not
-fire inside colon fences.
+fire inside colon fences. Indented lines and backtick or tilde fences in the
+content are part of it, so the code block rules do not report or reformat them.
+MD010 checks tabs in the content only when its `code-blocks` option is on, as it
+does in any other code block.
 
-**Affected rules**: MD013, MD031, MD034, MD046, MD048, and any rule that
-skips code block content.
+**Affected rules**: MD013, MD031, MD034, MD040, MD046, MD048, MD077, and any rule
+that skips code block content.
 
 #### Opener syntax
 
@@ -87,8 +90,10 @@ When using the `pandoc` flavor, colon code fence suppression is not active.
 | MD013 | Check line length everywhere        | Skip lines inside colon fences                    |
 | MD031 | Blanks around backtick/tilde fences | Also enforce blanks around `:::lang` fences       |
 | MD034 | Flag all bare URLs                  | Skip URLs inside colon fences                     |
-| MD046 | Detect code block style             | Ignore backtick/tilde markers inside colon fences |
+| MD040 | Require a language on fences        | Ignore backtick/tilde markers inside colon fences |
+| MD046 | Detect code block style             | Ignore any code block inside colon fences         |
 | MD048 | Detect fence style                  | Ignore backtick/tilde markers inside colon fences |
+| MD077 | Check indent below a list item      | A colon fence ends the item as other fences do    |
 
 All rules that respect `in_code_block` automatically skip colon fence content.
 

@@ -452,6 +452,7 @@ pub struct LintContext<'a> {
     citation_ranges: Vec<crate::utils::skip_context::ByteRange>, // Pre-computed Pandoc/Quarto citation ranges (@key, [@key])
     pandoc_div_ranges: Vec<crate::utils::skip_context::ByteRange>, // Pre-computed Pandoc/Quarto div block ranges (::: ... :::)
     colon_fence_details: Vec<CodeBlockDetail>, // Pre-computed Azure DevOps colon code fences (:::lang ... :::)
+    colon_fence_body_details: Vec<CodeBlockDetail>, // Blocks the parser found inside those fences
     inline_footnote_ranges: Vec<crate::utils::skip_context::ByteRange>, // Pre-computed Pandoc inline footnote ranges (^[...])
     pandoc_header_slugs: std::collections::HashSet<String>, // Pre-computed Pandoc implicit header reference slugs
     example_list_marker_ranges: Vec<crate::utils::skip_context::ByteRange>, // Pre-computed Pandoc example-list marker ranges (@) / (@label)
@@ -1412,9 +1413,15 @@ impl<'a> LintContext<'a> {
             profile,
             flavor_detection::detect_azure_colon_fences(scanned, &mut lines, flavor)
         );
+        let mut colon_fence_body_details = Vec::new();
         if !colon_fence_details.is_empty() {
             code_blocks.extend(colon_fence_details.iter().map(|fence| (fence.start, fence.end)));
             code_blocks.sort_by_key(|&(start, _)| start);
+            // The parser reads the body as Markdown. A block it found there is text
+            // of the colon fence, not a block that a rule can report or rewrite.
+            (colon_fence_body_details, code_block_details) = code_block_details
+                .into_iter()
+                .partition(|block| in_details(&colon_fence_details, block.start));
         }
 
         // Detect MyST colon directives (:::{name} ... :::) — these are structural
@@ -1794,6 +1801,7 @@ impl<'a> LintContext<'a> {
             line_offsets,
             code_blocks,
             code_block_details,
+            colon_fence_details,
             lines,
             list_blocks,
             html_block_lines,
@@ -1820,6 +1828,7 @@ impl<'a> LintContext<'a> {
                 line_offsets,
                 code_blocks,
                 code_block_details,
+                colon_fence_details,
                 mut lines,
                 list_blocks,
                 html_block_lines,
@@ -2390,6 +2399,7 @@ impl<'a> LintContext<'a> {
                 citation_ranges,
                 pandoc_div_ranges,
                 colon_fence_details,
+                colon_fence_body_details,
                 inline_footnote_ranges,
                 pandoc_header_slugs,
                 example_list_marker_ranges,
@@ -2530,6 +2540,20 @@ impl<'a> LintContext<'a> {
         &self.colon_fence_details
     }
 
+    /// Code blocks the CommonMark parser found inside an Azure DevOps colon code
+    /// fence. They are text of that fence, so `code_block_details` leaves them out.
+    /// For a reader that needs them anyway: their info strings name the language of
+    /// the lines they cover, and an editor renders them as code blocks.
+    pub(crate) fn colon_fence_body_details(&self) -> &[CodeBlockDetail] {
+        &self.colon_fence_body_details
+    }
+
+    /// Whether a byte position is on a line of an Azure DevOps colon code fence,
+    /// its `:::` lines included.
+    pub(crate) fn is_in_colon_fence(&self, pos: usize) -> bool {
+        in_details(&self.colon_fence_details, pos)
+    }
+
     /// Get pre-split content lines, avoiding repeated `content.lines().collect()` allocations.
     ///
     /// Lines are 0-indexed (line 0 corresponds to line number 1 in the document).
@@ -2569,6 +2593,7 @@ impl<'a> LintContext<'a> {
         let fenced = self
             .code_block_details
             .iter()
+            .chain(&self.colon_fence_details)
             .filter(|block| block.is_fenced)
             .flat_map(|block| {
                 self.line_number_at_offset(block.start)..self.line_number_at_offset(block.end.saturating_sub(1))
@@ -4420,6 +4445,12 @@ impl DefinitionListLines {
 
         Self { outer, terms, texts }
     }
+}
+
+/// Whether `pos` lies in one of `details`, which are sorted and disjoint.
+fn in_details(details: &[CodeBlockDetail], pos: usize) -> bool {
+    let next = details.partition_point(|detail| detail.start <= pos);
+    next > 0 && pos < details[next - 1].end
 }
 
 /// Mark each line that starts in one of `ranges`, which are whole lines, as code.

@@ -8684,13 +8684,8 @@ mod highlight_bodies {
         let edited = edited.into_inner();
         assert!(differ.is_empty(), "{}\nedited: {edited:#?}", differ.join("\n"));
         assert!(edited.is_empty(), "{edited:#?}");
-        // MDX has no indented code for MD046 to report, and under Azure DevOps
-        // MD048 skips the lines of every code block.
-        let exempt = match flavor {
-            MarkdownFlavor::MDX => Some("MD046"),
-            MarkdownFlavor::AzureDevOps => Some("MD048"),
-            _ => None,
-        };
+        // MDX has no indented code for MD046 to report.
+        let exempt = (flavor == MarkdownFlavor::MDX).then_some("MD046");
         for rule in reporting.iter().filter(|rule| Some(**rule) != exempt) {
             assert!(seen.contains(rule), "{rule} reported nothing: {seen:?}");
         }
@@ -9214,6 +9209,16 @@ mod highlight_bodies {
         let expected = [false, false, false, false, false, false, false, true, true, true];
         assert_eq!(ctx.python_markdown_raw_html_lines(), expected);
         assert_eq!(ctx.kramdown_raw_html_lines(), expected);
+    }
+
+    #[test]
+    fn a_tag_in_a_colon_fence_opens_no_html() {
+        for body in ["<div>", "```\n<div>\n```"] {
+            let source = format!("::: m\n{body}\n:::\n\nText.\n");
+            let ctx = LintContext::new(&source, MarkdownFlavor::AzureDevOps, None);
+            assert!(!ctx.python_markdown_raw_html_lines().contains(&true), "{source:?}");
+            assert!(!ctx.kramdown_raw_html_lines().contains(&true), "{source:?}");
+        }
     }
 
     #[test]

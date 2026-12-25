@@ -1202,14 +1202,6 @@ impl MD046CodeBlockStyle {
         for (i, _) in lines.iter().enumerate() {
             let in_container = ictx.in_comment_or_html.get(i).copied().unwrap_or(false);
 
-            // Lines inside Azure DevOps colon code fences are verbatim content.
-            // Any fence markers they contain are not real block delimiters and
-            // must not influence the fenced/indented style tally.
-            if ctx.flavor.supports_colon_code_fences() && ctx.lines.get(i).is_some_and(|l| l.in_code_block) {
-                prev_block = None;
-                continue;
-            }
-
             // Lines inside MyST colon directives are structural containers, not code blocks.
             if ctx.flavor.supports_myst_directives() && ctx.lines.get(i).is_some_and(|l| l.in_myst_directive) {
                 prev_block = None;
@@ -1866,18 +1858,21 @@ impl MD046CodeBlockStyle {
         }
 
         if converted_fenced_to_indented {
-            let reparsed_block_count =
-                if ctx.flavor == crate::config::MarkdownFlavor::Obsidian && content.contains("%%") {
-                    // Compare visible blocks on both sides. A hidden fence can
-                    // change which blocks the plain Markdown parser recognizes.
-                    crate::lint_context::LintContext::new(&result, ctx.flavor, None)
-                        .code_block_details
-                        .len()
-                } else {
-                    crate::utils::CodeBlockUtils::detect_code_blocks_and_spans(&result)
-                        .code_block_details
-                        .len()
-                };
+            let reparsed_block_count = if (ctx.flavor == crate::config::MarkdownFlavor::Obsidian
+                && content.contains("%%"))
+                || !ctx.colon_fence_details().is_empty()
+            {
+                // Compare visible blocks on both sides. A hidden fence can
+                // change which blocks the plain Markdown parser recognizes,
+                // and that parser reads blocks in a colon fence's body.
+                crate::lint_context::LintContext::new(&result, ctx.flavor, None)
+                    .code_block_details
+                    .len()
+            } else {
+                crate::utils::CodeBlockUtils::detect_code_blocks_and_spans(&result)
+                    .code_block_details
+                    .len()
+            };
             if reparsed_block_count != ctx.code_block_details.len() {
                 // A fenced block can interrupt structures that an indented
                 // block cannot. In consistent mode, fenced is the only

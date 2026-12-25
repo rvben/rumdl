@@ -16062,7 +16062,20 @@ async fn test_range_formatting_insertion_touches_both_neighbors() {
 /// beside it, with the target indexed the way the workspace index builds it,
 /// and return the preview text.
 async fn hover_preview(dir: &str, target_name: &str, target_content: &str, link_target: &str) -> String {
+    let standard = crate::config::MarkdownFlavor::Standard;
+    hover_preview_in_flavor(standard, dir, target_name, target_content, link_target).await
+}
+
+/// `hover_preview` with the documents read in `flavor`.
+async fn hover_preview_in_flavor(
+    flavor: crate::config::MarkdownFlavor,
+    dir: &str,
+    target_name: &str,
+    target_content: &str,
+    link_target: &str,
+) -> String {
     let server = create_test_server();
+    server.rumdl_config.write().await.global.flavor = flavor;
     let docs_dir = test_temp_path(dir);
     let current_uri = Url::from_file_path(docs_dir.join("index.md")).unwrap();
     let target_file = docs_dir.join(target_name);
@@ -16079,12 +16092,7 @@ async fn hover_preview(dir: &str, target_name: &str, target_content: &str, link_
         );
     }
     let rules = crate::rules::all_rules(&crate::config::Config::default());
-    let index = crate::build_file_index_only(
-        target_content,
-        &rules,
-        crate::config::MarkdownFlavor::Standard,
-        Some(target_file.clone()),
-    );
+    let index = crate::build_file_index_only(target_content, &rules, flavor, Some(target_file.clone()));
     server.workspace_index.write().await.insert_file(target_file, index);
 
     let hover = server
@@ -16148,6 +16156,37 @@ async fn test_hover_file_preview_closes_a_truncated_fence() {
     let target = format!("# Guide\n\n```\n{}```\n\nMore.\n", "code\n".repeat(11));
     let preview = hover_preview("rumdl-hover-fence-closed/docs", "guide.md", &target, "guide.md").await;
     assert!(preview.ends_with("code\n```\n\n..."), "{preview:?}");
+}
+
+/// An editor renders the lines of an Azure DevOps colon fence as Markdown, so a
+/// fence opened inside one is closed when the preview cuts it off.
+#[tokio::test]
+async fn test_hover_preview_closes_a_truncated_fence_inside_a_colon_fence() {
+    let azure = crate::config::MarkdownFlavor::AzureDevOps;
+    let code = numbered_lines(20);
+    let target = format!("# Guide\n\n::: mermaid\n```py\n{code}```\n:::\n");
+
+    let dir = "rumdl-hover-colon-fence/docs";
+    let preview = hover_preview_in_flavor(azure, dir, "guide.md", &target, "guide.md").await;
+    let shown = numbered_lines(11);
+    assert_eq!(
+        preview,
+        format!("**guide.md**\n\n# Guide\n\n::: mermaid\n```py\n{shown}```\n\n...")
+    );
+
+    let dir = "rumdl-hover-colon-anchor/docs";
+    let preview = hover_preview_in_flavor(azure, dir, "guide.md", &target, "guide.md#guide").await;
+    let shown = numbered_lines(12);
+    assert_eq!(
+        preview,
+        format!("**guide.md**\n\n# Guide\n\n::: mermaid\n```py\n{shown}```\n\n...")
+    );
+
+    // A colon fence cut off outside any inner fence adds no line of its own.
+    let target = format!("# Guide\n\n::: mermaid\n{code}:::\n");
+    let dir = "rumdl-hover-colon-plain/docs";
+    let preview = hover_preview_in_flavor(azure, dir, "guide.md", &target, "guide.md").await;
+    assert!(preview.ends_with("line 12\n\n..."), "{preview:?}");
 }
 
 /// The anchor preview names its file like the file and line previews do,

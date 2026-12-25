@@ -320,3 +320,171 @@ fn test_four_leading_spaces_is_not_a_colon_fence() {
         "4-space indent: following content must not be in_code_block"
     );
 }
+
+// ==================== A colon fence body is opaque to every rule ====================
+
+/// Bodies that hold text a CommonMark parser reads as code.
+const CODE_LOOKING_BODIES: [&str; 5] = [
+    "graph TD\n\n    A --> B\n",
+    "```\nx\n```\ntext\n",
+    "text\n~~~ C\n$ ls\n~~~\n",
+    "~~~\n$ ls\n~~~\n\n    a\n\n    b\n",
+    "- a\n\n  ```\n  x\n  ```\n",
+];
+
+fn findings(content: &str, flavor: MarkdownFlavor, rule: &dyn Rule) -> Vec<(usize, String)> {
+    let ctx = LintContext::new(content, flavor, None);
+    let warnings = rule.check(&ctx).unwrap();
+    warnings.into_iter().map(|w| (w.line, w.message)).collect()
+}
+
+#[test]
+fn md048_reports_mixed_fences_as_under_standard() {
+    use rumdl_lib::rules::{CodeFenceStyle, MD048CodeFenceStyle};
+    let content = "```c\nx\n```\n\n```c\ny\n```\n\n~~~c\nz\n~~~\n";
+    let backtick = "```c\nx\n```\n\n```c\ny\n```\n\n```c\nz\n```\n";
+    let tilde = "~~~c\nx\n~~~\n\n~~~c\ny\n~~~\n\n~~~c\nz\n~~~\n";
+    for (style, lines, fixed) in [
+        (CodeFenceStyle::Consistent, vec![9, 11], backtick),
+        (CodeFenceStyle::Backtick, vec![9, 11], backtick),
+        (CodeFenceStyle::Tilde, vec![1, 3, 5, 7], tilde),
+    ] {
+        let rule = MD048CodeFenceStyle::new(style);
+        let found = findings(content, MarkdownFlavor::AzureDevOps, &rule);
+        assert_eq!(
+            found.iter().map(|(line, _)| *line).collect::<Vec<_>>(),
+            lines,
+            "{style:?}"
+        );
+        assert_eq!(found, findings(content, MarkdownFlavor::Standard, &rule), "{style:?}");
+        assert_eq!(rule.fix(&azure_ctx(content)).unwrap(), fixed, "{style:?}");
+        assert!(
+            findings(fixed, MarkdownFlavor::AzureDevOps, &rule).is_empty(),
+            "{style:?}"
+        );
+    }
+}
+
+#[test]
+fn md048_reads_only_the_fences_around_a_colon_fence() {
+    use rumdl_lib::rules::{CodeFenceStyle, MD048CodeFenceStyle};
+    let rule = MD048CodeFenceStyle::new(CodeFenceStyle::Consistent);
+    // Two tilde fences in the body would win the count if they were read.
+    let content = "```c\nx\n```\n\n::: m\n~~~\na\n~~~\n~~~\nb\n~~~\n:::\n\n~~~c\ny\n~~~\n";
+    let found = findings(content, MarkdownFlavor::AzureDevOps, &rule);
+    assert_eq!(found.iter().map(|(line, _)| *line).collect::<Vec<_>>(), [14, 16]);
+    let fixed = content.replace("~~~c\ny\n~~~", "```c\ny\n```");
+    assert_eq!(rule.fix(&azure_ctx(content)).unwrap(), fixed);
+}
+
+#[test]
+fn md046_counts_indented_blocks_as_under_standard() {
+    let rule = MD046CodeBlockStyle::new(CodeBlockStyle::Consistent);
+    let indented = "# T\n\n    one\n\ntext\n\n    two\n";
+    assert!(findings(indented, MarkdownFlavor::AzureDevOps, &rule).is_empty());
+    let mixed = "# T\n\n    one\n\ntext\n\n```c\nx\n```\n";
+    let found = findings(mixed, MarkdownFlavor::AzureDevOps, &rule);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found, findings(mixed, MarkdownFlavor::Standard, &rule));
+}
+
+#[test]
+fn md046_does_not_count_or_edit_a_colon_fence_body() {
+    let rule = MD046CodeBlockStyle::new(CodeBlockStyle::Consistent);
+    // One indented block outside. The fences in the body would outnumber it.
+    let content = "::: m\n```\na\n```\n```\nb\n```\n:::\n\n    one\n";
+    assert!(findings(content, MarkdownFlavor::AzureDevOps, &rule).is_empty());
+    let content = "::: mermaid\ngraph TD\n\n    A --> B\n:::\n\n```c\nx\n```\n";
+    assert!(findings(content, MarkdownFlavor::AzureDevOps, &rule).is_empty());
+    assert_eq!(rule.fix(&azure_ctx(content)).unwrap(), content);
+    // The same lines are a block to convert where `:::` means nothing.
+    assert_eq!(findings(content, MarkdownFlavor::Standard, &rule).len(), 1);
+}
+
+#[test]
+fn md046_converts_a_fence_next_to_a_colon_fence_that_holds_one() {
+    let rule = MD046CodeBlockStyle::new(CodeBlockStyle::Indented);
+    let content = "::: m\n```\na\n```\n:::\n\ntext\n\n```\nx\n```\n";
+    let fixed = "::: m\n```\na\n```\n:::\n\ntext\n\n    x\n";
+    assert_eq!(rule.fix(&azure_ctx(content)).unwrap(), fixed);
+}
+
+#[test]
+fn no_rule_edits_or_reports_a_colon_fence_body() {
+    let config = rumdl_lib::config::Config::default();
+    for body in CODE_LOOKING_BODIES {
+        for (before, after) in [
+            ("", ""),
+            ("```c\nx\n```\n\n", "\n~~~\ny\n~~~\n"),
+            ("    i\n\n", "\n    j\n"),
+        ] {
+            let fence = format!("::: mermaid\n{body}:::\n");
+            let content = format!("# T\n\n{before}{fence}{after}");
+            let first = 3 + before.lines().count();
+            let inside = first + 1..first + 1 + body.lines().count();
+            for rule in rumdl_lib::rules::all_rules(&config) {
+                let ctx = azure_ctx(&content);
+                let found = rule.check(&ctx).unwrap();
+                assert!(
+                    found.iter().all(|w| !inside.contains(&w.line)),
+                    "{} {content:?}: {found:?}",
+                    rule.name()
+                );
+                let Ok(fixed) = rule.fix(&ctx) else { continue };
+                assert!(fixed.contains(&fence), "{} {content:?} -> {fixed:?}", rule.name());
+                let again = rule.fix(&azure_ctx(&fixed)).unwrap();
+                assert_eq!(again, fixed, "{} {content:?}", rule.name());
+            }
+        }
+    }
+}
+
+#[test]
+fn fences_outside_a_colon_fence_are_still_read() {
+    use rumdl_lib::rules::MD014CommandsShowOutput;
+    let config = rumdl_lib::config::Config::default();
+    let rules = rumdl_lib::rules::all_rules(&config);
+    let content = "::: m\n```\n$ ls\n```\n:::\ntext\n```\n$ ls\n```\n";
+    let lines = |name: &str| {
+        let rule = rules.iter().find(|rule| rule.name() == name).unwrap();
+        let mut lines: Vec<_> = findings(content, MarkdownFlavor::AzureDevOps, rule.as_ref())
+            .into_iter()
+            .map(|(line, _)| line)
+            .collect();
+        lines.sort_unstable();
+        lines
+    };
+    assert_eq!(lines("MD040"), [7]);
+    assert_eq!(lines("MD031"), [5, 7]);
+    let md014 = findings(
+        &content.replace("```\n$", "```sh\n$"),
+        MarkdownFlavor::AzureDevOps,
+        &MD014CommandsShowOutput::default(),
+    );
+    assert_eq!(md014.iter().map(|(line, _)| *line).collect::<Vec<_>>(), [8]);
+}
+
+#[test]
+fn the_cli_formats_around_a_colon_fence() {
+    use std::process::Command;
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("wiki.md");
+    let body = "::: mermaid\ngraph TD\n\n    A --> B\n\n~~~\nx\n~~~\n:::\n";
+    std::fs::write(&file, format!("# T\n\n{body}\n```c\nx\n```\n\n~~~c\ny\n~~~\n")).unwrap();
+    let run = |command: &str| {
+        Command::new(env!("CARGO_BIN_EXE_rumdl"))
+            .args([command, "--isolated", "--no-cache", "--flavor", "azure_devops"])
+            .arg(&file)
+            .output()
+            .unwrap()
+    };
+    let check = run("check");
+    let stdout = String::from_utf8(check.stdout).unwrap();
+    assert_eq!(check.status.code(), Some(1), "{stdout}");
+    assert_eq!(stdout.matches("[MD048]").count(), 2, "{stdout}");
+    assert_eq!(stdout.matches("[MD").count(), 2, "{stdout}");
+    assert!(run("fmt").status.success());
+    let expected = format!("# T\n\n{body}\n```c\nx\n```\n\n```c\ny\n```\n");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), expected);
+    assert!(run("check").status.success());
+}

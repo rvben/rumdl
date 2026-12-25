@@ -366,6 +366,8 @@ impl MD077ListContinuationIndent {
     /// - Reference/footnote/abbreviation definitions and similar block
     ///   constructs that aren't list continuation.
     /// - Lines that `should_skip_line` rejects (code-block interior etc.).
+    /// - The opener of an Azure DevOps colon fence, after the termination
+    ///   conditions.
     fn walk_item_continuation<F>(ctx: &NativeListSource<'_, '_>, scope: &ItemScope, mut per_line: F)
     where
         F: FnMut(&ContinuationLine<'_>) -> ControlFlow<()>,
@@ -387,6 +389,9 @@ impl MD077ListContinuationIndent {
             .map(|item| (item.marker_col, item.content_col, item.is_empty))
             .collect();
         let mut saw_nested = !nested_stack.is_empty();
+        // The column where indented code starts, while only blank lines and code
+        // have followed a colon fence.
+        let mut code_below_fence: Option<usize> = None;
         // CommonMark 5.2: an item can begin with at most one blank line, so
         // while an item that started empty has no content yet, a blank line or
         // a line left of its content column closes it.
@@ -436,7 +441,10 @@ impl MD077ListContinuationIndent {
                 }
             }
 
-            if Self::should_skip_line(ctx, info, trimmed) {
+            // The line that opens a colon fence can end the item, or a nested
+            // one, as the opener of any other fence does.
+            let opens_colon_fence = ctx.colon_fence_opens_on_line(info);
+            if !opens_colon_fence && Self::should_skip_line(ctx, info, trimmed) {
                 continue;
             }
 
@@ -448,6 +456,14 @@ impl MD077ListContinuationIndent {
             // Whitespace that is not CommonMark's is text, which the rule has
             // no indentation to judge.
             if trimmed.is_empty() {
+                continue;
+            }
+
+            // No paragraph is open below a colon fence, so a line indented far
+            // enough is code. The parser does not know the fence and can read
+            // the line as text or as a block.
+            code_below_fence = code_below_fence.filter(|&column| info.visual_indent >= column);
+            if code_below_fence.is_some() {
                 continue;
             }
 
@@ -529,6 +545,15 @@ impl MD077ListContinuationIndent {
 
             if saw_blank && col <= marker_col {
                 break;
+            }
+
+            // The rule has no fix that moves a colon fence with its body.
+            if opens_colon_fence {
+                // Short of the content column the fence is in what holds the item,
+                // whose own content starts where the item's marker is.
+                let container = if col < content_col { marker_col } else { content_col };
+                code_below_fence = Some(container + 4);
+                continue;
             }
 
             let line = ContinuationLine {
@@ -1496,6 +1521,11 @@ impl MD077ListContinuationIndent {
                     // columns each claim such a line and reindent it the other
                     // way on alternating passes.
                     if info.blockquote.is_some() {
+                        continue;
+                    }
+                    // The body of a colon fence is text, whatever the parser
+                    // reads in it.
+                    if ctx.is_in_colon_fence(info.byte_offset) {
                         continue;
                     }
                     // The container pass did not read this line as opening an
@@ -6182,5 +6212,70 @@ mod tests {
         // The same text without the backtick has no span, so the line is flagged.
         let outside = "- A $x y$\nand z end.\n";
         assert_eq!(aligned_findings(outside).len(), 1, "{:?}", aligned_findings(outside));
+    }
+
+    /// Line and message of the findings of both styles under Azure DevOps.
+    fn azure_findings(content: &str) -> Vec<(usize, String)> {
+        let ctx = LintContext::new(content, MarkdownFlavor::AzureDevOps, None);
+        [MD077ListContinuationIndent::default(), aligned_rule()]
+            .iter()
+            .flat_map(|rule| rule.check(&ctx).unwrap())
+            .map(|w| (w.line, w.message))
+            .collect()
+    }
+
+    #[test]
+    fn a_colon_fence_ends_the_item_where_a_backtick_fence_does() {
+        // The block is code in Azure DevOps, so the lines below it belong to
+        // whatever they would belong to below a backtick fence.
+        let documents = [
+            // At the margin the block is outside the item.
+            "- item\n\n<open>\nA\n<close>\n    outer\n",
+            "- item\n\n<open>\n```py\nx\n```\n<close>\n    outer\n",
+            "- item\n<open>\nA\n<close>\n    outer\n",
+            "- item\n<open>\nA\n<close>\n outer\n",
+            "- item\n\n<open>\nA\n\nB\n<close>\n    outer\n   more\n",
+            "- item\n\n<open>\nA\n<close>\n\n outer\n",
+            "1. one\n2. two\n\n<open>\nA\n<close>\n     outer\n",
+            // Left of the nested item's content column but not of the outer one.
+            "- a\n  - b\n\n  <open>\n  A\n  <close>\n    outer\n",
+            "- a\n  - b\n\n  <open>\n  A\n  <close>\n\n   outer\n",
+            "- a\n  - b\n\n<open>\nA\n<close>\n    outer\n",
+            // Past the marker but short of the content column, below a blank line,
+            // the block has slipped out of the item, and so has what follows it.
+            "1. item\n\n  <open>\n  A\n  <close>\n\n  outer\n",
+            "- item\n\n <open>\n A\n <close>\n outer\n",
+            "- item\n\n <open>\n A\n <close>\n   outer\n",
+            "- a\n  - b\n    - c\n\n   <open>\n   A\n   <close>\n       code\n",
+            // Indented to the content column the block is inside the item.
+            "- item\n\n  <open>\n  A\n  <close>\n    inner\n",
+            "- item\n\n  <open>\n  A\n  <close>\n\n    inner\n",
+            "- item\n\n  <open>\n  A\n  <close>\n\n inner\n",
+            // A list in the block is text and holds nothing below the block.
+            "<open>\n- ```text\n  x\n  ```\n<close>\n    code\n",
+            "<open>\n- ```text\n  x\n<close>\n   outer\n",
+            // Four columns further it is code, up to the next line that is not.
+            "- item\n  <open>\n  A\n  <close>\n       code\n",
+            "- a\n  - b\n\n  <open>\n  A\n  <close>\n\n        code\n",
+            "- item\n\n  <open>\n  A\n  <close>\n\n      # code\n      - code\n\n    text\n",
+            "- item\n\n  <open>\n  A\n  <close>\n  text\n\n    text\n",
+        ];
+        // The rule reports a backtick fence that slipped out of the item, but
+        // not a colon fence, so only the lines below the block are compared.
+        let written_as = |document: &str, open: &str, close: &str| {
+            let below = document.lines().position(|line| line.trim() == "<close>").unwrap() + 1;
+            let mut findings = azure_findings(&document.replace("<open>", open).replace("<close>", close));
+            findings.retain(|&(line, ..)| line > below);
+            findings
+        };
+        let mut flagged = 0;
+        for document in documents {
+            let backticks = written_as(document, "`````mermaid", "`````");
+            assert_eq!(written_as(document, "::: mermaid", ":::"), backticks, "{document:?}");
+            assert_eq!(written_as(document, ":::mermaid", ":::"), backticks, "{document:?}");
+            flagged += usize::from(!backticks.is_empty());
+        }
+        // Both answers occur, so a rule that stayed silent would not pass.
+        assert!((1..documents.len()).contains(&flagged), "{flagged}");
     }
 }

@@ -188,10 +188,13 @@ impl MD076ListItemSpacing {
         let line_range = info.byte_offset..info.byte_offset + info.byte_len;
         // Initialize only for a list marker after a blank gap. Tight lists do
         // not need this index, and all lists in this analysis share it.
+        // The items of a list inside a colon code fence are analyzed as well, so
+        // the fences on their marker lines count too.
         let starts = fence_starts.get_or_init(|| {
             let mut starts: Vec<_> = ctx
                 .code_block_details
                 .iter()
+                .chain(ctx.colon_fence_body_details())
                 .filter(|detail| detail.is_fenced)
                 .map(|detail| detail.start)
                 .collect();
@@ -1956,6 +1959,17 @@ mod tests {
                 "tight fix must keep the blank MD031 requires ({spaces} space(s))"
             );
         }
+    }
+
+    #[test]
+    fn fence_on_marker_line_in_a_colon_fence_keeps_its_blank() {
+        let content = "::: m\n- a\n\n- ```text\n  x\n  ```\n- b\n- c\n:::\n";
+        let ctx = LintContext::new(content, crate::config::MarkdownFlavor::AzureDevOps, None);
+        let rule = MD076ListItemSpacing::new(ListItemSpacingStyle::Consistent);
+        let warnings = rule.check(&ctx).unwrap();
+        assert!(warnings.iter().all(|warning| warning.line != 3), "{warnings:?}");
+        let fixed = rule.fix(&ctx).unwrap();
+        assert!(fixed.contains("- a\n\n- ```text\n"), "{fixed:?}");
     }
 
     #[test]

@@ -466,10 +466,12 @@ fn closing_fence(ctx: &crate::lint_context::LintContext, line: usize) -> Option<
     let info = ctx.line_info(line + 1).filter(|info| info.in_code_block)?;
     let line_end = info.byte_offset + info.byte_len;
     // A block ends where its closing fence line does, so one ending past this
-    // line still has its closing fence to come.
+    // line still has its closing fence to come. An editor renders the lines of a
+    // colon code fence as Markdown, so a fence inside one needs closing as well.
     let block = ctx
         .code_block_details
         .iter()
+        .chain(ctx.colon_fence_body_details())
         .find(|block| block.is_fenced && block.start <= info.byte_offset && line_end < block.end)?;
     let (opener_line, _) = ctx.offset_to_line_col(block.start);
     let opener = *ctx.raw_lines().get(opener_line.checked_sub(1)?)?;
