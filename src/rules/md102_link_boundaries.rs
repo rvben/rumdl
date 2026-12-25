@@ -266,7 +266,7 @@ pub struct MD102LinkBoundaries {
 impl MD102LinkBoundaries {
     fn new(config: &Config) -> Self {
         let rule_config = crate::rule_config_serde::load_rule_config::<MD102Config>(config);
-        let values_withheld = config.withheld_rule_values.contains(MD102Config::RULE_NAME);
+        let values_withheld = config.withholds_rule_value(MD102Config::RULE_NAME, "boundaries");
         let mut boundaries = Vec::new();
         let mut config_errors = Vec::new();
         for (index, boundary) in rule_config.boundaries.iter().enumerate() {
@@ -1009,7 +1009,10 @@ mod tests {
             deny = ["/secret/abs/**"]
             "#,
         );
-        config.withheld_rule_values.insert("MD102".to_string());
+        config.withheld_rule_values.insert(
+            "MD102".to_string(),
+            std::collections::BTreeSet::from(["boundaries".to_string()]),
+        );
 
         assert_eq!(
             project.messages(&config, "docs/a.md", "No links.\n"),

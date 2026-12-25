@@ -324,6 +324,92 @@ fn a_problem_in_a_rule_section_is_reported_once_counted_and_silenced() {
     }
 }
 
+/// The report of a pattern that is no regular expression.
+fn pattern_problem(option: &str, rule: &str, pattern: &str) -> String {
+    let error = regex::Regex::new(pattern).unwrap_err();
+    format!("[config warning] Invalid {option} for {rule}: {error}. The pattern is ignored.\n")
+}
+
+/// `(rule, option, the option as it is written, its patterns that are none)`
+const PATTERN_PROBLEMS: &[(&str, &str, &str, &[&str])] = &[
+    ("MD001", "front-matter-title-pattern", "'[a'", &["[a"]),
+    ("MD025", "front-matter-title", "'[a'", &["[a"]),
+    ("MD041", "front-matter-title", "'[a'", &["[a"]),
+    ("MD041", "front-matter-title-pattern", "'[a'", &["[a"]),
+    ("MD051", "ignored-pattern", "'[a'", &["[a"]),
+    ("MD057", "ignore-patterns", "['[a', '^b', '(c']", &["[a", "(c"]),
+];
+
+#[test]
+fn a_pattern_that_is_no_regular_expression_is_reported_once_counted_and_silenced() {
+    for (rule, option, written, patterns) in PATTERN_PROBLEMS {
+        let config = format!("[{rule}]\n{option} = {written}\n");
+        let check = |extra: &[&str]| run("check", extra, ".rumdl.toml", &config, "# Title\n").0;
+
+        let shown = check(&[]);
+        assert!(shown.status.success(), "{config}\n{}", stderr(&shown));
+        let expected: String = patterns
+            .iter()
+            .map(|pattern| pattern_problem(option, rule, pattern))
+            .collect();
+        assert_eq!(stderr(&shown), expected, "{config}");
+
+        let denied = check(&["--deny-config-warnings"]);
+        assert_eq!(denied.status.code(), Some(2), "{config}\n{}", stderr(&denied));
+
+        let silent = check(&["--silent"]);
+        assert!(silent.status.success(), "{config}");
+        assert_eq!(stderr(&silent), "", "{config}");
+    }
+}
+
+/// A pattern is quoted when the project wrote it, whatever an extended config sets
+/// beside it, and an extended one never is, however its option is spelled.
+#[test]
+fn a_pattern_is_quoted_unless_it_comes_from_an_extended_config() {
+    let withheld = |option: &str, rule: &str| {
+        format!("[config warning] Invalid {option} for {rule}: <withheld>. The pattern is ignored.\n")
+    };
+    for (base, own, expected) in [
+        (
+            "[MD057]\nhtml-comments = true\n",
+            "[MD057]\nignore-patterns = ['[own']\n",
+            pattern_problem("ignore-patterns", "MD057", "[own"),
+        ),
+        (
+            "[MD041]\nfront-matter-title = '[hunter2secret'\n",
+            "[MD041]\nfront-matter-title-pattern = '[own'\n",
+            withheld("front-matter-title", "MD041") + &pattern_problem("front-matter-title-pattern", "MD041", "[own"),
+        ),
+        (
+            "[MD025]\nfront-matter-title-pattern = '[hunter2secret'\n",
+            "[MD025]\nlevel = 1\n",
+            withheld("front-matter-title", "MD025"),
+        ),
+        (
+            "[MD001]\nfront_matter_title_pattern = '[hunter2secret'\n",
+            "",
+            withheld("front-matter-title-pattern", "MD001"),
+        ),
+    ] {
+        let dir = tempdir().unwrap();
+        fs::write(dir.path().join("base.toml"), base).unwrap();
+        fs::write(
+            dir.path().join(".rumdl.toml"),
+            format!("extends = \"base.toml\"\n{own}"),
+        )
+        .unwrap();
+        fs::write(dir.path().join("doc.md"), "# Title\n").unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_rumdl"))
+            .current_dir(dir.path())
+            .env_remove("RUST_LOG")
+            .args(["check", "--no-cache", "doc.md"])
+            .output()
+            .unwrap();
+        assert_eq!(stderr(&output), expected, "{base}{own}");
+    }
+}
+
 /// MD036 reads its options one by one, so a bad one leaves the others in effect,
 /// and the report says so.
 #[test]
@@ -571,20 +657,27 @@ fn config_get_explains_a_section_that_cannot_be_read() {
 
 #[test]
 fn a_bad_value_in_an_inline_comment_is_reported_with_its_line() {
-    let doc = "# Title\n\n<!-- rumdl-configure-file { \"MD035\": { \"style\": \"dash\" } } -->\n";
-    let (shown, _) = run("check", &[], ".rumdl.toml", "", doc);
-    let text = stderr(&shown);
-    assert_eq!(
-        text.matches("Invalid configuration for rule MD035").count(),
-        1,
-        "{text}"
-    );
-    assert!(text.contains("[inline config warning] doc.md:3:"), "{text}");
+    for (options, expected) in [
+        (
+            r#""MD035": { "style": "dash" }"#,
+            "Invalid configuration for rule MD035",
+        ),
+        (
+            r#""MD051": { "ignored_pattern": "[a" }"#,
+            "Invalid ignored-pattern for MD051: regex parse error",
+        ),
+    ] {
+        let doc = format!("# Title\n\n<!-- rumdl-configure-file {{ {options} }} -->\n");
+        let check = |extra: &[&str]| run("check", extra, ".rumdl.toml", "", &doc).0;
 
-    let (silent, _) = run("check", &["--silent"], ".rumdl.toml", "", doc);
-    assert_eq!(stderr(&silent), "");
-    let (denied, _) = run("check", &["--deny-config-warnings"], ".rumdl.toml", "", doc);
-    assert_eq!(denied.status.code(), Some(2));
+        let text = stderr(&check(&[]));
+        assert_eq!(text.matches(expected).count(), 1, "{text}");
+        assert!(text.starts_with("[inline config warning] doc.md:3:"), "{text}");
+
+        assert_eq!(stderr(&check(&["--silent"])), "", "{options}");
+        let denied = check(&["--deny-config-warnings"]);
+        assert_eq!(denied.status.code(), Some(2), "{options}");
+    }
 }
 
 /// An inline option is read together with the options the config sets for the rule,
@@ -1123,6 +1216,7 @@ fn the_server_tells_what_it_drops_from_each_config() {
     for (folder, config) in [
         ("sub", "flavor = \"subbogus\"\n"),
         ("rule", "[MD035]\nstyle = \"dash\"\n"),
+        ("pattern", "[MD051]\nignored-pattern = \"[\"\n"),
         ("broken", "[global\nbroken"),
     ] {
         fs::create_dir(root.join(folder)).unwrap();
@@ -1136,22 +1230,25 @@ fn the_server_tells_what_it_drops_from_each_config() {
         "sub/b.md",
         "rule/a.md",
         "rule/b.md",
+        "pattern/a.md",
+        "pattern/b.md",
         "broken/a.md",
         "broken/b.md",
     ] {
         server.open(&root.join(page));
     }
-    let warnings = server.warnings(4);
+    let warnings = server.warnings(5);
     for expected in [
         "rootbogus",
         "subbogus",
         "Invalid configuration for rule MD035",
+        "Invalid ignored-pattern for MD051",
         "Failed to load rumdl config: Failed to parse config: broken",
     ] {
         let told = warnings.iter().filter(|text| text.contains(expected)).count();
         assert_eq!(told, 1, "{expected}: {warnings:#?}");
     }
-    assert_eq!(warnings.len(), 4, "{warnings:#?}");
+    assert_eq!(warnings.len(), 5, "{warnings:#?}");
 }
 
 /// A config that lies outside the workspace is not found from the document: the

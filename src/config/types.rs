@@ -113,23 +113,17 @@ pub struct Config {
     #[serde(flatten)]
     pub rules: BTreeMap<String, RuleConfig>,
 
-    /// Rules holding at least one option value that came from a config file
-    /// whose contents may not be quoted back (an `extends` target, whose path
-    /// is arbitrary and whose text the extending project need not be able to
+    /// The options of each rule whose value came from a config file whose
+    /// contents may not be quoted back (an `extends` target, whose path is
+    /// arbitrary and whose text the extending project need not be able to
     /// read). The values apply as written; only a message about one has to
-    /// leave it out.
-    ///
-    /// Granularity is the rule section, because that is what a rule's options
-    /// are deserialized as: an error names one value but not which key it came
-    /// from, so a section mixing an extended value with a directly named one
-    /// withholds both. Erring that way keeps a message from carrying text the
-    /// project never wrote.
+    /// leave it out. See [`Self::withholds_rule_value`].
     ///
     /// Provenance rather than configuration, so it stays out of the serialized
     /// form and the JSON schema.
     #[serde(skip)]
     #[schemars(skip)]
-    pub withheld_rule_values: std::collections::BTreeSet<String>,
+    pub withheld_rule_values: BTreeMap<String, std::collections::BTreeSet<String>>,
 
     /// Project root directory, used for resolving relative paths in per-file-ignores
     #[serde(skip)]
@@ -603,6 +597,21 @@ impl Config {
         }
     }
 
+    /// Whether a message about `option` of `rule` has to leave its value out.
+    ///
+    /// A section can set an option under another spelling. Such an option is not
+    /// found by its name, so anything withheld in the section withholds it too:
+    /// a message must not carry text that the project never wrote.
+    pub fn withholds_rule_value(&self, rule: &str, option: &str) -> bool {
+        self.withheld_rule_values.get(rule).is_some_and(|withheld| {
+            withheld.contains(option)
+                || !self
+                    .rules
+                    .get(rule)
+                    .is_some_and(|section| section.values.contains_key(option))
+        })
+    }
+
     /// Merge inline configuration overrides into a copy of this config
     ///
     /// This enables automatic inline config support - the engine can merge
@@ -630,7 +639,7 @@ impl Config {
     }
 
     /// Set options of `rule` that the document or the editor's settings hold. A
-    /// message can quote a section that holds nothing else.
+    /// message can quote them, whatever they replace.
     pub(crate) fn set_own_options(&mut self, rule: &str, options: impl IntoIterator<Item = (String, toml::Value)>) {
         let section = self.rules.entry(rule.to_string()).or_default();
         // The same options on their own, under the keys that the section has them by.
@@ -639,8 +648,11 @@ impl Config {
             own.set_option(rule, &key, value.clone());
             section.set_option(rule, &key, value);
         }
-        if section.values.keys().all(|key| own.values.contains_key(key)) {
-            self.withheld_rule_values.remove(rule);
+        if let Some(withheld) = self.withheld_rule_values.get_mut(rule) {
+            withheld.retain(|option| !own.values.contains_key(option));
+            if withheld.is_empty() {
+                self.withheld_rule_values.remove(rule);
+            }
         }
     }
 }

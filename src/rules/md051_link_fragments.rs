@@ -100,6 +100,13 @@ impl Default for MD051Config {
 
 impl RuleConfig for MD051Config {
     const RULE_NAME: &'static str = "MD051";
+
+    fn patterns(&self) -> Vec<(&'static str, &str)> {
+        self.ignored_pattern
+            .iter()
+            .map(|pattern| ("ignored-pattern", pattern.as_str()))
+            .collect()
+    }
 }
 
 /// Rule MD051: Link fragments
@@ -112,8 +119,8 @@ impl RuleConfig for MD051Config {
 pub struct MD051LinkFragments {
     config: MD051Config,
     /// Pre-compiled `ignored_pattern` regex. `None` if the user did not set the
-    /// option, or if the pattern failed to compile (a `log::warn!` is emitted
-    /// once at construction time so the user can fix the config).
+    /// option, or if the pattern does not compile (which
+    /// [`RuleConfig::config_problems`] reports).
     ignored_pattern_regex: Option<Regex>,
     /// `ignore_frontmatter_fields` lowercased for case-insensitive matching.
     ignored_front_matter_fields: HashSet<String>,
@@ -171,26 +178,21 @@ impl MD051LinkFragments {
 
     /// Create from a fully-populated config struct.
     ///
-    /// Compiles `ignored_pattern` once. An invalid regex is logged via
-    /// `log::warn!` and the rule falls back to "no filter" so linting still
-    /// works rather than silently swallowing every fragment.
+    /// Compiles `ignored_pattern` once. With an invalid regex the rule falls
+    /// back to "no filter", so linting still works rather than silently
+    /// swallowing every fragment.
     pub fn from_config_struct(config: MD051Config) -> Self {
-        Self::from_config_struct_from(config, false)
-    }
-
-    /// [`Self::from_config_struct`], told whether a message about `ignored_pattern`
-    /// may quote it. See [`crate::rule_config_serde::compile_config_regex`].
-    fn from_config_struct_from(config: MD051Config, values_withheld: bool) -> Self {
-        Self::build(config, values_withheld, true)
+        Self::build(config, true)
     }
 
     /// The shared constructor. `anchor_style_pinned` is false only when the
     /// style in `config` was derived from a flavor rather than chosen by the
     /// user, which is what lets [`Self::anchor_style`] re-derive it per file.
-    fn build(config: MD051Config, values_withheld: bool, anchor_style_pinned: bool) -> Self {
-        let ignored_pattern_regex = config.ignored_pattern.as_deref().and_then(|pattern| {
-            crate::rule_config_serde::compile_config_regex(pattern, "MD051", "ignored-pattern", values_withheld)
-        });
+    fn build(config: MD051Config, anchor_style_pinned: bool) -> Self {
+        let ignored_pattern_regex = config
+            .ignored_pattern
+            .as_deref()
+            .and_then(|pattern| Regex::new(pattern).ok());
         let ignored_front_matter_fields = config
             .ignore_frontmatter_fields
             .iter()
@@ -695,11 +697,7 @@ impl Rule for MD051LinkFragments {
             rule_config.anchor_style = AnchorStyle::for_flavor(config.global.flavor);
         }
 
-        let mut rule = MD051LinkFragments::build(
-            rule_config,
-            config.withheld_rule_values.contains("MD051"),
-            explicit_style_present,
-        );
+        let mut rule = MD051LinkFragments::build(rule_config, explicit_style_present);
         rule.link_resolver = LinkResolver::from_config(config);
         Box::new(rule)
     }

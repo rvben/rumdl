@@ -46,11 +46,8 @@ impl MD025SingleTitle {
         })
     }
 
+    /// A title pattern that does not compile falls back to the default title field.
     pub fn from_config_struct(config: MD025Config) -> Self {
-        Self::from_config_struct_with_privacy(config, false)
-    }
-
-    fn from_config_struct_with_privacy(config: MD025Config, values_withheld: bool) -> Self {
         let pattern = &config.front_matter_title;
         let front_matter_title_pattern = if pattern.is_empty() {
             None
@@ -63,15 +60,7 @@ impl MD025SingleTitle {
             } else {
                 pattern.clone()
             };
-            Some(
-                crate::rule_config_serde::compile_config_regex(
-                    &pattern,
-                    "MD025",
-                    "front-matter-title",
-                    values_withheld,
-                )
-                .unwrap_or_else(|| DEFAULT_FRONT_MATTER_TITLE.clone()),
-            )
+            Some(Regex::new(&pattern).unwrap_or_else(|_| DEFAULT_FRONT_MATTER_TITLE.clone()))
         };
         Self {
             config,
@@ -671,17 +660,7 @@ impl Rule for MD025SingleTitle {
         self
     }
 
-    fn from_config(config: &crate::config::Config) -> Box<dyn Rule>
-    where
-        Self: Sized,
-    {
-        Box::new(Self::from_config_struct_with_privacy(
-            crate::rule_config_serde::load_rule_config::<MD025Config>(config),
-            config.withheld_rule_values.contains("MD025"),
-        ))
-    }
-
-    crate::impl_rule_config_sections!(MD025Config);
+    crate::impl_rule_config_methods!(MD025Config);
 
     fn config_aliases(&self) -> Option<std::collections::HashMap<String, String>> {
         Some(std::collections::HashMap::from([(

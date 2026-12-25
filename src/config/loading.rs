@@ -1983,18 +1983,27 @@ impl From<SourcedGlobalConfig> for GlobalConfig {
     }
 }
 
-/// The rule sections as rules read them, and the rules whose section holds a value
-/// that a message may not quote.
+/// The rule sections as rules read them, and the options in each whose value a
+/// message may not quote.
 pub(super) fn effective_rules(
     sourced: &BTreeMap<String, SourcedRuleConfig>,
-) -> (BTreeMap<String, RuleConfig>, std::collections::BTreeSet<String>) {
+) -> (
+    BTreeMap<String, RuleConfig>,
+    BTreeMap<String, std::collections::BTreeSet<String>>,
+) {
     let mut rules = BTreeMap::new();
-    let mut withheld = std::collections::BTreeSet::new();
+    let mut withheld = BTreeMap::new();
     for (rule_name, section) in sourced {
         // Normalize rule name to uppercase for case-insensitive lookup
         let rule_name = rule_name.to_ascii_uppercase();
-        if section.values.keys().any(|key| section.withheld_keys.contains(key)) {
-            withheld.insert(rule_name.clone());
+        let withheld_options: std::collections::BTreeSet<String> = section
+            .values
+            .keys()
+            .filter(|key| section.withheld_keys.contains(*key))
+            .cloned()
+            .collect();
+        if !withheld_options.is_empty() {
+            withheld.insert(rule_name.clone(), withheld_options);
         }
         let rule_config = RuleConfig {
             severity: section.severity.as_ref().map(|severity| severity.value),

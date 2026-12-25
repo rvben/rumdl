@@ -53,6 +53,15 @@ impl Default for MD041Config {
 
 impl RuleConfig for MD041Config {
     const RULE_NAME: &'static str = "MD041";
+
+    fn patterns(&self) -> Vec<(&'static str, &str)> {
+        let title = ("front-matter-title", self.front_matter_title.as_str());
+        let pattern = self
+            .front_matter_title_pattern
+            .iter()
+            .map(|pattern| ("front-matter-title-pattern", pattern.as_str()));
+        std::iter::once(title).chain(pattern).collect()
+    }
 }
 
 #[cfg(test)]

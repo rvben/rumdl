@@ -53,4 +53,8 @@ fn default_allow_with_separators() -> bool {
 
 impl RuleConfig for MD025Config {
     const RULE_NAME: &'static str = "MD025";
+
+    fn patterns(&self) -> Vec<(&'static str, &str)> {
+        vec![("front-matter-title", &self.front_matter_title)]
+    }
 }

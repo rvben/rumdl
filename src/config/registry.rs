@@ -144,7 +144,7 @@ impl RuleRegistry {
         // A section reports one unusable value at a time, and withholds it when the
         // section also holds text that may not be quoted. The added settings by
         // themselves hold no such text.
-        if problems.is_empty() || merged.withheld_rule_values.contains(rule) {
+        if problems.is_empty() || merged.withheld_rule_values.contains_key(rule) {
             let mut alone = super::types::Config::default();
             alone.global.flavor = merged.global.flavor;
             alone.per_file_flavor.clone_from(&merged.per_file_flavor);

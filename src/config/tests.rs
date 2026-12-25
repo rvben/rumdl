@@ -1,4 +1,5 @@
 use super::*;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use tempfile::tempdir;
 
@@ -5579,8 +5580,13 @@ fn an_inline_override_of_every_value_of_a_rule_stops_the_withholding() {
         toml::Value::Array(vec![toml::Value::String("Extended".to_string())]),
     );
     config.rules.insert("MD044".to_string(), md044);
-    config.withheld_rule_values.insert("MD013".to_string());
-    config.withheld_rule_values.insert("MD044".to_string());
+    config.withheld_rule_values = BTreeMap::from([
+        (
+            "MD013".to_string(),
+            BTreeSet::from(["line-length".to_string(), "code-blocks".to_string()]),
+        ),
+        ("MD044".to_string(), BTreeSet::from(["names".to_string()])),
+    ]);
     let inline = crate::inline_config::InlineConfig::from_content(
         "<!-- rumdl-configure-file { \"MD013\": { \"line_length\": 80 }, \"MD044\": { \"names\": [\"Inline\"] } } -->\n",
     );
@@ -5589,6 +5595,28 @@ fn an_inline_override_of_every_value_of_a_rule_stops_the_withholding() {
 
     assert_eq!(
         merged.withheld_rule_values,
-        std::collections::BTreeSet::from(["MD013".to_string()])
+        BTreeMap::from([("MD013".to_string(), BTreeSet::from(["code-blocks".to_string()]))])
     );
+}
+
+/// A message about an option that the section sets under a name the option is not
+/// known by cannot tell whose text it holds, so it leaves the text out.
+#[test]
+fn a_value_that_is_not_found_by_its_name_is_withheld() {
+    let section = |option: &str| {
+        let mut config = Config::default();
+        let mut md025 = RuleConfig::default();
+        md025.values.insert(option.to_string(), "[a".into());
+        md025.values.insert("level".to_string(), toml::Value::Integer(2));
+        config.rules.insert("MD025".to_string(), md025);
+        config
+            .withheld_rule_values
+            .insert("MD025".to_string(), BTreeSet::from(["level".to_string()]));
+        config
+    };
+
+    assert!(section("title").withholds_rule_value("MD025", "front-matter-title"));
+    // The project itself wrote this one.
+    assert!(!section("front-matter-title").withholds_rule_value("MD025", "front-matter-title"));
+    assert!(!Config::default().withholds_rule_value("MD025", "front-matter-title"));
 }

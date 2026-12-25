@@ -19,7 +19,17 @@ pub trait RuleConfig: Serialize + DeserializeOwned + Default + Clone {
     /// What this rule's section gets wrong, or cannot have as written, one
     /// message per problem. Each message names the rule.
     fn config_problems(config: &crate::config::Config) -> Vec<String> {
-        read_rule_config::<Self>(config).err().into_iter().collect()
+        match read_rule_config::<Self>(config) {
+            Ok(settings) => pattern_problems(config, &settings),
+            Err(problem) => vec![problem],
+        }
+    }
+
+    /// The settings that the rule compiles as regular expressions, as
+    /// (option, pattern). The rule runs without one that does not compile, which
+    /// [`Self::config_problems`] reports.
+    fn patterns(&self) -> Vec<(&'static str, &str)> {
+        Vec::new()
     }
 }
 
@@ -80,14 +90,39 @@ pub(crate) fn option_problems<T: RuleConfig>(config: &crate::config::Config) -> 
         .collect()
 }
 
+/// Explain which patterns in a rule's settings do not compile, one message for each.
+fn pattern_problems<T: RuleConfig>(config: &crate::config::Config, settings: &T) -> Vec<String> {
+    settings
+        .patterns()
+        .into_iter()
+        .filter_map(|(option, pattern)| {
+            let error = regex::Regex::new(pattern).err()?;
+            // The error prints the pattern, which a message may not always quote.
+            let detail = if config.withholds_rule_value(T::RULE_NAME, option) {
+                crate::config::WITHHELD.to_string()
+            } else {
+                error.to_string()
+            };
+            Some(format!(
+                "Invalid {option} for {}: {detail}. The pattern is ignored.",
+                T::RULE_NAME
+            ))
+        })
+        .collect()
+}
+
 /// Read options of `T`'s rule out of `config`, or return what is wrong with them.
 fn read_options<T: RuleConfig>(config: &crate::config::Config, options: toml::Table) -> Result<T, String> {
+    let withheld = options
+        .keys()
+        .any(|option| config.withholds_rule_value(T::RULE_NAME, option));
     // Deserializing from TOML honors the serde aliases of the struct.
     toml::Value::Table(options).try_into::<T>().map_err(|error| {
         // The error quotes the value it could not read, which is text out of
         // whichever file supplied it; a file reached through `extends` is one this
-        // project only pointed at, so its text is left out.
-        if config.withheld_rule_values.contains(T::RULE_NAME) {
+        // project only pointed at, so its text is left out. The error does not say
+        // which option it is about, so one such option withholds them all.
+        if withheld {
             crate::config::WITHHELD.to_string()
         } else {
             error
@@ -99,32 +134,6 @@ fn read_options<T: RuleConfig>(config: &crate::config::Config, options: toml::Ta
                 .join(" ")
         }
     })
-}
-
-/// Compile a regex a rule read out of its own configuration, reporting a failure
-/// without quoting more of the config file than a message about it may.
-///
-/// The regex error prints the pattern it could not parse, which is text out of
-/// whichever file supplied it. A file reached through `extends` is one the project
-/// only pointed at, so its text is left out; `values_withheld` says which case this
-/// is and comes from [`crate::config::Config::withheld_rule_values`]. The rule name,
-/// the option name and the consequence are rumdl's own.
-///
-/// The option is ignored when it does not compile, which is what every caller wants:
-/// a pattern that matches nothing at all would silently change what the rule reports.
-pub fn compile_config_regex(pattern: &str, rule: &str, option: &str, values_withheld: bool) -> Option<regex::Regex> {
-    match regex::Regex::new(pattern) {
-        Ok(regex) => Some(regex),
-        Err(err) => {
-            let detail: &dyn std::fmt::Display = if values_withheld {
-                &crate::config::WITHHELD
-            } else {
-                &err
-            };
-            log::warn!("Invalid {option} for {rule}: {detail}. The option is ignored.");
-            None
-        }
-    }
 }
 
 /// Whether `option` was set in the configuration for `rule` rather than defaulted.

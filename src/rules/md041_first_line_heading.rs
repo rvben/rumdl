@@ -89,25 +89,21 @@ impl MD041FirstLineHeading {
 
     pub fn with_pattern(level: usize, front_matter_title: bool, pattern: Option<String>, fix_enabled: bool) -> Self {
         Self {
-            front_matter_title_pattern: pattern.and_then(|pattern| {
-                crate::rule_config_serde::compile_config_regex(&pattern, "MD041", "front-matter-title-pattern", false)
-            }),
+            front_matter_title_pattern: pattern.and_then(|pattern| Regex::new(&pattern).ok()),
             fix_enabled,
             ..Self::new(level, front_matter_title)
         }
     }
 
-    fn compile_title_selector(selector: &str, values_withheld: bool) -> Option<Regex> {
+    fn compile_title_selector(selector: &str) -> Option<Regex> {
         match selector {
             "" | "title" => None,
             key if FrontMatterUtils::is_plain_title_key(key) => {
                 let key = regex::escape(key);
                 let pattern = format!(r#"^\s*(?:{key}|"{key}"|'{key}')\s*[:=]"#);
-                crate::rule_config_serde::compile_config_regex(&pattern, "MD041", "front-matter-title", values_withheld)
+                Regex::new(&pattern).ok()
             }
-            pattern => {
-                crate::rule_config_serde::compile_config_regex(pattern, "MD041", "front-matter-title", values_withheld)
-            }
+            pattern => Regex::new(pattern).ok(),
         }
     }
 
@@ -1095,18 +1091,13 @@ impl Rule for MD041FirstLineHeading {
         let md041_config = crate::rule_config_serde::load_rule_config::<MD041Config>(config);
 
         let selector = &md041_config.front_matter_title;
-        let values_withheld = config.withheld_rule_values.contains("MD041");
-        let pattern = md041_config.front_matter_title_pattern.as_deref().and_then(|pattern| {
-            crate::rule_config_serde::compile_config_regex(
-                pattern,
-                "MD041",
-                "front-matter-title-pattern",
-                values_withheld,
-            )
-        });
+        let pattern = md041_config
+            .front_matter_title_pattern
+            .as_deref()
+            .and_then(|pattern| Regex::new(pattern).ok());
 
         Box::new(Self {
-            front_matter_title_pattern: pattern.or_else(|| Self::compile_title_selector(selector, values_withheld)),
+            front_matter_title_pattern: pattern.or_else(|| Self::compile_title_selector(selector)),
             allow_preamble: md041_config.allow_preamble,
             fix_enabled: md041_config.fix,
             ..Self::new(md041_config.level.as_usize(), !selector.is_empty())

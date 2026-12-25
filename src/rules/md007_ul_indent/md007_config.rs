@@ -103,7 +103,7 @@ pub(crate) fn problems(config: &Config, mkdocs: bool) -> Vec<String> {
 
     // The number is text out of the file that set it, which a message leaves out
     // when that is a file reached through `extends`.
-    let (amount, instead) = if config.withheld_rule_values.contains(MD007Config::RULE_NAME) {
+    let (amount, instead) = if config.withholds_rule_value(MD007Config::RULE_NAME, "indent") {
         (String::new(), String::new())
     } else {
         (format!("{indent} space "), format!(" instead of indent={indent}"))

@@ -160,6 +160,13 @@ pub struct MD057Config {
 
 impl RuleConfig for MD057Config {
     const RULE_NAME: &'static str = "MD057";
+
+    fn patterns(&self) -> Vec<(&'static str, &str)> {
+        self.ignore_patterns
+            .iter()
+            .map(|pattern| ("ignore-patterns", pattern.as_str()))
+            .collect()
+    }
 }
 
 #[cfg(test)]

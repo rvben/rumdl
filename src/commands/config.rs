@@ -146,8 +146,7 @@ fn validate_query_patterns(section: &str, field: Option<&str>, config: &rumdl_co
         if field.is_some_and(|field| field != name) {
             continue;
         }
-        let compiles =
-            |pattern: &str| rumdl_lib::rule_config_serde::compile_config_regex(pattern, section, name, true).is_some();
+        let compiles = |pattern: &str| regex::Regex::new(pattern).is_ok();
         let valid = match (section, name.as_str()) {
             ("MD001" | "MD041", "front-matter-title-pattern")
             | ("MD025" | "MD041", "front-matter-title")
