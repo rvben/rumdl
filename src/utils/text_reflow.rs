@@ -532,17 +532,19 @@ fn nested_structure(
 ///
 /// Breaking such a span at whitespace is safe: emphasis carries across a soft
 /// line break, and a newline is whitespace just like the space it replaces, so
-/// every delimiter keeps its flanking classification. Two things are not safe,
-/// and this rules them out:
+/// every delimiter keeps its flanking classification. A `*`, `_` or `~` that is
+/// literal text (`publish_event`, `~1M`) stays literal for the same reason.
+/// Three things are not safe, and this rules them out:
 ///
 /// - A break inside a code span, link, image or HTML tag. Each is one
 ///   unbreakable unit, matching how they are already held atomic at the top
 ///   level, because the whitespace in one is literal or structural.
-/// - A marker character that belongs to no well-formed nested span: a stray or
-///   backslash-escaped `` ` ``, `*`, `_` or `~`. The content's structure is then
-///   not fully modelled, so the span is kept whole rather than broken on a guess.
-///   This matters: breaking `**a * b**` at its spaces would put a literal `*` at
-///   the start of a line, turning it into a list item.
+/// - A stray backtick, or a backslash-escaped `` ` ``, `*`, `_` or `~`. The
+///   content's structure is then not fully modelled, so the span is kept whole
+///   rather than broken on a guess.
+/// - A word of nothing but literal `*`, `_` or `~`. Breaking `**a * b**` at its
+///   spaces could put the `*` at the start of a line, turning it into a list
+///   item, so the span is kept whole.
 ///
 /// A nested emphasis, strong or strikethrough span is not one of those. The
 /// whitespace inside it is ordinary prose whitespace, so it breaks like any
@@ -588,10 +590,10 @@ fn breakable_units<'a>(
             next_marker += 1;
         }
         if matches!(ch, '`' | '*' | '_' | '~') && markers.get(next_marker).is_none_or(|&(start, _)| offset < start) {
-            // A stray backtick means the content is not modelled. A stray
-            // `*`, `_` or `~` is literal text (`publish_event`, `~1M`); it is
-            // only a hazard when it ends up alone on a line, checked below.
-            // A backslash-escaped marker keeps the span whole, as before.
+            // A stray backtick or an escaped marker means the content is not
+            // fully modelled. Any other stray `*`, `_` or `~` is literal text
+            // (`publish_event`, `~1M`); it is only a hazard when it ends up
+            // alone on a line, checked below.
             if ch == '`' || content[..offset].ends_with('\\') {
                 return None;
             }
