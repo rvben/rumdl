@@ -214,37 +214,6 @@ fn map_markdownlint_options_to_rumdl(
     let mut mapped = toml::map::Map::new();
 
     match rule_key {
-        "MD013" => {
-            // MD013 (line-length) has different option names in markdownlint vs rumdl
-            for (k, v) in table {
-                match k.as_str() {
-                    // Markdownlint uses separate line length limits for different content types
-                    // rumdl uses boolean flags to enable/disable checking for content types
-                    "code-block-line-length" | "code_block_line_length" => {
-                        // Ignore: rumdl doesn't support per-content-type line length limits
-                        // Instead, users should use code-blocks = false to disable entirely
-                        log::warn!(
-                            "Ignoring markdownlint option 'code_block_line_length' for MD013. Use 'code-blocks = false' in rumdl to disable line length checking in code blocks."
-                        );
-                    }
-                    "heading-line-length" | "heading_line_length" => {
-                        // Ignore: rumdl doesn't support per-content-type line length limits
-                        log::warn!(
-                            "Ignoring markdownlint option 'heading_line_length' for MD013. Use 'headings = false' in rumdl to disable line length checking in headings."
-                        );
-                    }
-                    "stern" => {
-                        // Markdownlint uses "stern", rumdl uses "strict"
-                        mapped.insert("strict".to_string(), v);
-                    }
-                    // Pass through all other options
-                    _ => {
-                        mapped.insert(k, v);
-                    }
-                }
-            }
-            mapped
-        }
         "MD054" => {
             // MD054 (link-image-style) has fundamentally different config models
             // Markdownlint uses style/styles strings, rumdl uses individual boolean flags
@@ -1574,5 +1543,22 @@ MD013:
                 assert_eq!(values["frontmatter"].value.as_bool(), Some(true));
             }
         }
+    }
+
+    fn map(json: serde_json::Value) -> crate::config::SourcedConfigFragment {
+        let config: MarkdownlintConfig = serde_json::from_value(json).unwrap();
+        config.map_to_sourced_rumdl_config_fragment(Some("test.json"))
+    }
+
+    #[test]
+    fn md013_lengths_and_stern_keep_their_meaning() {
+        let fragment = map(serde_json::json!({
+            "MD013": {"heading_line_length": 60, "code_block_line_length": 100, "stern": true},
+        }));
+        let values = &fragment.rules["MD013"].values;
+        assert_eq!(values["heading-line-length"].value.as_integer(), Some(60));
+        assert_eq!(values["code-block-line-length"].value.as_integer(), Some(100));
+        assert_eq!(values["stern"].value.as_bool(), Some(true));
+        assert!(!values.contains_key("strict"));
     }
 }
