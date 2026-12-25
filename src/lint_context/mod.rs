@@ -3501,8 +3501,8 @@ impl<'a> LintContext<'a> {
 
     /// Whether the 0-indexed line belongs to an HTML block, which makes it HTML
     /// rather than paragraph text. Unlike [`LineInfo::in_html_block`], this
-    /// holds for comments and for a block opened after a list marker, such as
-    /// the lines of `- <div>` and those continuing it inside the item.
+    /// holds for comments and for the opening line of a block opened after a
+    /// list marker, such as `- <div>`, as well as the lines continuing it.
     pub fn line_holds_html_block(&self, line_idx: usize) -> bool {
         self.native_list_source().line_holds_html_block(line_idx)
     }

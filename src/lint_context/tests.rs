@@ -4008,10 +4008,22 @@ fn test_html_block_complete_tag_alone_on_a_line_opens_a_block() {
     assert!(!ctx.is_in_html_block(4));
     assert!(!ctx.is_in_html_block(6));
 
-    // A block opened after a list marker leaves the item's line to the list.
+    // A block opened after a list marker leaves the item's line to the list,
+    // and the lines below it are raw HTML.
     let ctx = LintContext::new("- <span>\n  text\n", MarkdownFlavor::Standard, None);
     assert!(!ctx.is_in_html_block(1));
     assert!(ctx.line_info(1).unwrap().list_item.is_some());
+    assert!(ctx.is_in_html_block(2));
+    for content in ["1. <div>\n   # gamma\n   </div>\n", "- <div>\n  - x\n  </div>\n"] {
+        let ctx = LintContext::new(content, MarkdownFlavor::Standard, None);
+        assert!(!ctx.is_in_html_block(1), "{content:?}");
+        assert!(ctx.line_info(1).unwrap().list_item.is_some(), "{content:?}");
+        assert!(ctx.is_in_html_block(2) && ctx.is_in_html_block(3), "{content:?}");
+        assert!(
+            ctx.lines[1].heading.is_none() && ctx.lines[1].list_item.is_none(),
+            "{content:?}"
+        );
+    }
 
     // MDX reads the same line as JSX.
     let ctx = LintContext::new("<Card>\ntext\n", MarkdownFlavor::MDX, None);

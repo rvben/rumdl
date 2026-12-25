@@ -1284,3 +1284,19 @@ fn a_paragraph_line_starting_with_a_hash_stays_in_its_paragraph() {
         "# Release notes\n\nText.\n\n## Changes\n"
     );
 }
+
+/// The body of an HTML block opened on a list item's marker line is raw HTML: a
+/// `#` line in it is text, not a heading, and a list-like line opens no list.
+#[test]
+fn an_html_block_opened_on_a_marker_line_keeps_its_body() {
+    for source in [
+        "# Doc\n\n1. <div>\n   # gamma\n   </div>\n",
+        "# Doc\n\n- <div>\n  # gamma\n  </div>\n",
+        "# Doc\n\n- <div>\n  - not an item\n  #tag\n  </div>\n\nText.\n",
+    ] {
+        assert_eq!(stable(source, &[]), source);
+        for rule in ["MD018", "MD022", "MD025", "MD032"] {
+            assert_eq!(warnings(source, rule), 0, "{rule} in {source:?}");
+        }
+    }
+}
