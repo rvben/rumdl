@@ -64,6 +64,10 @@ impl Default for MD036Config {
 
 impl RuleConfig for MD036Config {
     const RULE_NAME: &'static str = "MD036";
+
+    fn for_query(config: &crate::config::Config, _field: Option<&str>) -> Option<Self> {
+        Some(super::MD036NoEmphasisAsHeading::from_document_config(config).config)
+    }
 }
 
 #[cfg(test)]

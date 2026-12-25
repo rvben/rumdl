@@ -276,7 +276,9 @@ fn drop_mdx_structure_changing_fixes(ctx: &LintContext, warnings: &mut [LintWarn
             .then_some(block)
     };
     let mut by_block: std::collections::BTreeMap<usize, Vec<usize>> = std::collections::BTreeMap::new();
-    let mut kept: Vec<usize> = Vec::new();
+    // The fixes each block keeps, without and with those a retry adds.
+    let mut selected: Vec<usize> = Vec::new();
+    let mut retried: Vec<usize> = Vec::new();
     // Fixes whose edits do not sit in one block are judged only by the final
     // whole-document comparison.
     let mut unplaced: Vec<usize> = Vec::new();
@@ -313,10 +315,17 @@ fn drop_mdx_structure_changing_fixes(ctx: &LintContext, warnings: &mut [LintWarn
             // Telling the fixes of one block apart costs a parse of the block
             // per attempt; past this many, the block is kept or dropped whole.
             if preserves(&positions) {
-                kept.extend(members);
+                selected.extend(members);
+                retried.extend(members);
             }
         } else {
-            kept.extend(select_groups(&positions, &preserves).into_iter().map(|p| members[p]));
+            let chosen = select_groups(&positions, &preserves);
+            selected.extend(chosen.iter().map(|&p| members[p]));
+            retried.extend(
+                retry_dropped(&positions, chosen, &preserves)
+                    .into_iter()
+                    .map(|p| members[p]),
+            );
         }
     }
     // The blocks were judged apart; the whole document has the last word.
@@ -327,12 +336,19 @@ fn drop_mdx_structure_changing_fixes(ctx: &LintContext, warnings: &mut [LintWarn
             .and_then(|fixed| whole_signature(&fixed))
             .is_some_and(|after| after == source.signature)
     };
-    let with_unplaced: Vec<usize> = kept.iter().chain(&unplaced).copied().collect();
-    if preserves_whole(&with_unplaced) {
-        kept = with_unplaced;
-    } else if !preserves_whole(&kept) {
-        kept.clear();
+    // A retried fix that is sound in its block can still fail in the document,
+    // which must not cost the fixes that were sound without it.
+    let mut candidates = vec![retried];
+    if candidates[0] != selected {
+        candidates.push(selected);
     }
+    let mut kept = candidates
+        .into_iter()
+        .find_map(|chosen| {
+            let with_unplaced: Vec<usize> = chosen.iter().chain(&unplaced).copied().collect();
+            [with_unplaced, chosen].into_iter().find(|c| preserves_whole(c))
+        })
+        .unwrap_or_default();
     kept.sort_unstable();
     for (i, warning) in warnings.iter_mut().enumerate() {
         if kept.binary_search(&i).is_err() {
@@ -358,6 +374,29 @@ fn select_groups(groups: &[usize], preserves: &impl Fn(&[usize]) -> bool) -> Vec
         }
     }
     kept
+}
+
+/// `kept` (sorted) with every member of `groups` that preserves the structure
+/// beside it: moving one item can be sound only once its siblings move as well,
+/// so a member that fails alone gets another try after each one that is added.
+fn retry_dropped(groups: &[usize], mut kept: Vec<usize>, preserves: &impl Fn(&[usize]) -> bool) -> Vec<usize> {
+    if kept.is_empty() {
+        return kept;
+    }
+    loop {
+        let count = kept.len();
+        for group in groups {
+            if let Err(at) = kept.binary_search(group) {
+                kept.insert(at, *group);
+                if !preserves(&kept) {
+                    kept.remove(at);
+                }
+            }
+        }
+        if kept.len() == count {
+            return kept;
+        }
+    }
 }
 
 /// The groups of `groups` (sorted) that do not change the structure, found by
@@ -1117,6 +1156,48 @@ mod tests {
         assert_eq!(select_groups(&[1, 2, 3], &preserves), vec![1]);
         assert_eq!(select_groups(&[1, 3], &|_: &[usize]| true), vec![1, 3]);
         assert_eq!(select_groups(&[4], &|_: &[usize]| false), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn a_dropped_member_is_retried_beside_the_ones_that_were_kept() {
+        // 3 is sound alone, 2 only beside 3, 1 only beside 2, and 4 never.
+        let preserves = |kept: &[usize]| {
+            let has = |group: usize| kept.contains(&group);
+            !has(4) && (!has(2) || has(3)) && (!has(1) || has(2))
+        };
+        assert_eq!(retry_dropped(&[1, 2, 3, 4], vec![3], &preserves), vec![1, 2, 3]);
+        assert_eq!(retry_dropped(&[4], Vec::new(), &preserves), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn mdx_fixes_that_are_sound_only_together_are_kept_in_any_order() {
+        // Line 2 can move only with line 3, and line 5 can never move.
+        let content = "       * a w\n        - a w\n  - w\n    1. It's w\n          1. a w\n";
+        let ctx = LintContext::new(content, MarkdownFlavor::MDX, None);
+        let fixes = [
+            edit(1, 0..7, ""),
+            edit(2, 13..21, ""),
+            edit(3, 27..29, ""),
+            edit(5, 47..57, "    "),
+        ];
+        for order in [[0, 1, 2, 3], [3, 2, 1, 0], [3, 0, 1, 2], [1, 3, 0, 2], [2, 0, 3, 1]] {
+            let mut warnings: Vec<LintWarning> = order.iter().map(|&i| fixes[i].clone()).collect();
+            drop_structure_changing_fixes(&ctx, &mut warnings, Allowed::Nothing);
+            let mut kept: Vec<usize> = warnings.iter().filter(|w| w.fix.is_some()).map(|w| w.line).collect();
+            kept.sort_unstable();
+            assert_eq!(kept, [1, 2, 3], "{order:?}");
+        }
+    }
+
+    #[test]
+    fn mdx_a_retried_fix_that_fails_in_the_document_costs_no_other_fix() {
+        // Widening the marker is sound in its block once the paragraph below it
+        // has moved, but it turns `*` into `-` and so joins the next list.
+        let content = "* a\n\n  b\n\n- c\n";
+        let mut warnings = [edit(3, 5..7, "    "), edit(1, 2..3, "changed"), edit(1, 0..2, "-   ")];
+        mdx_guard(content, &mut warnings);
+        let kept: Vec<bool> = warnings.iter().map(|w| w.fix.is_some()).collect();
+        assert_eq!(kept, [true, false, false]);
     }
 
     fn mdx_guard(content: &str, warnings: &mut [LintWarning]) {

@@ -59,9 +59,10 @@ file extension, in the same order as `rumdl check`. Configuration is read for
 the flavor only; lint rules, exclusions, and other settings do not affect the
 scan. `--config`, `--no-config`, and `--isolated` behave as they do for
 `rumdl check`, and a configuration that cannot be loaded stops the scan with
-exit code 2. In flavors without these block syntaxes, an indented block is
-code and its images are not references. The scan also reads HTML `href`, `src`, `poster`,
-`data`, `data-src`, and `srcset` attributes, including multiline tags.
+exit code 2. A `flavor` or `per-file-flavor` value rumdl cannot use gives a
+warning on stderr. In flavors without these block syntaxes, an indented block is
+code and its images are not references. The scan also reads HTML `href`, `src`,
+`poster`, `data`, `data-src`, and `srcset` attributes, including multiline tags.
 Relative paths resolve against the source file's directory; query strings and
 fragments are removed before percent-decoding. External URLs are ignored.
 Filesystem case sensitivity applies, so results can differ between operating

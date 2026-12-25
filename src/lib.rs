@@ -70,6 +70,7 @@ pub mod lint_context;
 pub mod markdownlint_config;
 mod mdx_parser;
 pub mod merge_conflict;
+mod output_format;
 pub mod profiling;
 pub mod rule;
 pub mod unused_assets;
@@ -799,7 +800,7 @@ fn check_document_context(
     // Filter rules based on per-file-ignores and content characteristics
     let applicable_rules: Vec<_> = rules
         .iter()
-        .filter(|rule| !ignored_for_file.contains(rule.name()))
+        .filter(|rule| !config::ignores_rule(&ignored_for_file, rule.name()))
         .filter(|rule| !(rule.skippable_by_category() && characteristics.should_skip_rule(rule.as_ref())))
         .collect();
 
@@ -937,7 +938,7 @@ fn check_document_context(
     {
         let embedded_rules: Vec<_> = embedded_rules
             .iter()
-            .filter(|rule| !ignored_for_file.contains(rule.name()))
+            .filter(|rule| !config::ignores_rule(&ignored_for_file, rule.name()))
             .map(|rule| dyn_clone::clone_box(&**rule))
             .collect();
         let embedded = crate::embedded_lint::check_embedded_markdown_blocks_raw(
@@ -970,7 +971,7 @@ fn check_document_context(
             judged_rules: rules
                 .iter()
                 .filter(|rule| rule.cross_file_scope() != crate::rule::CrossFileScope::Workspace)
-                .filter(|rule| !ignored_for_file.contains(rule.name()))
+                .filter(|rule| !config::ignores_rule(&ignored_for_file, rule.name()))
                 .map(|rule| rule.name().to_string())
                 .collect(),
         };
@@ -1060,7 +1061,7 @@ pub fn run_cross_file_checks(
 
         if ignored_rules_for_file
             .as_ref()
-            .is_some_and(|ignored| ignored.contains(rule.name()))
+            .is_some_and(|ignored| config::ignores_rule(ignored, rule.name()))
         {
             continue;
         }

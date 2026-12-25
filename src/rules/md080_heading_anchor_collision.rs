@@ -40,6 +40,7 @@ pub struct MD080Config {
     /// (any heading can be a fragment target). Set to `[1, 2]` to check only
     /// the MDXG virtual-page identifiers derived from H1/H2 titles.
     #[serde(default = "default_levels")]
+    #[schemars(inner(range(min = 1, max = 6)))]
     pub levels: Vec<u8>,
 }
 

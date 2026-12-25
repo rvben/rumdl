@@ -516,13 +516,18 @@ fn linter_from_request(request: ConfigFilesRequest) -> Result<Linter, String> {
     }
 
     let registry = crate::config::registry::default_registry();
+    let load_warnings = std::mem::take(&mut sourced.discovery_warnings);
     let (config, validation_warnings) = sourced.validate_into(registry).map_err(|e| e.to_string())?;
     let flavor = config.global.flavor;
 
     Ok(Linter {
         config,
         flavor,
-        config_warnings: validation_warnings.into_iter().map(|w| w.message).collect(),
+        config_warnings: validation_warnings
+            .into_iter()
+            .map(|w| w.message)
+            .chain(load_warnings)
+            .collect(),
     })
 }
 
@@ -958,6 +963,15 @@ mod tests {
             warnings.contains("not-an-option"),
             "unknown rule option reported: {warnings}"
         );
+    }
+
+    #[test]
+    fn from_config_files_surfaces_values_that_loading_dropped() {
+        let req = request(".rumdl.toml", &[(".rumdl.toml", Some("flavor = \"mkdoks\"\n"))]);
+        let linter = linter_from_request(req).unwrap();
+        let warnings: Vec<String> = serde_json::from_str(&linter.get_config_warnings()).unwrap();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("mkdoks"), "{warnings:?}");
     }
 
     #[test]

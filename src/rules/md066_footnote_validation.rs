@@ -114,13 +114,11 @@ impl Rule for MD066FootnoteValidation {
         // First, use pulldown-cmark's detected references (when definitions exist)
         for footnote_ref in ctx.footnote_references() {
             // Skip if in code block, frontmatter, HTML comment, or HTML block
-            if ctx.line_info(footnote_ref.line).is_some_and(|info| {
-                info.in_code_block
-                    || info.in_front_matter
-                    || info.in_html_comment
-                    || info.in_mdx_comment
-                    || info.in_html_block
-            }) {
+            if ctx.is_footnote_reference_in_code(footnote_ref)
+                || ctx.line_info(footnote_ref.line).is_some_and(|info| {
+                    info.in_front_matter || info.in_html_comment || info.in_mdx_comment || info.in_html_block
+                })
+            {
                 continue;
             }
             references
@@ -164,7 +162,7 @@ impl Rule for MD066FootnoteValidation {
 
                     let in_code_span = ctx.is_in_code_span_byte(byte_offset);
 
-                    if !in_code_span && !ctx.is_in_obsidian_comment(byte_offset) {
+                    if !in_code_span && !ctx.is_in_obsidian_comment(byte_offset) && !ctx.is_in_shortcode(byte_offset) {
                         // Only add if not already found (avoid duplicates with pulldown-cmark)
                         references.entry(id).or_default().push((line_num, byte_offset));
                     }
@@ -184,7 +182,7 @@ impl Rule for MD066FootnoteValidation {
         let mut definitions: HashMap<String, Vec<(usize, usize)>> = HashMap::new();
         for (line_idx, line_info) in ctx.lines.iter().enumerate() {
             // Skip if in code block, frontmatter, HTML comment, or HTML block
-            if line_info.in_code_block
+            if ctx.is_code_without_footnote_definition(line_idx)
                 || line_info.in_front_matter
                 || line_info.in_html_comment
                 || line_info.in_mdx_comment

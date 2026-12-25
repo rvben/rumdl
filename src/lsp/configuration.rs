@@ -319,13 +319,10 @@ impl RumdlLanguageServer {
             Ok(sourced_config) => {
                 let info = ConfigInfo::from_trace(&sourced_config.discovery_trace);
                 let loaded_files = sourced_config.loaded_files.clone();
-                let discovery_warnings = sourced_config.discovery_warnings.clone();
-                for warning in
-                    crate::config::validate_config_sourced(&sourced_config, crate::config::default_registry())
-                {
-                    log::warn!("{}", warning.message);
+                for warning in config_warnings(&sourced_config) {
+                    log::warn!("{warning}");
                     if notify_client {
-                        self.client.log_message(MessageType::WARNING, warning.message).await;
+                        self.client.log_message(MessageType::WARNING, warning).await;
                     }
                 }
                 // Configuration warnings stay in the server log, not document diagnostics.
@@ -334,15 +331,6 @@ impl RumdlLanguageServer {
                 *self.rumdl_sourced.write().await = sourced_for_editorconfig(&config, validated);
                 *self.rumdl_config.write().await = config;
                 *self.rumdl_config_info.write().await = info;
-
-                // Surface shadowed-config collisions (e.g. `rumdl.toml` ignored next to
-                // `.rumdl.toml`) so editor users learn which file is winning.
-                for warning in &discovery_warnings {
-                    log::warn!("{warning}");
-                    if notify_client {
-                        self.client.log_message(MessageType::WARNING, warning).await;
-                    }
-                }
 
                 if !loaded_files.is_empty() {
                     let message = format!("Loaded rumdl config from: {}", loaded_files.join(", "));
@@ -730,8 +718,8 @@ impl ConfigResolver {
             ) {
                 Ok(sourced) => {
                     log::debug!("Found config file: {}", config_path.display());
-                    for warning in crate::config::validate_config_sourced(&sourced, crate::config::default_registry()) {
-                        log::warn!("{}", warning.message);
+                    for warning in config_warnings(&sourced) {
+                        log::warn!("{warning}");
                     }
                     let validated = sourced.into_validated_unchecked();
                     let config: Config = validated.clone().into();
@@ -837,8 +825,8 @@ impl ConfigResolver {
                         "No project config found; using the scope of workspace root {}",
                         root.display()
                     );
-                    for warning in crate::config::validate_config_sourced(&sourced, crate::config::default_registry()) {
-                        log::warn!("{}", warning.message);
+                    for warning in config_warnings(&sourced) {
+                        log::warn!("{warning}");
                     }
                     let info = ConfigInfo::from_trace(&sourced.discovery_trace);
                     let validated = sourced.into_validated_unchecked();
@@ -863,6 +851,16 @@ impl ConfigResolver {
             self.rumdl_config_info.read().await.clone(),
         ))
     }
+}
+
+/// What a loaded config has to tell its author: the settings that do not validate,
+/// then the values and files that loading left out.
+pub(super) fn config_warnings(sourced: &SourcedConfig<crate::config::ConfigLoaded>) -> Vec<String> {
+    crate::config::validate_config_sourced(sourced, crate::config::default_registry())
+        .into_iter()
+        .map(|warning| warning.message)
+        .chain(sourced.discovery_warnings.iter().cloned())
+        .collect()
 }
 
 /// Keep a config's sourced form only when it opts into `.editorconfig` reading.

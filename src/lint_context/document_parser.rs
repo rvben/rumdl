@@ -5,13 +5,18 @@
 //! analysis. Different dialect readings and masked input retain separate parses.
 //! Backend events stay private; callers receive facts rather than a full AST.
 
+use super::LintContext;
 use super::link_parser::{self, ParsedLinks};
 use super::types::{BrokenLinkInfo, LineInfo, SourceEmphasisSpan};
 use crate::config::MarkdownFlavor;
 use crate::utils::code_block_utils::{CodeBlockUtils, ParseResult};
-use crate::utils::parser_options::{MarkdownBody, rumdl_parser_options_for};
+use crate::utils::parser_options::{MarkdownBody, closing_fence_view, rumdl_parser_options_for};
+use crate::utils::shortcode_utils::{
+    HighlightPair, active_highlights, likely_highlights, mask_highlight_bodies, unclosed_highlights,
+};
 use crate::utils::skip_context::ByteRange;
 use pulldown_cmark::{BrokenLink, CowStr, Event, LinkType, Parser, Tag, TagEnd};
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::ops::Range;
 
@@ -261,6 +266,55 @@ impl<'a> ParsedDocument<'a> {
         ParsedDocument::parse_pulldown_observing_refs(body, offsets, |_, _| {}, None).on_source(source)
     }
 
+    /// Read `input`, a byte-aligned view of `source`, again with the body of each
+    /// Hugo `highlight` shortcode masked. A fence left open in one body changes
+    /// which of the shortcodes after it look like code, so this starts from a line
+    /// scan that knows the bodies and corrects it with the parser's own reading,
+    /// in a bounded number of rounds, until the two agree.
+    pub(super) fn resolve_highlights(
+        self,
+        source: &'a str,
+        input: &str,
+        offsets: &[usize],
+    ) -> (Self, Vec<HighlightPair>) {
+        const MAX_ROUNDS: usize = 8;
+        let read = |front_matter_end, highlights: &[HighlightPair]| {
+            let masked = mask_highlight_bodies(input, highlights);
+            Self::parse_masked(source, &masked, offsets, front_matter_end)
+        };
+        let mut parsed = self;
+        if !input.contains("highlight") {
+            return (parsed, Vec::new());
+        }
+        let unclosed_in =
+            |parsed: &Self| unclosed_highlights(input, &parsed.structure.code_blocks, &parsed.structure.code_spans);
+        let unclosed = unclosed_in(&parsed);
+        let mut highlights = likely_highlights(input, |at| {
+            unclosed.binary_search(&at).is_ok() || LintContext::binary_search_ranges(&parsed.structure.code_spans, at)
+        });
+        if !highlights.is_empty() {
+            parsed = read(parsed.front_matter_end, &highlights);
+        }
+        // A fence in a body hides the code after it from the first reading, so the
+        // tags that nothing closes are found again in the one that masks the bodies.
+        let unclosed = unclosed_in(&parsed);
+        for _ in 0..MAX_ROUNDS {
+            let body_start = offsets.get(parsed.front_matter_end).copied().unwrap_or(source.len());
+            let found = active_highlights(input, |at| {
+                at < body_start
+                    || unclosed.binary_search(&at).is_ok()
+                    || LintContext::binary_search_ranges(&parsed.structure.code_blocks, at)
+                    || LintContext::binary_search_ranges(&parsed.structure.code_spans, at)
+            });
+            if found == highlights {
+                break;
+            }
+            parsed = read(parsed.front_matter_end, &found);
+            highlights = found;
+        }
+        (parsed, highlights)
+    }
+
     fn on_source<'s>(self, source: &'s str) -> ParsedDocument<'s> {
         // Only link events borrow the temporary input. Keep their values
         // owned and read all source slices at the original offsets.
@@ -357,13 +411,47 @@ impl<'a> ParsedDocument<'a> {
         (parsed, references)
     }
 
+    // `Event::into_static` as a function item would tie `'a` to `'static`.
+    #[allow(clippy::redundant_closure_for_method_calls)]
     fn parse_pulldown_observing_refs(
         body: MarkdownBody<'a>,
+        line_offsets: &[usize],
+        observe: impl FnMut(&Event<'a>, &Range<usize>),
+        references: Option<&mut Vec<Range<usize>>>,
+    ) -> Self {
+        let options = rumdl_parser_options_for(body.text());
+        match closing_fence_view(body.text(), options) {
+            Cow::Borrowed(_) => {
+                Self::parse_view_observing_refs(body, body.source, |event| event, line_offsets, observe, references)
+            }
+            Cow::Owned(text) => Self::parse_view_observing_refs(
+                MarkdownBody {
+                    source: &format!("{}{text}", &body.source[..body.start]),
+                    ..body
+                },
+                body.source,
+                |event| event.into_static(),
+                line_offsets,
+                observe,
+                references,
+            ),
+        }
+    }
+
+    /// Parse `view`, the [`closing_fence_view`] of the body of `content`, with `own`
+    /// giving its events the lifetime of `content`.
+    fn parse_view_observing_refs<'v>(
+        view: MarkdownBody<'v>,
+        content: &'a str,
+        own: impl Fn(Event<'v>) -> Event<'a>,
         line_offsets: &[usize],
         mut observe: impl FnMut(&Event<'a>, &Range<usize>),
         references: Option<&mut Vec<Range<usize>>>,
     ) -> Self {
-        let content = body.source;
+        let body = MarkdownBody {
+            source: content,
+            ..view
+        };
         let options = rumdl_parser_options_for(body.text());
         let mut events = Vec::new();
 
@@ -376,7 +464,7 @@ impl<'a> ParsedDocument<'a> {
         let mut has_math = false;
         let mut text_start_lines = (body.text().contains("]:") && body.text().contains('|')).then(Vec::new);
         let parser = Parser::new_with_broken_link_callback(
-            body.text(),
+            view.text(),
             options,
             Some(|link: BrokenLink<'_>| {
                 let span = body.source_range(link.span);
@@ -407,7 +495,10 @@ impl<'a> ParsedDocument<'a> {
         let events_in_source = parser
             .into_offset_iter()
             .map(|(event, range)| (event, body.source_range(range)));
-        let document_events = body.metadata_events().chain(events_in_source);
+        let document_events = view
+            .metadata_events()
+            .chain(events_in_source)
+            .map(|(event, range)| (own(event), range));
         let mut parser = document_events.inspect(|(event, range)| {
             if let Some(event) = LineEvent::from_event(event, range) {
                 pending_lines.push(event);

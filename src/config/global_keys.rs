@@ -239,7 +239,10 @@ pub fn apply_global_key(
                     ApplyOutcome::Applied
                 }
                 Err(_) => ApplyOutcome::InvalidValue {
-                    message: format!("unknown markdown flavor '{s}'"),
+                    message: format!(
+                        "unknown markdown flavor '{s}'. Valid values: {}",
+                        super::flavor::CANONICAL_MARKDOWN_FLAVORS
+                    ),
                 },
             }
         }

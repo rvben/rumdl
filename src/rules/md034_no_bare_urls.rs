@@ -1180,7 +1180,7 @@ impl MD034NoBareUrls {
         if ctx.flavor.supports_jsx() || regions.clone().next().is_none() || self.should_skip_content(ctx.content) {
             return self.check_context(ctx);
         }
-        let mut masked = ctx.content.as_bytes().to_vec();
+        let mut masked = ctx.parser_input().as_bytes().to_vec();
         let mut in_template = vec![false; masked.len()];
         for &(start, end) in regions {
             masked[start..end].fill(b'&');

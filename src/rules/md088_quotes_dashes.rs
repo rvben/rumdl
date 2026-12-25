@@ -9,11 +9,11 @@ mod md088_config;
 use crate::filtered_lines::FilteredLinesExt;
 use crate::lint_context::LintContext;
 use crate::rule::{Fix, FixCapability, LintError, LintResult, LintWarning, Rule, RuleCategory, Severity};
-use crate::utils::parser_options::rumdl_parser_options_for;
+use crate::utils::parser_options::{document_events, rumdl_parser_options_for};
 use crate::utils::skip_context::is_in_math_context;
 use crate::utils::unicode;
 use md088_config::MD088Config;
-use pulldown_cmark::{Event, Parser, Tag};
+use pulldown_cmark::{Event, Tag};
 use std::cell::Cell;
 use std::cmp::Ordering;
 use std::collections::HashSet;
@@ -365,8 +365,7 @@ impl QuoteBlankLines {
 /// lines of HTML blocks.
 fn html_ranges(content: &str, body_start: usize) -> Vec<Range<usize>> {
     let body = &content[body_start..];
-    Parser::new_ext(body, rumdl_parser_options_for(body))
-        .into_offset_iter()
+    document_events(body, rumdl_parser_options_for(body))
         .filter(|(event, _)| matches!(event, Event::Html(_) | Event::InlineHtml(_)))
         .map(|(_, range)| body_start + range.start..body_start + range.end)
         .collect()
@@ -527,7 +526,7 @@ fn link_destination_ranges(ctx: &LintContext) -> Vec<Range<usize>> {
 /// blank line. A code span is read before any tag, so a tag starting or ending in
 /// one is none.
 fn python_markdown_tag_ranges(ctx: &LintContext, body_start: usize) -> Vec<Range<usize>> {
-    let content = ctx.content;
+    let content = ctx.parser_input();
     static TAG: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(
             r#"</?[a-zA-Z][^\s"'<>@]*(?:\s+[^\s"'=<>]+(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>]+))?)*\s*/?>"#,
@@ -565,7 +564,7 @@ fn mkdocs_container_html_ranges(ctx: &LintContext) -> Vec<Range<usize>> {
     if !ctx
         .lines
         .iter()
-        .any(|line| line.in_mkdocs_container() && line.content(ctx.content).contains('<'))
+        .any(|line| line.in_mkdocs_container() && line.content(ctx.parser_input()).contains('<'))
     {
         return Vec::new();
     }
@@ -575,7 +574,7 @@ fn mkdocs_container_html_ranges(ctx: &LintContext) -> Vec<Range<usize>> {
         .lines
         .iter()
         .filter(|line| line.is_container_marker && (line.in_admonition || line.in_content_tab))
-        .map(|line| container_depth(line.content(ctx.content)) + 1)
+        .map(|line| container_depth(line.content(ctx.parser_input())) + 1)
         .collect();
 
     let mut ranges: Vec<Range<usize>> = Vec::new();
@@ -585,7 +584,7 @@ fn mkdocs_container_html_ranges(ctx: &LintContext) -> Vec<Range<usize>> {
         let mut text = String::new();
         let mut starts: Vec<(usize, Option<usize>)> = Vec::with_capacity(ctx.lines.len());
         for line in &ctx.lines {
-            let content = line.content(ctx.content);
+            let content = line.content(ctx.parser_input());
             if line.in_mkdocs_container()
                 && let Some(indent) = container_indent_len(content, depth)
             {
@@ -596,7 +595,7 @@ fn mkdocs_container_html_ranges(ctx: &LintContext) -> Vec<Range<usize>> {
             }
             text.push('\n');
         }
-        for (event, range) in Parser::new_ext(&text, rumdl_parser_options_for(&text)).into_offset_iter() {
+        for (event, range) in document_events(&text, rumdl_parser_options_for(&text)) {
             if !matches!(event, Event::Html(_) | Event::InlineHtml(_)) {
                 continue;
             }
@@ -701,7 +700,7 @@ fn fold_spaces(text: &str) -> String {
 fn structure_signature(content: &str) -> Vec<String> {
     let mut signature = Vec::new();
     let mut text = String::new();
-    for event in Parser::new_ext(content, rumdl_parser_options_for(content)) {
+    for (event, _) in document_events(content, rumdl_parser_options_for(content)) {
         if let Event::Text(t) = &event {
             text.push_str(&fold_spaces(t));
             continue;
@@ -869,7 +868,7 @@ fn isolate_structure_changes(content: &str, candidates: &[usize], budget: &Parse
 fn top_level_block_starts(content: &str) -> Vec<usize> {
     let mut starts = vec![0];
     let mut depth = 0usize;
-    for (event, range) in Parser::new_ext(content, rumdl_parser_options_for(content)).into_offset_iter() {
+    for (event, range) in document_events(content, rumdl_parser_options_for(content)) {
         match event {
             Event::Start(tag) => {
                 // The items of a top-level list are checked separately too: a list is
@@ -1095,9 +1094,9 @@ impl Rule for MD088QuotesDashes {
                                 .iter()
                                 .map(|tag| tag.byte_offset..tag.byte_end)
                                 .collect();
-                            return raw_text_element_ranges(ctx.content, &tags);
+                            return raw_text_element_ranges(ctx.parser_input(), &tags);
                         }
-                        let html = html.get_or_insert_with(|| html_ranges(ctx.content, body_start));
+                        let html = html.get_or_insert_with(|| html_ranges(ctx.parser_input(), body_start));
                         // The Markdown parser reads a MkDocs container body as code,
                         // so the raw HTML in it comes from reading it dedented.
                         let container = container_html.get_or_insert_with(|| mkdocs_container_html_ranges(ctx));
@@ -1111,7 +1110,7 @@ impl Rule for MD088QuotesDashes {
                             &[]
                         };
                         if container.is_empty() && python_markdown.is_empty() {
-                            raw_text_element_ranges(ctx.content, html)
+                            raw_text_element_ranges(ctx.parser_input(), html)
                         } else {
                             // A tag written as a link destination is none to Python-Markdown.
                             let destinations = link_destination_ranges(ctx);
@@ -1133,7 +1132,7 @@ impl Rule for MD088QuotesDashes {
                                 }
                                 overlaps
                             });
-                            raw_text_element_ranges(ctx.content, &runs)
+                            raw_text_element_ranges(ctx.parser_input(), &runs)
                         }
                     });
                     let index = elements.partition_point(|element| element.end <= absolute_byte);
@@ -1156,14 +1155,14 @@ impl Rule for MD088QuotesDashes {
                         in_tag
                     } else {
                         in_runs(
-                            html.get_or_insert_with(|| html_ranges(ctx.content, body_start)),
+                            html.get_or_insert_with(|| html_ranges(ctx.parser_input(), body_start)),
                             absolute_byte,
                         )
                         // In MDX that does not parse, the end of a tag is a guess.
                         || (ctx.flavor.supports_jsx()
                             && (in_tag
                                 || jsx_tags
-                                    .get_or_insert_with(|| jsx_tag_range(ctx.content, body_start))
+                                    .get_or_insert_with(|| jsx_tag_range(ctx.parser_input(), body_start))
                                     .as_ref()
                                     .is_some_and(|range| range.contains(&absolute_byte))))
                         || (line.line_info.in_mkdocs_container()
@@ -1209,7 +1208,7 @@ impl Rule for MD088QuotesDashes {
                             } else {
                                 AttributeSyntax::Hugo
                             };
-                            attribute_list_ranges(ctx.content, syntax, |byte| ctx.is_in_code_block_or_span(byte))
+                            attribute_list_ranges(ctx.parser_input(), syntax, |byte| ctx.is_in_code_block_or_span(byte))
                         }),
                         absolute_byte,
                     );
@@ -1296,7 +1295,7 @@ impl Rule for MD088QuotesDashes {
         // reads the document the same way with the space replaced.
         if !space_fixes.is_empty() {
             let offsets: Vec<usize> = space_fixes.iter().map(|&(_, offset)| offset).collect();
-            let unsafe_offsets = spaces_changing_structure(ctx.content, &offsets);
+            let unsafe_offsets = spaces_changing_structure(ctx.parser_input(), &offsets);
             for (index, offset) in space_fixes {
                 if unsafe_offsets.contains(&offset) {
                     let warning = &mut warnings[index];

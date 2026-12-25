@@ -121,6 +121,27 @@ impl MD040Config {
         ))
     }
 
+    /// Keep the option name separate so queries can identify the rejected
+    /// setting without repeating values from an inherited config file.
+    pub(super) fn language_errors(&self) -> impl Iterator<Item = (&'static str, String)> + '_ {
+        let custom = self.custom_languages.iter().filter_map(|declared| {
+            // A fence label is the first whitespace-separated word of the info string.
+            let message = if declared.trim().is_empty() {
+                "Empty entry in custom-languages.".to_string()
+            } else if declared.chars().any(char::is_whitespace) {
+                format!("Custom language '{declared}' contains whitespace, so no fence label can match it.")
+            } else {
+                return None;
+            };
+            Some(("custom-languages", message))
+        });
+        let aliases = self.preferred_aliases.iter().filter_map(|(language, alias)| {
+            self.preferred_alias_problem(language, alias)
+                .map(|message| ("preferred-aliases", message))
+        });
+        custom.chain(aliases)
+    }
+
     /// The label `preferred-aliases` sets for `language`, when it sets a usable one.
     pub fn preferred_label(&self, language: &str) -> Option<&str> {
         self.preferred_aliases
@@ -133,4 +154,16 @@ impl MD040Config {
 
 impl RuleConfig for MD040Config {
     const RULE_NAME: &'static str = "MD040";
+
+    fn for_query(config: &crate::config::Config, field: Option<&str>) -> Option<Self> {
+        let parsed = crate::rule_config_serde::try_load_rule_config::<Self>(config)?;
+        if let Some((name, _)) = parsed
+            .language_errors()
+            .find(|(name, _)| field.is_none_or(|key| key == *name))
+        {
+            eprintln!("Invalid entry in MD040.{name}.");
+            return None;
+        }
+        Some(parsed)
+    }
 }

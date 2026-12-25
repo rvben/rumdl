@@ -1,23 +1,21 @@
 //! Conservative source regions where a text rewrite or suggestion can change a
 //! reference label instead of ordinary prose.
 use crate::lint_context::LintContext;
-use crate::utils::parser_options::rumdl_parser_options_for;
-use pulldown_cmark::{Event, Parser, Tag};
+use crate::utils::parser_options::{document_events, rumdl_parser_options_for};
+use pulldown_cmark::{Event, Tag};
 use std::ops::Range;
 
 pub(super) fn reference_ranges(ctx: &LintContext) -> Vec<Range<usize>> {
     let mut ranges: Vec<_> = ctx.broken_links().iter().map(|link| link.span.clone()).collect();
     if ctx.content.contains("[^") {
         ranges.extend(
-            Parser::new_ext(ctx.content, rumdl_parser_options_for(ctx.content))
-                .into_offset_iter()
-                .filter_map(|(event, span)| {
-                    matches!(
-                        event,
-                        Event::FootnoteReference(_) | Event::Start(Tag::FootnoteDefinition(_))
-                    )
-                    .then_some(span)
-                }),
+            document_events(ctx.parser_input(), rumdl_parser_options_for(ctx.content)).filter_map(|(event, span)| {
+                matches!(
+                    event,
+                    Event::FootnoteReference(_) | Event::Start(Tag::FootnoteDefinition(_))
+                )
+                .then_some(span)
+            }),
         );
     }
     ranges.sort_unstable_by_key(|range| range.start);

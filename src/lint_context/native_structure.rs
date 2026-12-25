@@ -20,6 +20,8 @@ pub(crate) struct NativePreparedStructure<'a> {
     pub(super) inline_code_ranges: Vec<(usize, usize)>,
     pub(super) code_span_ranges: Vec<(usize, usize)>,
     pub(crate) inline_config: InlineConfig,
+    /// The code of each `highlight` shortcode written on one line.
+    pub(super) highlight_spans: Vec<(usize, usize)>,
     pub(super) obsidian: super::ObsidianFenceInput,
     pub(super) front_matter_end: usize,
     pub(super) code_spans_without_math_cache: OnceLock<Vec<(usize, usize)>>,
@@ -31,6 +33,8 @@ pub(crate) struct NativePreparedStructure<'a> {
 /// their source revision and cannot initialize links, references or tables.
 pub(crate) struct NativeListSource<'a, 's> {
     pub(crate) content: &'s str,
+    /// See [`LintContext::parser_input`].
+    parser_input: &'s str,
     pub(crate) flavor: MarkdownFlavor,
     pub(crate) lines: &'a [LineInfo],
     pub(crate) list_blocks: &'a [ListBlock],
@@ -64,6 +68,7 @@ impl NativePreparedStructure<'_> {
     pub(crate) fn list_source(&self) -> NativeListSource<'_, '_> {
         NativeListSource {
             content: self.content,
+            parser_input: self.content,
             flavor: self.flavor,
             lines: &self.lines,
             list_blocks: &self.list_blocks,
@@ -87,6 +92,7 @@ impl LintContext<'_> {
     pub(crate) fn native_list_source(&self) -> NativeListSource<'_, '_> {
         NativeListSource {
             content: self.content,
+            parser_input: self.parser_input(),
             flavor: self.flavor,
             lines: &self.lines,
             list_blocks: &self.list_blocks,
@@ -249,7 +255,7 @@ impl NativeListSource<'_, '_> {
         }
         let without_math = self.without_math.get_or_init(|| {
             if self.has_dollar {
-                crate::utils::parser_options::code_span_ranges_without_math(self.content)
+                crate::utils::parser_options::code_span_ranges_without_math(self.parser_input)
             } else {
                 Vec::new()
             }

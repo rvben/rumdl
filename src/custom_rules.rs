@@ -6,7 +6,7 @@
 use crate::config::MarkdownFlavor;
 use crate::lint_context::LintContext;
 use crate::rule::{LintWarning, Severity};
-use pulldown_cmark::{CodeBlockKind, Event, Parser, Tag};
+use pulldown_cmark::{CodeBlockKind, Event, Tag};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 
@@ -56,7 +56,7 @@ pub fn export(path: &str, source: &str) -> Result<Document, String> {
             .get(ctx.front_matter_end_line())
             .map_or(source.len(), |line| line.byte_offset)
     };
-    let body = &source[base..];
+    let body = &ctx.parser_input()[base..];
     let mut builder = Builder {
         nodes: Vec::new(),
         parent: None,
@@ -64,7 +64,9 @@ pub fn export(path: &str, source: &str) -> Result<Document, String> {
         siblings: HashMap::new(),
         headings: Vec::new(),
     };
-    for (event, range) in Parser::new_ext(body, crate::utils::rumdl_parser_options_for(body)).into_offset_iter() {
+    for (event, range) in
+        crate::utils::parser_options::document_events(body, crate::utils::rumdl_parser_options_for(body))
+    {
         let range = [range.start + base, range.end + base];
         match event {
             Event::Start(tag) => {

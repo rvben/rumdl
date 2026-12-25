@@ -227,7 +227,9 @@ impl Rule for MD058BlanksAroundTables {
                     lines[anchor],
                     lines[anchor - 1].len() - lines[anchor - 1].trim_start().len(),
                 );
-            if anchor > 0 && !item_content && !opens_container && !admonition_first_line {
+            // A blank line beside a tag whose code spans lines can be a line of the code.
+            let follows_code = anchor > 0 && ctx.line_ends_in_highlight(anchor - 1);
+            if anchor > 0 && !item_content && !opens_container && !admonition_first_line && !follows_code {
                 let blank_lines_before = self.count_blank_lines_before(lines, anchor);
                 if blank_lines_before < self.config.minimum_before {
                     let needed = self.config.minimum_before - blank_lines_before;
@@ -260,7 +262,7 @@ impl Rule for MD058BlanksAroundTables {
             }
 
             // Check for sufficient blank lines after table
-            if table_block.end_line < lines.len() - 1 {
+            if table_block.end_line < lines.len() - 1 && !ctx.line_ends_in_highlight(table_block.end_line) {
                 // Check if the next line is a block attribute list attached to the table
                 let next_line_is_attribute = if table_block.end_line + 1 < lines.len() {
                     is_block_attribute_line(lines[table_block.end_line + 1], ctx.flavor)

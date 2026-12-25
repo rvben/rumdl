@@ -95,6 +95,18 @@ fn code_block_tools_parse_warning(display_path: &ConfigRef<'_>, error: &toml::de
     }
 }
 
+/// The error for an `extends` that is not a string.
+///
+/// Skipping the key would load the file without the settings it asked to inherit,
+/// which is what a missing target fails for as well. Only the TOML type is named,
+/// so the message is the same for a file whose contents may not be quoted back.
+fn extends_type_error(display_path: ConfigRef<'_>, found: &str) -> ConfigError {
+    ConfigError::ParseError(format!(
+        "{display_path}: `extends` takes the path of one config file as a string, found {found}. \
+         To inherit from several files, let each one extend the next."
+    ))
+}
+
 /// Parses pyproject.toml content and extracts the [tool.rumdl] section if present.
 pub(super) fn parse_pyproject_toml(
     content: &str,
@@ -118,9 +130,11 @@ pub(super) fn parse_pyproject_toml(
     if let Some(rumdl_config) = doc.get("tool").and_then(|t| t.get("rumdl"))
         && let Some(rumdl_table) = rumdl_config.as_table()
         && let Some(extends_val) = rumdl_table.get("extends")
-        && let Ok(extends_str) = String::deserialize(extends_val.clone())
     {
-        fragment.extends = Some(extends_str);
+        let extends_str = extends_val
+            .as_str()
+            .ok_or_else(|| extends_type_error(display_path, extends_val.type_str()))?;
+        fragment.extends = Some(extends_str.to_string());
     }
 
     // 1. Handle [tool.rumdl] and [tool.rumdl.global] sections
@@ -136,11 +150,19 @@ pub(super) fn parse_pyproject_toml(
         // another key with its own parse step below, so it passes silently;
         // under `[tool.rumdl.global]` nothing else claims it and it is a typo,
         // reported exactly as `[global]` in a `.rumdl.toml` reports one.
+        // `line-length` is a global key and an MD013 alias at the same time: directly
+        // under `[tool.rumdl]`, a table is the rule section and a value is the global
+        // setting. Any future key in both vocabularies reads the same way.
+        let shadows_rule_section =
+            |key: &str, value: &toml::Value| value.is_table() && registry.resolve_rule_name(key).is_some();
         let extract_global_config =
             |fragment: &mut SourcedConfigFragment, table: &toml::value::Table, report_unknown: bool| {
                 use super::global_keys::{ApplyOutcome, apply_global_key};
                 for (key, value) in table {
                     let norm_key = normalize_key(key);
+                    if !report_unknown && shadows_rule_section(key, value) {
+                        continue;
+                    }
                     match apply_global_key(
                         &mut fragment.global,
                         &norm_key,
@@ -149,20 +171,24 @@ pub(super) fn parse_pyproject_toml(
                         file.as_deref(),
                         registry,
                     ) {
-                        ApplyOutcome::Applied => {}
+                        ApplyOutcome::Applied => {
+                            let setting = format!("global key '{norm_key}'");
+                            fragment
+                                .load_warnings
+                                .extend(ignored_items_warning(&setting, value, display_path));
+                        }
                         ApplyOutcome::TypeMismatch { expected } => {
-                            log::warn!("[WARN] Expected {expected} for global key '{norm_key}' in {display_path}");
+                            fragment.load_warnings.push(global_type_warning(
+                                &norm_key,
+                                expected,
+                                value.type_str(),
+                                display_path,
+                            ));
                         }
                         ApplyOutcome::InvalidValue { message } => {
-                            // The message names the offending value, so it can only
-                            // be repeated for a file whose text may be shown. The
-                            // key itself is one rumdl recognized, not text out of
-                            // the file, so it is safe either way.
-                            if display_path.may_quote_contents() {
-                                log::warn!("[WARN] {message} in {display_path}");
-                            } else {
-                                log::warn!("[WARN] Invalid value for global key '{norm_key}' in {display_path}");
-                            }
+                            fragment
+                                .load_warnings
+                                .push(global_value_warning(&norm_key, &message, display_path));
                         }
                         ApplyOutcome::Unrecognized => {
                             if report_unknown {
@@ -178,6 +204,16 @@ pub(super) fn parse_pyproject_toml(
                     }
                 }
             };
+
+        for (key, value) in rumdl_table {
+            if TABLE_SECTIONS.contains(&normalize_key(key).as_str()) && !value.is_table() {
+                fragment.load_warnings.push(section_type_warning(
+                    &format!("tool.rumdl.{key}"),
+                    value.type_str(),
+                    display_path,
+                ));
+            }
+        }
 
         // First, check for [tool.rumdl.global] section
         if let Some(global_table) = rumdl_table.get("global").and_then(|g| g.as_table()) {
@@ -206,14 +242,16 @@ pub(super) fn parse_pyproject_toml(
                         .collect();
                     per_file_map.insert(pattern.clone(), normalized_rules);
                 } else {
-                    let pattern = display_path.quote(pattern);
-                    if display_path.may_quote_contents() {
-                        log::warn!(
-                            "[WARN] Expected array for per-file-ignores pattern '{pattern}' in {display_path}, found {rules_value:?}"
-                        );
-                    } else {
-                        log::warn!("[WARN] Expected array for per-file-ignores pattern '{pattern}' in {display_path}");
-                    }
+                    fragment.load_warnings.push(per_file_type_warning(
+                        "per-file-ignores",
+                        pattern,
+                        "array of rule names",
+                        &non_string_item(rules_value).map_or_else(
+                            || rules_value.type_str().to_string(),
+                            |item| format!("array containing {item}"),
+                        ),
+                        display_path,
+                    ));
                 }
             }
             fragment
@@ -232,21 +270,11 @@ pub(super) fn parse_pyproject_toml(
         {
             let mut per_file_map = IndexMap::new();
             for (pattern, flavor_value) in per_file_table {
-                if let Ok(flavor) = MarkdownFlavor::deserialize(flavor_value.clone()) {
-                    per_file_map.insert(pattern.clone(), flavor);
-                } else {
-                    let pattern = display_path.quote(pattern);
-                    if display_path.may_quote_contents() {
-                        log::warn!(
-                            "[WARN] Invalid flavor for per-file-flavor pattern '{pattern}' in {display_path}, found {flavor_value:?}. Valid values: {}",
-                            super::flavor::CANONICAL_MARKDOWN_FLAVORS
-                        );
-                    } else {
-                        log::warn!(
-                            "[WARN] Invalid flavor for per-file-flavor pattern '{pattern}' in {display_path}. Valid values: {}",
-                            super::flavor::CANONICAL_MARKDOWN_FLAVORS
-                        );
+                match per_file_flavor(pattern, flavor_value.as_str(), flavor_value.type_str(), display_path) {
+                    Ok(flavor) => {
+                        per_file_map.insert(pattern.clone(), flavor);
                     }
+                    Err(warning) => fragment.load_warnings.push(warning),
                 }
             }
             fragment
@@ -283,14 +311,8 @@ pub(super) fn parse_pyproject_toml(
             // shared dispatch table so this cannot drift from what
             // `extract_global_config` accepted; the sections are the ones with
             // their own parse step in this function.
-            //
-            // `line-length` is a global key and an MD013 alias at the same time:
-            // written as a table it is the rule section, written as a value it
-            // is the global setting. Any future key in both vocabularies reads
-            // the same way.
-            let shadows_rule_section = value.is_table() && registry.resolve_rule_name(key).is_some();
             let is_global_key = PYPROJECT_SECTION_KEYS.contains(&norm_rule_key.as_str())
-                || (super::global_keys::is_global_value_key(&norm_rule_key) && !shadows_rule_section);
+                || (super::global_keys::is_global_value_key(&norm_rule_key) && !shadows_rule_section(key, value));
 
             if is_global_key {
                 continue;
@@ -310,6 +332,13 @@ pub(super) fn parse_pyproject_toml(
                                     &file,
                                     display_path,
                                 );
+                            } else {
+                                fragment.load_warnings.push(rule_type_warning(
+                                    inner_key,
+                                    "[tool.rumdl.rules] section",
+                                    inner_value.type_str(),
+                                    display_path,
+                                ));
                             }
                         } else {
                             // Store without the "rules." prefix so validation's edit-distance
@@ -345,6 +374,13 @@ pub(super) fn parse_pyproject_toml(
                     "[tool.rumdl]".to_string(),
                     display_path.quote(key).to_string(),
                     Some(display_path.to_string()),
+                ));
+            } else {
+                fragment.load_warnings.push(rule_type_warning(
+                    key,
+                    "[tool.rumdl] section",
+                    value.type_str(),
+                    display_path,
                 ));
             }
         }
@@ -414,11 +450,110 @@ pub(super) fn parse_pyproject_toml(
     // lives with the struct so that a section added to the fragment cannot be
     // dropped here unnoticed.
     if !fragment.is_empty() {
+        drop_invalid_per_file_patterns(&mut fragment, display_path);
         withhold_unquotable_text(&mut fragment, display_path);
         Ok(Some(fragment))
     } else {
         Ok(None)
     }
+}
+
+/// Warnings about a value the parser drops. Each goes to the config-warning
+/// channel ([`SourcedConfigFragment::load_warnings`]), because the run continues
+/// as if the setting were absent. The key and the TOML type are rumdl's own
+/// vocabulary, safe to name whatever file they came from; a value or a pattern
+/// is text out of the file, and `display_path` decides whether it may be shown.
+fn global_type_warning(key: &str, expected: &str, found: &str, display_path: ConfigRef<'_>) -> String {
+    format!("Expected {expected} for global key '{key}' in {display_path}, found {found}")
+}
+
+fn global_value_warning(key: &str, message: &str, display_path: ConfigRef<'_>) -> String {
+    if display_path.may_quote_contents() {
+        format!("Invalid value for global key '{key}' in {display_path}: {message}")
+    } else {
+        format!("Invalid value for global key '{key}' in {display_path}")
+    }
+}
+
+/// The sections that hold a table. An inline table is not read in a `.rumdl.toml`.
+///
+/// `code-block-tools` is absent because a `pyproject.toml` reports it when it fails
+/// to deserialize.
+const TABLE_SECTIONS: &[&str] = &["global", "per-file-ignores", "per-file-flavor", "rules"];
+
+fn section_type_warning(section: &str, found: &str, display_path: ConfigRef<'_>) -> String {
+    format!("Expected a [{section}] section in {display_path}, found {found}")
+}
+
+fn rule_type_warning(rule: &str, section: &str, found: &str, display_path: ConfigRef<'_>) -> String {
+    let rule = display_path.quote(rule);
+    format!("Expected table for rule '{rule}' in {section} of {display_path}, found {found}")
+}
+
+/// The TOML type of the first item that is not a string, in an array that may hold
+/// only strings.
+fn non_string_item(value: &toml::Value) -> Option<&'static str> {
+    value
+        .as_array()?
+        .iter()
+        .find(|item| !item.is_str())
+        .map(toml::Value::type_str)
+}
+
+/// The warning for a list whose strings were read and whose other items were not.
+/// Every global key and per-file entry that holds an array holds one of strings.
+fn ignored_items_warning(setting: &str, value: &toml::Value, display_path: ConfigRef<'_>) -> Option<String> {
+    let found = non_string_item(value)?;
+    Some(format!(
+        "Expected only strings for {setting} in {display_path}, found {found}"
+    ))
+}
+
+fn per_file_type_warning(
+    section: &str,
+    pattern: &str,
+    expected: &str,
+    found: &str,
+    display_path: ConfigRef<'_>,
+) -> String {
+    let pattern = display_path.quote(pattern);
+    format!("Expected {expected} for {section} pattern '{pattern}' in {display_path}, found {found}")
+}
+
+fn severity_warning(rule: &str, value: Option<&str>, found: &str, display_path: ConfigRef<'_>) -> String {
+    match value {
+        Some(value) => {
+            let value = display_path.quote(value);
+            format!("Invalid severity '{value}' for rule {rule} in {display_path}. Valid values: error, warning, info")
+        }
+        None => format!("Expected string for severity of rule {rule} in {display_path}, found {found}"),
+    }
+}
+
+/// The flavor a `[per-file-flavor]` entry names, or the warning that replaces it.
+fn per_file_flavor(
+    pattern: &str,
+    value: Option<&str>,
+    found: &str,
+    display_path: ConfigRef<'_>,
+) -> Result<MarkdownFlavor, String> {
+    let Some(name) = value else {
+        return Err(per_file_type_warning(
+            "per-file-flavor",
+            pattern,
+            "string",
+            found,
+            display_path,
+        ));
+    };
+    name.parse().map_err(|_| {
+        let name = display_path.quote(name);
+        let pattern = display_path.quote(pattern);
+        format!(
+            "Invalid flavor '{name}' for per-file-flavor pattern '{pattern}' in {display_path}. Valid values: {}",
+            super::flavor::CANONICAL_MARKDOWN_FLAVORS
+        )
+    })
 }
 
 /// The option keys of a rule table that must not reach the config map, together
@@ -464,6 +599,34 @@ fn withhold_unknown_options<'k>(
     withheld
 }
 
+/// Drops the per-file patterns that do not compile, with a warning for each.
+///
+/// The construction is the one the per-file caches perform. They run far from the
+/// config file and cannot say which one held the pattern, or whether its text may
+/// be shown.
+fn drop_invalid_per_file_patterns(fragment: &mut SourcedConfigFragment, display_path: ConfigRef<'_>) {
+    let warnings = &mut fragment.load_warnings;
+    let mut compiles = |section: &str, pattern: &str, literal_separator: bool| {
+        let prepared = crate::discovery::prepare_pattern(pattern);
+        let compiles = crate::discovery::path_glob(&prepared, literal_separator).is_ok();
+        if !compiles {
+            let pattern = display_path.quote(pattern);
+            warnings.push(format!(
+                "Invalid glob pattern in {section} in {display_path}: {pattern}"
+            ));
+        }
+        compiles
+    };
+    fragment
+        .per_file_ignores
+        .value
+        .retain(|pattern, _| compiles("per-file-ignores", pattern, false));
+    fragment
+        .per_file_flavor
+        .value
+        .retain(|pattern, _| compiles("per-file-flavor", pattern, true));
+}
+
 /// Keep the text a parsed fragment carries out of the messages raised about it,
 /// when it came from a file whose contents may not be shown.
 ///
@@ -503,23 +666,6 @@ fn withhold_unquotable_text(fragment: &mut SourcedConfigFragment, display_path: 
             list.value.push(WITHHELD.to_string());
         }
     }
-
-    // The same construction each cache performs, so a pattern is withheld here
-    // only when the cache is the one that would have printed it.
-    fragment.per_file_ignores.value.retain(|pattern, _| {
-        let compiles = crate::discovery::path_glob(&crate::discovery::prepare_pattern(pattern), false).is_ok();
-        if !compiles {
-            log::warn!("Invalid glob pattern in per-file-ignores in {display_path}: {WITHHELD}");
-        }
-        compiles
-    });
-    fragment.per_file_flavor.value.retain(|pattern, _| {
-        let compiles = crate::discovery::path_glob(&crate::discovery::prepare_pattern(pattern), true).is_ok();
-        if !compiles {
-            log::warn!("Invalid glob pattern in per-file-flavor in {display_path}: {WITHHELD}");
-        }
-        compiles
-    });
 
     // An `exclude` pattern reaches its consumers exactly as written, so the helper
     // mirrors every construction they perform and a pattern is withheld here only
@@ -629,11 +775,13 @@ fn apply_rule_table_toml(
                 } else {
                     rule_entry.severity = Some(SourcedValue::new(severity, source));
                 }
-            } else if let Some(severity_str) = rv.as_str() {
-                let severity_str = display_path.quote(severity_str);
-                log::warn!(
-                    "[WARN] Invalid severity '{severity_str}' for rule {norm_rule_name} in {display_path}. Valid values: error, warning"
-                );
+            } else {
+                fragment.load_warnings.push(severity_warning(
+                    norm_rule_name,
+                    rv.as_str(),
+                    rv.type_str(),
+                    display_path,
+                ));
             }
             continue;
         }
@@ -669,12 +817,12 @@ fn parse_global_key(
     }
 
     let Some(edit_value) = value_item.as_value() else {
-        log::warn!(
-            "[WARN] Expected a value for global key '{}' in {}, found {}",
+        fragment.load_warnings.push(global_type_warning(
             norm_key,
+            "a value",
+            value_item.type_name(),
             display_path,
-            value_item.type_name()
-        );
+        ));
         return true;
     };
 
@@ -687,24 +835,24 @@ fn parse_global_key(
         file.as_deref(),
         registry,
     ) {
-        ApplyOutcome::Applied => {}
+        ApplyOutcome::Applied => {
+            let setting = format!("global key '{norm_key}'");
+            fragment
+                .load_warnings
+                .extend(ignored_items_warning(&setting, &value, display_path));
+        }
         ApplyOutcome::TypeMismatch { expected } => {
-            log::warn!(
-                "[WARN] Expected {} for global key '{}' in {}, found {}",
-                expected,
+            fragment.load_warnings.push(global_type_warning(
                 norm_key,
+                expected,
+                value_item.type_name(),
                 display_path,
-                value_item.type_name()
-            );
+            ));
         }
         ApplyOutcome::InvalidValue { message } => {
-            // See the matching arm in `parse_pyproject_toml`: the message names
-            // the value, the key does not come out of the file.
-            if display_path.may_quote_contents() {
-                log::warn!("[WARN] {message} in {display_path}");
-            } else {
-                log::warn!("[WARN] Invalid value for global key '{norm_key}' in {display_path}");
-            }
+            fragment
+                .load_warnings
+                .push(global_value_warning(norm_key, &message, display_path));
         }
         ApplyOutcome::Unrecognized => unreachable!("guarded by is_global_value_key above"),
     }
@@ -729,10 +877,10 @@ pub(super) fn parse_rumdl_toml(
     let file = Some(path.to_string());
 
     // Parse top-level `extends` key (not inside any section)
-    if let Some(extends_item) = doc.get("extends")
-        && let Some(extends_val) = extends_item.as_value()
-        && let Some(extends_str) = extends_val.as_str()
-    {
+    if let Some(extends_item) = doc.get("extends") {
+        let extends_str = extends_item
+            .as_str()
+            .ok_or_else(|| extends_type_error(display_path, extends_item.type_name()))?;
         fragment.extends = Some(extends_str.to_string());
     }
 
@@ -752,6 +900,14 @@ pub(super) fn parse_rumdl_toml(
                     "Key '{norm_key}' is in GLOBAL_VALUE_KEYS but not handled by parse_global_key"
                 );
             }
+        }
+    }
+
+    for (key, item) in doc.iter() {
+        if (TABLE_SECTIONS.contains(&key) || key == "code-block-tools") && !item.is_table() {
+            fragment
+                .load_warnings
+                .push(section_type_warning(key, item.type_name(), display_path));
         }
     }
 
@@ -793,13 +949,20 @@ pub(super) fn parse_rumdl_toml(
                     .filter_map(|item| item.as_str())
                     .map(|s| registry.resolve_rule_name(s).unwrap_or_else(|| normalize_key(s)))
                     .collect();
+                let setting = format!("per-file-ignores pattern '{}'", display_path.quote(pattern));
+                let value = toml::Value::Array(formatted_array.iter().map(toml_edit_value_to_toml).collect());
+                fragment
+                    .load_warnings
+                    .extend(ignored_items_warning(&setting, &value, display_path));
                 per_file_map.insert(pattern.to_string(), rules);
             } else {
-                let pattern = display_path.quote(pattern);
-                let type_name = value_item.type_name();
-                log::warn!(
-                    "[WARN] Expected array for per-file-ignores pattern '{pattern}' in {display_path}, found {type_name}"
-                );
+                fragment.load_warnings.push(per_file_type_warning(
+                    "per-file-ignores",
+                    pattern,
+                    "array of rule names",
+                    value_item.type_name(),
+                    display_path,
+                ));
             }
         }
         fragment
@@ -813,27 +976,11 @@ pub(super) fn parse_rumdl_toml(
     {
         let mut per_file_map = IndexMap::new();
         for (pattern, value_item) in per_file_table {
-            if let Some(toml_edit::Value::String(formatted_string)) = value_item.as_value() {
-                let flavor_str = formatted_string.value();
-                match MarkdownFlavor::deserialize(toml::Value::String(flavor_str.clone())) {
-                    Ok(flavor) => {
-                        per_file_map.insert(pattern.to_string(), flavor);
-                    }
-                    Err(_) => {
-                        let flavor_str = display_path.quote(flavor_str);
-                        let pattern = display_path.quote(pattern);
-                        log::warn!(
-                            "[WARN] Invalid flavor '{flavor_str}' for pattern '{pattern}' in {display_path}. Valid values: {}",
-                            super::flavor::CANONICAL_MARKDOWN_FLAVORS
-                        );
-                    }
+            match per_file_flavor(pattern, value_item.as_str(), value_item.type_name(), display_path) {
+                Ok(flavor) => {
+                    per_file_map.insert(pattern.to_string(), flavor);
                 }
-            } else {
-                let pattern = display_path.quote(pattern);
-                let type_name = value_item.type_name();
-                log::warn!(
-                    "[WARN] Expected string for per-file-flavor pattern '{pattern}' in {display_path}, found {type_name}"
-                );
+                Err(warning) => fragment.load_warnings.push(warning),
             }
         }
         fragment
@@ -902,11 +1049,12 @@ pub(super) fn parse_rumdl_toml(
                                 display_path,
                             );
                         } else {
-                            let inner_key = display_path.quote(inner_key);
-                            let type_name = inner_item.type_name();
-                            log::warn!(
-                                "[WARN] Expected table for rule '{inner_key}' in [rules] section of {display_path}, found {type_name}; ignoring"
-                            );
+                            fragment.load_warnings.push(rule_type_warning(
+                                inner_key,
+                                "[rules] section",
+                                inner_item.type_name(),
+                                display_path,
+                            ));
                         }
                     } else {
                         // Store without the "rules." prefix so validation's edit-distance
@@ -935,14 +1083,15 @@ pub(super) fn parse_rumdl_toml(
 
         if let Some(tbl) = item.as_table() {
             apply_rule_table_toml_edit(&norm_rule_name, tbl, &mut fragment, source, &file, display_path);
-        } else if item.is_value() {
+        } else {
             let key = display_path.quote(key);
-            log::warn!(
-                "[WARN] Ignoring top-level value key in {display_path}: '{key}'. Expected a table like [{key}]."
-            );
+            fragment.load_warnings.push(format!(
+                "Ignoring top-level key in {display_path}: '{key}'. Expected a table like [{key}]"
+            ));
         }
     }
 
+    drop_invalid_per_file_patterns(&mut fragment, display_path);
     withhold_unquotable_text(&mut fragment, display_path);
     Ok(fragment)
 }
@@ -1022,23 +1171,22 @@ fn apply_rule_table_toml_edit(
 
         // Special handling for severity - store in rule_entry.severity
         if norm_rk == "severity" {
-            if let Some(toml_edit::Value::String(formatted_string)) = rv_item.as_value() {
-                let severity_str = formatted_string.value();
-                match crate::rule::Severity::deserialize(toml::Value::String(severity_str.clone())) {
-                    Ok(severity) => {
-                        if let Some(ref mut sv) = rule_entry.severity {
-                            sv.push_override(severity, source, file.clone());
-                        } else {
-                            rule_entry.severity = Some(SourcedValue::new(severity, source));
-                        }
-                    }
-                    Err(_) => {
-                        let severity_str = display_path.quote(severity_str);
-                        log::warn!(
-                            "[WARN] Invalid severity '{severity_str}' for rule {norm_rule_name} in {display_path}. Valid values: error, warning"
-                        );
-                    }
+            let severity = rv_item
+                .as_str()
+                .and_then(|name| crate::rule::Severity::deserialize(toml::Value::String(name.to_string())).ok());
+            if let Some(severity) = severity {
+                if let Some(ref mut sv) = rule_entry.severity {
+                    sv.push_override(severity, source, file.clone());
+                } else {
+                    rule_entry.severity = Some(SourcedValue::new(severity, source));
                 }
+            } else {
+                fragment.load_warnings.push(severity_warning(
+                    norm_rule_name,
+                    rv_item.as_str(),
+                    rv_item.type_name(),
+                    display_path,
+                ));
             }
             continue; // Skip regular value processing for severity
         }
@@ -1046,9 +1194,9 @@ fn apply_rule_table_toml_edit(
         let maybe_toml_val = rule_option_value(rv_item);
         if maybe_toml_val.is_none() {
             let norm_rk = display_path.quote(&norm_rk);
-            log::warn!(
-                "[WARN] Skipping non-value item for key '{norm_rule_name}.{norm_rk}' in {display_path}. Expected simple value."
-            );
+            fragment.load_warnings.push(format!(
+                "Skipping non-value item for key '{norm_rule_name}.{norm_rk}' in {display_path}. Expected simple value"
+            ));
         }
         if let Some(toml_val) = maybe_toml_val {
             let sv = rule_entry

@@ -1297,8 +1297,11 @@ impl TableUtils {
             return Vec::new();
         }
 
-        // First, mask escaped pipes (which pipes an escape covers depends on the flavor)
-        let masked = Self::mask_escaped_pipes(trimmed, flavor);
+        // The code of a `highlight` shortcode holds no delimiter of any kind
+        let without_code = crate::utils::shortcode_utils::mask_inline_highlights(trimmed);
+
+        // Mask escaped pipes (which pipes an escape covers depends on the flavor)
+        let masked = Self::mask_escaped_pipes(&without_code, flavor);
 
         // Mask pipes inside inline code for all flavors
         let mut final_masked = Self::mask_pipes_in_inline_code(&masked);
@@ -1395,8 +1398,9 @@ impl TableUtils {
     pub(crate) fn split_table_row_for_rendering(row: &str, flavor: MarkdownFlavor) -> Vec<String> {
         let row = row.trim_matches([' ', '\t']);
         let bytes = row.as_bytes();
-        let masked = Self::rendering_masked_pipes(row, flavor);
-        let unescaped = Self::mask_escaped_pipes(row, flavor);
+        let without_code = crate::utils::shortcode_utils::mask_inline_highlights(row);
+        let masked = Self::rendering_masked_pipes(&without_code, flavor);
+        let unescaped = Self::mask_escaped_pipes(&without_code, flavor);
         let separators: Vec<usize> = unescaped
             .bytes()
             .enumerate()
@@ -1677,9 +1681,10 @@ impl TableUtils {
         }
     }
 
-    /// Keep a JSX row's container markers and indentation exactly as written.
-    /// The extracted row content is a suffix of the original line.
-    pub(crate) fn jsx_row_prefix<'a>(line: &'a str, row_content: &str) -> &'a str {
+    /// Everything in front of a row's first character: its container markers and
+    /// indentation exactly as written. `row_content` is the extracted row, a
+    /// suffix of `line`.
+    pub(crate) fn written_row_prefix<'a>(line: &'a str, row_content: &str) -> &'a str {
         debug_assert!(line.ends_with(row_content));
         &line[..line.len() - row_content.trim_start_matches([' ', '\t']).len()]
     }
@@ -3132,5 +3137,14 @@ But no delimiter row
         assert_eq!(scan(gherkin, MarkdownFlavor::MDG), 1);
         // Where the parser's reading holds, the span is proof against the table.
         assert_eq!(scan("x | `b\n--- | --- | ---\n1 | 2`\n", MarkdownFlavor::Standard), 0);
+    }
+
+    #[test]
+    fn code_of_a_highlight_shortcode_hides_no_pipe_past_it() {
+        let shortcode = "{{< highlight c >}}a|[[b{{< /highlight >}}";
+        assert_eq!(
+            TableUtils::split_table_row_for_rendering(&format!("|{shortcode}|c|d]]|"), MarkdownFlavor::Obsidian),
+            [shortcode, "c", "d]]"]
+        );
     }
 }

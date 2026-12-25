@@ -33,6 +33,8 @@ use regex::Regex;
 use crate::lint_context::LintContext;
 use crate::lint_context::types::{LineInfo, ParsedImage, ParsedLink};
 use crate::utils::python_markdown_lists::expand_tabs;
+use crate::utils::shortcode_utils::has_highlight_tag;
+use crate::utils::text_reflow::starts_block_construct;
 
 use super::label::{LabelChoice, LabelGenerator, label_collision_key, normalize_label};
 use super::md054_config::{MD054Config, PreferredStyle};
@@ -176,6 +178,9 @@ struct LinkFacts {
     /// so any conversion to `Autolink` would silently drop user-authored
     /// title text — disallowed.
     has_title: bool,
+    /// Whether the title has a line break and the link is in a heading or table row,
+    /// which end with their line. An inline form would write the break into it.
+    title_leaves_its_line: bool,
     /// Whether the flavor reads the definition a reference resolves to as
     /// CommonMark does, so that a form written from CommonMark's reading of it
     /// keeps the destination and title. Always true for a form that writes its
@@ -215,9 +220,12 @@ fn convert_to_first_readable(
     // Both pulldown-cmark and the MDX reader count bytes, including any suffix.
     const MAX_LABEL_BYTES: usize = 999;
 
+    // The parser drops the indentation of a title's lines, which can be part of
+    // the code of a `highlight` shortcode.
+    let title_has_code_lines = title.is_some_and(|t| t.contains('\n') && has_highlight_tag(t));
     // Tab expansion depends on the column of the value. A tab between the
     // URL and title is just a separator and belongs to neither value.
-    let preserve_target = ctx.flavor == crate::config::MarkdownFlavor::MkDocs
+    let mkdocs_reads_differently = ctx.flavor == crate::config::MarkdownFlavor::MkDocs
         && (url.contains('\t')
             || title.is_some_and(|t| t.contains('\t'))
             || if !source.is_reference() && written.contains('\\') {
@@ -227,6 +235,7 @@ fn convert_to_first_readable(
                 mkdocs_inline_markup(ctx, url, facts.is_image)
                     || title.is_some_and(|t| mkdocs_inline_markup(ctx, t, facts.is_image))
             });
+    let preserve_target = title_has_code_lines || mkdocs_reads_differently;
     for target in target_styles(source, facts, cfg) {
         if preserve_target && source.is_reference() != target.is_reference() {
             continue;
@@ -237,7 +246,9 @@ fn convert_to_first_readable(
             }
             labels.reserve_unresolved(ctx);
         }
-        if matches!(target, Style::Inline | Style::UrlInline) && writes_kept_escape(ctx, url, title) {
+        if matches!(target, Style::Inline | Style::UrlInline)
+            && (facts.title_leaves_its_line || writes_kept_escape(ctx, url, title) || title_line_opens_a_block(title))
+        {
             continue;
         }
         // A target this link cannot take, such as a collapsed form whose label is
@@ -250,12 +261,14 @@ fn convert_to_first_readable(
             labels.roll_back();
             continue;
         }
-        // A new definition that needs escapes is withheld, and so is the label it took.
+        // A new definition that needs escapes, or whose title would open a block, is
+        // withheld, and so is the label it took.
         // So is one Python-Markdown would not match: it finds a label written with
         // other whitespace than single spaces between words under no reference.
         if let Some(def) = &new_ref
             && (def.label.len() > MAX_LABEL_BYTES
                 || writes_kept_escape(ctx, &def.url, def.title.as_deref())
+                || title_line_opens_a_block(def.title.as_deref())
                 || (ctx.flavor == crate::config::MarkdownFlavor::MkDocs
                     && !label_written_plainly(&format!("[{}]", def.label))))
         {
@@ -571,6 +584,18 @@ pub(super) fn plan(ctx: &LintContext, cfg: &MD054Config) -> FixPlan {
     // the link between an edit and the ref def it requires.
     let mut pending: Vec<(SpanEdit, Option<RefDefInsert>)> = Vec::new();
 
+    // Many links can share a line, so its text is looked at once. For a row without a
+    // pipe, the table index covers directives and JSX, the parser's tables footnotes.
+    let last_line = std::cell::Cell::new((0, false));
+    let ends_with_its_line = |line: usize, offset: usize| {
+        if last_line.get().0 != line {
+            let text = &content[ctx.line_content_byte_range(line)];
+            let ends = may_be_heading_or_table_row(text) || ctx.is_in_table_block(line);
+            last_line.set((line, ends));
+        }
+        last_line.get().1 || ctx.is_in_parsed_table(offset)
+    };
+
     for link in ctx.links() {
         let text_eq_url = super::link_text_matches_url(&link.text, &link.url);
         let Some(source) = Style::from_link_type(link.link_type, text_eq_url) else {
@@ -602,6 +627,8 @@ pub(super) fn plan(ctx: &LintContext, cfg: &MD054Config) -> FixPlan {
             autolink_safe: is_autolink_safe(&link.url) && flavor_links_autolink(ctx.flavor, &link.url),
             is_image: false,
             has_title: link.title.is_some(),
+            title_leaves_its_line: link.title.as_deref().is_some_and(|t| t.contains(['\n', '\r']))
+                && ends_with_its_line(link.line, link.byte_offset),
             definition_reads_alike: !link.is_reference
                 || resolves_alike(
                     link.reference_id.as_deref(),
@@ -646,6 +673,8 @@ pub(super) fn plan(ctx: &LintContext, cfg: &MD054Config) -> FixPlan {
             autolink_safe: is_autolink_safe(&image.url),
             is_image: true,
             has_title: image.title.is_some(),
+            title_leaves_its_line: image.title.as_deref().is_some_and(|t| t.contains(['\n', '\r']))
+                && ends_with_its_line(image.line, image.byte_offset),
             definition_reads_alike: !image.is_reference
                 || resolves_alike(
                     image.reference_id.as_deref(),
@@ -893,14 +922,49 @@ fn unreadable_as_definition(ctx: &LintContext, url: &str, title: Option<&str>) -
     }
 }
 
+/// Whether `line` can be an ATX heading or a table row, which end with their line. The
+/// text decides, in the containers of every flavor, so a paragraph line with a `|` or a
+/// lone `#` counts too. A quote marker and a footnote label need no space after them.
+fn may_be_heading_or_table_row(line: &str) -> bool {
+    line.contains('|')
+        || line
+            .split(|c: char| c.is_whitespace() || matches!(c, '>' | ':'))
+            .any(|word| !word.is_empty() && word.bytes().all(|b| b == b'#'))
+}
+
+/// Whether a line of `title` can end the paragraph or start a block when written anew.
+/// Its indentation, which can be all that made it paragraph text, is not part of the
+/// title. Inside a list, an ordered marker with any number starts an item.
+fn title_line_opens_a_block(title: Option<&str>) -> bool {
+    let is_ordered_item = |line: &str| {
+        let rest = line.trim_start_matches(|c: char| c.is_ascii_digit());
+        rest.len() < line.len()
+            && rest
+                .strip_prefix(['.', ')'])
+                .is_some_and(|text| text.is_empty() || text.starts_with([' ', '\t']))
+    };
+    // The parser also takes delimiter rows outside the GFM grammar, such as `--- : | ---`.
+    let may_be_delimiter_row =
+        |line: &str| line.contains('|') && line.bytes().all(|b| matches!(b, b'|' | b':' | b'-' | b' ' | b'\t'));
+    // As written, so that the last line has the quote that closes the title.
+    let written = format_title(title).replace("\r\n", "\n");
+    written.split(['\n', '\r']).skip(1).any(|line| {
+        let line = line.trim_matches([' ', '\t']);
+        line.is_empty() || is_ordered_item(line) || may_be_delimiter_row(line) || starts_block_construct(line)
+    })
+}
+
 /// Whether writing this destination and title anew, in an inline link or a
-/// definition, needs a backslash escape the flavor's reader keeps: Python-Markdown
-/// and kramdown keep `\&` in both, where CommonMark and Pandoc drop it.
+/// definition, needs a backslash escape its reader keeps: Python-Markdown and
+/// kramdown keep `\&` in both, where CommonMark and Pandoc drop it, and Hugo keeps
+/// it in the code of a `highlight` shortcode.
 fn writes_kept_escape(ctx: &LintContext, url: &str, title: Option<&str>) -> bool {
-    matches!(
+    (matches!(
         ctx.flavor,
         crate::config::MarkdownFlavor::MkDocs | crate::config::MarkdownFlavor::Kramdown
-    ) && (format_url_destination(url).is_some_and(|dest| dest.contains('\\')) || format_title(title).contains('\\'))
+    ) || has_highlight_tag(url)
+        || title.is_some_and(has_highlight_tag))
+        && (format_url_destination(url).is_some_and(|dest| dest.contains('\\')) || format_title(title).contains('\\'))
 }
 
 /// The label of the definition written in `source`, between its brackets.

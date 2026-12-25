@@ -1096,6 +1096,46 @@ impl CodeBlockUtils {
     }
 }
 
+/// The fence line prefix with each footnote label on it (`[^note]:` and the
+/// whitespace after it, at the given byte offsets) replaced by the four spaces a
+/// footnote definition's continuation lines are indented by.
+///
+/// A label is as wide as its name, but a footnote definition always continues
+/// at four columns, so its width on the fence line says nothing about the
+/// lines after it.
+pub(crate) fn continuation_of_footnote_labels(
+    fence_line_prefix: &str,
+    label_starts: impl Iterator<Item = usize>,
+) -> String {
+    let mut prefix = fence_line_prefix.to_string();
+    let mut label_starts: Vec<usize> = label_starts.collect();
+    label_starts.sort_unstable();
+    // Later labels first, so earlier offsets stay valid.
+    for start in label_starts.into_iter().rev() {
+        let Some(label_end) = footnote_label_end(&prefix[start..]) else {
+            continue;
+        };
+        let rest = &prefix[start + label_end..];
+        let end = start + label_end + rest.len() - rest.trim_start_matches([' ', '\t']).len();
+        prefix.replace_range(start..end, "    ");
+    }
+    prefix
+}
+
+/// The length of the `[^label]:` that `text` starts with.
+fn footnote_label_end(text: &str) -> Option<usize> {
+    let mut escaped = false;
+    for (i, c) in text.char_indices().skip(2) {
+        match c {
+            _ if escaped => escaped = false,
+            '\\' => escaped = true,
+            ']' => return text[i + 1..].starts_with(':').then_some(i + 2),
+            _ => {}
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     #[test]

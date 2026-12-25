@@ -115,6 +115,11 @@ pub struct MD048CodeFenceStyle {
 }
 
 impl MD048CodeFenceStyle {
+    /// Style required by the flavor before any document-specific detection.
+    pub fn required_style(flavor: MarkdownFlavor) -> Option<CodeFenceStyle> {
+        (flavor == MarkdownFlavor::MDG).then_some(CodeFenceStyle::Backtick)
+    }
+
     pub fn new(style: CodeFenceStyle) -> Self {
         Self {
             config: MD048Config { style },
@@ -137,9 +142,9 @@ impl MD048CodeFenceStyle {
     /// `consistent` resolves to backtick rather than to whichever marker
     /// happens to be more common, and an explicit `tilde` is not adopted.
     fn effective_target_style(&self, ctx: &crate::lint_context::LintContext) -> CodeFenceStyle {
-        if ctx.flavor == MarkdownFlavor::MDG {
+        if let Some(style) = Self::required_style(ctx.flavor) {
             self.warn_once_about_overridden_style();
-            return CodeFenceStyle::Backtick;
+            return style;
         }
 
         match self.config.style {
@@ -177,12 +182,13 @@ impl MD048CodeFenceStyle {
         let mut opening_fence_len = 0usize;
         let mut list_fence_end = None;
 
+        let lines = ctx.parser_lines();
         for filtered_line in ctx.filtered_lines().skip_front_matter() {
             let i = filtered_line.line_num - 1;
             if ambiguity_limit.is_some_and(|limit| ctx.lines[i].byte_offset >= limit) {
                 break;
             }
-            let line = filtered_line.content;
+            let line = lines[filtered_line.line_num - 1];
             if list_fence_end.is_some_and(|end| i > end) {
                 in_code_block = false;
                 list_fence_end = None;
@@ -332,7 +338,7 @@ impl Rule for MD048CodeFenceStyle {
 
         let target_style = self.effective_target_style(ctx);
 
-        let lines = ctx.raw_lines();
+        let lines = ctx.parser_lines();
         let mut in_code_block = false;
         let mut code_block_fence_char = '`';
         let mut code_block_fence_len = 0usize;
@@ -361,7 +367,7 @@ impl Rule for MD048CodeFenceStyle {
             if ambiguity_limit.is_some_and(|limit| ctx.lines[line_num].byte_offset >= limit) {
                 break;
             }
-            let line = filtered_line.content;
+            let line = lines[filtered_line.line_num - 1];
             if list_fence_end.is_some_and(|end| line_num > end) {
                 in_code_block = false;
                 list_fence_end = None;
@@ -404,6 +410,10 @@ impl Rule for MD048CodeFenceStyle {
             }
             let fence_char = marker.fence_char;
             let fence_len = marker.fence_len;
+            // The fence is found in what the parser reads, and rewritten in what the
+            // document says at the same offsets.
+            let line = ctx.lines[line_num].content(ctx.content);
+            let rest = &line[marker.fence_start + fence_len..];
 
             if !in_code_block {
                 in_code_block = true;
@@ -413,7 +423,7 @@ impl Rule for MD048CodeFenceStyle {
                 list_fence_end = native_list_fence_end(ctx, line_num, marker.fence_start);
                 // A backtick fence cannot contain any backtick in its info string.
                 let can_convert_block =
-                    !(fence_char == '~' && target_style == CodeFenceStyle::Backtick && marker.rest.contains('`'));
+                    !(fence_char == '~' && target_style == CodeFenceStyle::Backtick && rest.contains('`'));
                 let reported_before = warnings.len();
 
                 let needs_conversion = needs_fence_conversion(fence_char, target_style);
@@ -428,9 +438,8 @@ impl Rule for MD048CodeFenceStyle {
                     // Compute how many target_char characters the converted fence needs.
                     // Must be strictly greater than any inner bare fence of the target style.
                     let prefix = &line[..marker.fence_start];
-                    let info = marker.rest;
                     let max_inner = max_inner_fence_length_of_char(
-                        lines,
+                        &lines,
                         line_num,
                         fence_len,
                         fence_char,
@@ -440,7 +449,7 @@ impl Rule for MD048CodeFenceStyle {
                     converted_fence_len = fence_len.max(max_inner + 1);
                     needs_lengthening = false;
 
-                    let replacement = format!("{prefix}{}{info}", target_char.to_string().repeat(converted_fence_len));
+                    let replacement = format!("{prefix}{}{rest}", target_char.to_string().repeat(converted_fence_len));
 
                     let fence_start = marker.fence_start;
                     let fence_end = fence_start + fence_len;
@@ -477,9 +486,8 @@ impl Rule for MD048CodeFenceStyle {
                     // length, the outer fence cannot be distinguished from an inner
                     // closing fence and must be made longer.
                     let prefix = &line[..marker.fence_start];
-                    let info = marker.rest;
                     let max_inner = max_inner_fence_length_of_char(
-                        lines,
+                        &lines,
                         line_num,
                         fence_len,
                         fence_char,
@@ -491,7 +499,7 @@ impl Rule for MD048CodeFenceStyle {
                         needs_lengthening = true;
 
                         let replacement =
-                            format!("{prefix}{}{info}", fence_char.to_string().repeat(converted_fence_len));
+                            format!("{prefix}{}{rest}", fence_char.to_string().repeat(converted_fence_len));
 
                         let fence_start = marker.fence_start;
                         let fence_end = fence_start + fence_len;
@@ -544,7 +552,7 @@ impl Rule for MD048CodeFenceStyle {
                         let replacement = format!(
                             "{prefix}{}{}",
                             target_char.to_string().repeat(converted_fence_len),
-                            marker.rest
+                            rest
                         );
 
                         let fence_start = marker.fence_start;

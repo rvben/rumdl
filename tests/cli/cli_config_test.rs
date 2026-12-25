@@ -152,7 +152,7 @@ fn test_config_get_bare_rule_name_returns_all_keys() {
 #[test]
 fn test_config_get_bare_rule_name_shows_overridden_value() {
     let temp_dir = tempdir().unwrap();
-    fs::write(temp_dir.path().join(".rumdl.toml"), "[MD076]\nstyle = \"sublist\"\n").unwrap();
+    fs::write(temp_dir.path().join(".rumdl.toml"), "[MD076]\nstyle = \"loose\"\n").unwrap();
 
     let output = Command::new(rumdl_bin())
         .current_dir(temp_dir.path())
@@ -164,7 +164,7 @@ fn test_config_get_bare_rule_name_shows_overridden_value() {
     let stdout = String::from_utf8_lossy(&output.stdout);
 
     assert!(
-        stdout.contains("MD076.style") && stdout.contains("\"sublist\""),
+        stdout.contains("MD076.style = \"loose\""),
         "Should show overridden style value, got:\n{stdout}"
     );
     assert!(

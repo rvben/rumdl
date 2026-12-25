@@ -171,7 +171,7 @@ impl RumdlLanguageServer {
             None => std::collections::HashSet::new(),
         };
         if !ignored_for_file.is_empty() {
-            filtered_rules.retain(|rule| !ignored_for_file.contains(rule.name()));
+            filtered_rules.retain(|rule| !crate::config::ignores_rule(&ignored_for_file, rule.name()));
         }
 
         // Run rumdl linting with the configured flavor.
@@ -390,7 +390,7 @@ impl RumdlLanguageServer {
         if let Some(path) = super::match_path(uri) {
             let ignored = rumdl_config.get_ignored_rules_for_file(&path);
             if !ignored.is_empty() {
-                filtered_rules.retain(|rule| !ignored.contains(rule.name()));
+                filtered_rules.retain(|rule| !crate::config::ignores_rule(&ignored, rule.name()));
             }
         }
 
@@ -666,7 +666,7 @@ impl RumdlLanguageServer {
         if let Some(path) = super::match_path(uri) {
             let ignored = rumdl_config.get_ignored_rules_for_file(&path);
             if !ignored.is_empty() {
-                filtered_rules.retain(|rule| !ignored.contains(rule.name()));
+                filtered_rules.retain(|rule| !crate::config::ignores_rule(&ignored, rule.name()));
             }
         }
 

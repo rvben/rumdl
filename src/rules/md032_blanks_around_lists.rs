@@ -365,6 +365,10 @@ impl MD032BlanksAroundLists {
     ///
     /// Transparent elements (HTML comments, Quarto div markers) are skipped.
     fn find_following_content(ctx: &crate::lint_context::LintContext, after_line: usize) -> (usize, bool) {
+        // A blank line here would be a line of the highlighted code.
+        if ctx.line_ends_in_highlight(after_line - 1) {
+            return (0, false);
+        }
         let num_lines = ctx.lines.len();
         for line_num in (after_line + 1)..=num_lines {
             let idx = line_num - 1;

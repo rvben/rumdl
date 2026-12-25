@@ -76,7 +76,7 @@ impl RumdlLanguageServer {
     /// a closing fence, a fence inside another code block, and backticks in
     /// an indented code block do not.
     pub(super) fn detect_code_fence_language_position(text: &str, position: Position) -> Option<(u32, String)> {
-        use pulldown_cmark::{CodeBlockKind, Event, Parser, Tag};
+        use pulldown_cmark::{CodeBlockKind, Event, Tag};
 
         let line_num = position.line as usize;
         // Blocks are parsed after a leading byte order mark. The editor's first
@@ -97,12 +97,14 @@ impl RumdlLanguageServer {
 
         // Events arrive in document order: stop at the first one past this
         // line, so only a block starting on it counts.
-        let opens_block = Parser::new_ext(text, crate::utils::parser_options::rumdl_parser_options_for(text))
-            .into_offset_iter()
-            .take_while(|(_, range)| range.start <= line_end)
-            .any(|(event, range)| {
-                range.start >= line_start && matches!(event, Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(_))))
-            });
+        let opens_block = crate::utils::parser_options::document_events(
+            text,
+            crate::utils::parser_options::rumdl_parser_options_for(text),
+        )
+        .take_while(|(_, range)| range.start <= line_end)
+        .any(|(event, range)| {
+            range.start >= line_start && matches!(event, Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(_))))
+        });
         if !opens_block {
             return None;
         }

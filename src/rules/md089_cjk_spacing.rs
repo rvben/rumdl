@@ -379,6 +379,9 @@ fn collect_specials(ctx: &LintContext) -> Vec<Unit> {
     for span in ctx.source_code_spans() {
         push(span.byte_offset, span.byte_end, Kind::Opaque);
     }
+    for &(start, end) in ctx.highlight_spans() {
+        push(start, end, Kind::Wall);
+    }
     for span in ctx.math_spans().iter() {
         push(span.byte_offset, span.byte_end, Kind::Opaque);
     }

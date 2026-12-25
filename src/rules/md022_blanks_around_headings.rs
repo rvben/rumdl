@@ -947,11 +947,12 @@ impl MD022BlanksAroundHeadings {
                 let requirement_below = self.below_requirement(&gaps, i, heading_level);
                 // A heading that ends the document has nothing to separate
                 // from, and `check` asks for no blank line below it.
-                let needed_blanks_below = if next_content_line_idx.is_none() {
-                    0
-                } else {
-                    requirement_below.required_count().unwrap_or(0)
-                };
+                let needed_blanks_below =
+                    if next_content_line_idx.is_none() || ctx.line_ends_in_highlight(effective_end_idx) {
+                        0
+                    } else {
+                        requirement_below.required_count().unwrap_or(0)
+                    };
                 if blank_lines_below < needed_blanks_below {
                     let blank = blank_line_between(line, ctx.lines[effective_end_idx + 1].content(ctx.content));
                     for _ in 0..(needed_blanks_below - blank_lines_below) {
@@ -1121,6 +1122,11 @@ impl Rule for MD022BlanksAroundHeadings {
                 // If we've reached end of document (after skipping transparent elements), no blank needed
                 if next_non_blank_idx >= ctx.lines.len() {
                     // End of document - no blank line needed after heading
+                    continue;
+                }
+
+                // A blank line here would be a line of the highlighted code.
+                if ctx.line_ends_in_highlight(effective_last_line) {
                     continue;
                 }
 

@@ -4,6 +4,7 @@
 //! with timeout support and lazy tool availability checking.
 
 use super::config::ToolDefinition;
+use super::spawn::spawn;
 use super::wait;
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -435,7 +436,7 @@ impl ToolExecutor {
         cmd.stderr(Stdio::piped());
 
         // Spawn process
-        let mut child = cmd.spawn().map_err(|e| ExecutorError::IoError {
+        let mut child = spawn(&mut cmd).map_err(|e| ExecutorError::IoError {
             message: format!("Failed to spawn '{tool_name}': {e}"),
         })?;
 

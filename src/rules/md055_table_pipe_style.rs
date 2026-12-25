@@ -92,6 +92,11 @@ pub struct MD055TablePipeStyle {
 }
 
 impl MD055TablePipeStyle {
+    /// Style required by the flavor before any document-specific detection.
+    pub fn required_style(flavor: MarkdownFlavor) -> Option<&'static str> {
+        (flavor == MarkdownFlavor::MDG).then_some("leading_and_trailing")
+    }
+
     pub fn new(style: String) -> Self {
         Self {
             config: MD055Config { style },
@@ -115,9 +120,9 @@ impl MD055TablePipeStyle {
     /// to it rather than to whichever form happens to be more prevalent, and an
     /// explicit style that drops the leading pipe is not adopted.
     fn effective_configured_style(&self, ctx: &crate::lint_context::LintContext) -> &str {
-        if ctx.flavor == MarkdownFlavor::MDG {
+        if let Some(style) = Self::required_style(ctx.flavor) {
             self.warn_once_about_overridden_style();
-            return "leading_and_trailing";
+            return style;
         }
 
         match self.config.style.as_str() {
@@ -256,68 +261,31 @@ impl MD055TablePipeStyle {
         ctx: &crate::lint_context::LintContext,
     ) -> Option<String> {
         let flavor = ctx.flavor;
-        if table_block.inside_jsx(ctx) {
+        if table_block.list_context.is_some() || table_block.inside_jsx(ctx) {
+            // The row stays where it was written, which can be deeper than the
+            // item's content column: Python-Markdown needs four columns.
             let content = TableUtils::extract_table_row_content(line, table_block, table_line_index);
             let fixed = self.fix_table_content(trim_row(content), target_style, flavor)?;
-            let prefix = TableUtils::jsx_row_prefix(line, content);
+            let prefix = TableUtils::written_row_prefix(line, content);
             return Some(format!("{prefix}{fixed}"));
         }
-        // Extract blockquote prefix first
-        let (bq_prefix, after_bq) = TableUtils::extract_blockquote_prefix(line);
-
-        // Handle list context if present
-        if let Some(ref list_ctx) = table_block.list_context {
-            // The quote prefix swallows every space after the marker, so the optional
-            // space after `>` is the only part of it that is not already indentation.
-            let swallowed = (bq_prefix.len() - bq_prefix.trim_end_matches(' ').len()).saturating_sub(1);
-            if table_line_index == 0 {
-                // Header line: strip list prefix (handles both markers and indentation)
-                let stripped = after_bq
-                    .strip_prefix(&list_ctx.list_prefix)
-                    .unwrap_or_else(|| TableUtils::extract_list_prefix(after_bq).1);
-                let fixed_content = self.fix_table_content(trim_row(stripped), target_style, flavor)?;
-
-                // Restore prefixes: blockquote + list prefix + fixed content
-                let lp = &list_ctx.list_prefix;
-                let lp = if lp.trim_matches(' ').is_empty() {
-                    &lp[swallowed.min(lp.len())..]
-                } else {
-                    lp
-                };
-                Some(if bq_prefix.is_empty() && lp.is_empty() {
-                    fixed_content
-                } else {
-                    format!("{bq_prefix}{lp}{fixed_content}")
-                })
-            } else {
-                // Continuation lines: strip indentation, then restore it
-                let content_indent = list_ctx.content_indent;
-                let stripped = TableUtils::extract_table_row_content(line, table_block, table_line_index);
-                let fixed_content = self.fix_table_content(trim_row(stripped), target_style, flavor)?;
-
-                // Restore prefixes: blockquote + indentation + fixed content
-                let indent = " ".repeat(content_indent.saturating_sub(swallowed));
-                Some(format!("{bq_prefix}{indent}{fixed_content}"))
-            }
+        // No list context: the row keeps the quote and list markers it was written after
+        let prefix = TableUtils::row_prefix(line, header, table_block, table_line_index);
+        let after_bq = &line[prefix.len()..];
+        let fixed_content = self.fix_table_content(trim_row(after_bq), target_style, flavor)?;
+        // Gherkin recognizes a table row by its indent, so left-aligning one
+        // while restyling it would take the table out of the document that
+        // the restyle exists to preserve. MD060 still owns the indent's width.
+        let indent = if flavor == MarkdownFlavor::MDG {
+            &after_bq[..after_bq.len() - after_bq.trim_start_matches([' ', '\t']).len()]
         } else {
-            // No list context: the row keeps the quote and list markers it was written after
-            let prefix = TableUtils::row_prefix(line, header, table_block, table_line_index);
-            let after_bq = &line[prefix.len()..];
-            let fixed_content = self.fix_table_content(trim_row(after_bq), target_style, flavor)?;
-            // Gherkin recognizes a table row by its indent, so left-aligning one
-            // while restyling it would take the table out of the document that
-            // the restyle exists to preserve. MD060 still owns the indent's width.
-            let indent = if flavor == MarkdownFlavor::MDG {
-                &after_bq[..after_bq.len() - after_bq.trim_start_matches([' ', '\t']).len()]
-            } else {
-                ""
-            };
-            Some(if prefix.is_empty() && indent.is_empty() {
-                fixed_content
-            } else {
-                format!("{prefix}{indent}{fixed_content}")
-            })
-        }
+            ""
+        };
+        Some(if prefix.is_empty() && indent.is_empty() {
+            fixed_content
+        } else {
+            format!("{prefix}{indent}{fixed_content}")
+        })
     }
 
     /// Fix the table content (without any prefix handling).
@@ -520,7 +488,10 @@ impl Rule for MD055TablePipeStyle {
         let table_blocks = &ctx.table_blocks;
 
         // Process each table block
-        for table_block in table_blocks.iter().filter(|block| block.parser_confirmed) {
+        for table_block in table_blocks
+            .iter()
+            .filter(|block| block.parser_confirmed && !ctx.highlight_breaks_table(block))
+        {
             // First pass: determine the table's style for "consistent" mode
             // Count all rows to determine most prevalent style (prevalence-based approach)
             let table_style = if configured_style == "consistent" {

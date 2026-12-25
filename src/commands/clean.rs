@@ -1,18 +1,20 @@
 //! Handler for the `clean` command.
 
 use colored::*;
-use std::fs;
-use std::io;
-use std::path::Path;
 
 use rumdl_lib::config as rumdl_config;
 use rumdl_lib::exit_codes::exit;
 
 /// Handle the clean command: clear the lint cache.
-pub fn handle_clean(config_path: Option<&str>, no_config: bool, isolated: bool) {
-    let cache_dir = resolve_cache_directory(config_path, no_config, isolated);
+pub fn handle_clean(config_path: Option<&str>, isolated: bool, inline_overrides: &[toml::Table]) {
+    let cache_dir = match resolve_cache_directory(config_path, isolated, inline_overrides) {
+        Ok(cache_dir) => cache_dir,
+        Err(refusal) => {
+            eprintln!("{}: {refusal}", "Nothing cleaned".red().bold());
+            exit::tool_error();
+        }
+    };
 
-    // Check if cache directory exists
     if !cache_dir.exists() {
         println!(
             "{} {} ({})",
@@ -23,55 +25,65 @@ pub fn handle_clean(config_path: Option<&str>, no_config: bool, isolated: bool) 
         return;
     }
 
-    // Calculate cache stats before deletion
-    match calculate_directory_stats(&cache_dir) {
-        Ok((size, file_count)) => {
-            if size == 0 && file_count == 0 {
-                println!(
-                    "{} {} ({})",
-                    "Cache is empty at".yellow().bold(),
-                    cache_dir.display(),
-                    "nothing to clean".dimmed()
-                );
-                // Still remove the directory structure
-                let cache_instance = crate::cache::LintCache::new(cache_dir.clone(), true);
-                let _ = cache_instance.clear();
-                return;
-            }
-
-            // Create cache instance and clear
-            let cache_instance = crate::cache::LintCache::new(cache_dir.clone(), true);
-
-            match cache_instance.clear() {
-                Ok(()) => {
-                    println!("{} {}", "Cleared cache:".green().bold(), cache_dir.display());
-                    println!(
-                        "  {} {} {} {}",
-                        "Removed".dimmed(),
-                        format_size(size).cyan(),
-                        "across".dimmed(),
-                        format!("{file_count} {}", crate::formatter::noun(file_count, "file", "files")).cyan()
-                    );
-                }
-                Err(e) => {
-                    eprintln!("{}: {}", "Error clearing cache".red().bold(), e);
-                    eprintln!("  Cache location: {}", cache_dir.display());
-                    exit::tool_error();
-                }
-            }
-        }
+    let removed = match crate::cache::LintCache::new(cache_dir.clone(), true).clear() {
+        Ok(removed) => removed,
         Err(e) => {
-            eprintln!("{}: {}", "Error reading cache directory".red().bold(), e);
+            eprintln!("{}: {}", "Error clearing cache".red().bold(), e);
             eprintln!("  Cache location: {}", cache_dir.display());
             exit::tool_error();
         }
+    };
+
+    if removed.files == 0 {
+        println!(
+            "{} {} ({})",
+            "Cache is empty at".yellow().bold(),
+            cache_dir.display(),
+            "nothing to clean".dimmed()
+        );
+    } else {
+        println!("{} {}", "Cleared cache:".green().bold(), cache_dir.display());
+        println!(
+            "  {} {} {} {}",
+            "Removed".dimmed(),
+            format_size(removed.bytes).cyan(),
+            "across".dimmed(),
+            format!(
+                "{} {}",
+                removed.files,
+                crate::formatter::noun(removed.files, "file", "files")
+            )
+            .cyan()
+        );
+    }
+    if std::fs::read_dir(&cache_dir).is_ok_and(|mut entries| entries.next().is_some()) {
+        println!("  Kept the directory: it holds something not recognized as a cache file");
     }
 }
 
+/// Apply the inline `--config` values and return why any of them had no effect:
+/// a global value of the wrong type, or a name that is not an option.
+fn apply_overrides(sourced: &mut rumdl_config::SourcedConfig, inline_overrides: &[toml::Table]) -> Vec<String> {
+    let known_warnings = sourced.discovery_warnings.len();
+    let known_keys = sourced.unknown_keys.len();
+    crate::cli_config_override::apply_inline_overrides(sourced, inline_overrides);
+
+    let mut messages = sourced.discovery_warnings.split_off(known_warnings);
+    let mut unknown = rumdl_config::SourcedConfig::default();
+    unknown.unknown_keys = sourced.unknown_keys.split_off(known_keys);
+    let warnings = rumdl_config::validate_config_sourced(&unknown, rumdl_config::default_registry());
+    messages.extend(warnings.into_iter().map(|warning| warning.message));
+    messages
+}
+
 /// Resolve cache directory with same logic as check command
-fn resolve_cache_directory(config_path: Option<&str>, no_config: bool, isolated: bool) -> std::path::PathBuf {
+fn resolve_cache_directory(
+    config_path: Option<&str>,
+    isolated: bool,
+    inline_overrides: &[toml::Table],
+) -> Result<std::path::PathBuf, crate::cache::CacheDirRefusal> {
     // Load config to get cache_dir setting
-    let sourced = match rumdl_config::SourcedConfig::load_with_discovery(config_path, None, no_config || isolated) {
+    let mut sourced = match rumdl_config::SourcedConfig::load_with_discovery(config_path, None, isolated) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("{}: {}", "Config error".red().bold(), e);
@@ -79,38 +91,22 @@ fn resolve_cache_directory(config_path: Option<&str>, no_config: bool, isolated:
         }
     };
 
+    // Skipping an unusable value could empty a cache the user did not name.
+    let unusable = apply_overrides(&mut sourced, inline_overrides);
+    if !unusable.is_empty() {
+        for message in unusable {
+            eprintln!("{}: {message}", "Nothing cleaned".red().bold());
+        }
+        exit::tool_error();
+    }
+
     // `clean` has no --cache-dir flag, so the CLI source is always absent.
     crate::cache::resolve_cache_dir(
         None,
-        sourced.global.cache_dir.as_ref().map(|sv| sv.value.as_str()),
+        sourced.global.cache_dir.as_ref(),
         sourced.project_root.as_deref(),
         config_path.is_some(),
     )
-}
-
-/// Calculate total size and count of files in a directory recursively
-fn calculate_directory_stats(path: &Path) -> io::Result<(u64, usize)> {
-    let mut total_size = 0u64;
-    let mut file_count = 0usize;
-
-    fn visit_dir(path: &Path, total_size: &mut u64, file_count: &mut usize) -> io::Result<()> {
-        if path.is_dir() {
-            for entry in fs::read_dir(path)? {
-                let entry = entry?;
-                let path = entry.path();
-                if path.is_dir() {
-                    visit_dir(&path, total_size, file_count)?;
-                } else if let Ok(metadata) = entry.metadata() {
-                    *total_size += metadata.len();
-                    *file_count += 1;
-                }
-            }
-        }
-        Ok(())
-    }
-
-    visit_dir(path, &mut total_size, &mut file_count)?;
-    Ok((total_size, file_count))
 }
 
 /// Format bytes into human-readable size
@@ -134,64 +130,6 @@ fn format_size(bytes: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tempfile::TempDir;
-
-    #[test]
-    fn test_calculate_directory_stats_empty() {
-        let temp_dir = TempDir::new().unwrap();
-        let (size, count) = calculate_directory_stats(temp_dir.path()).unwrap();
-        assert_eq!(size, 0);
-        assert_eq!(count, 0);
-    }
-
-    #[test]
-    fn test_calculate_directory_stats_with_files() {
-        let temp_dir = TempDir::new().unwrap();
-
-        // Create some test files
-        fs::write(temp_dir.path().join("file1.txt"), "hello").unwrap();
-        fs::write(temp_dir.path().join("file2.txt"), "world!").unwrap();
-
-        let (size, count) = calculate_directory_stats(temp_dir.path()).unwrap();
-        assert_eq!(size, 11); // "hello" (5) + "world!" (6)
-        assert_eq!(count, 2);
-    }
-
-    #[test]
-    fn test_calculate_directory_stats_nested() {
-        let temp_dir = TempDir::new().unwrap();
-
-        // Create nested directories
-        let nested = temp_dir.path().join("nested");
-        fs::create_dir(&nested).unwrap();
-
-        fs::write(temp_dir.path().join("file1.txt"), "abc").unwrap();
-        fs::write(nested.join("file2.txt"), "defgh").unwrap();
-
-        let (size, count) = calculate_directory_stats(temp_dir.path()).unwrap();
-        assert_eq!(size, 8); // "abc" (3) + "defgh" (5)
-        assert_eq!(count, 2);
-    }
-
-    #[test]
-    fn test_calculate_directory_stats_deeply_nested() {
-        let temp_dir = TempDir::new().unwrap();
-
-        // Create deeply nested structure
-        let level1 = temp_dir.path().join("level1");
-        let level2 = level1.join("level2");
-        let level3 = level2.join("level3");
-        fs::create_dir_all(&level3).unwrap();
-
-        fs::write(temp_dir.path().join("root.txt"), "1").unwrap();
-        fs::write(level1.join("l1.txt"), "12").unwrap();
-        fs::write(level2.join("l2.txt"), "123").unwrap();
-        fs::write(level3.join("l3.txt"), "1234").unwrap();
-
-        let (size, count) = calculate_directory_stats(temp_dir.path()).unwrap();
-        assert_eq!(size, 10); // 1 + 2 + 3 + 4
-        assert_eq!(count, 4);
-    }
 
     #[test]
     fn test_format_size_bytes() {

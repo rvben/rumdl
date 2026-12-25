@@ -62,5 +62,6 @@ mod no_space_atx_is_paragraph_issue_905_test;
 mod ordered_list_continuation_cascade_test;
 mod regression_prevention_tests;
 mod shortcode_tags_issue_798_test;
+mod tab_after_closing_fence_test;
 mod test_lint_context_flow;
 mod test_underscore_edge_cases;

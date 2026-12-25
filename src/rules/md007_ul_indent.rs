@@ -1,6 +1,7 @@
 /// Rule MD007: Unordered list indentation
 ///
 /// See [docs/md007.md](../../docs/md007.md) for full documentation, configuration, and examples.
+use crate::lint_context::JsxElement;
 use crate::rule::{LintError, LintResult, LintWarning, Rule, RuleCategory, Severity};
 use crate::utils::list_fix_guard::{Allowed, drop_structure_changing_fixes, protect_literal_code};
 use crate::utils::list_indent_shift::{Nesting, move_owned_lines};
@@ -61,7 +62,7 @@ impl MD007ULIndent {
 
     /// The config a MkDocs file is checked with: Python-Markdown nests list content
     /// only at 4-space steps, so the indent is at least 4 and the style is fixed.
-    fn mkdocs_config(mut config: MD007Config) -> MD007Config {
+    pub fn mkdocs_config(mut config: MD007Config) -> MD007Config {
         if config.indent.get() < 4 {
             config.indent = crate::types::IndentSize::from_const(4);
         }
@@ -218,12 +219,17 @@ impl MD007ULIndent {
         list_stack: &mut Vec<OpenItem>,
         line_bq_depth: usize,
     ) {
+        // JSX tags and expressions can hold or precede the children of an item, so
+        // which items they close is judged by the layout as written.
+        let as_written = line_info.is_mdx_flow;
         while let Some(&OpenItem {
             content_col,
+            source_content_col,
             bq_depth: item_bq_depth,
             ..
         }) = list_stack.last()
         {
+            let content_col = if as_written { source_content_col } else { content_col };
             let closed = match item_bq_depth.cmp(&line_bq_depth) {
                 // The line has exited a deeper blockquote the item lived in.
                 std::cmp::Ordering::Greater => true,
@@ -353,7 +359,14 @@ impl Rule for MD007ULIndent {
 
         let mut warnings = Vec::new();
         let mut list_stack: Vec<OpenItem> = Vec::new();
-        let mut in_jsx_list = false;
+        // The JSX element the line is in, and the items open around each element
+        // that is open. The lists of an element are its own: the items around it are
+        // not their parents, and are open again after it.
+        let mut jsx_element = None;
+        let mut around_jsx: Vec<(Option<JsxElement>, Vec<OpenItem>)> = Vec::new();
+        let jsx_depth = |element: Option<JsxElement>| element.map_or(0, |element| element.depth);
+        // Whether an element closed since the last list item.
+        let mut after_jsx = false;
 
         // Line of each re-indented item -> (its warning, how far its content moves).
         let mut moves = HashMap::new();
@@ -361,6 +374,25 @@ impl Rule for MD007ULIndent {
         let mut separate_moves = HashMap::new();
 
         for (line_idx, line_info) in ctx.lines.iter().enumerate() {
+            if line_info.jsx_element != jsx_element {
+                let items = std::mem::take(&mut list_stack);
+                let depth = jsx_depth(line_info.jsx_element);
+                if depth > jsx_depth(jsx_element) {
+                    around_jsx.push((jsx_element, items));
+                } else {
+                    // Elements at this depth or deeper have closed, but for the line's own.
+                    while around_jsx
+                        .pop_if(|(element, _)| *element != line_info.jsx_element && jsx_depth(*element) >= depth)
+                        .is_some()
+                    {}
+                    if let Some((_, items)) = around_jsx.pop_if(|(element, _)| *element == line_info.jsx_element) {
+                        list_stack = items;
+                    }
+                    after_jsx = true;
+                }
+                jsx_element = line_info.jsx_element;
+            }
+
             let parsed_list_item = ctx.list_item_on_line(line_idx + 1);
             // Skip if this line is in a code block, front matter, or mkdocstrings
             let is_skipped_region = |info: &crate::lint_context::LineInfo| {
@@ -481,6 +513,11 @@ impl Rule for MD007ULIndent {
                 // Determine blockquote depth for this line
                 let bq_depth = line_info.blockquote.as_ref().map_or(0, |bq| bq.nesting_level);
 
+                // The first item of a list in a JSX element has no parent there.
+                if ctx.jsx_list_root(line_idx + 1) == Some(line_idx + 1) {
+                    list_stack.retain(|item| item.bq_depth != bq_depth);
+                }
+
                 // Clean up stack - remove items at same or deeper indentation,
                 // but only consider items at the same blockquote depth
                 // Column of the first bullet of the list the item left last belongs to,
@@ -521,6 +558,16 @@ impl Rule for MD007ULIndent {
                         list_stack.pop();
                     } else {
                         break;
+                    }
+                }
+
+                // After an element, a marker left of an open item's content is not in
+                // that item: its list follows it.
+                if std::mem::take(&mut after_jsx) {
+                    while list_stack.last().is_some_and(|top| {
+                        top.bq_depth == bq_depth && top.regular && top.source_content_col > visual_marker_column
+                    }) {
+                        list_stack.pop();
                     }
                 }
 
@@ -583,14 +630,6 @@ impl Rule for MD007ULIndent {
                 let explicit_fixed =
                     self.config.style_explicit && self.config.style == md007_config::IndentStyle::Fixed;
                 let bullet_regular = Self::is_regular_item(line_info.content(ctx.content), list_item);
-                // A list inside a JSX element is its own list: the items before the
-                // element are not its parents, and the items of the element are not the
-                // parents of a list after it.
-                let jsx_root = ctx.jsx_list_root(line_idx + 1);
-                if jsx_root == Some(line_idx + 1) || (jsx_root.is_none() && in_jsx_list) {
-                    list_stack.retain(|item| item.bq_depth != bq_depth);
-                }
-                in_jsx_list = jsx_root.is_some();
                 // Content column of the nearest ordered item this bullet sits left of.
                 let mut popped_ordered_content_col = None;
                 if ctx.flavor != crate::config::MarkdownFlavor::MkDocs {
@@ -1018,7 +1057,7 @@ impl Rule for MD007ULIndent {
                 // Lazy continuation only extends an OPEN paragraph. The previous line
                 // must itself be paragraph text (or a list-item line whose paragraph the
                 // current line continues), not a closed block such as a fenced code
-                // block, heading, thematic break, HTML block/comment, or div marker.
+                // block, heading, thematic break, HTML block/comment, div marker or JSX tag.
                 // After such a block, an unindented line starts a new paragraph and
                 // closes the list instead of lazily continuing it.
                 let prev_is_open_paragraph = prev_line.is_some_and(|p| {
@@ -1029,6 +1068,8 @@ impl Rule for MD007ULIndent {
                         && !p.in_html_block
                         && !p.in_html_comment
                         && !p.is_div_marker
+                        && !p.is_mdx_flow
+                        && p.jsx_element == line_info.jsx_element
                 });
                 let is_lazy_paragraph_continuation = !prev_blank
                     && prev_is_open_paragraph
@@ -1039,7 +1080,8 @@ impl Rule for MD007ULIndent {
                     && !line_info.in_code_block
                     && !line_info.in_html_block
                     && !line_info.in_html_comment
-                    && !line_info.is_div_marker;
+                    && !line_info.is_div_marker
+                    && !ctx.is_jsx_flow_line(line_idx);
                 if is_lazy_paragraph_continuation {
                     // Lazy continuation: the list stays open, leave the stack intact.
                     continue;

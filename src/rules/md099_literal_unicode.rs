@@ -4,8 +4,8 @@ use crate::config::MarkdownFlavor;
 use crate::lint_context::LintContext;
 use crate::rule::{Fix, FixCapability, LintError, LintResult, LintWarning, Rule, RuleCategory, Severity};
 use crate::rule_config_serde::RuleConfig;
-use crate::utils::parser_options::rumdl_parser_options_for;
-use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+use crate::utils::parser_options::{document_events, rumdl_parser_options_for};
+use pulldown_cmark::{Event, Options, Tag, TagEnd};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::sync::LazyLock;
@@ -71,7 +71,7 @@ fn visible_character(decoded: &str) -> Option<char> {
 /// reading a character reference can produce several adjacent text events.
 fn rendered(content: &str, options: Options) -> String {
     let mut html = String::new();
-    pulldown_cmark::html::push_html(&mut html, Parser::new_ext(content, options));
+    pulldown_cmark::html::push_html(&mut html, document_events(content, options).map(|(event, _)| event));
     html
 }
 
@@ -120,7 +120,7 @@ impl Rule for MD099LiteralUnicode {
         }
         let mut in_code = false;
         let options = rumdl_parser_options_for(content);
-        for (event, span) in Parser::new_ext(content, options).into_offset_iter() {
+        for (event, span) in document_events(ctx.parser_input(), options) {
             match event {
                 Event::Start(Tag::CodeBlock(_)) => in_code = true,
                 Event::End(TagEnd::CodeBlock) => in_code = false,

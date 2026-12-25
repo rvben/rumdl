@@ -30,6 +30,15 @@ fn find_char_boundary(s: &str, byte_idx: usize) -> usize {
     pos
 }
 
+/// Convert a byte offset in `line` to a visual column, expanding tabs to 4-column CommonMark stops.
+#[inline]
+pub(crate) fn visual_column_at_byte(line: &str, byte_offset: usize) -> usize {
+    let prefix = &line[..byte_offset.min(line.len())];
+    prefix
+        .chars()
+        .fold(0, |col, c| if c == '\t' { (col / 4 + 1) * 4 } else { col + 1 })
+}
+
 /// Convert a byte index within a line into a 1-indexed character column.
 ///
 /// rumdl reports diagnostic columns as character offsets, not byte offsets, so

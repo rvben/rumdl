@@ -3,6 +3,7 @@
 use crate::output::OutputFormatter;
 use crate::rule::{LintWarning, Severity};
 use serde_json::{Value, json};
+use std::collections::HashSet;
 
 /// GitLab Code Quality formatter
 /// Outputs in GitLab's code quality JSON format
@@ -22,22 +23,36 @@ impl GitLabFormatter {
 
 impl OutputFormatter for GitLabFormatter {
     fn format_warnings(&self, warnings: &[LintWarning], file_path: &str) -> String {
-        let issues: Vec<Value> = warnings
-            .iter()
-            .map(|warning| code_quality_issue(warning, file_path))
-            .collect();
-        serde_json::to_string_pretty(&issues).unwrap_or_else(|_| "[]".to_string())
+        report(warnings.iter().map(|warning| (file_path, warning)))
     }
 }
 
 /// Format all warnings as GitLab Code Quality report
 pub fn format_gitlab_report(all_warnings: &[(String, Vec<LintWarning>)]) -> String {
-    let issues: Vec<Value> = all_warnings
-        .iter()
-        .flat_map(|(file_path, warnings)| {
-            warnings
-                .iter()
-                .map(move |warning| code_quality_issue(warning, file_path))
+    report(
+        all_warnings
+            .iter()
+            .flat_map(|(file_path, warnings)| warnings.iter().map(move |warning| (file_path.as_str(), warning))),
+    )
+}
+
+/// Serialize the issues of one report. GitLab identifies an issue by its
+/// fingerprint, and a rule can report more than one problem at the same position
+/// (MD022 for the blank lines above and below a heading), so every repeat of a
+/// fingerprint gets its ordinal appended.
+fn report<'a>(warnings: impl Iterator<Item = (&'a str, &'a LintWarning)>) -> String {
+    let mut seen: HashSet<String> = HashSet::new();
+    let issues: Vec<Value> = warnings
+        .map(|(file_path, warning)| {
+            let rule_name = warning.rule_name.as_deref().unwrap_or("unknown");
+            let position = format!("{file_path}-{}-{}-{rule_name}", warning.line, warning.column);
+            let mut fingerprint = position.clone();
+            let mut ordinal = 1;
+            while !seen.insert(fingerprint.clone()) {
+                ordinal += 1;
+                fingerprint = format!("{position}-{ordinal}");
+            }
+            code_quality_issue(warning, file_path, rule_name, &fingerprint)
         })
         .collect();
     serde_json::to_string_pretty(&issues).unwrap_or_else(|_| "[]".to_string())
@@ -46,8 +61,7 @@ pub fn format_gitlab_report(all_warnings: &[(String, Vec<LintWarning>)]) -> Stri
 /// Build one Code Quality issue. GitLab's severity scale is `info`, `minor`,
 /// `major`, `critical`, `blocker`; errors map to `major` so they rank above
 /// warnings in the merge request widget.
-fn code_quality_issue(warning: &LintWarning, file_path: &str) -> Value {
-    let rule_name = warning.rule_name.as_deref().unwrap_or("unknown");
+fn code_quality_issue(warning: &LintWarning, file_path: &str, rule_name: &str, fingerprint: &str) -> Value {
     let severity = match warning.severity {
         Severity::Error => "major",
         Severity::Warning => "minor",
@@ -57,7 +71,7 @@ fn code_quality_issue(warning: &LintWarning, file_path: &str) -> Value {
     json!({
         "description": warning.message,
         "check_name": rule_name,
-        "fingerprint": format!("{}-{}-{}-{}", file_path, warning.line, warning.column, rule_name),
+        "fingerprint": fingerprint,
         "severity": severity,
         "location": {
             "path": file_path,
@@ -318,6 +332,71 @@ mod tests {
         assert_ne!(issues[0]["fingerprint"], issues[1]["fingerprint"]);
         assert_eq!(issues[0]["fingerprint"], "test.md-10-5-MD001");
         assert_eq!(issues[1]["fingerprint"], "test.md-10-5-MD002");
+    }
+
+    #[test]
+    fn test_repeated_position_gets_distinct_fingerprints() {
+        let warning = |message: &str| LintWarning {
+            line: 3,
+            column: 1,
+            end_line: 3,
+            end_column: 5,
+            rule_name: Some("MD022".to_string()),
+            message: message.to_string(),
+            severity: Severity::Warning,
+            fix: None,
+        };
+        let warnings = vec![warning("above"), warning("below"), warning("other")];
+
+        let per_file: Vec<Value> =
+            serde_json::from_str(&GitLabFormatter::new().format_warnings(&warnings, "a.md")).unwrap();
+        let report: Vec<Value> = serde_json::from_str(&format_gitlab_report(&[
+            ("a.md".to_string(), warnings.clone()),
+            ("b.md".to_string(), warnings),
+        ]))
+        .unwrap();
+        let fingerprints = |issues: &[Value]| -> Vec<String> {
+            issues
+                .iter()
+                .map(|i| i["fingerprint"].as_str().unwrap().into())
+                .collect()
+        };
+        assert_eq!(
+            fingerprints(&per_file),
+            ["a.md-3-1-MD022", "a.md-3-1-MD022-2", "a.md-3-1-MD022-3"]
+        );
+        assert_eq!(
+            fingerprints(&report),
+            [
+                "a.md-3-1-MD022",
+                "a.md-3-1-MD022-2",
+                "a.md-3-1-MD022-3",
+                "b.md-3-1-MD022",
+                "b.md-3-1-MD022-2",
+                "b.md-3-1-MD022-3"
+            ]
+        );
+    }
+
+    #[test]
+    fn test_ordinal_does_not_repeat_another_rules_fingerprint() {
+        let warning = |rule: &str| LintWarning {
+            line: 3,
+            column: 1,
+            end_line: 3,
+            end_column: 5,
+            rule_name: Some(rule.to_string()),
+            message: "message".to_string(),
+            severity: Severity::Warning,
+            fix: None,
+        };
+        // A code block tool is reported under its configured name.
+        for rules in [["demo", "demo", "demo-2"], ["demo-2", "demo", "demo"]] {
+            let output = GitLabFormatter::new().format_warnings(&rules.map(warning), "a.md");
+            let issues: Vec<Value> = serde_json::from_str(&output).unwrap();
+            let fingerprints: HashSet<&str> = issues.iter().map(|i| i["fingerprint"].as_str().unwrap()).collect();
+            assert_eq!(fingerprints.len(), rules.len(), "{output}");
+        }
     }
 
     #[test]

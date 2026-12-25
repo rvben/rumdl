@@ -3,9 +3,9 @@ use crate::config::MarkdownFlavor;
 use crate::utils::code_block_utils::CodeBlockUtils;
 use crate::utils::mkdocs_admonitions;
 use crate::utils::mkdocs_tabs;
-use crate::utils::parser_options::rumdl_parser_options_for;
+use crate::utils::parser_options::{document_events, rumdl_parser_options_for};
 use crate::utils::regex_cache::URL_SIMPLE_REGEX;
-use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{Event, Options, Tag, TagEnd};
 use regex::Regex;
 use std::sync::LazyLock;
 
@@ -252,7 +252,7 @@ pub(super) fn container_inlines(
         // drops excess cells, so retain code in those cells independently.
         let table = mkdocs && source.contains('|') && source.contains("](");
         if table && source.contains('`') {
-            for (event, range) in Parser::new(source).into_offset_iter() {
+            for (event, range) in document_events(source, Options::empty()) {
                 if matches!(event, Event::Code(_)) {
                     add_code(&range);
                 }
@@ -264,7 +264,7 @@ pub(super) fn container_inlines(
             Options::empty()
         };
         let mut child_end = 0;
-        for (event, range) in Parser::new_ext(source, options).into_offset_iter() {
+        for (event, range) in document_events(source, options) {
             if !table && matches!(event, Event::Code(_)) {
                 add_code(&range);
             } else if mkdocs
@@ -456,7 +456,10 @@ pub(super) fn build_code_spans_from_ranges(
 }
 
 /// Parse all math spans (inline $...$ and display $$...$$) using pulldown-cmark
-pub(super) fn parse_math_spans(content: &str, lines: &[LineInfo]) -> Vec<MathSpan> {
+///
+/// `content` is `source` with the code a parser must not read masked, at the same
+/// byte offsets. Columns count the characters of `source`.
+pub(super) fn parse_math_spans(source: &str, content: &str, lines: &[LineInfo]) -> Vec<MathSpan> {
     let mut math_spans = Vec::new();
 
     // Quick check - if no $ signs, no math spans
@@ -467,9 +470,9 @@ pub(super) fn parse_math_spans(content: &str, lines: &[LineInfo]) -> Vec<MathSpa
     // Use pulldown-cmark with ENABLE_MATH option
     let mut options = Options::empty();
     options.insert(Options::ENABLE_MATH);
-    let parser = Parser::new_ext(content, options).into_offset_iter();
+    let parser = document_events(content, options);
 
-    let mut positions = SourcePositions::new(content, lines);
+    let mut positions = SourcePositions::new(source, lines);
     for (event, range) in parser {
         let (is_display, math_content) = match &event {
             Event::InlineMath(text) => (false, text.as_ref()),
@@ -518,7 +521,11 @@ pub(super) fn parse_math_spans(content: &str, lines: &[LineInfo]) -> Vec<MathSpa
 /// only under JSX-supporting flavors) are split out rather than dropped, so that
 /// HTML-specific rules keep ignoring them while rules that must look inside a
 /// component's opening tag (e.g. MD034 attribute URLs) can still consult them.
+///
+/// `content` is `source` with the code a parser must not read masked, at the same
+/// byte offsets. Columns count the characters of `source`.
 pub(super) fn parse_html_tags(
+    source: &str,
     content: &str,
     lines: &[LineInfo],
     code_blocks: &[(usize, usize)],
@@ -540,7 +547,7 @@ pub(super) fn parse_html_tags(
     let mut jsx_component_tags = Vec::new();
     let mut search_pos = 0;
     let mut next_gt = None;
-    let mut positions = SourcePositions::new(content, lines);
+    let mut positions = SourcePositions::new(source, lines);
 
     // Find each '<' and run the regex from that position instead of scanning full content
     while search_pos < content_len {
@@ -758,13 +765,13 @@ pub(super) fn detect_lazy_continuation_lines(
     use crate::utils::blockquote::effective_indent_in_blockquote;
 
     let mut lazy_lines = Vec::new();
-    let parser = Parser::new_ext(content, rumdl_parser_options_for(content));
+    let parser = document_events(content, rumdl_parser_options_for(content));
 
     // Stack of (expected_indent_within_context, blockquote_level) for nested items
     let mut item_stack: Vec<(usize, usize)> = vec![];
     let mut after_soft_break = false;
 
-    for (event, range) in parser.into_offset_iter() {
+    for (event, range) in parser {
         match event {
             Event::Start(Tag::Item) => {
                 let line_num = byte_to_line(line_offsets, range.start);
@@ -943,7 +950,7 @@ mod column_tests {
             let prefix = "é日本🙂\t".repeat(80);
             let content = format!("{prefix}$x + y$ {prefix}$z$\n\n$$\n{prefix}x + y\n$$\n").replace('\n', newline);
             let ctx = LintContext::new(&content, MarkdownFlavor::Standard, None);
-            let spans = parse_math_spans(&content, &ctx.lines);
+            let spans = parse_math_spans(&content, &content, &ctx.lines);
             assert_eq!(spans.len(), 3);
             assert_eq!(spans[0].content, "x + y");
             assert!(!spans[0].is_display);
@@ -970,7 +977,7 @@ mod column_tests {
                 .replace('\n', newline);
             for flavor in crate::format_proof::ALL_FLAVORS {
                 let ctx = LintContext::new(&content, flavor, None);
-                let (tags, jsx) = parse_html_tags(&content, &ctx.lines, &[], flavor);
+                let (tags, jsx) = parse_html_tags(&content, &content, &ctx.lines, &[], flavor);
                 assert_eq!(tags.len() + jsx.len(), 3, "{flavor:?}");
                 assert_eq!(jsx.len(), usize::from(flavor.supports_jsx()));
                 assert_eq!(tags[0].tag_name, "span");

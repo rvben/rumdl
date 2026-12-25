@@ -6,7 +6,7 @@ use rayon::prelude::*;
 use rumdl_lib::doc_comment_lint::is_rust_source;
 use rumdl_lib::output::{OutputFormat, OutputWriter};
 use rumdl_lib::rule::{LintWarning, Severity};
-use rumdl_lib::rules::{LinkResolution, LinkResolver};
+use rumdl_lib::rules::{LinkResolution, LinkResolver, begin_resolution_scope};
 use rumdl_lib::workspace_index::{FileIndex, WorkspaceIndex, link_target_candidates, workspace_key};
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Read};
@@ -273,6 +273,10 @@ pub fn process_stdin_batch(ctx: &CheckRunContext<'_>, output_format: OutputForma
         })
         .collect();
     let mut config_warning = resolved.config_warning
+        | crate::resolution::report_cancelled_extend_enable(
+            resolved.groups.iter().map(|group| &group.config),
+            ctx.args,
+        )
         | crate::resolution::report_site_config_problems_for(
             resolved_paths
                 .iter()
@@ -465,6 +469,7 @@ pub fn process_stdin_batch(ctx: &CheckRunContext<'_>, output_format: OutputForma
         let resolver = resolvers
             .entry(document.group_index)
             .or_insert_with(|| LinkResolver::from_config(&resolved.groups[document.group_index].config));
+        let _resolution_scope = begin_resolution_scope();
         let document_links = resolver.for_document(&document.normalized_path);
         let follow_comment_links =
             rumdl_lib::rules::md051_link_fragments::reads_comment_links(&resolved.groups[document.group_index].config);

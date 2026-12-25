@@ -342,6 +342,18 @@ pub fn clear_screen() {
     let _ = io::stdout().flush();
 }
 
+/// Prints what is wrong with the loaded config. Clearing the screen erases it, so
+/// every run prints it again after that.
+fn report_config_warnings(sourced: &rumdl_config::SourcedConfig<rumdl_config::ConfigValidated>, silent: bool) {
+    if silent {
+        return;
+    }
+    let validation = sourced.validation_warnings.iter().map(|warning| &warning.message);
+    for message in sourced.discovery_warnings.iter().chain(validation) {
+        eprintln!("{} {message}", rumdl_lib::utils::warning_label("config warning"));
+    }
+}
+
 /// Run the linter in watch mode, re-running on file changes
 pub fn run_watch_mode(
     args: &crate::CheckArgs,
@@ -366,11 +378,6 @@ pub fn run_watch_mode(
     // Validate configuration
     let registry = rumdl_config::default_registry();
     let validation_warnings = rumdl_config::validate_config_sourced(&sourced, registry);
-    if !validation_warnings.is_empty() && !args.silent {
-        for warn in &validation_warnings {
-            eprintln!("{} {}", rumdl_lib::utils::warning_label("config warning"), warn.message);
-        }
-    }
 
     // Extract project_root before converting to Config (for exclude pattern resolution)
     let mut project_root = sourced.project_root.clone();
@@ -444,6 +451,7 @@ pub fn run_watch_mode(
     println!("[{}] {}...", timestamp, "Starting linter in watch mode".green().bold());
     println!("{}", "Press Ctrl-C to exit".cyan());
     println!();
+    report_config_warnings(&validated, args.silent);
 
     let explicit_config = global_config_path.is_some();
     let outcome = perform_check_run(&CheckRunContext {
@@ -534,11 +542,6 @@ pub fn run_watch_mode(
 
                             // Re-validate configuration
                             let validation_warnings = rumdl_config::validate_config_sourced(&sourced, registry);
-                            if !validation_warnings.is_empty() && !args.silent {
-                                for warn in &validation_warnings {
-                                    eprintln!("{} {}", rumdl_lib::utils::warning_label("config warning"), warn.message);
-                                }
-                            }
 
                             // Update project_root from reloaded config
                             project_root = sourced.project_root.clone();
@@ -567,6 +570,7 @@ pub fn run_watch_mode(
                         clear_screen();
                         print!("{header}");
                         let _ = io::stdout().flush();
+                        report_config_warnings(&validated, args.silent);
 
                         // Re-run the check
                         let grouping_root = project_root

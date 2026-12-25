@@ -96,12 +96,10 @@ impl Regions {
         if ctx.flavor == MarkdownFlavor::Standard || !ctx.footnote_lines.is_empty() || ctx.likely_has_blockquotes() {
             let mut items = Vec::new();
             let mut ordinal = 0;
-            for (event, range) in pulldown_cmark::Parser::new_ext(
-                ctx.content,
+            for (event, range) in crate::utils::parser_options::document_events(
+                ctx.parser_input(),
                 crate::utils::parser_options::rumdl_parser_options_for(ctx.content),
-            )
-            .into_offset_iter()
-            {
+            ) {
                 match event {
                     // A quote can start with an item whose body is a heading
                     // or raw HTML. The marker line remains visible to list
@@ -550,26 +548,18 @@ fn mark_literals(
     }
 }
 
-/// Hugo passes the body of a paired highlight shortcode to its code
-/// renderer. Both delimiter styles can contain literal Markdown examples.
+/// Keep the lines of a paired highlight shortcode, its tags included. Both
+/// delimiter styles can contain literal Markdown examples.
 fn mark_highlights(ctx: &LintContext, keep: &mut [bool]) {
-    let mut stack = Vec::new();
-    let mut matched = Vec::new();
-    for &(start, end) in ctx.shortcode_ranges() {
-        let tag = &ctx.content[start..end];
-        let delimiter = tag.as_bytes()[2];
-        let body = tag[3..tag.len() - 3].trim();
-        if body == "/highlight" {
-            if let Some(&(marker, first)) = stack.last()
-                && marker == delimiter
-            {
-                stack.pop();
-                matched.push((first, ctx.line_number_at_offset(end - 1) - 1));
-            }
-        } else if body.split_whitespace().next() == Some("highlight") && !body.ends_with('/') {
-            stack.push((delimiter, ctx.line_number_at_offset(start) - 1));
-        }
-    }
+    let matched = crate::utils::shortcode_utils::active_highlights(ctx.content, |_| false)
+        .into_iter()
+        .map(|pair| {
+            (
+                ctx.line_number_at_offset(pair.opener.0) - 1,
+                ctx.line_number_at_offset(pair.closer.1 - 1) - 1,
+            )
+        })
+        .collect();
     mark_matched(keep, matched);
 }
 

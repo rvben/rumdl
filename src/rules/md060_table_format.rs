@@ -192,6 +192,33 @@ pub struct MD060TableFormat {
 }
 
 impl MD060TableFormat {
+    /// Resolve table options and the MD013 settings that control automatic compaction.
+    pub fn from_document_config(config: &crate::config::Config) -> Self {
+        let rule_config = crate::rule_config_serde::load_rule_config::<MD060Config>(config);
+        let md013_config = MD013Config::from_document_config(config);
+        Self::from_config_struct(rule_config, md013_config, Self::md013_disabled(config))
+    }
+
+    /// A disabled line length rule cannot supply a table width.
+    pub fn md013_disabled(config: &crate::config::Config) -> bool {
+        // Under disable=all, explicitly enabled rules survive unless removed
+        // by extend-disable. Use the same filtering path for that case.
+        if super::contains_all_keyword(&config.global.disable) {
+            let md013 = <super::MD013LineLength as Rule>::from_config(config);
+            super::filter_rules(&[md013], &config.global).is_empty()
+        } else {
+            config
+                .global
+                .disable
+                .iter()
+                .chain(config.global.extend_disable.iter())
+                .any(|rule| {
+                    let name = crate::config::resolve_rule_name(rule.trim());
+                    name == "MD013" || name.eq_ignore_ascii_case("all")
+                })
+        }
+    }
+
     pub fn new(enabled: bool, style: String) -> Self {
         use crate::types::LineLength;
         Self {
@@ -222,7 +249,7 @@ impl MD060TableFormat {
     /// The padding a style puts on each side of a cell's content when `pad-width`
     /// is left unset: one space everywhere except `tight`, which is defined by
     /// having no padding at all.
-    fn default_pad_width(style: &str) -> usize {
+    pub fn default_pad_width(style: &str) -> usize {
         usize::from(style != "tight")
     }
 
@@ -249,7 +276,7 @@ impl MD060TableFormat {
     ///    - If `MD013.tables = false` → unlimited
     ///    - If `MD013.line_length = 0` → unlimited
     ///    - Otherwise → inherit MD013's line_length
-    fn effective_max_width(&self) -> usize {
+    pub fn effective_max_width(&self) -> usize {
         // Explicit max_width always takes precedence
         if !self.config.max_width.is_unlimited() {
             return self.config.max_width.get();
@@ -899,6 +926,15 @@ impl MD060TableFormat {
         } else {
             ("", String::new())
         };
+        // Python-Markdown reads an item's content from four columns, wherever the
+        // text after the marker starts. A MkDocs table therefore keeps the
+        // indentation of its header, or of its delimiter row when the header is
+        // written after the list marker.
+        let written_prefix = (flavor == crate::config::MarkdownFlavor::MkDocs && list_context.is_some()).then(|| {
+            let row = usize::from(!list_prefix.trim_matches([' ', '\t']).is_empty());
+            let content = TableUtils::extract_table_row_content(table_lines[row], table_block, row);
+            (row, TableUtils::written_row_prefix(table_lines[row], content))
+        });
         let mdg_indent = Self::mdg_table_indent(
             &table_lines,
             list_context.as_ref().map(|ctx| ctx.content_indent),
@@ -1153,10 +1189,12 @@ impl MD060TableFormat {
             .map(|(i, line)| {
                 if in_jsx {
                     let row = formatted_indices[i];
-                    let prefix = TableUtils::jsx_row_prefix(table_lines[row], stripped_lines[i]);
+                    let prefix = TableUtils::written_row_prefix(table_lines[row], stripped_lines[i]);
                     format!("{prefix}{line}")
                 } else if let Some(mdg_indent) = &mdg_indent {
                     format!("{blockquote_prefix}{mdg_indent}{line}")
+                } else if let Some((_, prefix)) = written_prefix.filter(|&(first, _)| i >= first) {
+                    format!("{prefix}{line}")
                 } else if list_context.is_some() {
                     if i == 0 {
                         // Header line: add list prefix
@@ -1217,7 +1255,10 @@ impl Rule for MD060TableFormat {
         let lines = ctx.raw_lines();
         let table_blocks = &ctx.table_blocks;
 
-        for table_block in table_blocks.iter().filter(|block| block.parser_confirmed) {
+        for table_block in table_blocks
+            .iter()
+            .filter(|block| block.parser_confirmed && !ctx.highlight_breaks_table(block))
+        {
             let format_result = self.fix_table_block(lines, table_block, ctx);
 
             let table_line_indices: Vec<usize> = std::iter::once(table_block.header_line)
@@ -1297,7 +1338,10 @@ impl Rule for MD060TableFormat {
 
         let mut result_lines: Vec<String> = lines.iter().map(|&s| s.to_string()).collect();
 
-        for table_block in table_blocks.iter().filter(|block| block.parser_confirmed) {
+        for table_block in table_blocks
+            .iter()
+            .filter(|block| block.parser_confirmed && !ctx.highlight_breaks_table(block))
+        {
             let format_result = self.fix_table_block(lines, table_block, ctx);
 
             let table_line_indices: Vec<usize> = std::iter::once(table_block.header_line)
@@ -1341,27 +1385,7 @@ impl Rule for MD060TableFormat {
     where
         Self: Sized,
     {
-        let rule_config = crate::rule_config_serde::load_rule_config::<MD060Config>(config);
-        let md013_config = MD013Config::from_document_config(config);
-
-        // Under disable=all, explicitly enabled rules survive unless removed
-        // by extend-disable. Use the same filtering path for that case.
-        let md013_disabled = if super::contains_all_keyword(&config.global.disable) {
-            let md013 = <super::MD013LineLength as Rule>::from_config(config);
-            super::filter_rules(&[md013], &config.global).is_empty()
-        } else {
-            config
-                .global
-                .disable
-                .iter()
-                .chain(config.global.extend_disable.iter())
-                .any(|rule| {
-                    let name = crate::config::resolve_rule_name(rule.trim());
-                    name == "MD013" || name.eq_ignore_ascii_case("all")
-                })
-        };
-
-        Box::new(Self::from_config_struct(rule_config, md013_config, md013_disabled))
+        Box::new(Self::from_document_config(config))
     }
 }
 

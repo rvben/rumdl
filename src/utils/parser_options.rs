@@ -1,4 +1,5 @@
-use pulldown_cmark::{Event, Options, Parser};
+use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
+use std::borrow::Cow;
 use std::ops::Range;
 
 /// Parse only the Markdown body, but report every range in document bytes.
@@ -37,9 +38,7 @@ impl<'a> MarkdownBody<'a> {
     }
 
     pub(crate) fn events(self, options: Options) -> impl Iterator<Item = (Event<'a>, Range<usize>)> {
-        Parser::new_ext(self.text(), options)
-            .into_offset_iter()
-            .map(move |(event, range)| (event, self.source_range(range)))
+        document_events(self.text(), options).map(move |(event, range)| (event, self.source_range(range)))
     }
 
     /// Directives and proper names can occur in metadata values. Keep their
@@ -55,8 +54,124 @@ impl<'a> MarkdownBody<'a> {
     pub(crate) fn metadata_events(self) -> impl Iterator<Item = (Event<'a>, Range<usize>)> {
         self.rich_metadata()
             .into_iter()
-            .flat_map(|prefix| Parser::new_ext(prefix, rumdl_parser_options_for(prefix)).into_offset_iter())
+            .flat_map(|prefix| document_events(prefix, rumdl_parser_options_for(prefix)))
     }
+}
+
+/// `content` as a parser with `options` has to see it for a closing fence with a tab
+/// after it to close its block.
+///
+/// CommonMark lets spaces and tabs follow a closing fence. pulldown-cmark's
+/// `scan_closing_code_fence` accepts spaces only and runs the block on to the next
+/// fence or the end of the document. Each tab after such a fence is a space here,
+/// so every byte offset still names the same place in `content`.
+///
+/// A line that looks like a closing fence can also be code, raw HTML or part of a
+/// link title. Those keep their tabs, so no event or definition of a parse holds
+/// text that differs from `content`.
+///
+/// This can go once the parser accepts tabs.
+pub(crate) fn closing_fence_view(content: &str, options: Options) -> Cow<'_, str> {
+    let candidates = tabbed_fence_lines(content);
+    if candidates.is_empty() {
+        return Cow::Borrowed(content);
+    }
+    // A tab and a space differ to the parser only after a closing fence, so with
+    // every candidate changed it finds the blocks CommonMark describes.
+    let closers = closing_fences(&with_spaces(content, &candidates), &candidates, options);
+    if closers.is_empty() {
+        return Cow::Borrowed(content);
+    }
+    Cow::Owned(with_spaces(content, &closers))
+}
+
+/// The blanks after each fence that stands alone on its line, but for container
+/// prefixes, and has a tab after it.
+fn tabbed_fence_lines(content: &str) -> Vec<Range<usize>> {
+    let bytes = content.as_bytes();
+    let mut found = Vec::new();
+    let mut at = 0;
+    while let Some(offset) = memchr::memchr(b'\t', &bytes[at..]) {
+        let tab = at + offset;
+        let blank = |&&b: &&u8| matches!(b, b' ' | b'\t');
+        at = tab + bytes[tab..].iter().take_while(blank).count();
+        if !matches!(bytes.get(at), None | Some(b'\n' | b'\r')) {
+            continue;
+        }
+        let before = content[..tab].trim_end_matches(' ');
+        let Some(marker) = before.chars().next_back().filter(|c| matches!(c, '`' | '~')) else {
+            continue;
+        };
+        let prefix = before.trim_end_matches(marker);
+        if before.len() - prefix.len() < 3 {
+            continue;
+        }
+        let line_before = prefix.trim_end_matches([' ', '\t', '>']);
+        if line_before.is_empty() || line_before.ends_with(['\n', '\r']) {
+            found.push(before.len()..at);
+        }
+    }
+    found
+}
+
+/// `content` with a space for every byte of `blanks`.
+fn with_spaces(content: &str, blanks: &[Range<usize>]) -> String {
+    let mut view = String::with_capacity(content.len());
+    let mut copied = 0;
+    for blank in blanks {
+        view.push_str(&content[copied..blank.start]);
+        view.extend(std::iter::repeat_n(' ', blank.len()));
+        copied = blank.end;
+    }
+    view.push_str(&content[copied..]);
+    view
+}
+
+/// Those of `candidates` that follow the fence closing a code block of `view`: they
+/// are in the block, past the line that opens it, and not in its code.
+fn closing_fences(view: &str, candidates: &[Range<usize>], options: Options) -> Vec<Range<usize>> {
+    let mut closers = Vec::new();
+    let mut rest = candidates;
+    let mut code_start = None;
+    for (event, range) in Parser::new_ext(view, options).into_offset_iter() {
+        match event {
+            Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(_))) => {
+                let opener = view[range.start..].find(['\n', '\r']);
+                code_start = opener.map(|length| range.start + length);
+            }
+            Event::Text(_) if code_start.is_some() => code_start = Some(range.end),
+            Event::End(TagEnd::CodeBlock) => {
+                if let Some(start) = code_start.take() {
+                    // The byte before the blanks is the fence's last marker.
+                    rest = &rest[rest.partition_point(|blank| blank.start <= start)..];
+                    let inside = rest.partition_point(|blank| blank.start <= range.end);
+                    closers.extend_from_slice(&rest[..inside]);
+                    rest = &rest[inside..];
+                }
+            }
+            _ => {}
+        }
+    }
+    closers
+}
+
+/// The events of a parse of `source`, a document or a part of one that can hold
+/// fenced code, with their byte ranges. A parse that needs the parser itself reads
+/// [`closing_fence_view`] instead.
+#[doc(hidden)]
+pub fn document_events(source: &str, options: Options) -> impl Iterator<Item = (Event<'_>, Range<usize>)> {
+    let (parser, events) = match closing_fence_view(source, options) {
+        Cow::Borrowed(source) => (Some(Parser::new_ext(source, options).into_offset_iter()), Vec::new()),
+        Cow::Owned(view) => {
+            // The events borrow from `view`, which ends here.
+            let events = Parser::new_ext(&view, options)
+                .into_offset_iter()
+                .map(|(event, range)| (event.into_static(), range))
+                .collect();
+            (None, events)
+        }
+    };
+    parser.into_iter().flatten().chain(events)
 }
 
 /// Standard pulldown-cmark options for rumdl parsing.
@@ -155,10 +270,85 @@ pub fn code_span_ranges_without_math(content: &str) -> Vec<(usize, usize)> {
     }
     let mut options = rumdl_parser_options_for(content);
     options.remove(Options::ENABLE_MATH);
-    pulldown_cmark::Parser::new_ext(content, options)
-        .into_offset_iter()
+    document_events(content, options)
         .filter_map(|(event, range)| {
             matches!(event, pulldown_cmark::Event::Code(_)).then_some((range.start, range.end))
+        })
+        .collect()
+}
+
+/// The byte ranges of the code spans in `text`, a run of inline content such as
+/// a heading's, sorted by start and read without math. The brackets of a wikilink
+/// are text here, so code between them is found too.
+pub(crate) fn inline_code_span_ranges(text: &str) -> Vec<(usize, usize)> {
+    if !text.contains('`') {
+        return Vec::new();
+    }
+    inline_ranges(text, |event| matches!(event, pulldown_cmark::Event::Code(_)))
+}
+
+/// The byte ranges of the code spans, HTML tags and autolinks in `text`, a run of
+/// inline content such as a heading's, sorted by start and read without math.
+pub(crate) fn inline_verbatim_ranges(text: &str) -> Vec<(usize, usize)> {
+    use pulldown_cmark::Event;
+    if !text.contains(['`', '<']) {
+        return Vec::new();
+    }
+    inline_ranges(text, |event| {
+        matches!(event, Event::Code(_) | Event::InlineHtml(_)) || is_autolink(event)
+    })
+}
+
+/// The byte ranges of the autolinks in `text`, a run of inline content such as a
+/// heading's, angle brackets included and sorted by start.
+pub(crate) fn inline_autolink_ranges(text: &str) -> Vec<(usize, usize)> {
+    if !text.contains('<') {
+        return Vec::new();
+    }
+    inline_ranges(text, is_autolink)
+}
+
+fn is_autolink(event: &pulldown_cmark::Event) -> bool {
+    use pulldown_cmark::{Event, LinkType, Tag};
+    matches!(
+        event,
+        Event::Start(Tag::Link {
+            link_type: LinkType::Autolink | LinkType::Email,
+            ..
+        })
+    )
+}
+
+/// The byte ranges of the events in `text` that `wanted` picks, read without math
+/// and wikilinks.
+fn inline_ranges(text: &str, wanted: fn(&pulldown_cmark::Event) -> bool) -> Vec<(usize, usize)> {
+    let content = format!("{INLINE_LEAD}{text}");
+    let options = rumdl_parser_options_for(&content) - (Options::ENABLE_MATH | Options::ENABLE_WIKILINKS);
+    pulldown_cmark::Parser::new_ext(&content, options)
+        .into_offset_iter()
+        .filter(|(event, _)| wanted(event))
+        .map(|(_, range)| (range.start - INLINE_LEAD.len(), range.end - INLINE_LEAD.len()))
+        .collect()
+}
+
+/// Text before a run of inline content keeps it from opening a block of its own.
+const INLINE_LEAD: &str = "x ";
+
+/// The byte ranges of the math in `text`, a run of inline content such as a
+/// heading's, delimiters included and sorted by start.
+pub(crate) fn inline_math_ranges(text: &str) -> Vec<(usize, usize)> {
+    if !text.contains('$') {
+        return Vec::new();
+    }
+    let content = format!("{INLINE_LEAD}{text}");
+    pulldown_cmark::Parser::new_ext(&content, rumdl_parser_options_for(&content))
+        .into_offset_iter()
+        .filter_map(|(event, range)| {
+            matches!(
+                event,
+                pulldown_cmark::Event::InlineMath(_) | pulldown_cmark::Event::DisplayMath(_)
+            )
+            .then(|| (range.start - INLINE_LEAD.len(), range.end - INLINE_LEAD.len()))
         })
         .collect()
 }
@@ -167,6 +357,87 @@ pub fn code_span_ranges_without_math(content: &str) -> Vec<(usize, usize)> {
 mod tests {
     use super::*;
     use pulldown_cmark::Parser;
+
+    #[test]
+    fn a_tab_after_a_closing_fence_reads_as_a_space() {
+        for (content, expected) in [
+            ("```\na\n```\t\n", Some("```\na\n``` \n")),
+            ("```\na\n``` \t \t\n", Some("```\na\n```    \n")),
+            ("```\n\n```\t", Some("```\n\n``` ")),
+            ("~~~\na\n~~~~\t", Some("~~~\na\n~~~~ ")),
+            ("```\r\na\r\n```\t\r\n\u{e9}", Some("```\r\na\r\n``` \r\n\u{e9}")),
+            ("> > ```\n>\t> ```\t\n", Some("> > ```\n>\t> ``` \n")),
+            ("````\n```\t\n````\t\n", Some("````\n```\t\n```` \n")),
+            ("```\t\n\n```\t\n", Some("```\t\n\n``` \n")),
+            (
+                "> ```\n> a\n> ```\t\n\n~~~\n~~~\t\n",
+                Some("> ```\n> a\n> ``` \n\n~~~\n~~~ \n"),
+            ),
+            // None of these lines is a closing fence with a tab after it.
+            ("\t```\t\n```\t\n", None),
+            // The parser ends no line of code at a lone `\r`, also after a space.
+            ("```\ra\r```\t\rb", None),
+            ("```\t\n", None),
+            ("````\n```\t\n", None),
+            ("```\na\n~~~\t\n", None),
+            ("```\n    ```\t\n", None),
+            ("<div>\n```\t\n</div>\n", None),
+            ("a\n    ~~~\t\nb\n", None),
+            ("a\n    ~~~\t\t\nb\n", None),
+            ("[a](/u \"b\n    ~~~\t\nc\")\n", None),
+            ("[a]: /u \"b\n    ~~~\t\nc\"\n", None),
+            ("```\na\n``` \n", None),
+            ("``\t\n", None),
+            ("~~`\t\n", None),
+            ("a ```\t\n", None),
+            ("- ```\t\n", None),
+            ("```\tx\n", None),
+            ("```\t\u{a0}\n", None),
+            ("```go\t\n", None),
+            ("a\t\nb\n", None),
+            ("\t\n\t", None),
+            ("", None),
+        ] {
+            let view = closing_fence_view(content, rumdl_parser_options());
+            assert_eq!(view, expected.unwrap_or(content), "{content:?}");
+            assert_eq!(matches!(view, Cow::Owned(_)), expected.is_some(), "{content:?}");
+            assert_eq!(view.len(), content.len());
+        }
+    }
+
+    /// A document with a tabbed closing fence can also have a fence with a tab after it
+    /// in a title.
+    #[test]
+    fn a_title_keeps_its_tab() {
+        let content = "```\na\n```\t\n\n[a](/u \"b\n    ~~~\t\nc\")\n";
+        let titles: Vec<_> = document_events(content, rumdl_parser_options())
+            .filter_map(|(event, _)| match event {
+                Event::Start(Tag::Link { title, .. }) => Some(title.to_string()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(titles, ["b\n~~~\t\nc"]);
+    }
+
+    /// The code of a longer block can itself be a fence with a tab after it.
+    #[test]
+    fn events_have_the_text_of_the_source() {
+        let content = "````md\n```\t\n````\t\n\n<div>\n```\t\n</div>\n\n<!--\n```\t\n-->\n";
+        let texts: Vec<_> = document_events(content, rumdl_parser_options())
+            .filter_map(|(event, range)| match event {
+                Event::Text(text) | Event::Html(text) => Some((text.to_string(), content[range].to_string())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            texts.iter().filter(|(text, _)| text == "```\t\n").count(),
+            3,
+            "{texts:?}"
+        );
+        for (text, written) in &texts {
+            assert_eq!(text, written);
+        }
+    }
 
     fn legacy_has_setext_attribute_line(content: &str) -> bool {
         if !content.contains('{') {
