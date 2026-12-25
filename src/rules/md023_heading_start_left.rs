@@ -685,25 +685,9 @@ impl Rule for MD023HeadingStartLeft {
                 continue;
             }
 
+            // `#tag` and `#123` never reach here: with no space after the `#`
+            // they are paragraph text, not headings.
             let heading = parsed.heading;
-            // Skip hashtag-like patterns (e.g., #tag, #123, #29039) for ATX level 1
-            // These are likely issue refs or social hashtags, not intended headings
-            if heading.level == 1 && matches!(heading.style, crate::lint_context::HeadingStyle::ATX) {
-                // Get first "word" of heading text (up to space, comma, or closing paren)
-                let first_word: String = heading
-                    .text
-                    .trim()
-                    .chars()
-                    .take_while(|c| !c.is_whitespace() && *c != ',' && *c != ')')
-                    .collect();
-                if let Some(first_char) = first_word.chars().next() {
-                    // Skip if first word starts with lowercase or number
-                    if first_char.is_lowercase() || first_char.is_numeric() {
-                        continue;
-                    }
-                }
-            }
-
             let is_setext = matches!(
                 heading.style,
                 crate::lint_context::HeadingStyle::Setext1 | crate::lint_context::HeadingStyle::Setext2
