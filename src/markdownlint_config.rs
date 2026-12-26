@@ -12,8 +12,6 @@ use std::fs;
 #[derive(Debug, Deserialize)]
 pub struct MarkdownlintConfig(pub HashMap<String, serde_json::Value>);
 
-/// Reduce JSONC to JSON: drop the comments, and the comma markdownlint allows
-/// after the last element of an object or array.
 fn strip_jsonc_comments(content: &str) -> String {
     let mut result = String::with_capacity(content.len());
     let mut chars = content.chars().peekable();
@@ -75,6 +73,8 @@ fn strip_jsonc_comments(content: &str) -> String {
             }
         }
 
+        // Markdownlint allows a trailing comma after the final object
+        // member or array element, even when a comment follows it.
         if matches!(ch, '}' | ']') {
             let end = result.trim_end().len();
             if result[..end].ends_with(',') {
