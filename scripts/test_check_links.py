@@ -14,6 +14,37 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 
 
+class LycheeLookupTest(unittest.TestCase):
+    def test_only_link_checks_resolve_lychee_and_share_the_lookup(self):
+        with tempfile.TemporaryDirectory() as directory:
+            mise = Path(directory) / "mise"
+            mise.write_text('#!/bin/sh\necho "$*" >> lookups\necho /tools/lychee\n')
+            mise.chmod(0o755)
+            lookups = Path(directory) / "lookups"
+            lookups.touch()
+
+            def recipes(*targets):
+                return subprocess.run(
+                    ["make", "-n", "-f", str(ROOT / "Makefile"), *targets],
+                    cwd=directory,
+                    env={"PATH": directory + os.pathsep + os.environ["PATH"]},
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                ).stdout
+
+            self.assertIn("scripts/check-versions.py", recipes("check-versions"))
+            self.assertEqual(lookups.read_text(), "")
+            override = recipes("check-links", "LYCHEE=lychee --timeout 1")
+            self.assertIn("scripts/check_links.py push lychee --timeout 1", override)
+            self.assertEqual(lookups.read_text(), "")
+            commands = recipes("check-links", "check-links-external")
+            self.assertIn("scripts/check_links.py push /tools/lychee", commands)
+            self.assertIn("scripts/check_links.py external /tools/lychee", commands)
+            self.assertEqual(lookups.read_text().splitlines(), ["which lychee"])
+
+
 class LinkCheckTest(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()

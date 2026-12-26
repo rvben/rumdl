@@ -626,19 +626,22 @@ benchmark-chart:
 	@echo "Generating benchmark chart..."
 	@uv run --with matplotlib python3 scripts/generate_benchmark_chart.py
 
-# The real lychee binary, not mise's shim: the link check runs lychee inside an
-# untrusted snapshot of the repository, where the shim refuses to read the
-# snapshot's .mise.toml.
-LYCHEE := $(shell mise which lychee 2>/dev/null || command -v lychee 2>/dev/null || echo "mise exec -- lychee")
-
-.PHONY: setup-link-check check-links-external test-link-check
+.PHONY: setup-link-check resolve-lychee check-links-external test-link-check
 setup-link-check:
 	./scripts/mise-install.sh rust python cargo:lychee
 
-check-links:
+# Share one lookup across link checks without probing mise on every Make run.
+# The shim refuses to read .mise.toml inside an untrusted Git snapshot,
+# so resolve the real binary before running the checker there.
+resolve-lychee:
+ifneq ($(origin LYCHEE),command line)
+	$(eval LYCHEE := $$(shell mise which lychee 2>/dev/null || command -v lychee 2>/dev/null || echo "mise exec -- lychee"))
+endif
+
+check-links: resolve-lychee
 	python3 scripts/check_links.py push $(LYCHEE)
 
-check-links-external:
+check-links-external: resolve-lychee
 	python3 scripts/check_links.py external $(LYCHEE)
 
 test-link-check:
