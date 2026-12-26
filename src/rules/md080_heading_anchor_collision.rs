@@ -118,7 +118,7 @@ impl MD080HeadingAnchorCollision {
         let anchor = heading
             .custom_id
             .clone()
-            .unwrap_or_else(|| anchor_style.heading_fragment(parsed, ctx.content));
+            .unwrap_or_else(|| anchor_style.heading_fragment(parsed, ctx));
         if anchor.is_empty() {
             return;
         }
