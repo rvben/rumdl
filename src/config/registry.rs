@@ -36,6 +36,17 @@ pub(crate) fn validation_registry() -> &'static RuleRegistry {
     &VALIDATION
 }
 
+/// Canonical option names for one built-in rule, excluding aliases and the
+/// shared `enabled` and `severity` settings. Unknown rules return `None`.
+pub fn builtin_config_keys(rule: &str) -> Option<impl Iterator<Item = &'static str>> {
+    Some(validation_registry().rule_schemas.get(rule)?.keys().map(String::as_str))
+}
+
+/// Resolve an option or alias for a built-in rule without building JSON schemas.
+pub fn canonical_config_key(rule: &str, key: &str) -> Option<&'static str> {
+    validation_registry().canonical_config_key(rule, key)
+}
+
 /// Registry of all known rules and their config schemas
 pub struct RuleRegistry {
     // Only the built-in registry can recreate a rule by name. Custom registries
@@ -907,6 +918,26 @@ mod validation_registry_tests {
             assert!(boundary.get().is_some_and(Option::is_some));
             assert!(registry.deferred_schemas["MD013"].get().is_none());
         }
+    }
+
+    #[test]
+    fn builtin_queries_match_the_published_keys_and_aliases() {
+        let full = default_registry();
+        for (rule, schema) in &full.rule_schemas {
+            let keys = super::builtin_config_keys(rule).unwrap();
+            assert!(keys.eq(schema.keys().map(String::as_str)), "{rule}");
+        }
+        for (rule, aliases) in &full.rule_aliases {
+            for alias in aliases.keys() {
+                assert_eq!(
+                    super::canonical_config_key(rule, alias),
+                    full.canonical_config_key(rule, alias),
+                    "{rule}.{alias}"
+                );
+            }
+        }
+        assert_eq!(super::canonical_config_key("MD013", "enable-reflow"), Some("reflow"));
+        assert!(super::builtin_config_keys("unknown").is_none());
     }
 
     #[test]

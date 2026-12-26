@@ -98,8 +98,7 @@ fn rule_query_settings(
     field: Option<&str>,
     effective: Option<&rumdl_config::Config>,
 ) -> (toml::Table, Option<toml::Table>) {
-    let rules = rules::all_rules(&rumdl_config::Config::default());
-    let Some(rule) = rules.iter().find(|rule| rule.name() == rule_name) else {
+    let Some(rule) = rules::create_rule_by_name(rule_name, &rumdl_config::Config::default()) else {
         eprintln!("Unknown rule: {rule_name}");
         exit::tool_error();
     };
@@ -108,11 +107,7 @@ fn rule_query_settings(
         .filter(|_| !matches!(field, Some("severity" | "enabled")))
         .filter(|config| config.rules.contains_key(rule_name))
         .map(|config| {
-            let canonical = field.map(|name| {
-                rumdl_config::default_registry()
-                    .canonical_config_key(rule_name, name)
-                    .unwrap_or(name)
-            });
+            let canonical = field.map(|name| rumdl_config::canonical_config_key(rule_name, name).unwrap_or(name));
             let Some(parsed) = rule.parsed_config(config, canonical) else {
                 print_section_problems(rule_name, config);
                 eprintln!("Cannot resolve settings for {rule_name}. Use --no-defaults to see the raw values.");
@@ -354,7 +349,7 @@ fn query_rule_field(
             });
     }
 
-    let canonical = rumdl_config::default_registry().canonical_config_key(section, field);
+    let canonical = rumdl_config::canonical_config_key(section, field);
     if canonical.is_none() && field != "enabled" {
         eprintln!("Unknown config key: {section}.{field}");
         exit::tool_error();
@@ -533,7 +528,7 @@ fn handle_config_get(
             values.insert(name.to_string(), value);
         }
     } else {
-        let Some(schema) = rumdl_config::default_registry().rule_schemas.get(&section) else {
+        let Some(keys) = rumdl_config::builtin_config_keys(&section) else {
             if let Some(name) = &field {
                 eprintln!("Unknown config key: {section}.{name}");
             } else {
@@ -555,7 +550,7 @@ fn handle_config_get(
         if no_defaults && field.is_none() {
             // A raw export includes unrecognized keys so a typo survives a round trip.
             if let Some(rule) = sourced.rules.get(&section) {
-                for warn in rumdl_config::validate_config_sourced(&sourced, rumdl_config::default_registry()) {
+                for warn in rumdl_config::validate_builtin_config(&sourced) {
                     if warn.rule.as_deref() == Some(section.as_str()) {
                         eprintln!("{} {}", rumdl_lib::utils::warning_label("config warning"), warn.message);
                     }
@@ -588,7 +583,7 @@ fn handle_config_get(
                 ),
             );
         } else {
-            for name in schema.keys().map(String::as_str).chain(["enabled", "severity"]) {
+            for name in keys.chain(["enabled", "severity"]) {
                 let value = query_rule_field(
                     &section,
                     name,
