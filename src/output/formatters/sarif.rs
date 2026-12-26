@@ -119,6 +119,7 @@ impl OutputFormatter for SarifFormatter {
                         "informationUri": "https://github.com/rvben/rumdl"
                     }
                 },
+                "columnKind": "unicodeCodePoints",
                 "results": results
             }]
         });
@@ -201,6 +202,7 @@ pub fn format_sarif_report_with_invocation(
                     "rules": rules.values().cloned().collect::<Vec<_>>()
                 }
             },
+            "columnKind": "unicodeCodePoints",
             "results": results
         }]
     });
@@ -225,7 +227,7 @@ mod tests {
     use crate::config::MarkdownFlavor;
     use crate::lint_context::LintContext;
     use crate::rule::{Fix, Rule, Severity};
-    use crate::rules::MD032BlanksAroundLists;
+    use crate::rules::{MD009TrailingSpaces, MD032BlanksAroundLists};
     use serde_json::Value;
     use std::path::PathBuf;
 
@@ -269,6 +271,23 @@ mod tests {
         assert_eq!(sarif["version"], "2.1.0");
         assert_eq!(sarif["$schema"], SARIF_SCHEMA_URI);
         assert_eq!(sarif["runs"][0]["results"].as_array().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn sarif_declares_unicode_columns_after_emoji() {
+        // The trailing space is column 4 in code points but 5 in UTF-16.
+        let ctx = LintContext::new("Hi😀 \n", MarkdownFlavor::Standard, None);
+        let warnings = MD009TrailingSpaces::default().check(&ctx).unwrap();
+        let single = SarifFormatter::new().format_warnings(&warnings, "test.md");
+        let batch = format_sarif_report(&[("test.md".to_string(), warnings)]);
+
+        for output in [single, batch] {
+            let sarif: Value = serde_json::from_str(&output).unwrap();
+            let run = &sarif["runs"][0];
+            let region = &run["results"][0]["locations"][0]["physicalLocation"]["region"];
+            assert_eq!(region["startColumn"], 4);
+            assert_eq!(run["columnKind"], "unicodeCodePoints");
+        }
     }
 
     #[test]
