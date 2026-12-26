@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 use rumdl_lib::config as rumdl_config;
 use rumdl_lib::config::editorconfig::{self, EditorConfigSettings, EditorConfigWarning, indent_problems};
+use rumdl_lib::discovery::resolve_for_matching;
 use rumdl_lib::rule::Rule;
 
 use crate::cache::LintCache;
@@ -493,13 +494,13 @@ impl Grouping {
         }
 
         for ((settings, origin), mut group) in by_settings {
-            let config = config_with_editorconfig(base, &base_config, &settings, origin.as_deref(), args);
+            let mut config = config_with_editorconfig(base, &base_config, &settings, origin.as_deref(), args);
             // A project can have MkDocs files and others, so an indent that suits one
             // file of the group can be a problem for the next.
             let [other, mkdocs] = [false, true].map(|mkdocs| indent_problems(&base_config, &config, mkdocs));
             if !(other.is_empty() && mkdocs.is_empty()) {
                 for file in group.files.iter().filter(|file| is_lintable_target(file)) {
-                    let problems = if other != mkdocs && editorconfig::is_mkdocs(&config, Path::new(file)) {
+                    let problems = if other != mkdocs && is_mkdocs(&mut config, Path::new(file)) {
                         &mkdocs
                     } else {
                         &other
@@ -559,9 +560,25 @@ fn config_with_editorconfig(
 /// that file's config, and left on for its path by `per-file-ignores`.
 ///
 /// This is the decision `filter_rules_for_file` makes before linting, asked
-/// without cloning a rule set that is only being consulted.
-fn rule_runs_for(rule: &str, relevant_rules: &HashSet<String>, config: &rumdl_config::Config, path: &Path) -> bool {
-    relevant_rules.contains(rule) && !config.get_ignored_rules_for_file(path).contains(rule)
+/// without cloning a rule set that is only being consulted. `given` is how the
+/// command line names the file; patterns are matched against its resolved path.
+fn rule_runs_for(rule: &str, relevant_rules: &HashSet<String>, config: &rumdl_config::Config, given: &Path) -> bool {
+    relevant_rules.contains(rule)
+        && !config
+            .get_ignored_rules_for_file(&resolve_for_matching(given))
+            .contains(rule)
+}
+
+/// Whether the file that the command line names as `given` is linted as MkDocs, in a
+/// project that mentions it. Linting looks a file up by its resolved path and counts
+/// the name it was given too, so `config` is told both.
+fn is_mkdocs(config: &mut rumdl_config::Config, given: &Path) -> bool {
+    if !editorconfig::mentions_mkdocs(config) {
+        return false;
+    }
+    let path = resolve_for_matching(given);
+    config.name_file(&path, given);
+    editorconfig::is_mkdocs(config, &path)
 }
 
 /// Report the `--extend-enable` rules that no config of the run lets through, and
@@ -711,7 +728,7 @@ fn resolve_stdin_editorconfig(root: &RootConfig<'_>, args: &crate::CheckArgs) ->
     };
 
     let resolution = editorconfig::resolve(Path::new(file));
-    let config = config_with_editorconfig(
+    let mut config = config_with_editorconfig(
         root.sourced,
         root.config,
         &resolution.settings,
@@ -720,7 +737,7 @@ fn resolve_stdin_editorconfig(root: &RootConfig<'_>, args: &crate::CheckArgs) ->
     );
     let rules = crate::file_processor::get_enabled_rules_from_checkargs(args, &config);
 
-    let mkdocs = editorconfig::is_mkdocs(&config, &rumdl_lib::discovery::resolve_for_matching(Path::new(file)));
+    let mkdocs = is_mkdocs(&mut config, Path::new(file));
     let warnings: Vec<(String, EditorConfigWarning)> = resolution
         .warnings
         .into_iter()

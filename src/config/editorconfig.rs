@@ -153,11 +153,17 @@ pub fn apply<S>(sourced: &mut SourcedConfig<S>, settings: &EditorConfigSettings,
     }
 }
 
-/// Whether `file` is one that `config` lints as MkDocs. A site that rumdl detected
-/// by itself does not count: a project that says nothing about MkDocs is not told
-/// how its settings differ from it.
+/// Whether `config` itself says that files are MkDocs ones. A site that rumdl
+/// detected by itself does not count: a project that says nothing about MkDocs is
+/// not told how its settings differ from it.
+pub fn mentions_mkdocs(config: &Config) -> bool {
+    md007_config::mentions_mkdocs(config)
+}
+
+/// Whether `file` is one that `config` lints as MkDocs, in a project that
+/// [mentions it](mentions_mkdocs).
 pub fn is_mkdocs(config: &Config, file: &Path) -> bool {
-    md007_config::mentions_mkdocs(config) && config.get_flavor_for_file(file) == MarkdownFlavor::MkDocs
+    mentions_mkdocs(config) && config.get_flavor_for_file(file) == MarkdownFlavor::MkDocs
 }
 
 /// What MD007 says about an indent that `.editorconfig` supplied: the problems of

@@ -523,6 +523,89 @@ fn an_indent_from_editorconfig_is_checked_with_the_flavor_of_the_file() {
     }
 }
 
+/// A pattern in the config is relative to the project. It applies to the same files
+/// however the command line names them, and from whichever directory.
+#[test]
+fn an_indent_from_editorconfig_is_checked_alike_however_a_file_is_named() {
+    let flavor = "editorconfig = true\n[per-file-flavor]\n\"docs/guide/*.md\" = \"mkdocs\"\n";
+    let ignores = "editorconfig = true\nflavor = \"mkdocs\"\n[per-file-ignores]\n\"docs/notes/*.md\" = [\"MD007\"]\n";
+    for config in [flavor, ignores] {
+        let dir = tempdir().unwrap();
+        fs::write(dir.path().join(".rumdl.toml"), config).unwrap();
+        fs::write(dir.path().join(".editorconfig"), "root = true\n[*]\nindent_size = 2\n").unwrap();
+        for (folder, expected) in [("guide", 1), ("notes", 0)] {
+            let pages = dir.path().join("docs").join(folder);
+            fs::create_dir_all(&pages).unwrap();
+            fs::write(pages.join("page.md"), "# Title\n").unwrap();
+            for (cwd, input) in [
+                (dir.path(), &[&format!("docs/{folder}/page.md")[..]][..]),
+                (dir.path(), &[&format!("docs/../docs/{folder}/page.md")]),
+                (dir.path(), &[&format!("docs/{folder}")]),
+                (&dir.path().join("docs"), &[folder]),
+                (&pages, &["page.md"]),
+                (&pages, &["./page.md"]),
+                (&pages, &["."]),
+                (&pages, &["--stdin-filename", "page.md", "-"]),
+            ] {
+                let output = Command::new(env!("CARGO_BIN_EXE_rumdl"))
+                    .current_dir(cwd)
+                    .env_remove("RUST_LOG")
+                    .stdin(fs::File::open(pages.join("page.md")).unwrap())
+                    .args(["check", "--no-cache", "--deny-config-warnings"])
+                    .args(input)
+                    .output()
+                    .unwrap();
+                let text = stderr(&output);
+                let case = format!("{config}{input:?} in {}\n{text}", cwd.display());
+                let warnings = text.matches("MkDocs flavor requires indent >= 4").count();
+                assert_eq!(warnings, expected, "{case}");
+                assert_eq!(output.status.code(), Some(if expected == 0 { 0 } else { 2 }), "{case}");
+            }
+        }
+    }
+}
+
+/// MkDocs builds a page that a symlink in the docs directory leads to, wherever the
+/// file lies. It is linted as MkDocs under that name, so its indent is checked so too.
+#[cfg(unix)]
+#[test]
+fn an_indent_from_editorconfig_is_checked_for_a_page_behind_a_symlink() {
+    let dir = tempdir().unwrap();
+    let site = dir.path().join("site");
+    fs::create_dir_all(site.join("docs")).unwrap();
+    fs::write(site.join("mkdocs.yml"), "site_name: x\n").unwrap();
+    fs::write(
+        dir.path().join(".rumdl.toml"),
+        "editorconfig = true\n[per-file-flavor]\n\"other.md\" = \"mkdocs\"\n",
+    )
+    .unwrap();
+    fs::write(dir.path().join(".editorconfig"), "root = true\n[*]\nindent_size = 2\n").unwrap();
+    fs::write(dir.path().join("page.md"), "# Title\n").unwrap();
+    std::os::unix::fs::symlink("../../page.md", site.join("docs/page.md")).unwrap();
+    for (input, expected) in [
+        (&["docs/page.md"][..], 1),
+        (&["docs/page.md", "../page.md"], 1),
+        (&["../page.md", "docs/page.md"], 1),
+        (&["--stdin-filename", "docs/page.md", "-"], 1),
+        (&["../page.md"], 0),
+        (&["--stdin-filename", "../page.md", "-"], 0),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_rumdl"))
+            .current_dir(&site)
+            .env_remove("RUST_LOG")
+            .stdin(fs::File::open(dir.path().join("page.md")).unwrap())
+            .args(["check", "--no-cache", "--deny-config-warnings"])
+            .args(input)
+            .output()
+            .unwrap();
+        let text = stderr(&output);
+        let warnings = text.matches("MkDocs flavor requires indent >= 4").count();
+        assert_eq!(warnings, expected, "{input:?}\n{text}");
+        let code = if expected == 0 { 0 } else { 2 };
+        assert_eq!(output.status.code(), Some(code), "{input:?}\n{text}");
+    }
+}
+
 /// A project that says nothing about MkDocs is not told how its indent differs from
 /// it, also when rumdl recognizes the site by itself.
 #[test]
