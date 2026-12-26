@@ -6188,6 +6188,125 @@ async fn test_goto_definition_cursor_not_on_link() {
     assert!(result.is_none(), "Should return None when cursor is not on a link");
 }
 
+/// Issue #1127: the definition of an inline link is found from anywhere on the
+/// link, its text included, and not only from its destination.
+#[tokio::test]
+async fn test_goto_definition_cursor_on_link_text() {
+    let server = create_test_server();
+
+    let docs_dir = test_temp_path("rumdl-nav-link-text/docs");
+    let current_uri = Url::from_file_path(docs_dir.join("index.md")).unwrap();
+    let target_uri = Url::from_file_path(docs_dir.join("file.md")).unwrap();
+
+    let content = "# Index\n\n[Link](./file.md)\n";
+    server.documents.write().await.insert(
+        current_uri.clone(),
+        DocumentEntry {
+            content: content.to_string(),
+            version: Some(1),
+            from_disk: false,
+        },
+    );
+
+    // Line 2: `[` is column 0, `Link` is columns 1 to 4 and `)` is column 16.
+    for character in 0..=16 {
+        let position = Position { line: 2, character };
+        let Some(GotoDefinitionResponse::Scalar(location)) =
+            server.handle_goto_definition(&current_uri, position).await
+        else {
+            panic!("Expected a definition at column {character}");
+        };
+        assert_eq!(location.uri, target_uri, "column {character}");
+        assert_eq!(location.range.start.line, 0, "column {character}");
+    }
+
+    // After the closing `)` the cursor is no longer on the link.
+    let position = Position { line: 2, character: 17 };
+    assert!(server.handle_goto_definition(&current_uri, position).await.is_none());
+}
+
+#[tokio::test]
+async fn test_goto_definition_cursor_on_link_text_follows_the_anchor() {
+    use crate::workspace_index::{FileIndex, HeadingIndex};
+
+    let server = create_test_server();
+
+    let docs_dir = test_temp_path("rumdl-nav-link-text-anchor/docs");
+    let current_uri = Url::from_file_path(docs_dir.join("index.md")).unwrap();
+    let target_file = docs_dir.join("guide.md");
+
+    // The emoji before the link is two UTF-16 code units.
+    let content = "# Index\n\n🎉 See [how to install](guide.md#installation) here.\n";
+    server.documents.write().await.insert(
+        current_uri.clone(),
+        DocumentEntry {
+            content: content.to_string(),
+            version: Some(1),
+            from_disk: false,
+        },
+    );
+
+    {
+        let mut index = server.workspace_index.write().await;
+        let mut fi = FileIndex::default();
+        fi.add_heading(HeadingIndex {
+            text: "Installation".to_string(),
+            auto_anchor: "installation".to_string(),
+            custom_anchor: None,
+            line: 10,
+            text_lines: 1,
+            is_setext: false,
+        });
+        index.insert_file(target_file.clone(), fi);
+    }
+
+    // Line 2: `[` is column 7, so column 12 is the `t` of "to".
+    let position = Position { line: 2, character: 12 };
+    let Some(GotoDefinitionResponse::Scalar(location)) = server.handle_goto_definition(&current_uri, position).await
+    else {
+        panic!("Expected a definition on the link text");
+    };
+    assert_eq!(location.uri, Url::from_file_path(&target_file).unwrap());
+    // The heading is on line 10 (1-indexed), which is line 9 for the client.
+    assert_eq!(location.range.start.line, 9);
+
+    // Column 6 is the space before the link.
+    let position = Position { line: 2, character: 6 };
+    assert!(server.handle_goto_definition(&current_uri, position).await.is_none());
+}
+
+/// A reference link inside the text of an inline link, or right before its
+/// `(`, still leads to its own definition.
+#[tokio::test]
+async fn test_goto_definition_reference_link_wins_over_link_text() {
+    let server = create_test_server();
+
+    let docs_dir = test_temp_path("rumdl-nav-link-text-ref/docs");
+    let current_uri = Url::from_file_path(docs_dir.join("index.md")).unwrap();
+
+    let content = "[see [1]](notes.md) and [the guide][g](optional)\n\n[1]: ref.md\n[g]: guide.md\n";
+    server.documents.write().await.insert(
+        current_uri.clone(),
+        DocumentEntry {
+            content: content.to_string(),
+            version: Some(1),
+            from_disk: false,
+        },
+    );
+
+    // Line 0: column 6 is the `1` of `[1]` and column 36 is the `g` of `[g]`.
+    for (character, target) in [(6, "ref.md"), (36, "guide.md")] {
+        let position = Position { line: 0, character };
+        let Some(GotoDefinitionResponse::Scalar(location)) =
+            server.handle_goto_definition(&current_uri, position).await
+        else {
+            panic!("Expected a definition at column {character}");
+        };
+        let target_uri = Url::from_file_path(docs_dir.join(target)).unwrap();
+        assert_eq!(location.uri, target_uri, "column {character}");
+    }
+}
+
 /// Index columns count characters, so a reference from a line with multibyte
 /// text before the link has to be converted by character, not sliced by byte.
 #[tokio::test]
@@ -7831,6 +7950,60 @@ async fn test_find_references_from_link_position() {
 }
 
 #[tokio::test]
+async fn test_find_references_cursor_on_link_text() {
+    use crate::workspace_index::{CrossFileLinkIndex, FileIndex, LinkOrigin};
+
+    let server = create_test_server();
+
+    let docs_dir = test_temp_path("rumdl-nav-link-text-refs/docs");
+    let current_file = docs_dir.join("index.md");
+    let other_file = docs_dir.join("faq.md");
+
+    let current_uri = Url::from_file_path(&current_file).unwrap();
+
+    let content = "# Index\n\nSee [guide](guide.md) for info.\n";
+    server.documents.write().await.insert(
+        current_uri.clone(),
+        DocumentEntry {
+            content: content.to_string(),
+            version: Some(1),
+            from_disk: false,
+        },
+    );
+
+    // Both files link to guide.md
+    {
+        let mut index = server.workspace_index.write().await;
+        for (file, line, column) in [(&current_file, 3, 12), (&other_file, 7, 5)] {
+            let mut fi = FileIndex::default();
+            fi.cross_file_links.push(CrossFileLinkIndex {
+                target_path: "guide.md".to_string(),
+                fragment: "".to_string(),
+                line,
+                column,
+                origin: LinkOrigin::Body,
+            });
+            index.insert_file(file.clone(), fi);
+        }
+    }
+
+    // Cursor on "guide" in the link text, then on "guide.md" in `](guide.md)`
+    let on_text = server
+        .handle_references(&current_uri, Position { line: 2, character: 7 })
+        .await;
+    let on_target = server
+        .handle_references(&current_uri, Position { line: 2, character: 16 })
+        .await;
+
+    assert_eq!(
+        on_text.as_ref().map(Vec::len),
+        Some(2),
+        "Should find both links to guide.md"
+    );
+    assert_eq!(on_text, on_target, "Link text and target should find the same links");
+}
+
+#[tokio::test]
 async fn test_find_references_from_target_file_without_selecting_link() {
     use crate::workspace_index::{CrossFileLinkIndex, FileIndex, LinkOrigin};
 
@@ -9195,6 +9368,56 @@ async fn test_hover_inline_link_to_file() {
             markup.value.contains("This is the guide"),
             "Should contain file content"
         );
+    } else {
+        panic!("Expected Markup hover contents");
+    }
+}
+
+#[tokio::test]
+async fn test_hover_cursor_on_link_text() {
+    let (server, uri) = setup_line_anchor_hover("See [the code](sample.py) here.", "print('hello')\n").await;
+
+    // Cursor on "code" in the link text, then on "sample.py" in `](sample.py)`
+    let on_text = server.handle_hover(&uri, Position { line: 0, character: 10 }).await;
+    let on_target = server.handle_hover(&uri, Position { line: 0, character: 18 }).await;
+
+    let Some(hover) = &on_text else {
+        panic!("Should return hover on the link text");
+    };
+    let HoverContents::Markup(markup) = &hover.contents else {
+        panic!("Expected Markup hover contents");
+    };
+    assert!(markup.value.contains("print('hello')"), "Should contain file content");
+    assert_eq!(on_text, on_target, "Link text and target should show the same preview");
+}
+
+#[tokio::test]
+async fn test_hover_cursor_on_external_link_text() {
+    let server = create_test_server();
+
+    let file = test_temp_path("rumdl-hover-link-text-url/readme.md");
+    let uri = Url::from_file_path(&file).unwrap();
+
+    let content = "Visit [example](https://example.com) for more.\n";
+    server.documents.write().await.insert(
+        uri.clone(),
+        DocumentEntry {
+            content: content.to_string(),
+            version: Some(1),
+            from_disk: false,
+        },
+    );
+
+    // Cursor on "example"
+    let position = Position { line: 0, character: 10 };
+
+    let result = server.handle_hover(&uri, position).await;
+    assert!(result.is_some(), "Should return hover on the text of an external link");
+
+    let hover = result.unwrap();
+    if let HoverContents::Markup(markup) = hover.contents {
+        assert!(markup.value.contains("https://example.com"), "Should show the URL");
+        assert!(markup.value.contains("External link"), "Should indicate it's external");
     } else {
         panic!("Expected Markup hover contents");
     }
