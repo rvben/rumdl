@@ -3973,6 +3973,31 @@ fn test_html_block_pre_ends_at_the_line_holding_its_end_tag() {
 }
 
 #[test]
+fn test_html_block_type_1_ends_at_uppercase_end_tag() {
+    // CommonMark's Type-1 end condition is case-insensitive, so an uppercase
+    // tag name must still close its block.
+    let content = "<PRE>\ninner\n</PRE>\ntext\n";
+    let ctx = LintContext::new(content, MarkdownFlavor::Standard, None);
+    for line in 1..=3 {
+        assert!(ctx.is_in_html_block(line), "line {line} should be in the html block");
+    }
+    assert!(!ctx.is_in_html_block(4), "uppercase </PRE> must end the Type-1 block");
+
+    let ctx = LintContext::new("<PRE>a</PRE>\ntext\n", MarkdownFlavor::Standard, None);
+    assert!(ctx.is_in_html_block(1));
+    assert!(
+        !ctx.is_in_html_block(2),
+        "uppercase </PRE> on the opening line must end the block"
+    );
+
+    for tag in ["SCRIPT", "STYLE", "TEXTAREA"] {
+        let content = format!("<{tag}>\ninner\n</{tag}>\ntext\n");
+        let ctx = LintContext::new(&content, MarkdownFlavor::Standard, None);
+        assert!(!ctx.is_in_html_block(4), "uppercase </{tag}> must end the Type-1 block");
+    }
+}
+
+#[test]
 fn test_html_block_opened_by_a_closing_tag_runs_to_a_blank_line() {
     // A closing tag starts a block like an opening one, which ends at a blank line.
     let content = "Intro\n</div>\n# text\n\nAfter\n";

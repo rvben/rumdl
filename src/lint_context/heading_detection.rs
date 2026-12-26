@@ -1986,9 +1986,14 @@ pub(super) fn detect_html_blocks(content: &str, lines: &mut [LineInfo]) {
         let closing_tag = format!("</{tag_name}>");
         let allow_blank_lines = !is_closing && TYPE_1_BLOCK_ELEMENTS.contains(&tag_name.as_str());
 
+        // CommonMark's Type-1 end condition is case-insensitive, while
+        // `tag_name` is lowercase ASCII. Lowercase the line for the comparison;
+        // this does not change any offsets into the original content.
+        let has_closing_tag = |line: &LineInfo| line.content(content).to_ascii_lowercase().contains(&closing_tag);
+
         // Only a Type-1 block ends at its end tag; any other block runs on to
         // the first blank line, also when its opening line closes the tag.
-        if allow_blank_lines && lines[i].content(content).contains(&closing_tag) {
+        if allow_blank_lines && has_closing_tag(&lines[i]) {
             i += 1;
             continue;
         }
@@ -2011,7 +2016,7 @@ pub(super) fn detect_html_blocks(content: &str, lines: &mut [LineInfo]) {
                 lines[j].is_blank = false;
             }
 
-            let ends_type_1_block = allow_blank_lines && lines[j].content(content).contains(&closing_tag);
+            let ends_type_1_block = allow_blank_lines && has_closing_tag(&lines[j]);
             j += 1;
             // A Type-1 block ends with the line holding its end tag: the next line
             // is Markdown again, or the start of another block.
