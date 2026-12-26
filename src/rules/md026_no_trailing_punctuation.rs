@@ -13,10 +13,6 @@ use std::sync::RwLock;
 mod md026_config;
 use md026_config::{DEFAULT_PUNCTUATION, MD026Config};
 
-// Fast check patterns for early returns - match defaults
-static QUICK_PUNCTUATION_CHECK: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(&format!(r"[{}]", regex::escape(DEFAULT_PUNCTUATION))).unwrap());
-
 // Regex cache for punctuation patterns
 static PUNCTUATION_REGEX_CACHE: LazyLock<RwLock<HashMap<String, Regex>>> =
     LazyLock::new(|| RwLock::new(HashMap::new()));
@@ -148,15 +144,17 @@ impl MD026NoTrailingPunctuation {
     /// A backslash-escaped opener (`\&amp;`, `\:tada:`) renders as literal text, so
     /// its closing character is ordinary punctuation and counts toward the run.
     fn trailing_punctuation_run(&self, text: &str, re: &Regex) -> Option<Range<usize>> {
-        let mut start = re.find(text)?.start();
-        let constructs = HTML_ENTITY_REGEX
-            .find_iter(text)
-            .chain(EMOJI_SHORTCODE_REGEX.find_iter(text));
-        for construct in constructs {
-            if Self::is_backslash_escaped(text, construct.start()) {
-                continue;
+        let run = re.find(text)?;
+        let mut start = run.start();
+        // Only a delimiter inside the suffix can move its start.
+        for (delimiter, pattern) in [(';', &HTML_ENTITY_REGEX), (':', &EMOJI_SHORTCODE_REGEX)] {
+            if run.as_str().contains(delimiter) {
+                for construct in pattern.find_iter(text) {
+                    if !Self::is_backslash_escaped(text, construct.start()) {
+                        start = start.max(construct.end());
+                    }
+                }
             }
-            start = start.max(construct.end());
         }
         (start < text.len()).then_some(start..text.len())
     }
@@ -573,34 +571,8 @@ impl Rule for MD026NoTrailingPunctuation {
 
         self.warn_once_about_mdg_colon_override(ctx.flavor);
 
-        // Early returns for performance
-        if content.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        // Quick check for any punctuation we care about
-        // For custom punctuation, we need to check differently
-        if punctuation == DEFAULT_PUNCTUATION {
-            if !QUICK_PUNCTUATION_CHECK.is_match(content) {
-                return Ok(Vec::new());
-            }
-        } else {
-            // For custom punctuation, check if any of those characters exist
-            let has_custom_punctuation = punctuation.chars().any(|c| content.contains(c));
-            if !has_custom_punctuation {
-                return Ok(Vec::new());
-            }
-        }
-
-        // Check if we have any headings from pre-computed line info
-        if ctx.headings().next().is_none() {
-            return Ok(Vec::new());
-        }
-
         let mut warnings = Vec::new();
-        let Ok(re) = self.get_punctuation_regex(punctuation) else {
-            return Ok(warnings);
-        };
+        let pattern = std::cell::LazyCell::new(|| self.get_punctuation_regex(punctuation));
 
         // Headings come from the parsed view, which includes the ones inside
         // blockquotes. A Setext heading is recorded on the last line of its
@@ -649,7 +621,13 @@ impl Rule for MD026NoTrailingPunctuation {
                     range = Some(source_range);
                 }
             }
-            let Some(run) = self.trailing_punctuation_run(text_to_check, &re) else {
+            if !text_to_check.ends_with(|ch| punctuation.contains(ch)) {
+                continue;
+            }
+            let Ok(re) = &*pattern else {
+                break;
+            };
+            let Some(run) = self.trailing_punctuation_run(text_to_check, re) else {
                 continue;
             };
 
@@ -680,7 +658,7 @@ impl Rule for MD026NoTrailingPunctuation {
             // source run too: an anchor lookalike inside a template value is
             // not an ID.
             let fix = run_start.and_then(|start| {
-                let fixed = self.remove_trailing_punctuation(text_to_check, &re);
+                let fixed = self.remove_trailing_punctuation(text_to_check, re);
                 let removed = text_to_check.trim().strip_prefix(fixed.as_str()).unwrap_or(run_text);
                 let mut delete = removed_source_range(ctx.content, range.end, removed).unwrap_or(start..range.end);
                 // Removing escaped punctuation also removes its escape. In

@@ -18,7 +18,7 @@ use md025_config::MD025Config;
 #[derive(Clone)]
 pub struct MD025SingleTitle {
     config: MD025Config,
-    front_matter_title_pattern: Option<Regex>,
+    custom_title_pattern: Option<Regex>,
 }
 
 impl Default for MD025SingleTitle {
@@ -49,10 +49,8 @@ impl MD025SingleTitle {
     /// A title pattern that does not compile falls back to the default title field.
     pub fn from_config_struct(config: MD025Config) -> Self {
         let pattern = &config.front_matter_title;
-        let front_matter_title_pattern = if pattern.is_empty() {
+        let custom_title_pattern = if pattern.is_empty() || pattern == "title" {
             None
-        } else if pattern == "title" {
-            Some(DEFAULT_FRONT_MATTER_TITLE.clone())
         } else {
             // Retain field-name shorthand, without matching unrelated keys or values.
             let pattern = if FrontMatterUtils::is_plain_title_key(pattern) {
@@ -60,11 +58,11 @@ impl MD025SingleTitle {
             } else {
                 pattern.clone()
             };
-            Some(Regex::new(&pattern).unwrap_or_else(|_| DEFAULT_FRONT_MATTER_TITLE.clone()))
+            Regex::new(&pattern).ok()
         };
         Self {
             config,
-            front_matter_title_pattern,
+            custom_title_pattern,
         }
     }
 
@@ -74,22 +72,23 @@ impl MD025SingleTitle {
     }
 
     pub(crate) fn default_front_matter_lines_have_title(lines: &[&str]) -> bool {
-        Self::lines_match_front_matter_title(lines, &DEFAULT_FRONT_MATTER_TITLE)
+        Self::lines_match_front_matter_title(lines, None)
     }
 
     fn front_matter_lines_have_title(&self, content_lines: &[&str]) -> bool {
-        self.front_matter_title_pattern
-            .as_ref()
-            .is_some_and(|pattern| Self::lines_match_front_matter_title(content_lines, pattern))
+        !self.config.front_matter_title.is_empty()
+            && Self::lines_match_front_matter_title(content_lines, self.custom_title_pattern.as_ref())
     }
 
-    fn lines_match_front_matter_title(content_lines: &[&str], pattern: &Regex) -> bool {
+    fn lines_match_front_matter_title(content_lines: &[&str], custom: Option<&Regex>) -> bool {
         if content_lines.first().map(|l| l.trim()) != Some("---") {
             return false;
         }
 
         for (idx, line) in content_lines.iter().enumerate().skip(1) {
             if line.trim() == "---" {
+                // Only a closed front matter block needs a title matcher.
+                let pattern = custom.unwrap_or_else(|| &DEFAULT_FRONT_MATTER_TITLE);
                 return content_lines[1..idx].iter().any(|line| pattern.is_match(line));
             }
         }
@@ -897,6 +896,22 @@ mod tests {
         let result = rule.check(&ctx).unwrap();
         assert_eq!(result.len(), 1, "Should flag body H1 when frontmatter has title");
         assert_eq!(result[0].line, 5);
+    }
+
+    #[test]
+    fn invalid_title_pattern_uses_the_default_field_but_an_empty_pattern_disables_it() {
+        for (setting, field, expected) in [
+            ("[", "  title: Intro", 1),
+            ("[", "subtitle: Intro", 0),
+            ("", "title: Intro", 0),
+            ("heading", "title: Intro", 0),
+            ("^t[iI]tle:", "tItle: Intro", 1),
+        ] {
+            let content = format!("---\n{field}\n---\n\n# Body\n");
+            let ctx = crate::lint_context::LintContext::new(&content, crate::config::MarkdownFlavor::Standard, None);
+            let rule = MD025SingleTitle::new(1, setting);
+            assert_eq!(rule.check(&ctx).unwrap().len(), expected, "{setting:?} {field:?}");
+        }
     }
 
     #[test]

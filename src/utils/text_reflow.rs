@@ -237,6 +237,7 @@ fn code_span_wraps_losslessly(content: &str) -> bool {
 
 /// How the inline structure nested inside a span's content constrains where a
 /// line break may land.
+#[derive(Default)]
 struct NestedStructure {
     /// Balanced prose asides, held together only by semantic sentence detection.
     parentheticals: Vec<(usize, usize)>,
@@ -355,6 +356,14 @@ fn nested_structure(
     attr_lists: AttrLists,
     dollar_math: DollarMath,
 ) -> NestedStructure {
+    // All captured links, emphasis, code, HTML, templates, attributes and math
+    // require at least one of these opening characters.
+    if !content
+        .bytes()
+        .any(|b| matches!(b, b'[' | b'*' | b'_' | b'~' | b'`' | b'<' | b'{' | b'$'))
+    {
+        return NestedStructure::default();
+    }
     let mut options = Options::empty();
     options.insert(Options::ENABLE_STRIKETHROUGH);
 
@@ -445,9 +454,11 @@ fn nested_structure(
     // Constructs pulldown does not model, but that `parse_elements` holds
     // atomic at the top level. Only those that can contain whitespace matter
     // here: an emoji shortcode or HTML entity has no break point inside it.
-    for found in WIKI_LINK_REGEX.find_iter(content) {
-        atomic.push((found.start(), found.end()));
-        links.push((found.start(), found.end()));
+    if content.contains("[[") {
+        for found in WIKI_LINK_REGEX.find_iter(content) {
+            atomic.push((found.start(), found.end()));
+            links.push((found.start(), found.end()));
+        }
     }
     atomic.extend(crate::utils::shortcode_utils::inline_template_ranges(content));
 
@@ -470,26 +481,30 @@ fn nested_structure(
     // between them and hide every sentence end there. Mask only the dollar
     // signs. A link next to a delimiter in $[f](x) = n! A$ must still count
     // as non-whitespace for the strict opening and closing rules.
-    let held = with_attr_lists(merge_ranges(atomic.clone()), &priced_lists);
-    let mut masked = String::with_capacity(content.len());
-    let mut next_held = 0;
-    for (pos, ch) in content.char_indices() {
-        while held.get(next_held).is_some_and(|&(_, end)| end <= pos) {
-            next_held += 1;
+    if content.contains('$') {
+        let held = with_attr_lists(merge_ranges(atomic.clone()), &priced_lists);
+        let mut masked = String::with_capacity(content.len());
+        let mut next_held = 0;
+        for (pos, ch) in content.char_indices() {
+            while held.get(next_held).is_some_and(|&(_, end)| end <= pos) {
+                next_held += 1;
+            }
+            if ch == '$' && held.get(next_held).is_some_and(|&(start, _)| start <= pos) {
+                masked.push(' ');
+            } else {
+                masked.push(ch);
+            }
         }
-        if ch == '$' && held.get(next_held).is_some_and(|&(start, _)| start <= pos) {
-            masked.push(' ');
-        } else {
-            masked.push(ch);
+        if masked.contains("$$") {
+            for found in DISPLAY_MATH_REGEX.find_iter(&masked) {
+                atomic.push((found.start(), found.end()));
+            }
         }
-    }
-    for found in DISPLAY_MATH_REGEX.find_iter(&masked) {
-        atomic.push((found.start(), found.end()));
-    }
-    let mut from = 0;
-    while let Ok(Some(found)) = dollar_math.inline_math_regex().find_from_pos(&masked, from) {
-        atomic.push((found.start(), found.end()));
-        from = found.end();
+        let mut from = 0;
+        while let Ok(Some(found)) = dollar_math.inline_math_regex().find_from_pos(&masked, from) {
+            atomic.push((found.start(), found.end()));
+            from = found.end();
+        }
     }
 
     // A MkDocs/kramdown attr list (`{.class key="value"}`) holds interior
@@ -497,7 +512,7 @@ fn nested_structure(
     // pattern anchors on `{`, so a non-overlapping sweep finds the same units
     // the top level does. Only when the flavor is enabled: otherwise `{a b}` is
     // literal prose and breaks like any other words, matching the top level.
-    if attr_lists == AttrLists::Wrapping {
+    if attr_lists == AttrLists::Wrapping && content.contains('{') {
         for found in ATTR_LIST_PATTERN.find_iter(content) {
             atomic.push((found.start(), found.end()));
         }
@@ -3653,6 +3668,16 @@ enum PatternCache {
 }
 
 impl PatternCache {
+    /// A missing delimiter rules out a match in every suffix. Check once before
+    /// walking the text so plain prose never initializes the corresponding regex.
+    fn for_delimiters(text: &str, open: &str, close: &str) -> Self {
+        if text.split_once(open).is_some_and(|(_, tail)| tail.contains(close)) {
+            Self::Unsearched
+        } else {
+            Self::NotFound
+        }
+    }
+
     /// Returns the earliest match at or after `cursor` as offsets relative to
     /// `remaining` (the unparsed suffix starting at `cursor`), re-running
     /// `find` on the suffix only when the cached result no longer applies.
@@ -3743,12 +3768,12 @@ fn parse_markdown_elements_inner(
 
     // One cache per probed pattern to avoid an O(N^2) worst case on long
     // inputs; see PatternCache for the validity rules.
-    let mut cached_wiki_link = PatternCache::Unsearched;
-    let mut cached_display_math = PatternCache::Unsearched;
-    let mut cached_inline_math = PatternCache::Unsearched;
-    let mut cached_emoji = PatternCache::Unsearched;
-    let mut cached_html_entity = PatternCache::Unsearched;
-    let mut cached_html_tag = PatternCache::Unsearched;
+    let mut cached_wiki_link = PatternCache::for_delimiters(text, "[[", "]]");
+    let mut cached_display_math = PatternCache::for_delimiters(text, "$$", "$$");
+    let mut cached_inline_math = PatternCache::for_delimiters(text, "$", "$");
+    let mut cached_emoji = PatternCache::for_delimiters(text, ":", ":");
+    let mut cached_html_entity = PatternCache::for_delimiters(text, "&", ";");
+    let mut cached_html_tag = PatternCache::for_delimiters(text, "<", ">");
     let mut cached_next_curly = PatternCache::Unsearched;
 
     // Cursor indices into the sorted span lists: spans behind the parse cursor
@@ -8771,6 +8796,48 @@ mod tests {
                     "line {line:?} of {text:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn reflow_recognizes_shortcodes_and_entities_after_plain_prose() {
+        let elements =
+            parse_markdown_elements_inner("Hello :wave: and &nbsp;.", false, false, None, DollarMath::default());
+        assert!(
+            elements
+                .iter()
+                .any(|e| matches!(e, Element::EmojiShortcode(s) if s == "wave"))
+        );
+        assert!(
+            elements
+                .iter()
+                .any(|e| matches!(e, Element::HtmlEntity(s) if s == "&nbsp;"))
+        );
+    }
+
+    #[test]
+    fn sentence_reflow_protects_the_only_inline_construct_after_plain_prose() {
+        let options = ReflowOptions {
+            sentence_per_line: true,
+            ..Default::default()
+        };
+        for phrase in [
+            "plain words",
+            "[[One. Two]]",
+            "$One. Two$",
+            "$$One. Two$$",
+            "<i title=\"One. Two\">",
+            "{{< caption \"One. Two\" >}}",
+            "`One. Two`",
+            "[One. Two](doc.md)",
+        ] {
+            let input = format!("Intro. See {phrase} here. Next.");
+            let lines = reflow_line(&input, &options);
+            assert_eq!(
+                lines.join("\n"),
+                format!("Intro.\nSee {phrase} here.\nNext."),
+                "{input}"
+            );
         }
     }
 

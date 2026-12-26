@@ -155,6 +155,11 @@ impl Rule for MD020NoMissingSpaceClosedAtx {
 
         for (line_num, line_info) in source {
             let full_line = line_info.content(ctx.content);
+            // A closing hash run can only be followed by whitespace or a
+            // custom ID. Ordinary open headings need none of the matchers.
+            if !full_line.trim_end().ends_with(['#', '}']) {
+                continue;
+            }
             // Inside a blockquote the heading candidate is the quoted content,
             // and the quote prefix stays in the reported columns and the fix.
             let (prefix_len, marker_offset) = if line_info.blockquote.is_some() {
@@ -317,6 +322,26 @@ impl Rule for MD020NoMissingSpaceClosedAtx {
 mod tests {
     use super::*;
     use crate::lint_context::LintContext;
+
+    #[test]
+    fn closing_markers_can_precede_whitespace_and_a_custom_id() {
+        let rule = MD020NoMissingSpaceClosedAtx;
+        for (content, expected) in [
+            ("# Heading", "# Heading"),
+            ("# Heading {#id}", "# Heading {#id}"),
+            ("# Heading#  ", "# Heading #  "),
+            ("#Heading # {#id}", "# Heading # {#id}"),
+            ("##Heading## {#id}\u{2003}", "## Heading ## {#id}\u{2003}"),
+        ] {
+            let ctx = LintContext::new(content, crate::config::MarkdownFlavor::Standard, None);
+            assert_eq!(
+                rule.check(&ctx).unwrap().len(),
+                usize::from(content != expected),
+                "{content:?}"
+            );
+            assert_eq!(rule.fix(&ctx).unwrap(), expected);
+        }
+    }
 
     #[test]
     fn test_basic_functionality() {
