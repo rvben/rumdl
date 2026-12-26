@@ -297,9 +297,10 @@ pub fn resolve_config_groups(
         .reported
         .extend(root.sourced.discovery_warnings.iter().cloned());
     grouping.reported.extend(
-        rumdl_config::validate_config_sourced_validated(root.sourced, rumdl_config::default_registry())
-            .into_iter()
-            .map(|warning| warning.message),
+        root.sourced
+            .validation_warnings
+            .iter()
+            .map(|warning| warning.message.clone()),
     );
 
     let grouping_root = grouping_root.unwrap();
@@ -357,8 +358,7 @@ pub fn resolve_config_groups(
                         // flavor / gitignore overrides that take effect everywhere.
                         crate::cli_config_override::apply_inline_overrides(&mut sourced, inline_overrides);
                         crate::cli_utils::apply_cli_flavor(&mut sourced, args);
-                        let validation =
-                            rumdl_config::validate_config_sourced(&sourced, rumdl_config::default_registry());
+                        let validation = rumdl_config::validate_builtin_config(&sourced);
                         if reports_problems {
                             grouping
                                 .load_warnings

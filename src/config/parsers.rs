@@ -124,7 +124,7 @@ pub(super) fn parse_pyproject_toml(
     let file = Some(path.to_string());
 
     // Use the lazily-initialized default registry for alias resolution and schema validation
-    let registry = super::registry::default_registry();
+    let registry = super::registry::validation_registry();
 
     // Parse `extends` from [tool.rumdl] level
     if let Some(rumdl_config) = doc.get("tool").and_then(|t| t.get("rumdl"))
@@ -585,7 +585,7 @@ fn withhold_unknown_options<'k>(
     }
     // The same registry the validator consults, so the two agree on what counts
     // as recognized and no key is withheld that would never have been printed.
-    let Some(valid_keys) = super::registry::default_registry().config_keys_for(norm_rule_name) else {
+    let Some(valid_keys) = super::registry::validation_registry().config_keys_for(norm_rule_name) else {
         return BTreeSet::new();
     };
     let withheld: BTreeSet<String> = keys
@@ -709,13 +709,18 @@ fn withhold_unquotable_text(fragment: &mut SourcedConfigFragment, display_path: 
     // `reasn` in a `[[MD102.boundaries]]` table. Such a key is text out of this
     // file too. As in `withhold_unknown_options`, the key goes and one entry
     // keeps the validator's warning.
-    let registry = super::registry::default_registry();
+    let registry = super::registry::validation_registry();
     for (rule_name, rule) in &mut fragment.rules {
         let mut removed = false;
         for (key, value) in &mut rule.values {
-            let (Some(valid_keys), toml::Value::Array(tables)) =
-                (registry.table_array_keys_for(rule_name, key), &mut value.value)
+            let Some(tables) = value
+                .value
+                .as_array_mut()
+                .filter(|items| items.iter().any(toml::Value::is_table))
             else {
+                continue;
+            };
+            let Some(valid_keys) = registry.table_array_keys_for(rule_name, key) else {
                 continue;
             };
             for table in tables.iter_mut().filter_map(toml::Value::as_table_mut) {
@@ -766,7 +771,7 @@ fn apply_rule_table_toml(
         }
         // Resolve aliases before merging layers so a child can override the
         // same option using a different spelling without creating duplicate fields.
-        let norm_rk = super::registry::default_registry()
+        let norm_rk = super::registry::validation_registry()
             .canonical_config_key(norm_rule_name, rk)
             .unwrap_or(&norm_rk)
             .to_string();
@@ -933,7 +938,7 @@ pub(super) fn parse_rumdl_toml(
     }
 
     // Use the lazily-initialized default registry for alias resolution and schema validation
-    let registry = super::registry::default_registry();
+    let registry = super::registry::validation_registry();
 
     // Handle top-level global keys (ruff-style shorthand).
     // These are parsed BEFORE [global] so that explicit [global] section values
@@ -1214,7 +1219,7 @@ fn apply_rule_table_toml_edit(
         }
         // Resolve aliases before merging layers so a child can override the
         // same option using a different spelling without creating duplicate fields.
-        let norm_rk = super::registry::default_registry()
+        let norm_rk = super::registry::validation_registry()
             .canonical_config_key(norm_rule_name, rk)
             .unwrap_or(&norm_rk)
             .to_string();

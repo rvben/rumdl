@@ -376,8 +376,7 @@ pub fn run_watch_mode(
     crate::apply_cli_overrides(&mut sourced, args);
 
     // Validate configuration
-    let registry = rumdl_config::default_registry();
-    let validation_warnings = rumdl_config::validate_config_sourced(&sourced, registry);
+    let validation_warnings = rumdl_config::validate_builtin_config(&sourced);
 
     // Extract project_root before converting to Config (for exclude pattern resolution)
     let mut project_root = sourced.project_root.clone();
@@ -541,7 +540,7 @@ pub fn run_watch_mode(
                             crate::apply_cli_overrides(&mut sourced, args);
 
                             // Re-validate configuration
-                            let validation_warnings = rumdl_config::validate_config_sourced(&sourced, registry);
+                            let validation_warnings = rumdl_config::validate_builtin_config(&sourced);
 
                             // Update project_root from reloaded config
                             project_root = sourced.project_root.clone();

@@ -251,7 +251,7 @@ fn setting_problems(lsp_config: &RumdlLspConfig, base: &Config, merged: &Config)
         rules.insert(rule);
     }
 
-    let registry = crate::config::default_registry();
+    let registry = crate::config::validation_registry();
     for rule in rules {
         // The config can overrule the options in the settings, which then do nothing.
         let before = base.rules.get(&rule).map(|section| &section.values);
@@ -1014,7 +1014,7 @@ impl ConfigResolver {
 /// What a loaded config has to tell its author: the settings that do not validate,
 /// then the values and files that loading left out.
 pub(super) fn config_warnings(sourced: &SourcedConfig<crate::config::ConfigLoaded>) -> Vec<String> {
-    crate::config::validate_config_sourced(sourced, crate::config::default_registry())
+    crate::config::validate_builtin_config(sourced)
         .into_iter()
         .map(|warning| warning.message)
         .chain(sourced.discovery_warnings.iter().cloned())

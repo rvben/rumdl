@@ -288,7 +288,7 @@ impl LinterConfig {
                         .to_string(),
                 );
             }
-            let registry = crate::config::registry::default_registry();
+            let registry = crate::config::registry::validation_registry();
             for (rule_name, json_value) in rules {
                 // Only process keys that look like rule names (MD###)
                 if !is_rule_name(rule_name) {
@@ -531,7 +531,7 @@ fn linter_from_request(request: ConfigFilesRequest) -> Result<Linter, String> {
         sourced.global.flavor.value = flavor;
     }
 
-    let registry = crate::config::registry::default_registry();
+    let registry = crate::config::registry::validation_registry();
     let load_warnings = std::mem::take(&mut sourced.discovery_warnings);
     let (config, validation_warnings) = sourced.validate_into(registry).map_err(|e| e.to_string())?;
     let flavor = config.global.flavor;

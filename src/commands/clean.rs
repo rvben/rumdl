@@ -71,7 +71,7 @@ fn apply_overrides(sourced: &mut rumdl_config::SourcedConfig, inline_overrides: 
     let mut messages = sourced.discovery_warnings.split_off(known_warnings);
     let mut unknown = rumdl_config::SourcedConfig::default();
     unknown.unknown_keys = sourced.unknown_keys.split_off(known_keys);
-    let warnings = rumdl_config::validate_config_sourced(&unknown, rumdl_config::default_registry());
+    let warnings = rumdl_config::validate_builtin_config(&unknown);
     messages.extend(warnings.into_iter().map(|warning| warning.message));
     messages
 }
@@ -96,7 +96,7 @@ fn resolve_cache_directory(
     // A value a config file could not contribute has the same effect here as it
     // has on `check`, which fills the cache at the location this resolves to. One
     // that an inline value replaces has none.
-    let problems = rumdl_config::validate_config_sourced(&sourced, rumdl_config::default_registry());
+    let problems = rumdl_config::validate_builtin_config(&sourced);
     let problems = problems.iter().map(|warning| &warning.message);
     for message in sourced.discovery_warnings.iter().chain(problems) {
         eprintln!("{} {message}", rumdl_lib::utils::warning_label("config warning"));

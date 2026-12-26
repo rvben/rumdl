@@ -566,9 +566,14 @@ fn unknown_table_array_keys(
     rule_cfg: &SourcedRuleConfig,
     registry: &RuleRegistry,
 ) -> Vec<ConfigValidationWarning> {
-    let (Some(valid_keys), toml::Value::Array(tables)) =
-        (registry.table_array_keys_for(rule, key), &rule_cfg.values[key].value)
+    let Some(tables) = rule_cfg.values[key]
+        .value
+        .as_array()
+        .filter(|items| items.iter().any(toml::Value::is_table))
     else {
+        return Vec::new();
+    };
+    let Some(valid_keys) = registry.table_array_keys_for(rule, key) else {
         return Vec::new();
     };
     let valid_keys_vec: Vec<String> = valid_keys.iter().cloned().collect();
@@ -650,6 +655,11 @@ pub fn validate_config_sourced(
     registry: &RuleRegistry,
 ) -> Vec<ConfigValidationWarning> {
     validate_config_sourced_internal(sourced, registry)
+}
+
+/// Validate the loaded configuration against the built-in rules.
+pub fn validate_builtin_config(sourced: &SourcedConfig<ConfigLoaded>) -> Vec<ConfigValidationWarning> {
+    validate_config_sourced(sourced, super::registry::validation_registry())
 }
 
 /// Validate a config that has already been validated (no-op, returns stored warnings).

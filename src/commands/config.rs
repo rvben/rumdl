@@ -728,7 +728,6 @@ fn handle_config_display(
     isolated: bool,
     inline_overrides: &[toml::Table],
 ) {
-    let registry = rumdl_config::default_registry();
     let all_rules_reg = rumdl_lib::rules::all_rules(&rumdl_config::Config::default());
     let mut sourced_reg = if defaults {
         // For defaults, create a SourcedConfig that includes all rule defaults
@@ -758,7 +757,7 @@ fn handle_config_display(
     for warning in &sourced_reg.discovery_warnings {
         eprintln!("{} {warning}", rumdl_lib::utils::warning_label("config warning"));
     }
-    let validation_warnings = rumdl_config::validate_config_sourced(&sourced_reg, registry);
+    let validation_warnings = rumdl_config::validate_builtin_config(&sourced_reg);
     if !validation_warnings.is_empty() {
         for warn in &validation_warnings {
             eprintln!("{} {}", rumdl_lib::utils::warning_label("config warning"), warn.message);

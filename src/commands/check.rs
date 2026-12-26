@@ -162,8 +162,7 @@ pub fn run_check(args: &CheckArgs, global_config_path: Option<&str>, isolated: b
 
     // 3. Validate configuration
     apply_cli_flavor(&mut sourced, args);
-    let registry = rumdl_config::default_registry();
-    let validation_warnings = rumdl_config::validate_config_sourced(&sourced, registry);
+    let validation_warnings = rumdl_config::validate_builtin_config(&sourced);
     if !validation_warnings.is_empty() && !args.silent {
         for warn in &validation_warnings {
             eprintln!("{} {}", rumdl_lib::utils::warning_label("config warning"), warn.message);

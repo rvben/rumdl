@@ -428,7 +428,7 @@ impl Setting {
                 ));
                 continue;
             };
-            let option = crate::config::default_registry()
+            let option = crate::config::validation_registry()
                 .canonical_config_key(rule, &normalized)
                 .unwrap_or(&normalized)
                 .to_string();

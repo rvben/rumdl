@@ -28,7 +28,7 @@ impl RuleConfig {
     /// Set an option, replacing any equivalent spelling already configured.
     /// Unknown keys are stored verbatim; callers choose their normalization.
     pub(crate) fn set_option(&mut self, rule: &str, key: &str, value: toml::Value) {
-        let registry = super::registry::default_registry();
+        let registry = super::registry::validation_registry();
         let canonical = registry.canonical_config_key(rule, key);
         if let Some(canonical) = canonical {
             self.values
@@ -826,7 +826,7 @@ impl PerFileIgnoreCache {
                     .map(|rule| super::registry::resolve_rule_name(rule))
                     .collect();
                 if rules_list.iter().any(|rule| rule.eq_ignore_ascii_case(ALL_RULES)) {
-                    names.extend(super::registry::default_registry().rule_names());
+                    names.extend(super::registry::validation_registry().rule_names());
                     names.push(ALL_RULES.to_string());
                 }
                 rules.push(names);
@@ -1507,7 +1507,7 @@ pub fn get_rule_config_value<T: serde::de::DeserializeOwned>(config: &Config, ru
 
     let rule_config = config.rules.get(&norm_rule_name)?;
 
-    if let Some(canonical) = super::registry::default_registry().canonical_config_key(&norm_rule_name, key)
+    if let Some(canonical) = super::registry::validation_registry().canonical_config_key(&norm_rule_name, key)
         && let Some(value) = rule_config.values.get(canonical)
         && let Ok(result) = T::deserialize(value.clone())
     {

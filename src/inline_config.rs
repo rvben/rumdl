@@ -1688,7 +1688,7 @@ fn collect_inline_config_warnings(
                     options_at.push((canonical.clone(), offset, warnings.len()));
                     // Do not initialize the schema registry for enable/disable
                     // comments or boolean configure-file entries.
-                    let registry = crate::config::default_registry();
+                    let registry = crate::config::validation_registry();
                     if let Some(valid_keys) = registry.config_keys_for(&canonical) {
                         // `shown` is how the message names the key, `key` is
                         // the key as written in its table.
@@ -1713,9 +1713,13 @@ fn collect_inline_config_warnings(
                             }
                             // A key in a table of an array option, such as
                             // `reasn` in an MD102 boundary.
-                            let (Some(table_keys), Some(tables)) =
-                                (registry.table_array_keys_for(&canonical, key), value.as_array())
+                            let Some(tables) = value
+                                .as_array()
+                                .filter(|items| items.iter().any(serde_json::Value::is_object))
                             else {
+                                continue;
+                            };
+                            let Some(table_keys) = registry.table_array_keys_for(&canonical, key) else {
                                 continue;
                             };
                             for table_key in tables
