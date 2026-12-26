@@ -93,6 +93,7 @@ mod cli_md089_cjk_spacing_test;
 mod cli_md102_link_boundaries_test;
 mod cli_mkdocs_indented_comment_admonition_test;
 mod cli_myst_structural_lines_test;
+mod cli_nested_config_fixable_test;
 mod cli_non_commonmark_whitespace_test;
 mod cli_quoted_continuation_headings_test;
 mod cli_quoted_headings_rules_test;
