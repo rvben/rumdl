@@ -152,9 +152,7 @@ impl RumdlLanguageServer {
 
         let document = EditorText::new(text);
         let text = document.text.as_ref();
-        let all_rules = rules::all_rules(&rumdl_config);
-        // Use the standard filter_rules function which respects config's disabled rules
-        let mut filtered_rules = rules::filter_rules(&all_rules, &rumdl_config.global);
+        let mut filtered_rules = rules::enabled_rules(&rumdl_config, &rumdl_config.global);
 
         // Apply LSP config overrides (select_rules, ignore_rules from VSCode settings)
         filtered_rules = self.apply_lsp_config_overrides(filtered_rules, &lsp_config);
@@ -335,8 +333,7 @@ impl RumdlLanguageServer {
         let lsp_config = self.config.read().await.clone();
         let (_, file_config) = self.document_config(uri).await;
         let config = self.merge_lsp_settings(file_config, &lsp_config);
-        let all_rules = rules::all_rules(&config);
-        let selected = rules::filter_rules(&all_rules, &config.global);
+        let selected = rules::enabled_rules(&config, &config.global);
         let selected = self.apply_lsp_config_overrides(selected, &lsp_config);
         crate::merge_conflict::detect_for_rules(text, &selected, &config, super::match_path(uri).as_deref()).is_some()
     }
@@ -376,10 +373,7 @@ impl RumdlLanguageServer {
         // Merge LSP settings with file config based on configuration_preference
         let rumdl_config = self.merge_lsp_settings(file_config, &lsp_config);
 
-        let all_rules = rules::all_rules(&rumdl_config);
-
-        // Use the standard filter_rules function which respects config's disabled rules
-        let mut filtered_rules = rules::filter_rules(&all_rules, &rumdl_config.global);
+        let mut filtered_rules = rules::enabled_rules(&rumdl_config, &rumdl_config.global);
 
         // Apply LSP config overrides (select_rules, ignore_rules from VSCode settings)
         filtered_rules = self.apply_lsp_config_overrides(filtered_rules, &lsp_config);
@@ -649,9 +643,7 @@ impl RumdlLanguageServer {
         // Merge LSP settings with file config based on configuration_preference
         let rumdl_config = self.merge_lsp_settings(file_config, &lsp_config);
 
-        let all_rules = rules::all_rules(&rumdl_config);
-        // Use the standard filter_rules function which respects config's disabled rules
-        let mut filtered_rules = rules::filter_rules(&all_rules, &rumdl_config.global);
+        let mut filtered_rules = rules::enabled_rules(&rumdl_config, &rumdl_config.global);
 
         // Apply LSP config overrides (select_rules, ignore_rules from VSCode settings)
         filtered_rules = self.apply_lsp_config_overrides(filtered_rules, &lsp_config);

@@ -1581,15 +1581,10 @@ pub fn process_file_with_index(
             .supports_kramdown_syntax()
         && content.contains("{:");
     if format_only && prepare_fixes && !lossy && !preserve_report_gate {
-        let filtered;
-        let rules = if ignored_rules_for_file.is_empty() {
-            &rule_sets.document
-        } else {
-            // Excluded rules must leave the dependency graph too, matching the
-            // normal formatter's ordering of the rules that remain.
-            filtered = rule_sets.for_file(&ignored_rules_for_file);
-            &filtered.document
-        };
+        // Excluded rules must leave the dependency graph too, matching the
+        // normal formatter's ordering of the rules that remain.
+        let filtered = rule_sets.for_file(&ignored_rules_for_file);
+        let rules = &filtered.document;
         // Lint reports and formatting fixed points have different consumers.
         // Never let a format-only result populate the ordinary diagnostic cache.
         // MD057 can rewrite from filesystem state; inline settings can enable it.
@@ -2433,6 +2428,25 @@ mod format_check_probe_tests {
                 relint: true,
             },
         }
+    }
+
+    #[test]
+    fn file_rules_borrow_both_roles_until_an_ignore_applies() {
+        let all = default_rules(&rumdl_config::Config::default());
+        let unchanged = all.for_file(&Default::default());
+        assert!(std::ptr::eq(all.document.as_slice(), unchanged.document.as_slice()));
+        assert!(std::ptr::eq(
+            all.embedded_markdown.as_slice(),
+            unchanged.embedded_markdown.as_slice()
+        ));
+
+        let ignored = std::collections::HashSet::from(["MD013".to_string()]);
+        let filtered = all.for_file(&ignored);
+        for rules in [&filtered.document, &filtered.embedded_markdown] {
+            assert_eq!(rules.len() + 1, all.document.len());
+            assert!(!rules.iter().any(|rule| rule.name() == "MD013"));
+        }
+        assert!(filtered.selected.iter().any(|rule| rule.name() == "MD013"));
     }
 
     fn process(path: &Path, check_only: bool, diff: bool, config: &rumdl_config::Config) -> FileProcessResult {

@@ -53,7 +53,7 @@ use crate::config::file_source::{ConfigFileSource, InMemoryConfigFiles};
 use crate::config::{Config, ConfigError, ConfigLoaded, ConfigSource, MarkdownFlavor, SourcedConfig};
 use crate::rule::{LintWarning, Severity};
 use crate::rule_config_serde::{is_rule_name, json_to_rule_config_with_warnings, toml_value_to_json};
-use crate::rules::{all_rules, filter_rules};
+use crate::rules::{all_rules, enabled_rules};
 use crate::types::LineLength;
 
 /// Keep absent fields out of the JavaScript API and move the owned warning
@@ -629,8 +629,7 @@ impl Linter {
             return "[]".to_string();
         }
 
-        let all = all_rules(&self.config);
-        let rules = filter_rules(&all, &self.config.global);
+        let rules = enabled_rules(&self.config, &self.config.global);
         let run = crate::document_run::DocumentRun::new(content, &rules, &self.config)
             .config_path(path.as_deref().map(std::path::Path::new));
 
@@ -661,8 +660,7 @@ impl Linter {
             return content.to_string();
         }
 
-        let all = all_rules(&self.config);
-        let rules = filter_rules(&all, &self.config.global);
+        let rules = enabled_rules(&self.config, &self.config.global);
 
         let run = crate::document_run::DocumentRun::new(content, &rules, &self.config)
             .config_path(path.as_deref().map(std::path::Path::new));

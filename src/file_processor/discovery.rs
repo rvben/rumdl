@@ -13,6 +13,7 @@ use rumdl_lib::discovery::{
     strip_verbatim_prefix,
 };
 use rumdl_lib::rule::Rule;
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::path::Path;
 
@@ -66,6 +67,7 @@ impl AuxiliaryExecutionPlan {
 }
 
 /// Rule sets with deliberately separate outer-document and embedded roles.
+#[derive(Clone)]
 pub struct RuleSets {
     pub mode: CodeBlockToolsMode,
     /// The invocation's rule selection, config and CLI flags resolved, before
@@ -80,8 +82,11 @@ pub struct RuleSets {
 }
 
 impl RuleSets {
-    /// Clone both roles after applying the file's per-file ignores.
-    pub fn for_file(&self, ignored_rules: &HashSet<String>) -> Self {
+    /// Reuse the invocation's rules unless the file needs a filtered set.
+    pub fn for_file(&self, ignored_rules: &HashSet<String>) -> Cow<'_, Self> {
+        if ignored_rules.is_empty() {
+            return Cow::Borrowed(self);
+        }
         let filter = |rules: &[Box<dyn Rule>]| {
             rules
                 .iter()
@@ -90,13 +95,13 @@ impl RuleSets {
                 .collect()
         };
 
-        Self {
+        Cow::Owned(Self {
             mode: self.mode,
             selected: self.selected.clone(),
             document: filter(&self.document),
             embedded_markdown: filter(&self.embedded_markdown),
             auxiliary: self.auxiliary,
-        }
+        })
     }
 
     /// Rules for which an inline enable or rule-specific `.editorconfig`
@@ -271,8 +276,7 @@ pub fn cancelled_extend_enable<'a>(
 
 fn selected_rules(args: &crate::CheckArgs, config: &rumdl_config::Config) -> Vec<Box<dyn Rule>> {
     let selection = rule_selection(&RuleSelectionFlags::from(&args.shared), &config.global);
-    let all_rules = rumdl_lib::rules::all_rules(config);
-    rumdl_lib::rules::filter_rules(&all_rules, &selection)
+    rumdl_lib::rules::enabled_rules(config, &selection)
 }
 
 fn print_rules(label: &str, rules: &[Box<dyn Rule>]) {

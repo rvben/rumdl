@@ -29,7 +29,7 @@
 
 use rumdl_lib::config::{Config, MarkdownFlavor, RuleConfig};
 use rumdl_lib::document_run::DocumentRun;
-use rumdl_lib::rules::{all_rules, filter_rules};
+use rumdl_lib::rules::enabled_rules;
 use rumdl_lib::utils::unicode::joins_cjk_soft_break;
 
 /// The iteration cap `rumdl fmt` passes to `DocumentRun::fix`.
@@ -442,7 +442,7 @@ pub enum Outcome {
 /// Run `rumdl fmt`'s fix path with MD013 alone under `settings`.
 pub fn reflow(input: &str, settings: &ReflowSettings) -> Result<String, String> {
     let config = settings.config();
-    let rules = filter_rules(&all_rules(&config), &config.global);
+    let rules = enabled_rules(&config, &config.global);
     DocumentRun::new(input, &rules, &config)
         .fix(FMT_MAX_ITERATIONS)
         .map(|(output, _)| output)
