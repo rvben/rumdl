@@ -351,12 +351,9 @@ pub fn resolve_config_groups(
                     .unwrap_or(grouping_root);
                 match rumdl_config::SourcedConfig::load_sourced_for_path(&path, subconfig_root) {
                     Ok(mut sourced) => {
-                        // Layer inline `--config` overrides and the invocation-level
-                        // CLI overrides on top at CLI precedence (as the global config
-                        // does), then convert and apply the runtime overrides that take
-                        // effect everywhere.
+                        // Validate the file and inline settings before the CLI
+                        // rule lists replace their values.
                         crate::cli_config_override::apply_inline_overrides(&mut sourced, inline_overrides);
-                        crate::apply_cli_overrides(&mut sourced, args);
                         let validation =
                             rumdl_config::validate_config_sourced(&sourced, rumdl_config::default_registry());
                         let messages = sourced
@@ -370,6 +367,7 @@ pub fn resolve_config_groups(
                                 eprintln!("{} {message}", rumdl_lib::utils::warning_label("config warning"));
                             }
                         }
+                        crate::apply_cli_overrides(&mut sourced, args);
                         let sourced = sourced.into_validated_unchecked();
                         let mut subdir_config: rumdl_config::Config = sourced.clone().into();
                         crate::apply_runtime_cli_overrides(&mut subdir_config, args);
