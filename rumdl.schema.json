@@ -2251,7 +2251,7 @@
           "minimum": 0
         },
         "hard-break-style": {
-          "description": "Source spelling of hard line breaks (default: preserve). One of `preserve`, `backslash`.",
+          "description": "Source spelling of hard line breaks (default: preserve). One of `preserve`, `backslash`, `consistent`.",
           "default": "preserve",
           "type": "string",
           "enum": [
@@ -2260,7 +2260,7 @@
           ]
         },
         "hard_break_style": {
-          "description": "Source spelling of hard line breaks (default: preserve). One of `preserve`, `backslash`.",
+          "description": "Source spelling of hard line breaks (default: preserve). One of `preserve`, `backslash`, `consistent`.",
           "default": "preserve",
           "type": "string",
           "enum": [
