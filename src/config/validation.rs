@@ -4,6 +4,9 @@ use super::source_tracking::{ConfigValidationWarning, SourcedConfig, SourcedRule
 use std::collections::BTreeMap;
 use std::path::Path;
 
+static RULE_SUGGESTIONS: std::sync::LazyLock<Vec<String>> =
+    std::sync::LazyLock::new(|| RULE_ALIAS_MAP.keys().map(str::to_string).collect());
+
 /// Validates rule names from CLI flags against the known rule set.
 /// Returns warnings for unknown rules with "did you mean" suggestions.
 ///
@@ -18,7 +21,6 @@ pub fn validate_cli_rule_names(
     unfixable: Option<&str>,
 ) -> Vec<ConfigValidationWarning> {
     let mut warnings = Vec::new();
-    let all_rule_names: Vec<String> = RULE_ALIAS_MAP.keys().map(std::string::ToString::to_string).collect();
 
     let validate_list = |input: &str, flag_name: &str, warnings: &mut Vec<ConfigValidationWarning>| {
         for name in input.split(',').map(str::trim).filter(|s| !s.is_empty()) {
@@ -27,7 +29,7 @@ pub fn validate_cli_rule_names(
                 continue;
             }
             if resolve_rule_name_alias(name).is_none() {
-                let message = if let Some(suggestion) = suggest_similar_key(name, &all_rule_names) {
+                let message = if let Some(suggestion) = suggest_similar_key(name, &RULE_SUGGESTIONS) {
                     let formatted = if suggestion.starts_with("MD") {
                         suggestion
                     } else {
@@ -91,19 +93,24 @@ fn validate_rule_sections<S>(sourced: &SourcedConfig<S>, registry: &RuleRegistry
 
 /// Internal validation function that works with any SourcedConfig state.
 /// This is used by both the public `validate_config_sourced` and the typestate `validate()` method.
-pub(super) fn validate_config_sourced_internal<S>(
+pub(super) fn validate_config_sourced_internal<'a, S>(
     sourced: &SourcedConfig<S>,
-    registry: &RuleRegistry,
+    registry: impl FnOnce() -> &'a RuleRegistry,
 ) -> Vec<ConfigValidationWarning> {
-    let mut warnings = validate_config_sourced_impl(&sourced.rules, &sourced.unknown_keys, registry);
-    warnings.extend(validate_rule_sections(sourced, registry));
+    let mut warnings = Vec::new();
+    // Global settings and tool definitions have their own validators.
+    // Load rule schemas only for sections or keys that need them.
+    if !sourced.rules.is_empty() || !sourced.unknown_keys.is_empty() {
+        let registry = registry();
+        warnings = validate_config_sourced_impl(&sourced.rules, &sourced.unknown_keys, registry);
+        warnings.extend(validate_rule_sections(sourced, registry));
+    }
 
     // Validate enable/disable arrays in [global] section
-    let all_rule_names: Vec<String> = RULE_ALIAS_MAP.keys().map(std::string::ToString::to_string).collect();
 
     for rule_name in &sourced.global.enable.value {
         if !is_valid_rule_name(rule_name) {
-            let message = if let Some(suggestion) = suggest_similar_key(rule_name, &all_rule_names) {
+            let message = if let Some(suggestion) = suggest_similar_key(rule_name, &RULE_SUGGESTIONS) {
                 let formatted = if suggestion.starts_with("MD") {
                     suggestion
                 } else {
@@ -123,7 +130,7 @@ pub(super) fn validate_config_sourced_internal<S>(
 
     for rule_name in &sourced.global.disable.value {
         if !is_valid_rule_name(rule_name) {
-            let message = if let Some(suggestion) = suggest_similar_key(rule_name, &all_rule_names) {
+            let message = if let Some(suggestion) = suggest_similar_key(rule_name, &RULE_SUGGESTIONS) {
                 let formatted = if suggestion.starts_with("MD") {
                     suggestion
                 } else {
@@ -143,7 +150,7 @@ pub(super) fn validate_config_sourced_internal<S>(
 
     for rule_name in &sourced.global.extend_enable.value {
         if !is_valid_rule_name(rule_name) {
-            let message = if let Some(suggestion) = suggest_similar_key(rule_name, &all_rule_names) {
+            let message = if let Some(suggestion) = suggest_similar_key(rule_name, &RULE_SUGGESTIONS) {
                 let formatted = if suggestion.starts_with("MD") {
                     suggestion
                 } else {
@@ -163,7 +170,7 @@ pub(super) fn validate_config_sourced_internal<S>(
 
     for rule_name in &sourced.global.extend_disable.value {
         if !is_valid_rule_name(rule_name) {
-            let message = if let Some(suggestion) = suggest_similar_key(rule_name, &all_rule_names) {
+            let message = if let Some(suggestion) = suggest_similar_key(rule_name, &RULE_SUGGESTIONS) {
                 let formatted = if suggestion.starts_with("MD") {
                     suggestion
                 } else {
@@ -183,7 +190,7 @@ pub(super) fn validate_config_sourced_internal<S>(
 
     for rule_name in &sourced.global.fixable.value {
         if !is_valid_rule_name(rule_name) {
-            let message = if let Some(suggestion) = suggest_similar_key(rule_name, &all_rule_names) {
+            let message = if let Some(suggestion) = suggest_similar_key(rule_name, &RULE_SUGGESTIONS) {
                 let formatted = if suggestion.starts_with("MD") {
                     suggestion
                 } else {
@@ -203,7 +210,7 @@ pub(super) fn validate_config_sourced_internal<S>(
 
     for rule_name in &sourced.global.unfixable.value {
         if !is_valid_rule_name(rule_name) {
-            let message = if let Some(suggestion) = suggest_similar_key(rule_name, &all_rule_names) {
+            let message = if let Some(suggestion) = suggest_similar_key(rule_name, &RULE_SUGGESTIONS) {
                 let formatted = if suggestion.starts_with("MD") {
                     suggestion
                 } else {
@@ -308,6 +315,10 @@ fn validate_rule_list_conflicts<S>(sourced: &SourcedConfig<S>) -> Vec<ConfigVali
 fn validate_code_block_tools(config: &crate::code_block_tools::CodeBlockToolsConfig) -> Vec<ConfigValidationWarning> {
     use crate::code_block_tools::{ToolRegistry, ToolSlot, is_rumdl_builtin};
 
+    if config.tools.is_empty() && config.languages.is_empty() {
+        return Vec::new();
+    }
+
     let mut warnings = Vec::new();
 
     let registry = ToolRegistry::new(config.tools.clone());
@@ -403,13 +414,11 @@ fn validate_config_sourced_impl(
     registry: &RuleRegistry,
 ) -> Vec<ConfigValidationWarning> {
     let mut warnings = Vec::new();
-    let known_rules = registry.rule_names();
     // 1. Unknown rules
     for rule in rules.keys() {
-        if !known_rules.contains(rule) {
+        if !registry.rule_schemas.contains_key(rule) {
             // Include both canonical names AND aliases for fuzzy matching
-            let all_rule_names: Vec<String> = RULE_ALIAS_MAP.keys().map(std::string::ToString::to_string).collect();
-            let message = if let Some(suggestion) = suggest_similar_key(rule, &all_rule_names) {
+            let message = if let Some(suggestion) = suggest_similar_key(rule, &RULE_SUGGESTIONS) {
                 // Convert alias suggestions to lowercase for better UX (MD001 stays uppercase, ul-style becomes lowercase)
                 let formatted_suggestion = if suggestion.starts_with("MD") {
                     suggestion
@@ -526,8 +535,7 @@ fn validate_config_sourced_impl(
         } else {
             // Unknown rule section - suggest similar rule names
             let rule_name = section.trim_matches(|c| c == '[' || c == ']');
-            let all_rule_names: Vec<String> = RULE_ALIAS_MAP.keys().map(std::string::ToString::to_string).collect();
-            let message = if let Some(suggestion) = suggest_similar_key(rule_name, &all_rule_names) {
+            let message = if let Some(suggestion) = suggest_similar_key(rule_name, &RULE_SUGGESTIONS) {
                 // Convert alias suggestions to lowercase for better UX (MD001 stays uppercase, ul-style becomes lowercase)
                 let formatted_suggestion = if suggestion.starts_with("MD") {
                     suggestion
@@ -654,12 +662,12 @@ pub fn validate_config_sourced(
     sourced: &SourcedConfig<ConfigLoaded>,
     registry: &RuleRegistry,
 ) -> Vec<ConfigValidationWarning> {
-    validate_config_sourced_internal(sourced, registry)
+    validate_config_sourced_internal(sourced, || registry)
 }
 
 /// Validate the loaded configuration against the built-in rules.
 pub fn validate_builtin_config(sourced: &SourcedConfig<ConfigLoaded>) -> Vec<ConfigValidationWarning> {
-    validate_config_sourced(sourced, super::registry::validation_registry())
+    validate_config_sourced_internal(sourced, super::registry::validation_registry)
 }
 
 /// Validate a config that has already been validated (no-op, returns stored warnings).
@@ -769,6 +777,26 @@ fn toml_value_type_matches(expected: &toml::Value, actual: &toml::Value) -> bool
         // Allow integer for float
         (Float(_), Integer(_)) => true,
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod registry_tests {
+    use super::*;
+
+    #[test]
+    fn global_warnings_survive_without_rule_sections() {
+        let mut sourced = SourcedConfig::default();
+        sourced.global.enable.value.push("no-inline-htm".into());
+        let warnings = validate_config_sourced_internal(&sourced, || panic!("no rule sections"));
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].message.contains("no-inline-html"));
+
+        sourced.unknown_keys.push(("[MD999]".into(), String::new(), None));
+        let warnings = validate_builtin_config(&sourced);
+        assert_eq!(warnings.len(), 2);
+        assert!(warnings[0].message.contains("MD999"));
+        assert!(warnings[1].message.contains("no-inline-html"));
     }
 }
 

@@ -1777,7 +1777,7 @@ impl SourcedConfig<ConfigLoaded> {
     /// let config: Config = validated.into();
     /// ```
     pub fn validate(self, registry: &RuleRegistry) -> Result<SourcedConfig<ConfigValidated>, ConfigError> {
-        let warnings = validate_config_sourced_internal(&self, registry);
+        let warnings = validate_config_sourced_internal(&self, || registry);
 
         Ok(SourcedConfig {
             global: self.global,
