@@ -1,60 +1,106 @@
-use std::{fs, process::Command};
-
-fn assert_sentences(mode: &str, dollar_math: &str, input: &str, expected: &str) {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("doc.md");
-    let config = dir.path().join("rumdl.toml");
-    fs::write(
-        &config,
-        format!(
-            "[global]\nenable = [\"MD013\"]\n{dollar_math}\n[MD013]\nreflow = true\nreflow-mode = \"{mode}\"\nline-length = 80\n"
-        ),
-    )
-    .unwrap();
-    fs::write(&path, input).unwrap();
-    let run = |command: &str| {
-        Command::new(env!("CARGO_BIN_EXE_rumdl"))
-            .args([command, "--no-cache", "--config"])
-            .arg(&config)
-            .arg(&path)
-            .output()
-            .unwrap()
-    };
-    let check = run("check");
-    assert_eq!(
-        check.status.code(),
-        Some(i32::from(input != expected)),
-        "{mode} {dollar_math} {check:?}"
-    );
-    for _ in 0..2 {
-        let output = run("fmt");
-        assert!(output.status.success(), "{output:?}");
-        assert_eq!(fs::read_to_string(&path).unwrap(), expected, "{mode} {dollar_math}");
-    }
-    let check = run("check");
-    assert!(check.status.success(), "{check:?}");
-}
-
-#[test]
-fn dollar_math_controls_sentence_boundaries() {
-    let prices = "It costs $5. Then it costs $10 more.\n";
-    let math = "Evaluate $x. Then y$ here.\n\nEvaluate $[f](x) = n! A$ here.\n\nEvaluate $n! A = [f](x)$ here.\n";
-    for mode in ["sentence-per-line", "semantic-line-breaks"] {
-        assert_sentences(mode, "", prices, prices);
-        for policy in ["dollar-math = \"pandoc\"", "dollar-math = \"arithmatex\""] {
-            assert_sentences(mode, policy, prices, "It costs $5.\nThen it costs $10 more.\n");
-            assert_sentences(mode, policy, math, math);
-        }
-    }
-}
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    process::Command,
+};
 
 const SPLITTING_MODES: [&str; 2] = ["sentence-per-line", "semantic-line-breaks"];
 const SENTENCE_MODES: [&str; 3] = ["sentence-per-line", "semantic-line-breaks", "sentence-pack"];
 
-fn assert_policy(modes: &[&str], flavor: &str, policy: &str, input: &str, expected: &str) {
-    for mode in modes {
+/// Share a CLI invocation only among files with the same configuration.
+/// Each input has its own file so block boundaries and front matter stay intact.
+#[derive(Default)]
+struct SentenceCases {
+    by_config: BTreeMap<String, Vec<(String, String)>>,
+}
+
+impl SentenceCases {
+    fn sentences(&mut self, mode: &str, dollar_math: &str, input: &str, expected: &str) {
+        let config = format!(
+            "[global]\nenable = [\"MD013\"]\n{dollar_math}\n[MD013]\nreflow = true\nreflow-mode = \"{mode}\"\nline-length = 80\n"
+        );
+        self.by_config
+            .entry(config)
+            .or_default()
+            .push((input.to_owned(), expected.to_owned()));
+    }
+
+    fn policy(&mut self, modes: &[&str], flavor: &str, policy: &str, input: &str, expected: &str) {
         let settings = format!("flavor = \"{flavor}\"\ndollar-math = \"{policy}\"");
-        assert_sentences(mode, &settings, input, expected);
+        for mode in modes {
+            self.sentences(mode, &settings, input, expected);
+        }
+    }
+
+    fn guarded(&mut self, flavor: &str, input: &str, expected: &str) {
+        for policy in ["pandoc", "arithmatex"] {
+            self.policy(&SPLITTING_MODES, flavor, policy, input, expected);
+        }
+    }
+
+    fn kept(&mut self, flavor: &str, input: &str) {
+        for policy in ["pandoc", "arithmatex"] {
+            self.policy(&SENTENCE_MODES, flavor, policy, input, input);
+        }
+    }
+
+    fn run(self) {
+        assert!(!self.by_config.is_empty());
+        for (settings, cases) in self.by_config {
+            let dir = tempfile::tempdir().unwrap();
+            fs::write(dir.path().join("rumdl.toml"), &settings).unwrap();
+            let files: Vec<_> = (0..cases.len()).map(|i| format!("doc{i}.md")).collect();
+            let mut changed = BTreeSet::new();
+            for (file, (input, expected)) in files.iter().zip(&cases) {
+                fs::write(dir.path().join(file), input).unwrap();
+                if input != expected {
+                    changed.insert(file.as_str());
+                }
+            }
+
+            let run = |command: &str| {
+                Command::new(env!("CARGO_BIN_EXE_rumdl"))
+                    .current_dir(dir.path())
+                    .args([
+                        command,
+                        "--no-cache",
+                        "--config",
+                        "rumdl.toml",
+                        "--output-format",
+                        "json",
+                    ])
+                    .args(&files)
+                    .output()
+                    .unwrap()
+            };
+            // A nonzero group exit alone could hide a missed or spurious finding.
+            let check = run("check");
+            assert_eq!(
+                check.status.code(),
+                Some(i32::from(!changed.is_empty())),
+                "{settings} {check:?}"
+            );
+            let diagnostics: Vec<serde_json::Value> = serde_json::from_slice(&check.stdout).unwrap();
+            let reported: BTreeSet<_> = diagnostics
+                .iter()
+                .map(|d| {
+                    assert_eq!(d["rule"], "MD013", "{settings} {d}");
+                    d["file"].as_str().unwrap()
+                })
+                .collect();
+            assert_eq!(reported, changed, "{settings} {cases:?}");
+
+            for _ in 0..2 {
+                let output = run("fmt");
+                assert!(output.status.success(), "{settings} {output:?}");
+                for (file, (input, expected)) in files.iter().zip(&cases) {
+                    let actual = fs::read_to_string(dir.path().join(file)).unwrap();
+                    assert_eq!(&actual, expected, "{settings} {file} {input:?}");
+                }
+            }
+            let check = run("check");
+            assert!(check.status.success(), "{settings} {check:?}");
+        }
     }
 }
 
@@ -92,53 +138,56 @@ fn assert_too_long(flavor: &str, policy: &str, input: &str) {
     assert_eq!(fs::read_to_string(&path).unwrap(), input, "{flavor} {policy}");
 }
 
-/// Every mode that splits each sentence onto its own line, under every
-/// strict policy, in one flavor.
-fn assert_guarded(flavor: &str, input: &str, expected: &str) {
-    for policy in ["pandoc", "arithmatex"] {
-        assert_policy(&SPLITTING_MODES, flavor, policy, input, expected);
+#[test]
+fn dollar_math_controls_sentence_boundaries() {
+    let mut cases = SentenceCases::default();
+    let prices = "It costs $5. Then it costs $10 more.\n";
+    let math = "Evaluate $x. Then y$ here.\n\nEvaluate $[f](x) = n! A$ here.\n\nEvaluate $n! A = [f](x)$ here.\n";
+    for mode in ["sentence-per-line", "semantic-line-breaks"] {
+        cases.sentences(mode, "", prices, prices);
+        for policy in ["dollar-math = \"pandoc\"", "dollar-math = \"arithmatex\""] {
+            cases.sentences(mode, policy, prices, "It costs $5.\nThen it costs $10 more.\n");
+            cases.sentences(mode, policy, math, math);
+        }
     }
-}
-
-/// Every sentence mode under every strict policy leaves `input` as written.
-fn assert_kept(flavor: &str, input: &str) {
-    for policy in ["pandoc", "arithmatex"] {
-        assert_policy(&SENTENCE_MODES, flavor, policy, input, input);
-    }
+    cases.run();
 }
 
 /// An attribute line no other recognizer knows, such as a bare word, still
 /// stays out of the paragraph it governs, at either edge.
 #[test]
 fn strict_dollar_math_splits_beside_bare_attribute_lines() {
+    let mut cases = SentenceCases::default();
     for (flavor, groups) in [
         ("mkdocs", &["{ hidden }", "{}", "{ }"][..]),
         ("kramdown", &["{:toc}", "{: toc}", "{: ref}", "{:ref: .a}", "{:}"][..]),
     ] {
         for group in groups {
-            assert_guarded(
+            cases.guarded(
                 flavor,
                 &format!("One here. Two here.\n{group}\n"),
                 &format!("One here.\nTwo here.\n{group}\n"),
             );
-            assert_guarded(
+            cases.guarded(
                 flavor,
                 &format!("{group}\nOne here. Two here.\n"),
                 &format!("{group}\nOne here.\nTwo here.\n"),
             );
         }
     }
+    cases.run();
 }
 
 #[test]
 fn strict_dollar_math_still_splits_prose_beside_attributes() {
+    let mut cases = SentenceCases::default();
     for (flavor, group) in [("mkdocs", "{ .card }"), ("kramdown", "{: .warning }")] {
-        assert_guarded(
+        cases.guarded(
             flavor,
             &format!("Text one. Text two.\n{group}\n"),
             &format!("Text one.\nText two.\n{group}\n"),
         );
-        assert_guarded(
+        cases.guarded(
             flavor,
             &format!("{group}\nOne here. Two here.\n"),
             &format!("{group}\nOne here.\nTwo here.\n"),
@@ -146,7 +195,7 @@ fn strict_dollar_math_still_splits_prose_beside_attributes() {
         // Prose beside an attribute paragraph is not held by it.
         let attributed = format!("See [it](x){group} here.\n");
         let plain = format!("One here. Two here.\n\nThree here. Four here.\n\n{attributed}");
-        assert_guarded(
+        cases.guarded(
             flavor,
             &plain,
             &format!("One here.\nTwo here.\n\nThree here.\nFour here.\n\n{attributed}"),
@@ -161,28 +210,28 @@ fn strict_dollar_math_still_splits_prose_beside_attributes() {
             // In kramdown a code span does not hide a `{:` (see
             // `strict_dollar_math_keeps_blocks_holding_attributes`).
             if flavor == "kramdown" && prose.contains("{:") {
-                assert_kept(flavor, prose);
+                cases.kept(flavor, prose);
                 continue;
             }
             let split = prose.replacen(". ", ".\n", 1);
-            assert_guarded(flavor, prose, &split);
-            assert_guarded(flavor, &split, &split);
+            cases.guarded(flavor, prose, &split);
+            cases.guarded(flavor, &split, &split);
         }
     }
     // Python-Markdown leaves a placeholder for fenced code in the paragraph
     // around it, so a code span pairs across a fence with no blank line
     // between. Past a blank line the span is the renderer's again.
-    assert_kept(
+    cases.kept(
         "mkdocs",
         "See `x\n~~~\ncode\n~~~\ny`, see [plans](x){title=\"Use ` for $5! Then pay $10\"}.\n",
     );
-    assert_guarded(
+    cases.guarded(
         "mkdocs",
         "~~~\ncode\n~~~\n\nSet `{a}` first. Then go on.\n",
         "~~~\ncode\n~~~\n\nSet `{a}` first.\nThen go on.\n",
     );
     // So does a blank line after an element with a `markdown` attribute.
-    assert_guarded(
+    cases.guarded(
         "mkdocs",
         "<p markdown=\"span\">x</p>\n\nSet `{a}` first. Then go on.\n",
         "<p markdown=\"span\">x</p>\n\nSet `{a}` first.\nThen go on.\n",
@@ -193,7 +242,7 @@ fn strict_dollar_math_still_splits_prose_beside_attributes() {
         "<p class=\"x\"\n   markdown=\"span\">x</p>",
         "<p class=\"x\"\n   data-markdown=\"span\">x",
     ] {
-        assert_guarded(
+        cases.guarded(
             "mkdocs",
             &format!("{tag}\n\nSet `{{a}}` first. Then go on.\n"),
             &format!("{tag}\n\nSet `{{a}}` first.\nThen go on.\n"),
@@ -202,7 +251,7 @@ fn strict_dollar_math_still_splits_prose_beside_attributes() {
     // A tag `md_in_html` reads as no block opens none: one in prose, or a
     // void element.
     for tag in ["Start with `<div markdown>`.", "<hr markdown>", "    <p markdown>x"] {
-        assert_guarded(
+        cases.guarded(
             "mkdocs",
             &format!("{tag}\n\nSet `{{a}}` first. Then go on.\n"),
             &format!("{tag}\n\nSet `{{a}}` first.\nThen go on.\n"),
@@ -217,21 +266,21 @@ fn strict_dollar_math_still_splits_prose_beside_attributes() {
         "~~~{.html}\n<div markdown>\n~~~",
         "Use `</div>` after `<div markdown>`.",
     ] {
-        assert_guarded(
+        cases.guarded(
             "mkdocs",
             &format!("{example}\n\nSet `{{a}}` first. Then go on.\n"),
             &format!("{example}\n\nSet `{{a}}` first.\nThen go on.\n"),
         );
     }
     // It starts at its start tag, so a paragraph before it is not in it.
-    assert_guarded(
+    cases.guarded(
         "mkdocs",
         "Set `{a}` first. Then go on.\n\n<p class=\"x\"\n   markdown=\"span\">x</p>\n",
         "Set `{a}` first.\nThen go on.\n\n<p class=\"x\"\n   markdown=\"span\">x</p>\n",
     );
     // Without its end tag it may hold the paragraph, so the span may not be
     // the renderer's.
-    assert_kept(
+    cases.kept(
         "mkdocs",
         "<p class=\"x\"\n   markdown=\"span\">x\n\nSet `{a}` first. Then go on.\n",
     );
@@ -246,7 +295,7 @@ fn strict_dollar_math_still_splits_prose_beside_attributes() {
         "~~~{.python linenums=\"1\" title=\"Demo\"}",
     ] {
         let close = &fence[..3];
-        assert_guarded(
+        cases.guarded(
             "mkdocs",
             &format!("```\nx\n```\n\nOne here. Two here.\n{fence}\n{{ .card }}\n{close}\n"),
             &format!("```\nx\n```\n\nOne here.\nTwo here.\n{fence}\n{{ .card }}\n{close}\n"),
@@ -262,37 +311,37 @@ fn strict_dollar_math_still_splits_prose_beside_attributes() {
         "> ~~~\n> { .card }\n> ~~~",
         "~~~\n{: .card }\n~~~",
     ] {
-        assert_guarded(
+        cases.guarded(
             "mkdocs",
             &format!("```\nx\n```\n\nOne here. Two here.\n{skipped}\n"),
             &format!("```\nx\n```\n\nOne here.\nTwo here.\n{skipped}\n"),
         );
     }
-    assert_guarded(
+    cases.guarded(
         "kramdown",
         "~~~ text\n{: .warning }\n~~~\nOne here. Two here.\n",
         "~~~ text\n{: .warning }\n~~~\nOne here.\nTwo here.\n",
     );
     // An attribute list closed before a fence leaves the fence alone.
-    assert_guarded(
+    cases.guarded(
         "kramdown",
         "{: .lead }\nIntro.\n\n~~~ text\n{: .warning }\n~~~\nOne here. Two here.\n",
         "{: .lead }\nIntro.\n\n~~~ text\n{: .warning }\n~~~\nOne here.\nTwo here.\n",
     );
     // So does an HTML line inside an earlier fence, which is code to kramdown.
-    assert_guarded(
+    cases.guarded(
         "kramdown",
         "~~~\n<div>\n~~~\n\n~~~ text\n{: .warning }\n~~~\nOne here. Two here.\n",
         "~~~\n<div>\n~~~\n\n~~~ text\n{: .warning }\n~~~\nOne here.\nTwo here.\n",
     );
     // An attribute list closed on a skipped line holds nothing past a blank line.
-    assert_guarded(
+    cases.guarded(
         "kramdown",
         "Pricing\n~~~\n{: .warning }\n~~~\n\nOne here. Two here.\n",
         "Pricing\n~~~\n{: .warning }\n~~~\n\nOne here.\nTwo here.\n",
     );
     for (flavor, group) in [("mkdocs", "{ .card }"), ("kramdown", "{: .warning }")] {
-        assert_guarded(
+        cases.guarded(
             flavor,
             &format!("---\ntitle: \"{group}\"\n---\nOne here. Two here.\n"),
             &format!("---\ntitle: \"{group}\"\n---\nOne here.\nTwo here.\n"),
@@ -307,14 +356,14 @@ fn strict_dollar_math_still_splits_prose_beside_attributes() {
         ] {
             let input = format!("{front}One here. Two here.\n");
             if flavor == "kramdown" {
-                assert_kept(flavor, &input);
+                cases.kept(flavor, &input);
             } else {
-                assert_guarded(flavor, &input, &format!("{front}One here.\nTwo here.\n"));
+                cases.guarded(flavor, &input, &format!("{front}One here.\nTwo here.\n"));
             }
         }
     }
     // Kramdown lists start at `{:`; a lone brace is prose there.
-    assert_guarded(
+    cases.guarded(
         "kramdown",
         "Use {a} first. Then go on.\n",
         "Use {a} first.\nThen go on.\n",
@@ -324,7 +373,7 @@ fn strict_dollar_math_still_splits_prose_beside_attributes() {
     let more = "The second sentence also adds to the length of this paragraph.";
     for (flavor, group) in [("mkdocs", "{ .card }"), ("kramdown", "{: .warning }")] {
         for policy in ["pandoc", "arithmatex"] {
-            assert_policy(
+            cases.policy(
                 &["sentence-pack"],
                 flavor,
                 policy,
@@ -334,37 +383,39 @@ fn strict_dollar_math_still_splits_prose_beside_attributes() {
         }
     }
     // A closed extension leaves the blocks after it free.
-    assert_guarded(
+    cases.guarded(
         "kramdown",
         "{::comment}\nHidden.\n{:/comment}\n\nOne here. Two here.\n",
         "{::comment}\nHidden.\n{:/comment}\n\nOne here.\nTwo here.\n",
     );
+    cases.run();
 }
 
 #[test]
 fn strict_dollar_math_keeps_blocks_holding_attributes() {
+    let mut cases = SentenceCases::default();
     for (flavor, prefix) in [("mkdocs", "{"), ("kramdown", "{: ")] {
         for value in [
             r#""Today's price is $5! Then pay $10""#,
             r#"'Say "yes" for $5! Then pay $10'"#,
         ] {
-            assert_kept(flavor, &format!("See [plans](x){prefix}title={value}}} today.\n"));
+            cases.kept(flavor, &format!("See [plans](x){prefix}title={value}}} today.\n"));
         }
         let link = format!("See [plans](x){prefix}title=\"Pay $5! Then pay $10\"}} today.");
-        assert_kept(flavor, &format!("{link} It costs $5! Then pay $10.\n"));
-        assert_kept(flavor, &format!("{link}\nIt costs $5! Then pay $10.\n"));
-        assert_kept(flavor, &format!("[Go](x){prefix}.md-button }} now. Then more.\n"));
-        assert_kept(flavor, &format!("Press `a`{prefix}.x }} now. Then go on.\n"));
+        cases.kept(flavor, &format!("{link} It costs $5! Then pay $10.\n"));
+        cases.kept(flavor, &format!("{link}\nIt costs $5! Then pay $10.\n"));
+        cases.kept(flavor, &format!("[Go](x){prefix}.md-button }} now. Then more.\n"));
+        cases.kept(flavor, &format!("Press `a`{prefix}.x }} now. Then go on.\n"));
         // A backtick that delimits no span leaves every brace in its block live.
-        assert_kept(flavor, &format!("Use `{prefix}.x }}` and ` here. Then go on.\n"));
+        cases.kept(flavor, &format!("Use `{prefix}.x }}` and ` here. Then go on.\n"));
         // Only a span on one line hides its braces.
-        assert_kept(flavor, &format!("Use `{prefix}.x\n}}` here. Then go on.\n"));
+        cases.kept(flavor, &format!("Use `{prefix}.x\n}}` here. Then go on.\n"));
         // Math does not hide an attribute value from the guard, except under
         // arithmatex in mkdocs (see `arithmatex_math_hides_its_own_braces`).
         let math = format!("Use $\\text{prefix}key=\"}}$ one. Two \"}} here.\n");
-        assert_policy(&SENTENCE_MODES, flavor, "pandoc", &math, &math);
+        cases.policy(&SENTENCE_MODES, flavor, "pandoc", &math, &math);
         if flavor == "kramdown" {
-            assert_policy(&SENTENCE_MODES, flavor, "arithmatex", &math, &math);
+            cases.policy(&SENTENCE_MODES, flavor, "arithmatex", &math, &math);
         }
         // A body line that could open a construct freezes its block.
         for body in [
@@ -374,50 +425,50 @@ fn strict_dollar_math_keeps_blocks_holding_attributes() {
             "1234567890. Item one. Two.",
             "> Quote one. Two.",
         ] {
-            assert_kept(flavor, &format!("Lead one.\n{body}\n{prefix}.x }}\n"));
+            cases.kept(flavor, &format!("Lead one.\n{body}\n{prefix}.x }}\n"));
         }
         // Two attribute lines are not one edge group.
-        assert_kept(
+        cases.kept(
             flavor,
             &format!("{prefix}.label }}\n{prefix}.warning }}\nOne here. Two here.\n"),
         );
         // A group with more than its own braces is not an edge group.
-        assert_kept(flavor, &format!("One here. Two here.\n{prefix}.x }} {{y}}\n"));
+        cases.kept(flavor, &format!("One here. Two here.\n{prefix}.x }} {{y}}\n"));
     }
     // An unclosed extension reaches the end of the document.
-    assert_kept("kramdown", "{::comment}\nOne here. Two here.\n\nThree. Four.\n");
+    cases.kept("kramdown", "{::comment}\nOne here. Two here.\n\nThree. Four.\n");
     // An escaped closer sends the list on to a later brace.
-    assert_kept(
+    cases.kept(
         "kramdown",
         "One here. Two here.\n{: title=\"x\\}\n\nThree here. Four here. }\n",
     );
     // An unclosed list reaches the end of its block.
-    assert_kept("kramdown", "Text {: .a one here. Two here.\n");
+    cases.kept("kramdown", "Text {: .a one here. Two here.\n");
     // kramdown pairs backticks unlike CommonMark: a lone one between spaces
     // is text, and inline HTML and link syntax consume them. So no code span
     // hides a `{:` from the guard in kramdown.
-    assert_kept("kramdown", "See ` *x*{: title=\"Start` $5! Then pay $10\"} now.\n");
+    cases.kept("kramdown", "See ` *x*{: title=\"Start` $5! Then pay $10\"} now.\n");
     for (before, after) in [("\x0b", " "), ("\x0c", " "), (" ", "\x0b"), (" ", "\x0c")] {
         let input = format!("See{before}`{after}*x*{{: title=\"Start` $5! Then pay $10\"}} now.\n");
-        assert_kept("kramdown", &input);
+        cases.kept("kramdown", &input);
     }
     for tag in ["kbd", "code"] {
         let input =
             format!("Press <{tag}>`</{tag}> for *plans*{{: title=\"Press ` to save $5! Then pay $10\"}} now.\n");
-        assert_kept("kramdown", &input);
+        cases.kept("kramdown", &input);
     }
-    assert_kept(
+    cases.kept(
         "kramdown",
         "See [key] [`] for *plans*{: title=\"Press ` to save $5! Then pay $10\"} now.\n\n[`]: /url\n",
     );
-    assert_kept(
+    cases.kept(
         "kramdown",
         "See [key](keyboard shortcuts.html \"Press `\") for *plans*{: title=\"Press ` to save $5! Then pay $10\"} now.\n",
     );
-    assert_kept("kramdown", "Use `{: .x}` here. Then go on.\n");
+    cases.kept("kramdown", "Use `{: .x}` here. Then go on.\n");
     // kramdown keeps an indented line after a heading in the paragraph that
     // follows, so an attribute rumdl reads as indented code still holds it.
-    assert_kept(
+    cases.kept(
         "kramdown",
         "Pricing\n## Details\n    *plans*{: title=\"Offer\nPay $5! Then pay $10\"} now.\n",
     );
@@ -450,12 +501,12 @@ fn strict_dollar_math_keeps_blocks_holding_attributes() {
         // kramdown pairs the first two `~~~`, so the third is paragraph text.
         "```\n\n~~~\n\n```\n\n~~~\n*plans*{: title=\"Offer\n~~~\nPay $5! Then pay $10\"} now.\n",
     ] {
-        assert_kept("kramdown", kept);
+        cases.kept("kramdown", kept);
     }
     // Both renderers read a lone `\r` as a line end, so their block may be a
     // part of rumdl's and an attribute line at its edge belong to another.
-    assert_kept("mkdocs", "One here.\r# two. Three.\n{ .a }\n");
-    assert_kept("kramdown", "{: .a }\nOne here. Two here.\r====\n");
+    cases.kept("mkdocs", "One here.\r# two. Three.\n{ .a }\n");
+    cases.kept("kramdown", "{: .a }\nOne here. Two here.\r====\n");
     // No sentence ends inside a complete attribute list, also one kramdown
     // reads as text: rumdl may end a fence at a `~~~` that is code to
     // kramdown, and the list is then a line of that code.
@@ -484,10 +535,10 @@ fn strict_dollar_math_keeps_blocks_holding_attributes() {
         ("| a |\n~~~\n\n", "", ""),
         ("Example:\n~~~\necho hi\n\n~~~\n\n", "", ""),
     ] {
-        assert_kept("kramdown", &format!("{before}{}", code(indent, inner)));
+        cases.kept("kramdown", &format!("{before}{}", code(indent, inner)));
     }
     for flavor in ["kramdown", "hugo"] {
-        assert_guarded(
+        cases.guarded(
             flavor,
             "Set {title=\"One. Two\"} here. Then go.\n",
             "Set {title=\"One. Two\"} here.\nThen go.\n",
@@ -496,13 +547,13 @@ fn strict_dollar_math_keeps_blocks_holding_attributes() {
         // an earlier code span would pair across.
         for list in ["`a`{title=\"One. Two\"}", "`{a=\"` and {b=\".c }. Go\"}"] {
             let text = |end: &str| format!("Set {list} here.{end}Then go.\n");
-            assert_guarded(flavor, &text(" "), &text("\n"));
+            cases.guarded(flavor, &text(" "), &text("\n"));
         }
         // Other braces are text.
-        assert_guarded(flavor, "Set {one. Two} here.\n", "Set {one.\nTwo} here.\n");
+        cases.guarded(flavor, "Set {one. Two} here.\n", "Set {one.\nTwo} here.\n");
     }
     // Prose between two fences is split.
-    assert_guarded(
+    cases.guarded(
         "kramdown",
         "- Item\n\n  ~~~markdown\n  Example\n\n  > Quote\n  ~~~\n\n  One here. Two here.\n\n  ~~~markdown\n  Example\n  ~~~\n",
         "- Item\n\n  ~~~markdown\n  Example\n\n  > Quote\n  ~~~\n\n  One here.\n  Two here.\n\n  ~~~markdown\n  Example\n  ~~~\n",
@@ -513,11 +564,11 @@ fn strict_dollar_math_keeps_blocks_holding_attributes() {
         let kept = format!(
             "<hr><{tag} a=\"Offer\n\nPay $5\"/> See [plans](x){{title=\"Use {{code}} for USD$5! Then pay $10\"}}.\n"
         );
-        assert_policy(&SENTENCE_MODES, "mkdocs", "arithmatex", &kept, &kept);
+        cases.policy(&SENTENCE_MODES, "mkdocs", "arithmatex", &kept, &kept);
     }
     // A code span is not trusted where the renderer's paragraph may run past
     // the block: Python-Markdown pairs the first two backticks here.
-    assert_kept(
+    cases.kept(
         "mkdocs",
         "- Type `\n    >\n` for [plans](x){title=\"Press ` to save $5! Then pay $10\"} now.\n",
     );
@@ -535,8 +586,8 @@ fn strict_dollar_math_keeps_blocks_holding_attributes() {
         let text = |closer: &str, end: &str| {
             format!("{before}\n~~~\nx\n{closer}\nSolve $x\n\n+y$, see {plans} now.{end}Then go on.\n\n~~~\n")
         };
-        let policy = |input: &str, expected: &str| {
-            assert_policy(&["sentence-per-line"], "mkdocs", "arithmatex", input, expected);
+        let mut policy = |input: &str, expected: &str| {
+            cases.policy(&["sentence-per-line"], "mkdocs", "arithmatex", input, expected);
         };
         policy(&text(" ~~~", " "), &text(" ~~~", " "));
         // Where the fence ends before `Solve`, the blank line after it does
@@ -550,7 +601,7 @@ fn strict_dollar_math_keeps_blocks_holding_attributes() {
         let text = format!(
             "a </b c=\"> Pay {mark}5\"> [plans](x){{title=\"Use {{code}} for USD{mark}5! Then pay {mark}10\"}} now.\n"
         );
-        assert_policy(&["sentence-per-line"], "mkdocs", "arithmatex", &text, &text);
+        cases.policy(&["sentence-per-line"], "mkdocs", "arithmatex", &text, &text);
     }
     // A fence joins nothing outside it, whatever options it has.
     for header in [
@@ -565,11 +616,11 @@ fn strict_dollar_math_keeps_blocks_holding_attributes() {
         let fence = format!("```{header}\ndef x():\n    y\n\n    z\n```");
         for braces in ["`{x}`", "$a {b} c$"] {
             let text = |end: &str| format!("{fence}\n\nSee {braces} now.{end}Then go on.\n\n{fence}\n");
-            assert_policy(&["sentence-per-line"], "mkdocs", "arithmatex", &text(" "), &text("\n"));
+            cases.policy(&["sentence-per-line"], "mkdocs", "arithmatex", &text(" "), &text("\n"));
         }
     }
     // Indented code after a blank line is code, and holds nothing outside it.
-    assert_guarded(
+    cases.guarded(
         "kramdown",
         "Intro.\n\n    *plans*{: title=\"Offer\n\nPay $5! Then pay $10.\n",
         "Intro.\n\n    *plans*{: title=\"Offer\n\nPay $5!\nThen pay $10.\n",
@@ -579,24 +630,24 @@ fn strict_dollar_math_keeps_blocks_holding_attributes() {
     // closer.
     for code in ["```\n{: .x}\n```", "    {: .x}"] {
         let around = |text: &str| format!("<div markdown=\"1\">\n\n{text}\n\n{code}\n\n{text}\n\n</div>\n");
-        assert_guarded(
+        cases.guarded(
             "kramdown",
             &around("One here. Two here."),
             &around("One here.\nTwo here."),
         );
     }
-    assert_kept(
+    cases.kept(
         "kramdown",
         "<div markdown=\"1\">\n\n```\n{: title=\"Offer\n```\n\nPay $5! Then pay $10\"} now.\n\n</div>\n",
     );
     // Without an attribute, such a block still splits, and in mkdocs a code
     // span still hides its braces.
-    assert_guarded(
+    cases.guarded(
         "kramdown",
         "Press <kbd>x</kbd> and `y` now. Then go on.\n",
         "Press <kbd>x</kbd> and `y` now.\nThen go on.\n",
     );
-    assert_guarded(
+    cases.guarded(
         "mkdocs",
         "Press <kbd>x</kbd> and `{.y}` now. Then go on.\n",
         "Press <kbd>x</kbd> and `{.y}` now.\nThen go on.\n",
@@ -608,14 +659,16 @@ fn strict_dollar_math_keeps_blocks_holding_attributes() {
             "See [plans](x){prefix}title=\"Pay $5! Then pay $10 for each additional account you create\"}} today.\n"
         );
         for policy in ["pandoc", "arithmatex"] {
-            assert_policy(&["semantic-line-breaks", "sentence-pack"], flavor, policy, &long, &long);
+            cases.policy(&["semantic-line-breaks", "sentence-pack"], flavor, policy, &long, &long);
             assert_too_long(flavor, policy, &long);
         }
     }
+    cases.run();
 }
 
 #[test]
 fn complete_attribute_lists_in_misread_fences_stay_whole() {
+    let mut cases = SentenceCases::default();
     // kramdown reads all of these fences as code, and rumdl ends them at the
     // indented `~~~`.
     for list in [
@@ -630,7 +683,7 @@ fn complete_attribute_lists_in_misread_fences_stay_whole() {
     ] {
         let code = format!("~~~toml\na = \"\"\"\n  ~~~\n\"\"\"\n\nb = {list}\n~~~\n");
         for policy in ["pandoc", "arithmatex"] {
-            assert_policy(&SPLITTING_MODES, "kramdown", policy, &code, &code);
+            cases.policy(&SPLITTING_MODES, "kramdown", policy, &code, &code);
         }
     }
     // A line break such a list already has is part of the code as well.
@@ -662,25 +715,27 @@ fn complete_attribute_lists_in_misread_fences_stay_whole() {
     ] {
         let code = format!("~~~toml\na = \"\"\"\n  ~~~\n\"\"\"\n\nmsg = \"\"\"{list}\"\"\"\n~~~\n");
         for policy in ["pandoc", "arithmatex"] {
-            assert_policy(&SENTENCE_MODES, "kramdown", policy, &code, &code);
+            cases.policy(&SENTENCE_MODES, "kramdown", policy, &code, &code);
         }
     }
     // Without a list, a line break the splitter does not end a sentence at
     // stays as it does under the default rule.
     let code = "~~~toml\na = \"\"\"\n  ~~~\n\"\"\"\n\nx = [[1] go!\nb][c]\n~~~\n";
     for policy in ["any-pair-of-dollar-signs", "pandoc", "arithmatex"] {
-        assert_policy(&["sentence-per-line"], "kramdown", policy, code, code);
+        cases.policy(&["sentence-per-line"], "kramdown", policy, code, code);
     }
     // `fenced_code` reads the indented `~~~` as text and the two after it as
     // a fence; SuperFences reads the first two as one.
     let code = "Use three tildes:\n\n ~~~\n\n~~~\n\nmsg = 'Offer $5: [Buy](x){title=\"Use {code} for US$5! Get started.\"}'\n\n~~~\n";
     for policy in ["pandoc", "arithmatex"] {
-        assert_policy(&SPLITTING_MODES, "mkdocs", policy, code, code);
+        cases.policy(&SPLITTING_MODES, "mkdocs", policy, code, code);
     }
+    cases.run();
 }
 
 #[test]
 fn a_line_break_in_an_attribute_list_is_a_soft_break() {
+    let mut cases = SentenceCases::default();
     // The join and the split have to agree on what a list is: a break kept by
     // the join alone loses the quote marker. In hugo nothing else reads the
     // text, so a list is joined like any other text.
@@ -701,14 +756,16 @@ fn a_line_break_in_an_attribute_list_is_a_soft_break() {
             let input = format!("{open}Pay $5. {first}\n{next}{second} End.\n");
             let expected = format!("{open}Pay $5.\n{next}{first} {second}\n{next}End.\n");
             for policy in ["pandoc", "arithmatex"] {
-                assert_policy(&SPLITTING_MODES, "hugo", policy, &input, &expected);
+                cases.policy(&SPLITTING_MODES, "hugo", policy, &input, &expected);
             }
         }
     }
+    cases.run();
 }
 
 #[test]
 fn no_sentence_ends_in_front_of_an_element_in_an_attribute_list() {
+    let mut cases = SentenceCases::default();
     for (flavor, open) in [("mkdocs", "{"), ("kramdown", "{:")] {
         for element in ["`x`", "[a](b)", "<b>x</b>"] {
             let text = |end: &str| {
@@ -717,16 +774,18 @@ fn no_sentence_ends_in_front_of_an_element_in_an_attribute_list() {
                 )
             };
             for policy in ["pandoc", "arithmatex"] {
-                assert_policy(&SPLITTING_MODES, "hugo", policy, &text(" "), &text("\n"));
+                cases.policy(&SPLITTING_MODES, "hugo", policy, &text(" "), &text("\n"));
                 // The guard leaves the block alone where the list may count.
-                assert_policy(&SPLITTING_MODES, flavor, policy, &text(" "), &text(" "));
+                cases.policy(&SPLITTING_MODES, flavor, policy, &text(" "), &text(" "));
             }
         }
     }
+    cases.run();
 }
 
 #[test]
 fn no_sentence_ends_together_with_an_attribute_list() {
+    let mut cases = SentenceCases::default();
     // A CJK sentence needs no space behind it, so one could end at the last
     // character of a value and take the list's end with it.
     for list in ["{k=\"你好。\"}", "{k=\"a 你好。\"}"] {
@@ -734,44 +793,50 @@ fn no_sentence_ends_together_with_an_attribute_list() {
         for gap in ["\n", " "] {
             let text = format!("看 {list}{gap}然后走。\n");
             for policy in ["pandoc", "arithmatex"] {
-                assert_policy(&SPLITTING_MODES, "hugo", policy, &text, &expected);
+                cases.policy(&SPLITTING_MODES, "hugo", policy, &text, &expected);
             }
         }
     }
     // One can end right behind a list.
     let (input, expected) = ("See this {.a}. Then go.\n", "See this {.a}.\nThen go.\n");
-    assert_policy(&SPLITTING_MODES, "hugo", "pandoc", input, expected);
+    cases.policy(&SPLITTING_MODES, "hugo", "pandoc", input, expected);
     // No sentence ends between a link and its list.
     let link = "看[你好。](x){k=\"b\"}然后走。\n";
-    assert_policy(&SENTENCE_MODES, "hugo", "pandoc", link, link);
+    cases.policy(&SENTENCE_MODES, "hugo", "pandoc", link, link);
+    cases.run();
 }
 
 #[test]
 fn an_attribute_list_in_brackets_is_joined() {
+    let mut cases = SentenceCases::default();
     // Brackets that are no link do not hide the list in them.
     let input = "See [the {k=\"a\"\n.d} part] here. Go on.\n";
     let expected = "See [the {k=\"a\" .d} part] here.\nGo on.\n";
     for policy in ["pandoc", "arithmatex"] {
-        assert_policy(&SPLITTING_MODES, "hugo", policy, input, expected);
+        cases.policy(&SPLITTING_MODES, "hugo", policy, input, expected);
     }
+    cases.run();
 }
 
 #[test]
 fn prices_in_two_attribute_lists_are_not_math() {
+    let mut cases = SentenceCases::default();
     let input = "A {k=\"$5\"} is here. Then {k=\"6$\"} comes. Go on.\n";
     let expected = "A {k=\"$5\"} is here.\nThen {k=\"6$\"} comes.\nGo on.\n";
     for policy in ["pandoc", "arithmatex"] {
-        assert_policy(&SPLITTING_MODES, "hugo", policy, input, expected);
+        cases.policy(&SPLITTING_MODES, "hugo", policy, input, expected);
     }
+    cases.run();
 }
 
 #[test]
 fn attribute_lists_are_held_whole_only_under_a_strict_rule() {
+    let mut cases = SentenceCases::default();
     let input = "Set {title=\"One. Two\"} here. Then go.\n";
     for flavor in ["mkdocs", "kramdown", "hugo"] {
         // The default rule reads a list outside a link as text.
         for mode in SPLITTING_MODES {
-            assert_sentences(
+            cases.sentences(
                 mode,
                 &format!("flavor = \"{flavor}\""),
                 input,
@@ -780,18 +845,20 @@ fn attribute_lists_are_held_whole_only_under_a_strict_rule() {
         }
     }
     // So does a strict rule in a flavor without attribute lists.
-    assert_guarded("standard", input, "Set {title=\"One.\nTwo\"} here.\nThen go.\n");
+    cases.guarded("standard", input, "Set {title=\"One.\nTwo\"} here.\nThen go.\n");
+    cases.run();
 }
 
 #[test]
 fn arithmatex_math_hides_its_own_braces() {
+    let mut cases = SentenceCases::default();
     // Arithmatex takes `$\text{...}$` as math before attr_list reads the text.
     let math = "Use $\\text{key}$ first. Then $\\text{b}$ next.\n";
     let split = "Use $\\text{key}$ first.\nThen $\\text{b}$ next.\n";
-    assert_policy(&SPLITTING_MODES, "mkdocs", "arithmatex", math, split);
-    assert_policy(&SPLITTING_MODES, "mkdocs", "pandoc", math, math);
+    cases.policy(&SPLITTING_MODES, "mkdocs", "arithmatex", math, split);
+    cases.policy(&SPLITTING_MODES, "mkdocs", "pandoc", math, math);
     let single = "Use $\\text{key}$ one. Two \"} here.\n";
-    assert_policy(
+    cases.policy(
         &SPLITTING_MODES,
         "mkdocs",
         "arithmatex",
@@ -800,7 +867,7 @@ fn arithmatex_math_hides_its_own_braces() {
     );
     // A brace in math that starts a complete attribute list is held to the
     // list's end: the text may be code the renderer reads and rumdl does not.
-    assert_policy(
+    cases.policy(
         &SPLITTING_MODES,
         "mkdocs",
         "arithmatex",
@@ -914,7 +981,7 @@ fn arithmatex_math_hides_its_own_braces() {
         "<div>\n\na\n`x</div> [plans](x){title=\"Use {code} for `5! Then pay 10\"}.\n",
         "<hr a=\"\n\nPay `x\"> [plans](x){title=\"Use {code} for `5! Then pay 10\"}.\n",
     ] {
-        assert_policy(&SENTENCE_MODES, "mkdocs", "arithmatex", kept, kept);
+        cases.policy(&SENTENCE_MODES, "mkdocs", "arithmatex", kept, kept);
     }
     // Python reads no number of over 4,300 digits, and SuperFences drops the
     // block then.
@@ -922,7 +989,7 @@ fn arithmatex_math_hides_its_own_braces() {
         "~~~{{.html hl_lines=\"{}\"}}\n<p markdown=\"span\">\n~~~\nSolve $x\n\n+y$, see [plans](x){{title=\"Use {{code}} for USD$5! Then pay $10\"}}.\n\n</p>\n",
         "1".repeat(4301)
     );
-    assert_policy(&SENTENCE_MODES, "mkdocs", "arithmatex", &long, &long);
+    cases.policy(&SENTENCE_MODES, "mkdocs", "arithmatex", &long, &long);
     // The text after an element is free, whatever its content: a tag in a
     // code span starts nothing, and the end tag of an element closes what is
     // left open in it.
@@ -939,7 +1006,7 @@ fn arithmatex_math_hides_its_own_braces() {
         "<!--\n<p markdown>Example</p>\n-->",
         "<!--\n<div markdown=\"1\">\nx\n</div>\n-->",
     ] {
-        assert_policy(
+        cases.policy(
             &SPLITTING_MODES,
             "mkdocs",
             "arithmatex",
@@ -949,7 +1016,7 @@ fn arithmatex_math_hides_its_own_braces() {
     }
     // Inline HTML stays in the text, so spans beside it are read as ever.
     for inline in ["<b>x</b>", "<br>", "<span title=\"y\">x</span>", "`</div>`"] {
-        assert_policy(
+        cases.policy(
             &SPLITTING_MODES,
             "mkdocs",
             "arithmatex",
@@ -968,7 +1035,7 @@ fn arithmatex_math_hides_its_own_braces() {
         "<div markdown = \"1\">\n\nUse `<div>` here.\n\n</div>",
         "<div class= \"a\" markdown =1>\n\nUse `<div>` here.\n\n</div>",
     ] {
-        assert_policy(
+        cases.policy(
             &SPLITTING_MODES,
             "mkdocs",
             "arithmatex",
@@ -979,19 +1046,19 @@ fn arithmatex_math_hides_its_own_braces() {
     // To `fenced_code` a header with a title opens no fence, so this element
     // is open to the end.
     let open = "```html title=\"x\"\n<div markdown>\n```\n\nSet `{a}` first. Then go on.\n";
-    assert_policy(&SPLITTING_MODES, "mkdocs", "arithmatex", open, open);
+    cases.policy(&SPLITTING_MODES, "mkdocs", "arithmatex", open, open);
     // A language may have letters of any script, and the `hl_lines` value
     // after it runs on to a later line.
     for language in ["\u{e9}", "\u{65e5}\u{672c}", "x\u{b2}"] {
         let kept = format!(
             "<div markdown=\"span\">\n~~~{language} hl_lines=\"1\n```\n~~~\n<!--\n```\n-->\n</div>\n\"\n~~~\n~~~\n\nSolve $x\n\n+y$, see [plans](x){{title=\"Use {{code}} for USD$5! Then pay $10\"}}.\n\n</div>\n"
         );
-        assert_policy(&SPLITTING_MODES, "mkdocs", "arithmatex", &kept, &kept);
+        cases.policy(&SPLITTING_MODES, "mkdocs", "arithmatex", &kept, &kept);
     }
     // MkDocs removes metadata before fences are read, so the tag is not in
     // one.
     let metadata = "Title: Demo  \n    ~~~\n\n~~~\n~~~~html\n<p markdown=\"span\">\n~~~~\nSolve $x\n\n+y$, see [plans](x){title=\"Use {code} for USD$5! Then pay $10\"}.\n\n</p>\n";
-    assert_policy(&SPLITTING_MODES, "mkdocs", "arithmatex", metadata, metadata);
+    cases.policy(&SPLITTING_MODES, "mkdocs", "arithmatex", metadata, metadata);
     // Python-Markdown takes an info string of `[\w#.+-]` or a `{...}` group
     // only; behind any other the fence lines stay in the paragraph, so a
     // fence beside a paragraph leaves its math spans uncertain.
@@ -1016,16 +1083,16 @@ fn arithmatex_math_hides_its_own_braces() {
         "~~~{.python hl_lines=}",
     ] {
         let kept = format!("If $x\n{opener}\n~~~\n{tail}");
-        assert_policy(&SENTENCE_MODES, "mkdocs", "arithmatex", &kept, &kept);
+        cases.policy(&SENTENCE_MODES, "mkdocs", "arithmatex", &kept, &kept);
     }
     // It pairs fences in document order, so a fence it rejects shifts every
     // later pairing: here lines 3 and 6 are the fence.
     let kept = format!("~~~ a b\nA\n~~~\nB\n\n~~~\nIf $x\n~~~\n{tail}");
-    assert_policy(&SENTENCE_MODES, "mkdocs", "arithmatex", &kept, &kept);
+    cases.policy(&SENTENCE_MODES, "mkdocs", "arithmatex", &kept, &kept);
     // Its closing fence equals the opening one, so `~~~~` does not close
     // `~~~text` and line 5 does.
     let kept = format!("~~~text\nabc\n~~~~\n\n~~~\nIf $x\n~~~\n{tail}");
-    assert_policy(&SENTENCE_MODES, "mkdocs", "arithmatex", &kept, &kept);
+    cases.policy(&SENTENCE_MODES, "mkdocs", "arithmatex", &kept, &kept);
     // It pairs fences on the raw text, before HTML and inline code are read
     // and after tabs become spaces, so a fence rumdl does not see shifts the
     // pairing as well.
@@ -1047,16 +1114,16 @@ fn arithmatex_math_hides_its_own_braces() {
         ("<!--\n~~~~\n-->\n\n~~~\n", "~~~"),
     ] {
         let kept = format!("{head}If $x\n{fence}\n{tail}");
-        assert_policy(&SENTENCE_MODES, "mkdocs", "arithmatex", &kept, &kept);
+        cases.policy(&SENTENCE_MODES, "mkdocs", "arithmatex", &kept, &kept);
     }
     // A line holding more than the fence does not close it, so to
     // Python-Markdown this fence does not end and the paragraph runs on.
     let kept = format!("{tail}~~~\nA\n~~~text\n");
-    assert_policy(&SENTENCE_MODES, "mkdocs", "arithmatex", &kept, &kept);
+    cases.policy(&SENTENCE_MODES, "mkdocs", "arithmatex", &kept, &kept);
     // TOML front matter is paragraph text to MkDocs, so its `$` opens the
     // math span that holds the brace.
     let kept = format!("+++\ntitle = \"If $x\"\n+++\n{tail}");
-    assert_policy(&SENTENCE_MODES, "mkdocs", "arithmatex", &kept, &kept);
+    cases.policy(&SENTENCE_MODES, "mkdocs", "arithmatex", &kept, &kept);
     // Braces inside a recognized span, `\(...\)` included, are math.
     for (math, split) in [
         (
@@ -1068,6 +1135,7 @@ fn arithmatex_math_hides_its_own_braces() {
             "Let \\(x_{i}\\) be one.\nThen \\(y_{j}\\) is two.\n",
         ),
     ] {
-        assert_policy(&SPLITTING_MODES, "mkdocs", "arithmatex", math, split);
+        cases.policy(&SPLITTING_MODES, "mkdocs", "arithmatex", math, split);
     }
+    cases.run();
 }
