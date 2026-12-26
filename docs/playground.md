@@ -49,6 +49,7 @@ hide:
   </label>
   <input id="pg-file-input" type="file" accept=".md,.markdown,.mdown,.mkd,.txt,text/markdown,text/plain" hidden>
   <button id="pg-file-btn" class="pg-utility-action" type="button">Open file</button>
+  <button id="pg-copy-btn" class="pg-utility-action" type="button" disabled>Copy Markdown</button>
   <button id="pg-share-btn" class="pg-utility-action" type="button">Copy share link</button>
   <span id="pg-share-status" class="pg-utility-status" role="status" aria-live="polite"></span>
 </div>
@@ -282,6 +283,7 @@ const flavorSelect = document.getElementById('pg-flavor');
 const lineLengthInput = document.getElementById('pg-line-length');
 const reflowInput = document.getElementById('pg-reflow');
 const disableRulesInput = document.getElementById('pg-disable-rules');
+const copyBtn = document.getElementById('pg-copy-btn');
 const shareBtn = document.getElementById('pg-share-btn');
 const shareStatusEl = document.getElementById('pg-share-status');
 const issuesPanel = document.getElementById('pg-issues-panel');
@@ -297,7 +299,8 @@ let wasmModule = null;
 let editor = null;
 let debounceTimer = null;
 let warnings = [];
-let warningsDocument = '';
+// A missing snapshot means the check is pending or failed. An empty string is a checked document.
+let warningsDocument = null;
 let currentExample = '';
 let currentFileName = '';
 let dragDepth = 0;
@@ -456,13 +459,13 @@ function applyConfiguration(config, announceResult = true) {
   try {
     const configWarnings = createLinter(config);
     clearConfigError();
-    lint();
     persistDraft();
+    const checked = lint();
     const message = configWarnings.length === 0
       ? `Applied ${configLabel(activeConfig)}.`
       : `Configuration applied with ${configWarnings.length} ${configWarnings.length === 1 ? 'warning' : 'warnings'}.`;
     configStatusEl.textContent = message;
-    if (announceResult) announce(message, true);
+    if (checked && announceResult) announce(message, true);
     track('playground_config', {
       flavor: activeConfig.flavor,
       disabled: disabledCountBucket(activeConfig.disable.length),
@@ -561,10 +564,12 @@ async function copyText(text) {
   document.body.appendChild(fallback);
   fallback.focus();
   fallback.select();
-  const copied = document.execCommand('copy');
-  fallback.remove();
-  previousFocus?.focus({ preventScroll: true });
-  if (!copied) throw new Error('Clipboard unavailable');
+  try {
+    if (!document.execCommand('copy')) throw new Error('Clipboard unavailable');
+  } finally {
+    fallback.remove();
+    previousFocus?.focus({ preventScroll: true });
+  }
 }
 
 function getContent() {
@@ -586,6 +591,7 @@ function setContent(content, { example = currentExample, fileName = currentFileN
   currentFileName = fileName;
   exampleSelect.value = currentExample;
   problemsLimit = PROBLEMS_PAGE_SIZE;
+  shareStatusEl.textContent = '';
   editor?.setValue(content, {
     addToHistory,
     metadata: documentMetadata(),
@@ -613,6 +619,7 @@ function updateCharCount() {
   documentNameEl.textContent = documentName;
   documentNameEl.title = documentName;
   charCountEl.textContent = count;
+  copyBtn.disabled = len === 0;
   clearBtn.disabled = len === 0 && !currentFileName;
 }
 
@@ -642,22 +649,29 @@ async function openMarkdownFile(file) {
     }
 
     setContent(content, { example: '', fileName: file.name });
-    shareStatusEl.textContent = '';
     updateCharCount();
-    lint();
     persistDraft();
     editor.resetScroll();
+    editor.focus();
+    if (!lint()) return;
     const issueLabel = `${warnings.length} ${warnings.length === 1 ? 'issue' : 'issues'}`;
     const lineEndings = content.includes('\r') ? ` ${LINE_ENDINGS_NOTICE}` : '';
     announce(`Opened ${file.name}. ${issueLabel} found.${lineEndings}`, true);
-    editor.focus();
   } catch {
     announce('The file could not be read. Check that it is available, then try again.', true, 'error');
   }
 }
 
+const problemsObserver = new ResizeObserver(() => setProblemsHeight(problemsHeight));
+problemsObserver.observe(panelsEl);
+
 function setProblemsHeight(nextHeight) {
-  problemsHeight = Math.round(Math.min(Math.max(nextHeight, MIN_PROBLEMS_HEIGHT), MAX_PROBLEMS_HEIGHT));
+  if (!panelsEl.clientHeight) return;
+  const share = Number(getComputedStyle(panelsEl).getPropertyValue('--pg-problems-max-share'));
+  const available = Math.floor(panelsEl.clientHeight * share);
+  const maximum = Math.max(MIN_PROBLEMS_HEIGHT, Math.min(available, MAX_PROBLEMS_HEIGHT));
+  problemsHeight = Math.round(Math.min(Math.max(nextHeight, MIN_PROBLEMS_HEIGHT), maximum));
+  problemsResize.setAttribute('aria-valuemax', String(maximum));
   panelsEl.style.setProperty('--pg-problems-height', `${problemsHeight}px`);
   problemsResize.setAttribute('aria-valuenow', String(problemsHeight));
 }
@@ -689,6 +703,7 @@ function emptyState(kind, title, copy) {
 }
 
 function setProblemsMarkup(markup) {
+  warningsEl.inert = false;
   warningsEl.classList.remove('pg-results--stale');
   warningsEl.removeAttribute('aria-busy');
   if (markup === renderedProblemsMarkup) return;
@@ -702,13 +717,11 @@ function setIssueFilter(nextFilter) {
   for (const button of issueFilterButtons) {
     button.setAttribute('aria-pressed', String(button.dataset.issueFilter === issueFilter));
   }
-  renderWarnings(warnings, warningsDocument);
+  renderWarnings();
 }
 
-function renderWarnings(nextWarnings, documentSnapshot = getContent()) {
-  warnings = nextWarnings;
-  warningsDocument = documentSnapshot;
-  editor?.setWarnings(warnings, documentSnapshot);
+function renderWarnings() {
+  if (warningsDocument === null) return;
   const issueCount = warnings.length;
   const fixableCount = warnings.filter((warning) => warning.fix != null).length;
   const manualCount = issueCount - fixableCount;
@@ -722,7 +735,7 @@ function renderWarnings(nextWarnings, documentSnapshot = getContent()) {
   filterFixableCountEl.textContent = String(fixableCount);
   filterManualCountEl.textContent = String(manualCount);
 
-  const isEmpty = getContent().length === 0;
+  const isEmpty = warningsDocument.length === 0;
   warningCountEl.textContent = isEmpty
     ? 'No input'
     : issueCount === 0
@@ -785,25 +798,30 @@ function renderWarnings(nextWarnings, documentSnapshot = getContent()) {
 }
 
 function lint() {
-  if (!linter) return;
+  window.clearTimeout(debounceTimer);
+  if (!linter) return false;
   try {
     const documentSnapshot = getContent();
-    renderWarnings(JSON.parse(linter.check(documentSnapshot)), documentSnapshot);
+    const result = JSON.parse(linter.check(documentSnapshot));
+    // The WASM check can return an error object in place of its first diagnostic.
+    if (result[0]?.error != null) throw new Error(result[0].error);
+    warnings = result;
+    warningsDocument = documentSnapshot;
+    editor.setWarnings(warnings, documentSnapshot);
+    renderWarnings();
+    return true;
   } catch (error) {
-    warnings = [];
-    warningsDocument = '';
-    filterAllCountEl.textContent = '0';
-    filterFixableCountEl.textContent = '0';
-    filterManualCountEl.textContent = '0';
-    editor?.setWarnings([], '');
+    clearDiagnostics('?');
     setProblemsMarkup(emptyState('filtered', 'Check interrupted', 'Edit the input to run the check again.'));
     summaryEl.textContent = 'Check failed';
     warningCountEl.textContent = 'Unavailable';
     tabCountEl.textContent = '!';
     fixBtn.disabled = true;
     fixBtn.textContent = 'No fixes available';
-    announce(`Linting failed: ${error.message}`, true, 'error');
+    fixBtn.title = 'Edit the document to check it again';
+    announce(`Linting failed: ${error.message ?? error}`, true, 'error');
     track('playground_error', { stage: 'lint' });
+    return false;
   }
 }
 
@@ -814,23 +832,26 @@ function flattenFixes(fix) {
 function applyWarningFix(content, fix) {
   const characters = Array.from(content);
   const edits = flattenFixes(fix)
-    .map((edit) => ({
-      start: Number(edit.range?.start),
-      end: Number(edit.range?.end),
-      replacement: String(edit.replacement ?? ''),
-    }))
-    .filter((edit) => Number.isInteger(edit.start) && Number.isInteger(edit.end) && edit.start >= 0 && edit.end >= edit.start)
+    .map(({ range, replacement }) => ({ start: range?.start, end: range?.end, replacement }))
     .sort((left, right) => right.start - left.start || right.end - left.end);
 
-  for (const edit of edits) {
-    characters.splice(edit.start, edit.end - edit.start, ...Array.from(edit.replacement));
+  // WASM ranges count code points. Build from the end so insertions at the
+  // same offset retain their ordering without spreading large strings into arguments.
+  let cursor = characters.length;
+  const chunks = [];
+  for (const { start, end, replacement } of edits) {
+    if (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 || end < start
+      || end > cursor || typeof replacement !== 'string') return content;
+    chunks.push(characters.slice(end, cursor).join(''), replacement);
+    cursor = start;
   }
-  return characters.join('');
+  chunks.push(characters.slice(0, cursor).join(''));
+  return chunks.reverse().join('');
 }
 
 function fixWarning(index, expectedDocument = warningsDocument) {
   if (expectedDocument !== getContent()) {
-    lint();
+    if (!lint()) return;
     announce('The document changed, so diagnostics were refreshed. Choose Fix again.', true, 'error');
     return;
   }
@@ -845,9 +866,10 @@ function fixWarning(index, expectedDocument = warningsDocument) {
   }
 
   setContent(fixed, { example: '', fileName: currentFileName });
+  editor.focus();
   updateCharCount();
-  lint();
   persistDraft();
+  if (!lint()) return;
   const outcome = warnings.length === 0 ? 'clean' : 'remaining';
   announce(
     warnings.length === 0
@@ -870,13 +892,17 @@ function jumpToWarning(index) {
   announce(`Showing line ${line}, column ${column} in the editor.`);
 }
 
-function setCheckingState() {
+function clearDiagnostics(label) {
   warnings = [];
-  warningsDocument = '';
+  warningsDocument = null;
   editor?.setWarnings([], '');
-  filterAllCountEl.textContent = '0';
-  filterFixableCountEl.textContent = '0';
-  filterManualCountEl.textContent = '0';
+  filterAllCountEl.textContent = label;
+  filterFixableCountEl.textContent = label;
+  filterManualCountEl.textContent = label;
+}
+
+function setCheckingState() {
+  clearDiagnostics('…');
   tabCountEl.textContent = '…';
   summaryEl.textContent = 'Checking…';
   warningCountEl.textContent = 'Checking';
@@ -885,6 +911,7 @@ function setCheckingState() {
   fixBtn.title = 'Diagnostics are being refreshed';
   // Keep the previous rows (and the list's scroll position) until the check
   // finishes; they are dimmed and inert because their positions may be stale.
+  warningsEl.inert = true;
   warningsEl.classList.add('pg-results--stale');
   warningsEl.setAttribute('aria-busy', 'true');
 }
@@ -899,7 +926,7 @@ function handleEditorChange(_content, metadata) {
   setCheckingState();
   persistDraft();
   debounceTimer = window.setTimeout(() => {
-    lint();
+    if (!lint()) return;
     const issueLabel = `${warnings.length} ${warnings.length === 1 ? 'issue' : 'issues'} found.`;
     if (lineEndingsNormalized) {
       lineEndingsNormalized = false;
@@ -929,7 +956,10 @@ function setFocusMode(enabled, persist = true) {
       // Focus mode still works when preference storage is unavailable.
     }
   }
-  if (enabled) editor?.focus();
+  if (enabled) {
+    setConfigOpen(false);
+    editor?.focus();
+  }
 }
 
 function preferredFocusMode() {
@@ -941,9 +971,26 @@ function preferredFocusMode() {
 }
 
 function handleDocumentKeydown(event) {
-  if (event.key === 'Escape' && focusMode) {
-    setFocusMode(false);
-    focusBtn.focus();
+  if (event.defaultPrevented) return;
+  if (event.key === 'Escape') {
+    if (focusMode) {
+      setFocusMode(false);
+      focusBtn.focus();
+    } else if (configPanel.contains(event.target)) {
+      setConfigOpen(false);
+      activeConfigEl.focus();
+    }
+  }
+  if (!focusMode || event.key !== 'Tab') return;
+  // CodeMirror panels and problem rows change the tab order as the user edits.
+  const root = document.getElementById('rumdl-playground');
+  const controls = root.querySelectorAll('button:enabled, a[href], input:enabled, select:enabled, [contenteditable="true"], [tabindex]');
+  const visible = el => el.tabIndex >= 0 && !el.closest('[inert]') && el.getClientRects().length;
+  const first = Array.prototype.find.call(controls, visible);
+  const last = Array.prototype.findLast.call(controls, visible);
+  if (!root.contains(event.target) || event.target.matches(':disabled') || event.target === (event.shiftKey ? first : last)) {
+    event.preventDefault();
+    (event.shiftKey ? last : first).focus();
   }
 }
 
@@ -952,6 +999,7 @@ function destroyPlayground() {
   persistDraft();
   destroyed = true;
   window.clearTimeout(debounceTimer);
+  problemsObserver.disconnect();
   editor?.destroy();
   editor = null;
   linter?.free?.();
@@ -1009,23 +1057,23 @@ async function main() {
     exampleSelect.value = currentExample;
     updateCharCount();
     syncUndoState({ canUndo: editor.canUndo(), metadata: documentMetadata() });
-    lint();
+    const checked = lint();
     setProblemsExpanded(true);
     setFocusMode(preferredFocusMode(), false);
-    announce(`Playground ready. ${warnings.length} issues found.`);
+    if (checked) announce(`Playground ready. ${warnings.length} issues found.`);
     track('playground_ready', { source: sharedState ? 'shared' : draftState ? 'draft' : 'default' });
     if (sharedState) {
       shareStatusEl.textContent = 'Shared state loaded. The URL fragment has been removed from this tab.';
     } else if (sharedResult.error) {
       shareStatusEl.textContent = 'This share link was invalid, so your tab draft or the default example was loaded.';
-      announce(shareStatusEl.textContent, false, 'error');
+      if (checked) announce(shareStatusEl.textContent, false, 'error');
     } else if (draftState) {
       shareStatusEl.textContent = 'Restored your draft from this tab.';
-      announce(shareStatusEl.textContent);
+      if (checked) announce(shareStatusEl.textContent);
     }
     if (restoredConfigError) {
       configStatusEl.textContent = `The saved configuration could not be applied, so the defaults are in use. ${restoredConfigError.message}`;
-      announce(configStatusEl.textContent, true, 'error');
+      if (checked) announce(configStatusEl.textContent, true, 'error');
     }
   } catch (error) {
     if (destroyed || !playgroundRoot.isConnected) return;
@@ -1088,14 +1136,15 @@ fixBtn.addEventListener('click', () => {
   }
 
   setContent(fixed, { example: '', fileName: currentFileName });
+  editor.focus();
   updateCharCount();
-  lint();
   persistDraft();
+  if (!lint()) return;
   const remaining = warnings.length;
   announce(
     remaining === 0
-      ? `Fixed ${fixableCount} ${fixableCount === 1 ? 'issue' : 'issues'}. The document is clean.`
-      : `Fixed ${fixableCount} ${fixableCount === 1 ? 'issue' : 'issues'}. ${remaining} ${remaining === 1 ? 'issue needs' : 'issues need'} a manual edit.`,
+      ? 'Applied automatic fixes. The document is clean.'
+      : `Applied automatic fixes. ${remaining} ${remaining === 1 ? 'issue remains' : 'issues remain'}.`,
     true,
   );
   track('playground_fix', { scope: 'all', outcome: remaining === 0 ? 'clean' : 'remaining' });
@@ -1105,8 +1154,8 @@ undoBtn.addEventListener('click', () => {
   if (!editor?.undo()) return;
   window.clearTimeout(debounceTimer);
   updateCharCount();
-  lint();
   persistDraft();
+  if (!lint()) return;
   announce('Undid the last edit.', true);
 });
 
@@ -1114,8 +1163,8 @@ clearBtn.addEventListener('click', () => {
   if (getContent().length === 0 && !currentFileName) return;
   setContent('', { example: '', fileName: '' });
   updateCharCount();
-  lint();
   persistDraft();
+  if (!lint()) return;
   announce('Editor cleared. Undo is available.', true);
   editor.focus();
 });
@@ -1125,8 +1174,8 @@ exampleSelect.addEventListener('change', () => {
   if (!key || !EXAMPLES[key]) return;
   setContent(EXAMPLES[key], { example: key, fileName: '' });
   updateCharCount();
-  lint();
   persistDraft();
+  if (!lint()) return;
   announce(`Loaded ${exampleSelect.options[exampleSelect.selectedIndex].text}. ${warnings.length} ${warnings.length === 1 ? 'issue' : 'issues'} found.`, true);
   track('playground_example', { example: key });
 });
@@ -1135,7 +1184,7 @@ warningsEl.addEventListener('click', (event) => {
   if (event.target.closest('[data-problems-more]')) {
     const firstRevealed = problemsLimit;
     problemsLimit += PROBLEMS_PAGE_SIZE;
-    renderWarnings(warnings, warningsDocument);
+    renderWarnings();
     warningsEl.querySelectorAll('.pg-warning-main')[firstRevealed]?.focus();
     return;
   }
@@ -1220,6 +1269,16 @@ configResetBtn.addEventListener('click', () => {
 for (const field of [lineLengthInput, disableRulesInput]) {
   field.addEventListener('input', clearConfigError);
 }
+
+copyBtn.addEventListener('click', async () => {
+  shareStatusEl.textContent = '';
+  try {
+    await copyText(getContent());
+    shareStatusEl.textContent = 'Markdown copied.';
+  } catch {
+    shareStatusEl.textContent = 'Could not copy Markdown. Select the text in the editor and copy it manually.';
+  }
+});
 
 shareBtn.addEventListener('click', async () => {
   shareStatusEl.textContent = '';

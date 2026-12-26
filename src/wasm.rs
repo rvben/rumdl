@@ -55,9 +55,9 @@ use crate::rule::{LintWarning, Severity};
 use crate::rule_config_serde::{is_rule_name, json_to_rule_config_with_warnings, toml_value_to_json};
 use crate::rules::{all_rules, filter_rules};
 use crate::types::LineLength;
-use crate::utils::utf8_offsets::byte_offset_to_char_offset;
 
-/// Warning with fix range converted to character offsets for JavaScript
+/// Keep absent fields out of the JavaScript API and move the owned warning
+/// into the response without copying messages or replacement text.
 #[derive(Serialize)]
 struct JsWarning {
     message: String,
@@ -67,61 +67,50 @@ struct JsWarning {
     end_column: usize,
     severity: Severity,
     #[serde(skip_serializing_if = "Option::is_none")]
-    fix: Option<JsFix>,
+    fix: Option<crate::rule::Fix>,
     #[serde(skip_serializing_if = "Option::is_none")]
     rule_name: Option<String>,
 }
 
-/// Fix with character offsets instead of byte offsets
-#[derive(Serialize)]
-struct JsFix {
-    range: JsRange,
-    replacement: String,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    additional_edits: Vec<JsFix>,
-}
-
-/// Range with character offsets for JavaScript
-#[derive(Serialize)]
-struct JsRange {
-    start: usize,
-    end: usize,
-}
-
-/// Convert a LintWarning to a JsWarning with character offsets.
-///
-/// Fix byte ranges already address the supplied string, including its BOM.
-fn convert_warning_for_js(warning: &LintWarning, content: &str) -> JsWarning {
-    fn fix_to_js(fix: &crate::rule::Fix, content: &str) -> JsFix {
-        JsFix {
-            range: JsRange {
-                start: byte_offset_to_char_offset(content, fix.range.start),
-                end: byte_offset_to_char_offset(content, fix.range.end),
-            },
-            replacement: fix.replacement.clone(),
-            additional_edits: fix.additional_edits.iter().map(|e| fix_to_js(e, content)).collect(),
+/// Columns already count code points. Only edit ranges address UTF-8 bytes.
+/// Collect endpoints separately because a paired edit can precede its primary
+/// edit or overlap a different warning. Sort the pointers, leaving the order
+/// of warnings and edits intact, then count each part of the text just once.
+fn warnings_for_js(warnings: Vec<LintWarning>, content: &str) -> Vec<JsWarning> {
+    fn endpoints<'a>(fix: &'a mut crate::rule::Fix, offsets: &mut Vec<&'a mut usize>) {
+        offsets.push(&mut fix.range.start);
+        offsets.push(&mut fix.range.end);
+        for edit in &mut fix.additional_edits {
+            endpoints(edit, offsets);
         }
     }
-    let js_fix = warning.fix.as_ref().map(|fix| fix_to_js(fix, content));
 
-    // rumdl reports columns as character positions already (see LintContext and
-    // #670), so they pass straight through. Do NOT run byte->char conversion here:
-    // that would double-adjust the column and under-count on lines with multi-byte
-    // characters. Only the fix range below needs conversion, since Fix ranges are
-    // byte offsets into the content.
-    let column = warning.column;
-    let end_column = warning.end_column;
-
-    JsWarning {
-        message: warning.message.clone(),
-        line: warning.line,
-        column,
-        end_line: warning.end_line,
-        end_column,
-        severity: warning.severity,
-        fix: js_fix,
-        rule_name: warning.rule_name.clone(),
+    let mut result: Vec<_> = warnings
+        .into_iter()
+        .map(|w| JsWarning {
+            message: w.message,
+            line: w.line,
+            column: w.column,
+            end_line: w.end_line,
+            end_column: w.end_column,
+            severity: w.severity,
+            fix: w.fix,
+            rule_name: w.rule_name,
+        })
+        .collect();
+    let mut offsets = Vec::new();
+    for fix in result.iter_mut().filter_map(|w| w.fix.as_mut()) {
+        endpoints(fix, &mut offsets);
     }
+    offsets.sort_unstable();
+    let (mut byte, mut chars) = (0, 0);
+    for offset in offsets {
+        let next = content.ceil_char_boundary(*offset);
+        chars += content[byte..next].chars().count();
+        byte = next;
+        *offset = chars;
+    }
+    result
 }
 
 /// Initialize the WASM module with better panic messages
@@ -627,8 +616,8 @@ impl Linter {
     /// - `column`: 1-indexed column number
     /// - `fix`: Optional fix object with `range.start`, `range.end`, `replacement`
     ///
-    /// Note: Fix ranges use character offsets (not byte offsets) for JavaScript compatibility.
-    /// This is important for multi-byte UTF-8 characters like `æ` or emoji.
+    /// Fix ranges count Unicode code points in the original input, including a
+    /// leading BOM. Index `Array.from(content)` to use these offsets in JavaScript.
     // `path: Option<String>` is the wasm_bindgen boundary signature the npm/browser API
     // exposes; taking an owned Option is idiomatic there and must stay stable for JS
     // callers, so the by-value pass is intentional rather than a missed borrow.
@@ -647,8 +636,7 @@ impl Linter {
 
         match run.analyze().map(|analysis| analysis.warnings) {
             Ok(warnings) => {
-                // Convert byte offsets to character offsets for JavaScript
-                let js_warnings: Vec<JsWarning> = warnings.iter().map(|w| convert_warning_for_js(w, content)).collect();
+                let js_warnings = warnings_for_js(warnings, content);
                 serde_json::to_string(&js_warnings).unwrap_or_else(|_| "[]".to_string())
             }
             Err(e) => format!(r#"[{{"error": "{e}"}}]"#),
@@ -1395,7 +1383,48 @@ mod tests {
         );
     }
 
-    // byte_offset_to_char_offset tests are in utils/utf8_offsets.rs
+    #[test]
+    fn js_edits_keep_their_order_across_unicode_and_shared_endpoints() {
+        use crate::rule::Fix;
+        let text = "\u{feff}é🌳X";
+        let warning = |fix| LintWarning {
+            message: "test".into(),
+            line: 1,
+            column: 3,
+            end_line: 1,
+            end_column: 4,
+            severity: Severity::Warning,
+            rule_name: None,
+            fix,
+        };
+        let bundle = Fix::with_additional_edits(
+            9..10,
+            "Y".into(),
+            vec![Fix::new(3..5, "a".into()), Fix::new(9..9, "!".into())],
+        );
+        let js = warnings_for_js(
+            vec![
+                warning(Some(bundle)),
+                warning(None),
+                warning(Some(Fix::new(5..9, "🌲".into()))),
+            ],
+            text,
+        );
+        let value = serde_json::to_value(js).unwrap();
+        assert_eq!(value[0]["column"], 3);
+        assert_eq!(value[0]["fix"]["range"], serde_json::json!({"start":3,"end":4}));
+        assert_eq!(
+            value[0]["fix"]["additional_edits"][0]["range"],
+            serde_json::json!({"start":1,"end":2})
+        );
+        assert_eq!(
+            value[0]["fix"]["additional_edits"][1]["range"],
+            serde_json::json!({"start":3,"end":3})
+        );
+        assert!(value[1].get("fix").is_none());
+        assert_eq!(value[2]["fix"]["range"], serde_json::json!({"start":2,"end":3}));
+        assert!(value[2]["fix"].get("additional_edits").is_none());
+    }
 
     #[test]
     fn test_check_norwegian_letter_fix_offset() {

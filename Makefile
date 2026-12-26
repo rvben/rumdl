@@ -56,6 +56,14 @@ build-wasm:
 	rustup target add wasm32-unknown-unknown 2>/dev/null || true
 	wasm-pack build --target web --no-default-features --features wasm
 
+# Exercise the npm/browser API against the generated JavaScript and WebAssembly.
+.PHONY: test-wasm-package test-wasm-performance
+test-wasm-package: build-wasm
+	node --test scripts/wasm_package_test.mjs
+
+test-wasm-performance: build-wasm
+	RUMDL_WASM_PERF=1 node --test scripts/wasm_package_test.mjs
+
 # Run the wasm binding host tests (native target, `wasm` feature). These exercise
 # the JS-facing column/offset conversion and config parsing in src/wasm.rs, which
 # the default test suite skips because wasm.rs is feature-gated. Run in CI so a
@@ -669,10 +677,17 @@ docs-check:
 # wasm package (build-wasm) and the editor bundle compiled against its JS glue,
 # which must come from the same build as the wasm. The playground therefore
 # runs the same rumdl as the docs around it. Run after `zensical build`.
-docs-playground: build-wasm
+docs-playground: build-wasm playground-deps
 	@test -d site || { echo "site/ not found; run 'zensical build' first"; exit 1; }
-	cd web/playground && npm ci && npm run build
+	cd web/playground && npm run build
 	cp pkg/rumdl_lib_bg.wasm site/javascripts/rumdl_lib_bg.wasm
+
+.PHONY: playground-deps test-playground
+playground-deps:
+	cd web/playground && npm ci
+
+test-playground: playground-deps
+	cd web/playground && ./node_modules/.bin/playwright-core install --only-shell --no-remove chromium && npm test
 
 docs-smoke:
 	@test -d site || { echo "site/ not found; run 'zensical build' first"; exit 1; }
@@ -738,7 +753,7 @@ docs-site:
 	zensical build --clean
 	$(MAKE) docs-sanitize
 	$(MAKE) docs-sitemap
-	$(MAKE) docs-playground
+	$(MAKE) docs-playground test-playground
 	$(MAKE) docs-smoke
 	$(MAKE) docs-descriptions
 	$(MAKE) docs-discoverability

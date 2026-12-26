@@ -747,6 +747,7 @@ impl Rule for MD051LinkFragments {
             }
         }
 
+        let mut links = crate::workspace_index::ExtractedCrossFileLinks::default();
         // Extract cross-file links (for validation against other files). Only
         // links the document renders as hyperlinks are recorded: a link written
         // inside an image description is alt text, as is anything in code,
@@ -758,7 +759,7 @@ impl Rule for MD051LinkFragments {
                     continue;
                 }
 
-                file_index.add_cross_file_link(CrossFileLinkIndex {
+                links.relative.push(CrossFileLinkIndex {
                     target_path: path_part.to_string(),
                     fragment: fragment.to_string(),
                     line: link.line,
@@ -782,7 +783,7 @@ impl Rule for MD051LinkFragments {
                 continue;
             }
             let (_, line, column) = positions.position(link.full_range.start);
-            file_index.add_cross_file_link(CrossFileLinkIndex {
+            links.relative.push(CrossFileLinkIndex {
                 target_path: path_part.to_string(),
                 fragment: fragment.to_string(),
                 line,
@@ -805,7 +806,7 @@ impl Rule for MD051LinkFragments {
                 .map_or(definition.start, |range| range.start);
             let (_, line, column) = positions.position(at);
             let column = column + 1;
-            file_index.add_cross_file_link(CrossFileLinkIndex {
+            links.relative.push(CrossFileLinkIndex {
                 target_path: path_part.to_string(),
                 fragment: fragment.to_string(),
                 line,
@@ -833,7 +834,7 @@ impl Rule for MD051LinkFragments {
                 continue;
             }
 
-            file_index.add_cross_file_link(CrossFileLinkIndex {
+            links.relative.push(CrossFileLinkIndex {
                 target_path: path_part.to_string(),
                 fragment: fragment.to_string(),
                 line: link.line,
@@ -841,6 +842,7 @@ impl Rule for MD051LinkFragments {
                 origin: LinkOrigin::FrontMatter { field: link.field },
             });
         }
+        file_index.add_links(links);
     }
 
     fn cross_file_check(

@@ -577,6 +577,12 @@ impl LanguageServer for RumdlLanguageServer {
             )
         };
 
+        // Both fence markers trigger language completion independently of links.
+        let mut completion_triggers = vec!["`".to_string(), "~".to_string()];
+        if enable_link_completions {
+            completion_triggers.extend(["(", "#", "/", ".", "-"].map(String::from));
+        }
+
         Ok(InitializeResult {
             capabilities: ServerCapabilities {
                 text_document_sync: Some(TextDocumentSyncCapability::Options(TextDocumentSyncOptions {
@@ -607,24 +613,8 @@ impl LanguageServer for RumdlLanguageServer {
                     workspace_diagnostics: false,
                     work_done_progress_options: WorkDoneProgressOptions::default(),
                 })),
-                // Completion always stays available for fenced code-block language
-                // labels (backtick trigger). The link-target triggers (`(` `#` `/`
-                // `.` `-`) are only registered when link completions are enabled, so
-                // a client with its own link-completion source (e.g. a PKM-focused
-                // LSP) is not invoked on those characters when the feature is off.
                 completion_provider: Some(CompletionOptions {
-                    trigger_characters: Some(if enable_link_completions {
-                        vec![
-                            "`".to_string(),
-                            "(".to_string(),
-                            "#".to_string(),
-                            "/".to_string(),
-                            ".".to_string(),
-                            "-".to_string(),
-                        ]
-                    } else {
-                        vec!["`".to_string()]
-                    }),
+                    trigger_characters: Some(completion_triggers),
                     resolve_provider: Some(false),
                     work_done_progress_options: WorkDoneProgressOptions::default(),
                     all_commit_characters: None,
@@ -765,7 +755,7 @@ impl LanguageServer for RumdlLanguageServer {
             return Ok(None);
         };
 
-        // Code fence language completion (backtick trigger)
+        // Code fence language completion
         if let Some((start_col, current_text)) = Self::detect_code_fence_language_position(&text, position) {
             log::debug!(
                 "Code fence completion triggered at {}:{}, current text: '{}'",
@@ -773,11 +763,11 @@ impl LanguageServer for RumdlLanguageServer {
                 position.character,
                 current_text
             );
-            let items = self
+            let list = self
                 .get_language_completions(&uri, &current_text, start_col, position)
                 .await;
-            if !items.is_empty() {
-                return Ok(Some(CompletionResponse::Array(items)));
+            if !list.items.is_empty() {
+                return Ok(Some(CompletionResponse::List(list)));
             }
         }
 
@@ -803,11 +793,11 @@ impl LanguageServer for RumdlLanguageServer {
                         link_info.file_path,
                         partial_anchor
                     );
-                    let items = self
+                    let list = self
                         .get_anchor_completions(&uri, &link_info.file_path, &partial_anchor, anchor_start_col, position)
                         .await;
-                    if !items.is_empty() {
-                        return Ok(Some(CompletionResponse::Array(items)));
+                    if !list.items.is_empty() {
+                        return Ok(Some(CompletionResponse::List(list)));
                     }
                 } else {
                     log::debug!(

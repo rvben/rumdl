@@ -273,6 +273,29 @@ fn sarif_contract() {
 }
 
 #[test]
+fn sarif_declares_unicode_code_point_columns() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("doc.md");
+    fs::write(&path, "# Title\n\n📖 https://example.com\n").unwrap();
+
+    let parsed: Value = serde_json::from_str(&run_format(&path, "sarif")).expect("valid SARIF JSON");
+    let run = &parsed["runs"][0];
+    let url = run["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["ruleId"] == "MD034")
+        .expect("fixture should flag the bare URL");
+    let region = &url["locations"][0]["physicalLocation"]["region"];
+    assert_eq!(region["startLine"], 3);
+    assert_eq!(
+        region["startColumn"], 3,
+        "the emoji is one code point and two UTF-16 units"
+    );
+    assert_eq!(run["columnKind"], "unicodeCodePoints");
+}
+
+#[test]
 fn sarif_artifact_locations_are_valid_uri_references() {
     let dir = tempfile::tempdir().unwrap();
     let nested = dir.path().join("docs with spaces");

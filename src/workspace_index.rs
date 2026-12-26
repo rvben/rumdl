@@ -592,6 +592,55 @@ pub struct CrossFileLinkIndex {
     pub origin: LinkOrigin,
 }
 
+impl CrossFileLinkIndex {
+    fn key(&self, root_relative: bool) -> (usize, bool, &str, &str) {
+        let path = if root_relative {
+            self.target_path.as_str()
+        } else {
+            strip_query_and_fragment(&self.target_path)
+        };
+        (self.line, self.origin == LinkOrigin::HtmlComment, &self.fragment, path)
+    }
+
+    fn prefers(&self, other: &Self) -> bool {
+        !self.target_path.contains('?') && other.target_path.contains('?')
+    }
+}
+
+/// Keep the first position for each link, even when a later rule supplies
+/// a better spelling. The temporary keys borrow the paths and fragments.
+fn merge_links(links: &mut Vec<CrossFileLinkIndex>, incoming: Vec<CrossFileLinkIndex>, root_relative: bool) {
+    if incoming.is_empty() {
+        return;
+    }
+    if links.is_empty() {
+        *links = incoming;
+    } else {
+        links.extend(incoming);
+    }
+    if links.len() < 2 {
+        return;
+    }
+    let mut positions = indexmap::IndexMap::with_capacity(links.len());
+    for (i, link) in links.iter().enumerate() {
+        let selected = positions.entry(link.key(root_relative)).or_insert(i);
+        if *selected != i && links[*selected].prefers(link) {
+            *selected = i;
+        }
+    }
+    if positions.len() == links.len() {
+        return;
+    }
+
+    // The nth distinct link first occurs at or after n. Moving its chosen
+    // entry forward cannot displace a later link's chosen entry.
+    let selected: Vec<_> = positions.into_values().collect();
+    for (dest, &source) in selected.iter().enumerate() {
+        links.swap(dest, source);
+    }
+    links.truncate(selected.len());
+}
+
 /// A path input whose filesystem state can affect MD057's per-file verdict.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Md057LinkTarget {
@@ -1386,38 +1435,26 @@ impl FileIndex {
     /// one line asking the same file for the same fragment are one entry
     /// however each of them spells the destination.
     pub fn add_cross_file_link(&mut self, link: CrossFileLinkIndex) {
-        let existing = self.cross_file_links.iter_mut().find(|existing| {
-            // A link in a comment is its own entry: it can never stand in for
-            // one the document renders, or be merged away by it.
-            (existing.origin == LinkOrigin::HtmlComment) == (link.origin == LinkOrigin::HtmlComment)
-                && existing.fragment == link.fragment
-                && existing.line == link.line
-                && strip_query_and_fragment(&existing.target_path) == strip_query_and_fragment(&link.target_path)
-        });
-        match existing {
-            // A message quotes the destination back, so the spelling that kept the
-            // query string is the one to keep, whichever rule recorded it first.
-            Some(existing) => {
-                if !existing.target_path.contains('?') && link.target_path.contains('?') {
-                    *existing = link;
-                }
-            }
+        let key = link.key(false);
+        match self.cross_file_links.iter_mut().find(|other| other.key(false) == key) {
+            Some(existing) if existing.prefers(&link) => *existing = link,
+            Some(_) => {}
             None => self.cross_file_links.push(link),
         }
     }
 
-    /// Add a root-relative link to the index (deduplicates by target_path, fragment, line)
+    /// Add a root-relative link to the index.
     pub fn add_root_relative_link(&mut self, link: CrossFileLinkIndex) {
-        // A link in a comment is its own entry, as in `add_cross_file_link`.
-        let is_duplicate = self.root_relative_links.iter().any(|existing| {
-            (existing.origin == LinkOrigin::HtmlComment) == (link.origin == LinkOrigin::HtmlComment)
-                && existing.target_path == link.target_path
-                && existing.fragment == link.fragment
-                && existing.line == link.line
-        });
-        if !is_duplicate {
+        let key = link.key(true);
+        if !self.root_relative_links.iter().any(|other| other.key(true) == key) {
             self.root_relative_links.push(link);
         }
+    }
+
+    /// Merge a rule's contribution without searching all prior links for each entry.
+    pub(crate) fn add_links(&mut self, links: ExtractedCrossFileLinks) {
+        merge_links(&mut self.cross_file_links, links.relative, false);
+        merge_links(&mut self.root_relative_links, links.root_relative, true);
     }
 
     /// Check if the content hash matches
@@ -1632,6 +1669,39 @@ mod tests {
             );
             assert_eq!(index.cross_file_links[0].target_path, "other.md?raw=true");
         }
+    }
+
+    #[test]
+    fn bulk_link_merge_keeps_first_positions_and_later_query_spellings() {
+        let link = |path: &str, column, origin| CrossFileLinkIndex {
+            target_path: path.into(),
+            fragment: "part".into(),
+            line: 2,
+            column,
+            origin,
+        };
+        let plain = link("a.md", 2, LinkOrigin::Body);
+        let other = link("b.md", 5, LinkOrigin::Body);
+        let comment = link("a.md", 9, LinkOrigin::HtmlComment);
+        let query = link("a.md?raw", 1, LinkOrigin::Body);
+        let mut index = FileIndex::new();
+        index.add_cross_file_link(plain.clone());
+        let batch = vec![
+            other.clone(),
+            comment.clone(),
+            query.clone(),
+            plain.clone(),
+            link("a.md?next", 11, LinkOrigin::Body),
+        ];
+        index.add_links(ExtractedCrossFileLinks {
+            relative: batch.clone(),
+            root_relative: batch,
+        });
+        assert_eq!(index.cross_file_links, [query.clone(), other.clone(), comment.clone()]);
+        assert_eq!(
+            index.root_relative_links,
+            [other, comment, query, plain, link("a.md?next", 11, LinkOrigin::Body)]
+        );
     }
 
     /// Links to two different files are two entries, so the deduplication above

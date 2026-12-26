@@ -484,6 +484,48 @@ fn test_workspace_link_extraction_linear_complexity() {
     }
 }
 
+/// Both rules contribute the same relative links, and MD057 also records
+/// root-relative links. Measure merging into the index after parsing is warm.
+#[test]
+fn workspace_link_merge_linear_complexity() {
+    let fragments = MD051LinkFragments::default();
+    let targets = MD057ExistingRelativeLinks::new();
+    let times: Vec<_> = [1024, 2048, 4096]
+        .into_iter()
+        .map(|count| {
+            let content = "[page](guide.md?x#part) [root](/guide.md)\n\n".repeat(count);
+            let ctx = LintContext::new(&content, MarkdownFlavor::Standard, None);
+            let build = || {
+                let mut index = rumdl_lib::workspace_index::FileIndex::new();
+                fragments.contribute_to_index(&ctx, &mut index);
+                targets.contribute_to_index(&ctx, &mut index);
+                index
+            };
+            let index = build();
+            assert_eq!(index.cross_file_links.len(), count);
+            assert_eq!(index.root_relative_links.len(), count);
+            assert!(
+                index
+                    .cross_file_links
+                    .iter()
+                    .all(|link| link.target_path == "guide.md?x")
+            );
+            let mut samples = (0..5)
+                .map(|_| {
+                    let clock = MeasurementClock::now();
+                    let index = build();
+                    let elapsed = clock.elapsed();
+                    std::hint::black_box(index);
+                    elapsed
+                })
+                .collect::<Vec<_>>();
+            samples.sort();
+            samples[2]
+        })
+        .collect();
+    assert_linear_complexity("workspace link merge", &times, 3.0);
+}
+
 /// A source path is essential: MD057 otherwise skips filesystem diagnostics.
 #[test]
 fn test_md057_warning_columns_linear_complexity() {

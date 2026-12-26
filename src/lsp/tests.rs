@@ -722,6 +722,51 @@ async fn test_get_code_actions_outside_range() {
 }
 
 #[tokio::test]
+async fn quick_fixes_respect_the_exclusive_end_of_a_line_selection() {
+    let server = create_test_server();
+    let uri = Url::parse("untitled:selection.md").unwrap();
+    let text = "# Title\n\nTabbed\ttext\n";
+    for (start, end, expect_quick_fix) in [
+        (Position::new(0, 0), Position::new(2, 1), true),
+        (Position::new(2, 0), Position::new(2, 0), true),
+        (Position::new(0, 0), Position::new(2, 0), false),
+    ] {
+        let actions = server
+            .get_code_actions(&uri, text, Range::new(start, end))
+            .await
+            .unwrap();
+        assert!(
+            actions
+                .iter()
+                .any(|action| action.kind == Some(CodeActionKind::new("source.fixAll.rumdl")))
+        );
+        assert_eq!(
+            actions
+                .iter()
+                .any(|action| action.kind == Some(CodeActionKind::QUICKFIX)),
+            expect_quick_fix,
+            "selection from {start:?} to {end:?}"
+        );
+    }
+}
+
+/// MD012's range ends at the start of the paragraph after the excess blanks.
+#[tokio::test]
+async fn quick_fixes_respect_the_exclusive_end_of_a_warning() {
+    let server = create_test_server();
+    let uri = Url::parse("untitled:excess-blanks.md").unwrap();
+    let text = "# Title\n\n\n\nAfter\n";
+    for (line, expected) in [(2, true), (3, true), (4, false)] {
+        let cursor = Position::new(line, 0);
+        let actions = server
+            .requested_code_actions(&uri, text, Range::new(cursor, cursor), &[CodeActionKind::QUICKFIX])
+            .await
+            .unwrap();
+        assert_eq!(!actions.is_empty(), expected, "cursor on line {line}: {actions:?}");
+    }
+}
+
+#[tokio::test]
 async fn test_document_storage() {
     let server = create_test_server();
 
@@ -3045,7 +3090,8 @@ async fn test_completion_provides_language_items() {
     // Get completions at position after ```
     let items = server
         .get_language_completions(&uri, "py", 3, Position { line: 0, character: 5 })
-        .await;
+        .await
+        .items;
 
     // Should have python-related items
     assert!(!items.is_empty(), "Should return completion items");
@@ -3067,7 +3113,8 @@ async fn test_completion_filters_by_prefix() {
     // Get completions filtered by "ru"
     let items = server
         .get_language_completions(&uri, "ru", 3, Position { line: 0, character: 5 })
-        .await;
+        .await
+        .items;
 
     // All items should start with "ru"
     for item in &items {
@@ -3086,7 +3133,7 @@ async fn test_completion_filters_by_prefix() {
 }
 
 #[tokio::test]
-async fn test_completion_empty_prefix_returns_all() {
+async fn test_completion_empty_prefix_limits_items() {
     let temp_dir = tempfile::tempdir().unwrap();
     let test_file = temp_dir.path().join("test.md");
     std::fs::write(&test_file, "```\ncode\n```").unwrap();
@@ -3097,7 +3144,8 @@ async fn test_completion_empty_prefix_returns_all() {
     // Get completions with empty prefix
     let items = server
         .get_language_completions(&uri, "", 3, Position { line: 0, character: 3 })
-        .await;
+        .await
+        .items;
 
     // Should have many items (up to the limit of 100)
     assert!(items.len() >= 10, "Should return multiple language options");
@@ -3132,7 +3180,7 @@ async fn completion_follows_the_md040_settings_diagnostics_use() {
         let prefix = language[..2].to_lowercase();
         let position = Position { line: 0, character: 5 };
         offered(
-            &server.get_language_completions(&uri, &prefix, 3, position).await,
+            &server.get_language_completions(&uri, &prefix, 3, position).await.items,
             language,
         )
     };
@@ -3176,6 +3224,7 @@ async fn completion_gives_the_md040_allowlist_precedence() {
         server
             .get_language_completions(&uri, "py", 3, position)
             .await
+            .items
             .iter()
             .any(|item| item.detail.as_deref().is_some_and(|d| d.starts_with("Python (")))
     };
@@ -3253,6 +3302,7 @@ async fn completion_follows_the_documents_inline_md040_overrides() {
             server
                 .get_language_completions(&uri, &prefix, 3, position)
                 .await
+                .items
                 .iter()
                 .any(|item| {
                     item.detail
@@ -3298,7 +3348,8 @@ allowed-languages = ["Python", "Rust", "Go"]
     // Get completions
     let items = server
         .get_language_completions(&uri, "", 3, Position { line: 0, character: 3 })
-        .await;
+        .await
+        .items;
 
     // Should only have items for Python, Rust, Go and their aliases
     for item in &items {
@@ -3346,7 +3397,8 @@ disallowed-languages = ["Python"]
     // Get completions filtered by "py"
     let items = server
         .get_language_completions(&uri, "py", 3, Position { line: 0, character: 5 })
-        .await;
+        .await
+        .items;
 
     // Should NOT include Python or py
     for item in &items {
@@ -3378,7 +3430,8 @@ async fn test_completion_offers_custom_languages() {
     let (server, uri, _dir) = server_with_md040_config("[MD040]\ncustom-languages = [\"cddl\"]\n").await;
     let items = server
         .get_language_completions(&uri, "cd", 3, Position { line: 0, character: 5 })
-        .await;
+        .await
+        .items;
     let cddl = items
         .iter()
         .find(|item| item.label == "cddl")
@@ -3389,7 +3442,8 @@ async fn test_completion_offers_custom_languages() {
     let (plain, plain_uri, _plain_dir) = server_with_md040_config("[MD040]\n").await;
     let items = plain
         .get_language_completions(&plain_uri, "cd", 3, Position { line: 0, character: 5 })
-        .await;
+        .await
+        .items;
     assert!(
         !items.iter().any(|item| item.label == "cddl"),
         "an undeclared label must not be offered"
@@ -3403,7 +3457,8 @@ async fn test_completion_offers_custom_languages_with_an_empty_prefix() {
     let (server, uri, _dir) = server_with_md040_config("[MD040]\ncustom-languages = [\"cddl\"]\n").await;
     let items = server
         .get_language_completions(&uri, "", 3, Position { line: 0, character: 3 })
-        .await;
+        .await
+        .items;
     assert!(
         items.iter().any(|item| item.label == "cddl"),
         "a custom language must survive the result cap"
@@ -3418,7 +3473,8 @@ async fn test_completion_applies_language_lists_to_custom_languages() {
     .await;
     let items = allowed
         .get_language_completions(&allowed_uri, "", 3, Position { line: 0, character: 3 })
-        .await;
+        .await
+        .items;
     assert!(items.iter().any(|item| item.label == "cddl"));
     assert!(
         !items.iter().any(|item| item.label == "jsonnet"),
@@ -3429,7 +3485,8 @@ async fn test_completion_applies_language_lists_to_custom_languages() {
         server_with_md040_config("[MD040]\ncustom-languages = [\"cddl\"]\ndisallowed-languages = [\"cddl\"]\n").await;
     let items = denied
         .get_language_completions(&denied_uri, "", 3, Position { line: 0, character: 3 })
-        .await;
+        .await
+        .items;
     assert!(
         !items.iter().any(|item| item.label == "cddl"),
         "a disallowed custom language must not be offered"
@@ -3444,7 +3501,8 @@ async fn test_completion_ignores_an_invalid_preferred_alias() {
         server_with_md040_config("[MD040]\npreferred-aliases = { Shell = \"invalid_alias\" }\n").await;
     let items = server
         .get_language_completions(&uri, "invalid", 3, Position { line: 0, character: 10 })
-        .await;
+        .await
+        .items;
     assert!(
         !items.iter().any(|item| item.label == "invalid_alias"),
         "an invalid alias must not be offered"
@@ -3455,12 +3513,115 @@ async fn test_completion_ignores_an_invalid_preferred_alias() {
         server_with_md040_config("[MD040]\npreferred-aliases = { Shell = \"zsh\" }\n").await;
     let items = valid
         .get_language_completions(&valid_uri, "zsh", 3, Position { line: 0, character: 6 })
-        .await;
+        .await
+        .items;
     assert!(
         items
             .iter()
             .any(|item| item.label == "zsh" && item.detail.as_deref() == Some("Shell (GitHub Linguist)")),
         "a valid preference is offered"
+    );
+}
+
+/// Request completion at the end of one line as an editor does, including
+/// the distinction between complete and incomplete responses on the wire.
+async fn completions_after(server: &RumdlLanguageServer, uri: &Url, line: &str) -> CompletionList {
+    server.documents.write().await.insert(
+        uri.clone(),
+        DocumentEntry {
+            content: line.to_string(),
+            version: None,
+            from_disk: false,
+        },
+    );
+    let params = CompletionParams {
+        text_document_position: TextDocumentPositionParams {
+            text_document: TextDocumentIdentifier { uri: uri.clone() },
+            position: Position::new(0, line.encode_utf16().count() as u32),
+        },
+        work_done_progress_params: WorkDoneProgressParams::default(),
+        partial_result_params: PartialResultParams::default(),
+        context: None,
+    };
+    match server.completion(params).await.unwrap().expect("completion response") {
+        CompletionResponse::Array(items) => CompletionList {
+            is_incomplete: false,
+            items,
+        },
+        CompletionResponse::List(list) => list,
+    }
+}
+
+#[tokio::test]
+async fn fence_completion_registers_both_markers_independently_of_link_completion() {
+    for links in [true, false] {
+        let server = create_test_server();
+        let init = server
+            .initialize(InitializeParams {
+                initialization_options: Some(serde_json::json!({ "enableLinkCompletions": links })),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let triggers = init
+            .capabilities
+            .completion_provider
+            .unwrap()
+            .trigger_characters
+            .unwrap();
+        for marker in ["`", "~"] {
+            assert!(triggers.iter().any(|t| t == marker), "missing {marker} in {triggers:?}");
+        }
+        assert_eq!(triggers.iter().any(|t| t == "#"), links);
+    }
+}
+
+#[tokio::test]
+async fn capped_language_completions_allow_a_narrower_request() {
+    let (server, uri, _dir) = server_with_md040_config("[MD040]\n").await;
+    let narrow = completions_after(&server, &uri, "```py").await;
+    assert!(!narrow.is_incomplete);
+    assert!(narrow.items.iter().any(|item| item.label == "python"));
+
+    let broad = completions_after(&server, &uri, "```").await;
+    assert_eq!(broad.items.len(), 100);
+    assert!(
+        broad.is_incomplete,
+        "the editor must re-query when the language prefix changes"
+    );
+}
+
+#[tokio::test]
+async fn capped_anchor_completions_allow_a_narrower_request() {
+    let server = create_test_server();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().resolve_like_server();
+    let uri = Url::from_file_path(root.join("index.md")).unwrap();
+    let target = root.join("guide.md");
+    let mut guide = String::new();
+    for i in 0..50 {
+        use std::fmt::Write as _;
+        writeln!(guide, "## Section {i}\n").unwrap();
+    }
+    guide.push_str("## Appendix\n");
+    let index = index_for(&guide, &target);
+    server.workspace_index.write().await.insert_file(target, index);
+
+    let narrow = completions_after(&server, &uri, "[see](guide.md#app").await;
+    assert!(!narrow.is_incomplete);
+    assert_eq!(narrow.items.len(), 1);
+    assert_eq!(narrow.items[0].insert_text.as_deref(), Some("appendix"));
+
+    let exact = completions_after(&server, &uri, "[see](guide.md#sec").await;
+    assert_eq!(exact.items.len(), 50);
+    assert!(!exact.is_incomplete, "exactly 50 matches fit without truncation");
+
+    let broad = completions_after(&server, &uri, "[see](guide.md#").await;
+    assert_eq!(broad.items.len(), 50);
+    assert!(broad.items.iter().all(|item| item.label != "Appendix"));
+    assert!(
+        broad.is_incomplete,
+        "the editor must re-query to find the omitted appendix"
     );
 }
 
@@ -3500,13 +3661,13 @@ async fn test_completion_method_integration() {
     let result = server.completion(params).await.unwrap();
     assert!(result.is_some(), "Completion should return items");
 
-    if let Some(CompletionResponse::Array(items)) = result {
+    if let Some(CompletionResponse::List(CompletionList { items, .. })) = result {
         assert!(!items.is_empty(), "Should have completion items");
         // Check python is in the results
         let has_python = items.iter().any(|i| i.label.to_lowercase() == "python");
         assert!(has_python, "Should include python as completion");
     } else {
-        panic!("Expected CompletionResponse::Array");
+        panic!("Expected CompletionResponse::List");
     }
 }
 
@@ -4153,7 +4314,8 @@ async fn test_get_anchor_completions_returns_headings() {
     // Completions for all anchors in guide.md (empty prefix)
     let items = server
         .get_anchor_completions(&uri, "guide.md", "", 27, Position { line: 0, character: 27 })
-        .await;
+        .await
+        .items;
 
     assert_eq!(items.len(), 3, "Should return all 3 headings");
 
@@ -4202,7 +4364,8 @@ async fn test_get_anchor_completions_resolves_absolute_path_against_content_root
     // root, not the OS filesystem root.
     let items = server
         .get_anchor_completions(&uri, "/guide.md", "", 27, Position { line: 0, character: 27 })
-        .await;
+        .await
+        .items;
 
     assert_eq!(
         items.iter().map(|i| i.insert_text.as_deref()).collect::<Vec<_>>(),
@@ -4245,7 +4408,8 @@ async fn test_get_anchor_completions_absolute_falls_back_to_disk_outside_workspa
 
     let items = server
         .get_anchor_completions(&uri, "/guide.md", "", 27, Position { line: 0, character: 27 })
-        .await;
+        .await
+        .items;
 
     assert_eq!(
         items.iter().map(|i| i.insert_text.as_deref()).collect::<Vec<_>>(),
@@ -4311,7 +4475,8 @@ async fn test_get_anchor_completions_disk_fallback_uses_the_target_scope() {
 
     let items = server
         .get_anchor_completions(&uri, "/guide.md", "", 27, Position { line: 0, character: 27 })
-        .await;
+        .await
+        .items;
 
     assert_eq!(
         items.iter().map(|i| i.insert_text.as_deref()).collect::<Vec<_>>(),
@@ -4359,7 +4524,8 @@ async fn test_get_anchor_completions_absolute_rejects_parent_traversal() {
     // `/../secret.md#` would escape the content root; anchors must not leak.
     let items = server
         .get_anchor_completions(&uri, "/../secret.md", "", 27, Position { line: 0, character: 27 })
-        .await;
+        .await
+        .items;
 
     assert!(
         items.is_empty(),
@@ -4422,7 +4588,8 @@ async fn test_get_anchor_completions_filters_by_prefix() {
 
     let items = server
         .get_anchor_completions(&uri, "guide.md", "in", 27, Position { line: 0, character: 27 })
-        .await;
+        .await
+        .items;
 
     assert_eq!(items.len(), 2, "Should return installation and introduction");
     let labels: Vec<&str> = items.iter().map(|i| i.label.as_str()).collect();
@@ -4466,7 +4633,8 @@ async fn test_get_anchor_completions_uses_custom_anchor() {
 
     let items = server
         .get_anchor_completions(&uri, "guide.md", "", 10, Position { line: 0, character: 10 })
-        .await;
+        .await
+        .items;
 
     assert_eq!(items.len(), 1);
     // Should use custom_anchor "start", not auto_anchor "getting-started"
@@ -4518,7 +4686,8 @@ async fn test_get_anchor_completions_empty_file_path_uses_current() {
     // Empty file_path means "anchor in the current file"
     let items = server
         .get_anchor_completions(&uri, "", "", 8, Position { line: 0, character: 8 })
-        .await;
+        .await
+        .items;
 
     assert_eq!(items.len(), 2);
     let insert_texts: Vec<&str> = items.iter().map(|i| i.insert_text.as_deref().unwrap_or("")).collect();
@@ -4538,7 +4707,8 @@ async fn test_get_anchor_completions_unknown_file_returns_empty() {
     // Don't populate the workspace index — file not found should return empty
     let items = server
         .get_anchor_completions(&uri, "nonexistent.md", "", 10, Position { line: 0, character: 10 })
-        .await;
+        .await
+        .items;
 
     assert!(items.is_empty(), "Unknown file should return no completions");
 }
@@ -4643,7 +4813,7 @@ async fn test_code_fence_completion_works_when_link_completions_disabled() {
     };
 
     let result = server.completion(params).await.unwrap();
-    let Some(CompletionResponse::Array(items)) = result else {
+    let Some(CompletionResponse::List(CompletionList { items, .. })) = result else {
         panic!("code-fence completion should still return items when link completions are off");
     };
     assert!(
@@ -15851,7 +16021,8 @@ async fn test_navigation_resolves_percent_encoded_destinations() {
             30,
             Position { line: 6, character: 30 },
         )
-        .await;
+        .await
+        .items;
     assert!(
         anchors
             .iter()

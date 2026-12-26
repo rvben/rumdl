@@ -93,6 +93,7 @@ present. A clean run emits zero records (an empty stream).
 for static-analysis tooling such as GitHub code scanning. Shape:
 
 - `$schema` and `version` (`"2.1.0"`).
+- `runs[0].columnKind` is `unicodeCodePoints`. An emoji such as 📖 counts as one column.
 - `runs[0].tool.driver`: `name` (`rumdl`), `version`, `informationUri`, and
   `rules[]` (the deduplicated set of rules that fired; array order is not
   significant).
@@ -113,6 +114,7 @@ emitted as `file:` URIs. `$schema` names the immutable official OASIS schema.
   "version": "2.1.0",
   "runs": [
     {
+      "columnKind": "unicodeCodePoints",
       "tool": {
         "driver": {
           "name": "rumdl",

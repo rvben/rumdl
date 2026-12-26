@@ -111,6 +111,7 @@ impl OutputFormatter for SarifFormatter {
             "$schema": SARIF_SCHEMA_URI,
             "version": "2.1.0",
             "runs": [{
+                "columnKind": "unicodeCodePoints",
                 "tool": {
                     "driver": {
                         "name": "rumdl",
@@ -191,6 +192,7 @@ pub fn format_sarif_report_with_invocation(
         "$schema": SARIF_SCHEMA_URI,
         "version": "2.1.0",
         "runs": [{
+            "columnKind": "unicodeCodePoints",
             "tool": {
                 "driver": {
                     "name": "rumdl",
@@ -286,6 +288,7 @@ mod tests {
         let output = formatter.format_warnings(&warnings, "README.md");
         let sarif: Value = serde_json::from_str(&output).unwrap();
 
+        assert_eq!(sarif["runs"][0]["columnKind"], "unicodeCodePoints");
         let results = sarif["runs"][0]["results"].as_array().unwrap();
         assert_eq!(results.len(), 1);
 

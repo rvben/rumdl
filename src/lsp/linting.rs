@@ -17,6 +17,15 @@ use super::line_endings::EditorText;
 use super::server::RumdlLanguageServer;
 use super::types::{IndexState, QuickFixContext, quick_fix_actions, warnings_to_diagnostics};
 
+/// Selections end exclusively. A cursor at column zero still touches its line.
+fn last_selected_line(range: Range) -> u32 {
+    if range.end.character == 0 && range.end.line > range.start.line {
+        range.end.line - 1
+    } else {
+        range.end.line
+    }
+}
+
 /// `config` with the document's own `rumdl-configure-file` overrides applied.
 ///
 /// The directives are found the way linting finds them, in the text after any
@@ -470,11 +479,7 @@ impl RumdlLanguageServer {
         let old: Vec<&str> = super::position::lines_inclusive(original).collect();
         let new: Vec<&str> = super::position::lines_inclusive(formatted).collect();
         let first = range.start.line as usize;
-        let last = if range.end.character == 0 && range.end.line > range.start.line {
-            range.end.line as usize - 1
-        } else {
-            range.end.line as usize
-        };
+        let last = last_selected_line(range) as usize;
         let position = |line: usize| {
             if line < old.len() {
                 Position {
@@ -687,12 +692,13 @@ impl RumdlLanguageServer {
 
                     // A warning may span several lines. Include it even when
                     // the cursor is on a later line of the affected paragraph.
+                    let last = last_selected_line(range);
                     let selected: Vec<_> = warnings
                         .iter()
                         .filter(|warning| {
-                            let start = warning.line.saturating_sub(1) as u32;
-                            let end = warning.end_line.saturating_sub(1).max(warning.line.saturating_sub(1)) as u32;
-                            start <= range.end.line && end >= range.start.line
+                            let lines = warning.covered_lines();
+                            lines.start().saturating_sub(1) <= last as usize
+                                && lines.end().saturating_sub(1) >= range.start.line as usize
                         })
                         .collect();
                     let context = QuickFixContext {
