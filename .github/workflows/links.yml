@@ -27,6 +27,11 @@ jobs:
           experimental: true
           install: false
 
+      # Prebuilt: mise would otherwise compile cargo-binstall from source.
+      - uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
+        with:
+          tool: cargo-binstall
+
       - name: Install link-check tools
         run: make setup-link-check
 

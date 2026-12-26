@@ -639,7 +639,7 @@ benchmark-chart:
 
 .PHONY: setup-link-check resolve-lychee check-links-external test-link-check
 setup-link-check:
-	./scripts/mise-install.sh rust python cargo:lychee
+	./scripts/mise-install.sh rust python cargo:cargo-binstall cargo:lychee
 
 # Share one lookup across link checks without probing mise on every Make run.
 # The shim refuses to read .mise.toml inside an untrusted Git snapshot,
