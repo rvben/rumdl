@@ -1,6 +1,9 @@
 use rumdl_lib::lint_context::LintContext;
 use rumdl_lib::rule::Rule;
-use rumdl_lib::rules::{MD044ProperNames, MD045NoAltText, MD052ReferenceLinkImages};
+use rumdl_lib::rules::strong_style::StrongStyle;
+use rumdl_lib::rules::{
+    MD011NoReversedLinks, MD034NoBareUrls, MD044ProperNames, MD045NoAltText, MD050StrongStyle, MD052ReferenceLinkImages,
+};
 
 /// Comprehensive edge case tests for inline content rules (MD044, MD045, MD052)
 ///
@@ -856,4 +859,43 @@ Note: ref2 and ref3 in example sections might be excluded";
     let result = rule.check(&ctx).unwrap();
     // Behavior depends on implementation details
     assert!(result.len() <= 2, "May exclude example sections");
+}
+
+/// A `$` in prose and one in a code span look like math to the parser, which then
+/// pairs the backticks after it the wrong way round (#1136).
+#[test]
+fn test_code_spans_after_a_prose_dollar_are_kept() {
+    let rules: [(Box<dyn Rule>, &str, &str); 5] = [
+        (
+            Box::new(MD011NoReversedLinks {}),
+            "(text)[http://a.b]",
+            "[text](http://a.b)",
+        ),
+        (Box::new(MD034NoBareUrls::default()), "http://a.b", "<http://a.b>"),
+        (Box::new(MD034NoBareUrls::default()), "me@a.bc", "<me@a.bc>"),
+        (
+            Box::new(MD044ProperNames::new(vec!["JavaScript".to_string()], false)),
+            "javascript",
+            "JavaScript",
+        ),
+        (
+            Box::new(MD050StrongStyle::new(StrongStyle::Asterisk)),
+            "__init__",
+            "**init**",
+        ),
+    ];
+    for (rule, text, fixed) in rules {
+        // The non-ASCII dash matters to MD050, whose line check counts characters.
+        for lead in ["Costs $5; `$x` uses", "The total — costs $5, use `$x` in"] {
+            let content = format!("{lead} `{text}`, not {text} here.\n");
+            let ctx = LintContext::new(&content, rumdl_lib::config::MarkdownFlavor::Standard, None);
+            assert_eq!(rule.check(&ctx).unwrap().len(), 1, "{}: {content}", rule.name());
+            assert_eq!(
+                rule.fix(&ctx).unwrap(),
+                format!("{lead} `{text}`, not {fixed} here.\n"),
+                "{}",
+                rule.name()
+            );
+        }
+    }
 }

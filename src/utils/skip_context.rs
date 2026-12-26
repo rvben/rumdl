@@ -875,6 +875,7 @@ impl<'ctx, 'src> EmphasisContext<'ctx, 'src> {
             || ctx.is_in_shortcode(span_start)
             || ctx.is_in_shortcode(span_end.saturating_sub(1))
             || ctx.is_in_code_block_or_span(span_start)
+            || ctx.is_code_span_text_byte(span_start)
             || in_line_markup
             || ctx.is_in_link(span_start)
             || ctx.is_in_unresolved_autoref_identifier(span_start)
@@ -991,6 +992,7 @@ mod tests {
             || ctx.is_in_shortcode(span_start)
             || ctx.is_in_shortcode(span_end.saturating_sub(1))
             || ctx.is_in_code_block_or_span(span_start)
+            || ctx.is_code_span_text_byte(span_start)
             || in_inline_code
             || ctx.is_in_link(span_start)
             || is_byte_in_html_tag(html_tags, span_start)
