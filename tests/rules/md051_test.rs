@@ -4440,3 +4440,44 @@ mod forgejo_anchor_style {
         );
     }
 }
+
+/// Issue #1142: Python-Markdown makes a heading's ID from its rendered text, so
+/// the destination of a link and the markers of underscore emphasis are not in it.
+#[test]
+fn mkdocs_heading_anchors_use_the_rendered_text() {
+    let headings = "\
+# Title
+
+## The [parser](https://example.com) module
+
+## The _core_ module
+
+## The [linter][ref] module
+
+## The matrix[i][j] value
+
+[ref]: https://example.com
+
+";
+    let rule = MD051LinkFragments::with_anchor_style(AnchorStyle::PythonMarkdown);
+    let check = |fragment: &str| {
+        let content = format!("{headings}[link](#{fragment})\n");
+        let ctx = LintContext::new(&content, rumdl_lib::config::MarkdownFlavor::MkDocs, None);
+        rule.check(&ctx).unwrap().len()
+    };
+    for fragment in [
+        "the-parser-module",
+        "the-core-module",
+        "the-linter-module",
+        "the-matrixij-value",
+    ] {
+        assert_eq!(check(fragment), 0, "{fragment}");
+    }
+    for fragment in [
+        "the-parserhttpsexamplecom-module",
+        "the-_core_-module",
+        "the-linterref-module",
+    ] {
+        assert_eq!(check(fragment), 1, "{fragment}");
+    }
+}
