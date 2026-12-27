@@ -105,6 +105,7 @@ impl MD011NoReversedLinks {
             }
             let pos = line_byte_pos + open + 1 + relative;
             if ctx.is_in_code_block_or_span(pos)
+                || ctx.is_code_span_text_byte(pos)
                 || ctx.is_in_html_tag(pos)
                 || ctx.is_in_jsx_component_tag(pos)
                 || ctx.is_in_html_comment(pos)
@@ -351,6 +352,7 @@ impl Rule for MD011NoReversedLinks {
                 let in_literal_context = ctx.overlaps_obsidian_comment(match_byte_pos, closing_byte_pos + 1)
                     || [match_byte_pos, closing_byte_pos].into_iter().any(|pos| {
                         ctx.is_in_code_block_or_span(pos)
+                            || ctx.is_code_span_text_byte(pos)
                             || ctx.is_in_html_tag(pos)
                             || ctx.is_in_jsx_component_tag(pos)
                             || ctx.is_in_html_comment(pos)

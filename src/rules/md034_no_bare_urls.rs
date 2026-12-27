@@ -1052,7 +1052,7 @@ impl MD034NoBareUrls {
                     }
 
                     // Check if email is inside a code span (byte offsets handle multi-line spans)
-                    let is_in_code_span = ctx.is_byte_offset_in_code_span(absolute_pos);
+                    let is_in_code_span = ctx.is_code_span_text_byte(absolute_pos);
 
                     if !is_in_code_span {
                         let email_len = end - start;
@@ -1308,7 +1308,7 @@ impl MD034NoBareUrls {
             // Filter out warnings that are inside code spans (handles multi-line spans via byte offsets)
             line_warnings.retain(|warning| {
                 if let Some(fix) = &warning.fix {
-                    !ctx.is_byte_offset_in_code_span(fix.range.start)
+                    !ctx.is_code_span_text_byte(fix.range.start)
                 } else {
                     !ctx.source_code_spans().iter().any(|span| {
                         span.line == warning.line

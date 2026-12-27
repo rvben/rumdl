@@ -447,7 +447,7 @@ impl MD044ProperNames {
 
                 // Skip if in inline code when code_blocks is false
                 if !self.config.code_blocks {
-                    if ctx.is_in_code_block_or_span(byte_pos) {
+                    if ctx.is_in_code_block_or_span(byte_pos) || ctx.is_code_span_text_byte(byte_pos) {
                         continue;
                     }
                     // pulldown-cmark doesn't parse markdown syntax inside HTML
