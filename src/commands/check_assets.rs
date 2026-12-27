@@ -6,7 +6,7 @@ use clap::{Args, Parser, ValueEnum};
 use rumdl_lib::config::MarkdownFlavor;
 use rumdl_lib::exit_codes::exit;
 use rumdl_lib::unused_assets::{AssetScanOptions, scan};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -126,6 +126,13 @@ fn resolve_flavors(
             "Cannot load configuration {}: {reason}",
             path.display()
         )));
+    }
+    // A flavor that was dropped changes how the sources are read, so it is named.
+    let mut reported = BTreeSet::new();
+    for warning in sourced.discovery_warnings.iter().chain(&resolved.load_warnings) {
+        if reported.insert(warning) {
+            eprintln!("{} {warning}", rumdl_lib::utils::warning_label("config warning"));
+        }
     }
     let mut by_file = HashMap::new();
     for group in &resolved.groups {

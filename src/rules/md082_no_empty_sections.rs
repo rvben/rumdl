@@ -43,6 +43,7 @@ pub struct MD082Config {
     /// every heading; set to 2 to exempt H1 (so `# Title` straight into
     /// `## Section` is allowed) while still requiring content under H2 and below.
     #[serde(default = "default_level")]
+    #[schemars(range(min = 1, max = 6))]
     pub level: u8,
 
     /// Accept a heading whose next heading is deeper, taking the subsections as

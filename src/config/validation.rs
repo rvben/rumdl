@@ -4,6 +4,9 @@ use super::source_tracking::{ConfigValidationWarning, SourcedConfig, SourcedRule
 use std::collections::BTreeMap;
 use std::path::Path;
 
+static RULE_SUGGESTIONS: std::sync::LazyLock<Vec<String>> =
+    std::sync::LazyLock::new(|| RULE_ALIAS_MAP.keys().map(str::to_string).collect());
+
 /// Validates rule names from CLI flags against the known rule set.
 /// Returns warnings for unknown rules with "did you mean" suggestions.
 ///
@@ -18,7 +21,6 @@ pub fn validate_cli_rule_names(
     unfixable: Option<&str>,
 ) -> Vec<ConfigValidationWarning> {
     let mut warnings = Vec::new();
-    let all_rule_names: Vec<String> = RULE_ALIAS_MAP.keys().map(std::string::ToString::to_string).collect();
 
     let validate_list = |input: &str, flag_name: &str, warnings: &mut Vec<ConfigValidationWarning>| {
         for name in input.split(',').map(str::trim).filter(|s| !s.is_empty()) {
@@ -27,7 +29,7 @@ pub fn validate_cli_rule_names(
                 continue;
             }
             if resolve_rule_name_alias(name).is_none() {
-                let message = if let Some(suggestion) = suggest_similar_key(name, &all_rule_names) {
+                let message = if let Some(suggestion) = suggest_similar_key(name, &RULE_SUGGESTIONS) {
                     let formatted = if suggestion.starts_with("MD") {
                         suggestion
                     } else {
@@ -68,20 +70,47 @@ pub fn validate_cli_rule_names(
     warnings
 }
 
+/// Reports the rule sections that the rules themselves refuse or override.
+fn validate_rule_sections<S>(sourced: &SourcedConfig<S>, registry: &RuleRegistry) -> Vec<ConfigValidationWarning> {
+    let (rules, withheld_rule_values) = super::loading::effective_rules(&sourced.rules);
+    let mut config = super::types::Config {
+        rules,
+        withheld_rule_values,
+        per_file_flavor: sourced.per_file_flavor.value.clone(),
+        ..Default::default()
+    };
+    config.global.flavor = sourced.global.flavor.value;
+    registry
+        .section_problems(&config)
+        .into_iter()
+        .map(|(rule, message)| ConfigValidationWarning {
+            message,
+            rule: Some(rule),
+            key: None,
+        })
+        .collect()
+}
+
 /// Internal validation function that works with any SourcedConfig state.
 /// This is used by both the public `validate_config_sourced` and the typestate `validate()` method.
-pub(super) fn validate_config_sourced_internal<S>(
+pub(super) fn validate_config_sourced_internal<'a, S>(
     sourced: &SourcedConfig<S>,
-    registry: &RuleRegistry,
+    registry: impl FnOnce() -> &'a RuleRegistry,
 ) -> Vec<ConfigValidationWarning> {
-    let mut warnings = validate_config_sourced_impl(&sourced.rules, &sourced.unknown_keys, registry);
+    let mut warnings = Vec::new();
+    // Global settings and tool definitions have their own validators.
+    // Load rule schemas only for sections or keys that need them.
+    if !sourced.rules.is_empty() || !sourced.unknown_keys.is_empty() {
+        let registry = registry();
+        warnings = validate_config_sourced_impl(&sourced.rules, &sourced.unknown_keys, registry);
+        warnings.extend(validate_rule_sections(sourced, registry));
+    }
 
     // Validate enable/disable arrays in [global] section
-    let all_rule_names: Vec<String> = RULE_ALIAS_MAP.keys().map(std::string::ToString::to_string).collect();
 
     for rule_name in &sourced.global.enable.value {
         if !is_valid_rule_name(rule_name) {
-            let message = if let Some(suggestion) = suggest_similar_key(rule_name, &all_rule_names) {
+            let message = if let Some(suggestion) = suggest_similar_key(rule_name, &RULE_SUGGESTIONS) {
                 let formatted = if suggestion.starts_with("MD") {
                     suggestion
                 } else {
@@ -101,7 +130,7 @@ pub(super) fn validate_config_sourced_internal<S>(
 
     for rule_name in &sourced.global.disable.value {
         if !is_valid_rule_name(rule_name) {
-            let message = if let Some(suggestion) = suggest_similar_key(rule_name, &all_rule_names) {
+            let message = if let Some(suggestion) = suggest_similar_key(rule_name, &RULE_SUGGESTIONS) {
                 let formatted = if suggestion.starts_with("MD") {
                     suggestion
                 } else {
@@ -121,7 +150,7 @@ pub(super) fn validate_config_sourced_internal<S>(
 
     for rule_name in &sourced.global.extend_enable.value {
         if !is_valid_rule_name(rule_name) {
-            let message = if let Some(suggestion) = suggest_similar_key(rule_name, &all_rule_names) {
+            let message = if let Some(suggestion) = suggest_similar_key(rule_name, &RULE_SUGGESTIONS) {
                 let formatted = if suggestion.starts_with("MD") {
                     suggestion
                 } else {
@@ -141,7 +170,7 @@ pub(super) fn validate_config_sourced_internal<S>(
 
     for rule_name in &sourced.global.extend_disable.value {
         if !is_valid_rule_name(rule_name) {
-            let message = if let Some(suggestion) = suggest_similar_key(rule_name, &all_rule_names) {
+            let message = if let Some(suggestion) = suggest_similar_key(rule_name, &RULE_SUGGESTIONS) {
                 let formatted = if suggestion.starts_with("MD") {
                     suggestion
                 } else {
@@ -161,7 +190,7 @@ pub(super) fn validate_config_sourced_internal<S>(
 
     for rule_name in &sourced.global.fixable.value {
         if !is_valid_rule_name(rule_name) {
-            let message = if let Some(suggestion) = suggest_similar_key(rule_name, &all_rule_names) {
+            let message = if let Some(suggestion) = suggest_similar_key(rule_name, &RULE_SUGGESTIONS) {
                 let formatted = if suggestion.starts_with("MD") {
                     suggestion
                 } else {
@@ -181,7 +210,7 @@ pub(super) fn validate_config_sourced_internal<S>(
 
     for rule_name in &sourced.global.unfixable.value {
         if !is_valid_rule_name(rule_name) {
-            let message = if let Some(suggestion) = suggest_similar_key(rule_name, &all_rule_names) {
+            let message = if let Some(suggestion) = suggest_similar_key(rule_name, &RULE_SUGGESTIONS) {
                 let formatted = if suggestion.starts_with("MD") {
                     suggestion
                 } else {
@@ -199,9 +228,78 @@ pub(super) fn validate_config_sourced_internal<S>(
         }
     }
 
+    warnings.extend(validate_rule_list_conflicts(sourced));
     warnings.extend(validate_code_block_tools(&sourced.code_block_tools.value));
 
     warnings
+}
+
+/// A rule name as a config would write it, with the keyword in its documented case.
+pub fn display_rule_names(names: &[String]) -> String {
+    let shown: Vec<&str> = names
+        .iter()
+        .map(|name| if name.eq_ignore_ascii_case("all") { "ALL" } else { name })
+        .collect();
+    shown.join(", ")
+}
+
+/// Warnings for rule lists that cancel each other out.
+///
+/// The rules that run are well defined either way, but a config that switches a rule
+/// both on and off says something its author cannot have meant, and one that ends up
+/// running no rule at all reports success for every file.
+fn validate_rule_list_conflicts<S>(sourced: &SourcedConfig<S>) -> Vec<ConfigValidationWarning> {
+    let global = &sourced.global;
+    let mut messages = Vec::new();
+
+    if !global.enabled_and_disabled.is_empty() {
+        messages.push(format!(
+            "In both global.enable and global.disable: {}. global.enable wins over global.disable; remove the entry from one of the lists",
+            display_rule_names(&global.enabled_and_disabled)
+        ));
+    }
+
+    // Judged on the final lists: a later file can replace `disable`, name the rule in
+    // `enable` or switch its section off again.
+    if super::loading::lists_all_rules(&global.disable.value) {
+        let cancelled = |names: &[String]| -> Vec<String> {
+            names
+                .iter()
+                .filter(|name| !global.enable.value.contains(name))
+                .cloned()
+                .collect()
+        };
+        let mut extended = cancelled(&global.extended_over_disable_all);
+        extended.retain(|name| global.extend_enable.value.contains(name));
+        if !extended.is_empty() {
+            messages.push(format!(
+                "global.extend-enable has no effect with global.disable = [\"ALL\"]: {}. Use global.enable instead",
+                display_rule_names(&extended)
+            ));
+        }
+        let mut sections = cancelled(&global.sections_over_disable_all);
+        sections.retain(|name| {
+            sourced
+                .rules
+                .get(name)
+                .and_then(|rule| rule.values.get("enabled"))
+                .is_some_and(|enabled| enabled.value == toml::Value::Boolean(true))
+        });
+        for name in sections {
+            messages.push(format!(
+                "{name}.enabled = true has no effect with global.disable = [\"ALL\"]. Add {name} to global.enable instead"
+            ));
+        }
+    }
+
+    messages
+        .into_iter()
+        .map(|message| ConfigValidationWarning {
+            message,
+            rule: None,
+            key: None,
+        })
+        .collect()
 }
 
 /// Warnings for `[code-block-tools.languages.*]` tool ids that name nothing rumdl can
@@ -216,6 +314,10 @@ pub(super) fn validate_config_sourced_internal<S>(
 /// flipped; a config with no `languages` section produces nothing either way.
 fn validate_code_block_tools(config: &crate::code_block_tools::CodeBlockToolsConfig) -> Vec<ConfigValidationWarning> {
     use crate::code_block_tools::{ToolRegistry, ToolSlot, is_rumdl_builtin};
+
+    if config.tools.is_empty() && config.languages.is_empty() {
+        return Vec::new();
+    }
 
     let mut warnings = Vec::new();
 
@@ -305,40 +407,6 @@ fn validate_code_block_tools(config: &crate::code_block_tools::CodeBlockToolsCon
     warnings
 }
 
-/// Rule options holding a list of regular expressions, as (rule, option).
-const REGEX_LIST_OPTIONS: &[(&str, &str)] = &[("MD057", "ignore-patterns")];
-
-/// A warning for each entry of a regex-list option that does not compile.
-///
-/// The regex error quotes the pattern, which is text out of whichever file
-/// supplied it, so an option whose winning value came from an `extends` target
-/// is described without the quote.
-fn validate_rule_regex_lists(rules: &BTreeMap<String, SourcedRuleConfig>) -> Vec<ConfigValidationWarning> {
-    let mut warnings = Vec::new();
-    for (rule, rule_cfg) in rules {
-        for (option_rule, option) in REGEX_LIST_OPTIONS {
-            if !rule.eq_ignore_ascii_case(option_rule) {
-                continue;
-            }
-            let Some(patterns) = rule_cfg.values.get(*option).and_then(|v| v.value.as_array()) else {
-                continue;
-            };
-            let withheld = rule_cfg.withheld_keys.contains(*option);
-            for pattern in patterns.iter().filter_map(toml::Value::as_str) {
-                if let Err(err) = regex::Regex::new(pattern) {
-                    let detail: &dyn std::fmt::Display = if withheld { &crate::config::WITHHELD } else { &err };
-                    warnings.push(ConfigValidationWarning {
-                        message: format!("Invalid {option} for {option_rule}: {detail}. The pattern is ignored."),
-                        rule: Some(rule.clone()),
-                        key: Some((*option).to_string()),
-                    });
-                }
-            }
-        }
-    }
-    warnings
-}
-
 /// Core validation implementation that doesn't depend on SourcedConfig type parameter.
 fn validate_config_sourced_impl(
     rules: &BTreeMap<String, SourcedRuleConfig>,
@@ -346,13 +414,11 @@ fn validate_config_sourced_impl(
     registry: &RuleRegistry,
 ) -> Vec<ConfigValidationWarning> {
     let mut warnings = Vec::new();
-    let known_rules = registry.rule_names();
     // 1. Unknown rules
     for rule in rules.keys() {
-        if !known_rules.contains(rule) {
+        if !registry.rule_schemas.contains_key(rule) {
             // Include both canonical names AND aliases for fuzzy matching
-            let all_rule_names: Vec<String> = RULE_ALIAS_MAP.keys().map(std::string::ToString::to_string).collect();
-            let message = if let Some(suggestion) = suggest_similar_key(rule, &all_rule_names) {
+            let message = if let Some(suggestion) = suggest_similar_key(rule, &RULE_SUGGESTIONS) {
                 // Convert alias suggestions to lowercase for better UX (MD001 stays uppercase, ul-style becomes lowercase)
                 let formatted_suggestion = if suggestion.starts_with("MD") {
                     suggestion
@@ -370,7 +436,9 @@ fn validate_config_sourced_impl(
             });
         }
     }
-    // 2. Unknown options and type mismatches
+    // 2. Unknown options and type mismatches. Every rule section takes `enabled`,
+    // which is no option of the rule and so has no default in the registry.
+    let enabled = toml::Value::Boolean(true);
     for (rule, rule_cfg) in rules {
         if let Some(valid_keys) = registry.config_keys_for(rule) {
             for key in rule_cfg.values.keys() {
@@ -388,7 +456,12 @@ fn validate_config_sourced_impl(
                     });
                 } else {
                     // Type check: compare type of value to type of default
-                    if let Some(expected) = registry.expected_value_for(rule, key) {
+                    let expected = if key == "enabled" {
+                        Some(&enabled)
+                    } else {
+                        registry.expected_value_for(rule, key)
+                    };
+                    if let Some(expected) = expected {
                         let actual = &rule_cfg.values[key].value;
                         if !toml_value_type_matches(expected, actual) {
                             warnings.push(ConfigValidationWarning {
@@ -409,11 +482,6 @@ fn validate_config_sourced_impl(
             }
         }
     }
-    // 2b. Regular expressions a rule compiles from its options. The rule itself
-    // can only log a pattern it cannot compile, which is invisible at default
-    // verbosity, so the problem is reported here, where config warnings are shown
-    // and `--deny-config-warnings` can fail the run.
-    warnings.extend(validate_rule_regex_lists(rules));
     // 3. Unknown global options (from unknown_keys). Suggestions come from the
     // dispatch table itself, so a newly added global key is suggestible without a
     // second list to keep in step, plus the keys holding a table or a path rather
@@ -467,8 +535,7 @@ fn validate_config_sourced_impl(
         } else {
             // Unknown rule section - suggest similar rule names
             let rule_name = section.trim_matches(|c| c == '[' || c == ']');
-            let all_rule_names: Vec<String> = RULE_ALIAS_MAP.keys().map(std::string::ToString::to_string).collect();
-            let message = if let Some(suggestion) = suggest_similar_key(rule_name, &all_rule_names) {
+            let message = if let Some(suggestion) = suggest_similar_key(rule_name, &RULE_SUGGESTIONS) {
                 // Convert alias suggestions to lowercase for better UX (MD001 stays uppercase, ul-style becomes lowercase)
                 let formatted_suggestion = if suggestion.starts_with("MD") {
                     suggestion
@@ -507,9 +574,14 @@ fn unknown_table_array_keys(
     rule_cfg: &SourcedRuleConfig,
     registry: &RuleRegistry,
 ) -> Vec<ConfigValidationWarning> {
-    let (Some(valid_keys), toml::Value::Array(tables)) =
-        (registry.table_array_keys_for(rule, key), &rule_cfg.values[key].value)
+    let Some(tables) = rule_cfg.values[key]
+        .value
+        .as_array()
+        .filter(|items| items.iter().any(toml::Value::is_table))
     else {
+        return Vec::new();
+    };
+    let Some(valid_keys) = registry.table_array_keys_for(rule, key) else {
         return Vec::new();
     };
     let valid_keys_vec: Vec<String> = valid_keys.iter().cloned().collect();
@@ -538,7 +610,7 @@ fn unknown_table_array_keys(
 /// Tries to make the path relative to the current working directory.
 /// If that fails, returns the original path unchanged. The result uses `/`
 /// separators for consistent output across platforms.
-pub(super) fn to_relative_display_path(path: &str) -> String {
+pub(crate) fn to_relative_display_path(path: &str) -> String {
     let file_path = Path::new(path);
 
     // Try to make relative to CWD
@@ -590,7 +662,12 @@ pub fn validate_config_sourced(
     sourced: &SourcedConfig<ConfigLoaded>,
     registry: &RuleRegistry,
 ) -> Vec<ConfigValidationWarning> {
-    validate_config_sourced_internal(sourced, registry)
+    validate_config_sourced_internal(sourced, || registry)
+}
+
+/// Validate the loaded configuration against the built-in rules.
+pub fn validate_builtin_config(sourced: &SourcedConfig<ConfigLoaded>) -> Vec<ConfigValidationWarning> {
+    validate_config_sourced_internal(sourced, super::registry::validation_registry)
 }
 
 /// Validate a config that has already been validated (no-op, returns stored warnings).
@@ -700,6 +777,26 @@ fn toml_value_type_matches(expected: &toml::Value, actual: &toml::Value) -> bool
         // Allow integer for float
         (Float(_), Integer(_)) => true,
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod registry_tests {
+    use super::*;
+
+    #[test]
+    fn global_warnings_survive_without_rule_sections() {
+        let mut sourced = SourcedConfig::default();
+        sourced.global.enable.value.push("no-inline-htm".into());
+        let warnings = validate_config_sourced_internal(&sourced, || panic!("no rule sections"));
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].message.contains("no-inline-html"));
+
+        sourced.unknown_keys.push(("[MD999]".into(), String::new(), None));
+        let warnings = validate_builtin_config(&sourced);
+        assert_eq!(warnings.len(), 2);
+        assert!(warnings[0].message.contains("MD999"));
+        assert!(warnings[1].message.contains("no-inline-html"));
     }
 }
 

@@ -5,7 +5,7 @@ use colored::*;
 use rumdl_lib::config as rumdl_config;
 use rumdl_lib::exit_codes::exit;
 
-use crate::cli_utils::{apply_cli_overrides, load_config_with_cli_error_handling_with_dir};
+use crate::cli_utils::{apply_cli_flavor, apply_cli_overrides, load_config_with_cli_error_handling_with_dir};
 use crate::{CheckArgs, CodeBlockToolsMode, FailOn, FixMode};
 
 /// Run the check/lint/fmt command.
@@ -161,8 +161,8 @@ pub fn run_check(args: &CheckArgs, global_config_path: Option<&str>, isolated: b
     }
 
     // 3. Validate configuration
-    let registry = rumdl_config::default_registry();
-    let validation_warnings = rumdl_config::validate_config_sourced(&sourced, registry);
+    apply_cli_flavor(&mut sourced, args);
+    let validation_warnings = rumdl_config::validate_builtin_config(&sourced);
     if !validation_warnings.is_empty() && !args.silent {
         for warn in &validation_warnings {
             eprintln!("{} {}", rumdl_lib::utils::warning_label("config warning"), warn.message);
@@ -185,19 +185,30 @@ pub fn run_check(args: &CheckArgs, global_config_path: Option<&str>, isolated: b
         }
     }
 
+    let flag_conflicts = crate::file_processor::enable_disable_flag_conflicts(
+        &crate::file_processor::RuleSelectionFlags::from(&args.shared),
+    );
+    if !args.silent {
+        for message in &flag_conflicts {
+            eprintln!("{} {message}", rumdl_lib::utils::warning_label("cli warning"));
+        }
+    }
+
     // Whether any configuration problem outside per-file inline comments was
     // seen (a shadowed config, an unknown rule/option in a config file, or an
-    // unknown rule in a CLI flag). Combined with the inline-comment class from
+    // unknown or contradictory rule in a CLI flag). Combined with the inline-comment class from
     // the run below to decide the --deny-config-warnings exit. Computed before
     // `sourced` is consumed, since `discovery_warnings` lives on it.
-    let external_config_warning =
-        !sourced.discovery_warnings.is_empty() || !validation_warnings.is_empty() || !cli_warnings.is_empty();
+    let mut external_config_warning = !sourced.discovery_warnings.is_empty()
+        || !validation_warnings.is_empty()
+        || !cli_warnings.is_empty()
+        || !flag_conflicts.is_empty();
 
     // 3c. Apply CLI argument overrides (e.g., --flavor)
     apply_cli_overrides(&mut sourced, args);
 
     // 4. Extract cache_dir and project_root before converting sourced
-    let cache_dir_from_config = sourced.global.cache_dir.as_ref().map(|sv| sv.value.clone());
+    let cache_dir_from_config = sourced.global.cache_dir.clone();
 
     let project_root = sourced.project_root.clone();
 
@@ -228,33 +239,43 @@ pub fn run_check(args: &CheckArgs, global_config_path: Option<&str>, isolated: b
     // CLI --no-cache flag takes precedence over config
     let cache_enabled = !args.no_cache && config.global.cache;
 
-    let cache_dir = crate::cache::resolve_cache_dir(
-        args.cache_dir.as_deref(),
-        cache_dir_from_config.as_deref(),
-        project_root.as_deref(),
-        global_config_path.is_some(),
-    );
-
-    let cache = if cache_enabled {
-        let cache_instance = crate::cache::LintCache::new(cache_dir.clone(), cache_enabled);
-
-        // Initialize cache directory structure
-        if let Err(e) = cache_instance.init() {
-            if !silent {
+    let cache_dir = cache_enabled
+        .then(|| {
+            crate::cache::resolve_cache_dir(
+                args.cache_dir.as_deref(),
+                cache_dir_from_config.as_ref(),
+                project_root.as_deref(),
+                global_config_path.is_some(),
+            )
+        })
+        .and_then(|resolved| {
+            resolved
+                .inspect_err(|refusal| {
+                    external_config_warning = true;
+                    if !args.silent {
+                        eprintln!("{} {refusal}", rumdl_lib::utils::warning_label("config warning"));
+                    }
+                })
+                .ok()
+        })
+        .filter(|cache_dir| {
+            // Without a usable cache directory the run continues uncached.
+            let initialized = crate::cache::LintCache::new(cache_dir.clone(), true).init();
+            if let Err(e) = &initialized
+                && !silent
+            {
                 eprintln!("Warning: Failed to initialize cache: {e}");
             }
-            // Continue without cache
-            None
-        } else {
-            // Wrap in Arc for thread-safe sharing across parallel workers.
-            Some(std::sync::Arc::new(cache_instance))
-        }
-    } else {
-        None
-    };
+            initialized.is_ok()
+        });
 
-    // Use the same cache directory for workspace index cache (when cache is enabled)
-    let workspace_cache_dir = if cache_enabled { Some(cache_dir.as_path()) } else { None };
+    // Wrap in Arc for thread-safe sharing across parallel workers.
+    let cache = cache_dir
+        .as_ref()
+        .map(|cache_dir| std::sync::Arc::new(crate::cache::LintCache::new(cache_dir.clone(), true)));
+
+    // The workspace index shares the cache directory.
+    let workspace_cache_dir = cache_dir.as_deref();
 
     let ctx = crate::check_runner::CheckRunContext {
         args,

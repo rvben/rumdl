@@ -1,5 +1,5 @@
 use crate::lint_context::LintContext;
-use pulldown_cmark::{Event, Parser, Tag, TagEnd};
+use pulldown_cmark::{Event, Tag, TagEnd};
 use std::collections::HashSet;
 
 #[derive(Default)]
@@ -38,11 +38,11 @@ impl Headings {
     pub(super) fn parse(ctx: &LintContext) -> Self {
         let mut roles = Self::default();
         let mut stack = vec![Container::default()];
-        let parser = Parser::new_ext(
+        let parser = crate::utils::parser_options::document_events(
             ctx.parser_input(),
             crate::utils::parser_options::rumdl_parser_options_for(ctx.content),
         );
-        for (event, span) in parser.into_offset_iter() {
+        for (event, span) in parser {
             let parent = stack.last_mut().expect("document container");
             match event {
                 Event::Start(Tag::HtmlBlock) | Event::End(TagEnd::HtmlBlock) => {}

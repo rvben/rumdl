@@ -3973,6 +3973,31 @@ fn test_html_block_pre_ends_at_the_line_holding_its_end_tag() {
 }
 
 #[test]
+fn test_html_block_type_1_ends_at_uppercase_end_tag() {
+    // CommonMark's Type-1 end condition is case-insensitive, so an uppercase
+    // tag name must still close its block.
+    let content = "<PRE>\ninner\n</PRE>\ntext\n";
+    let ctx = LintContext::new(content, MarkdownFlavor::Standard, None);
+    for line in 1..=3 {
+        assert!(ctx.is_in_html_block(line), "line {line} should be in the html block");
+    }
+    assert!(!ctx.is_in_html_block(4), "uppercase </PRE> must end the Type-1 block");
+
+    let ctx = LintContext::new("<PRE>a</PRE>\ntext\n", MarkdownFlavor::Standard, None);
+    assert!(ctx.is_in_html_block(1));
+    assert!(
+        !ctx.is_in_html_block(2),
+        "uppercase </PRE> on the opening line must end the block"
+    );
+
+    for tag in ["SCRIPT", "STYLE", "TEXTAREA"] {
+        let content = format!("<{tag}>\ninner\n</{tag}>\ntext\n");
+        let ctx = LintContext::new(&content, MarkdownFlavor::Standard, None);
+        assert!(!ctx.is_in_html_block(4), "uppercase </{tag}> must end the Type-1 block");
+    }
+}
+
+#[test]
 fn test_html_block_opened_by_a_closing_tag_runs_to_a_blank_line() {
     // A closing tag starts a block like an opening one, which ends at a blank line.
     let content = "Intro\n</div>\n# text\n\nAfter\n";
@@ -4008,10 +4033,22 @@ fn test_html_block_complete_tag_alone_on_a_line_opens_a_block() {
     assert!(!ctx.is_in_html_block(4));
     assert!(!ctx.is_in_html_block(6));
 
-    // A block opened after a list marker leaves the item's line to the list.
+    // A block opened after a list marker leaves the item's line to the list,
+    // and the lines below it are raw HTML.
     let ctx = LintContext::new("- <span>\n  text\n", MarkdownFlavor::Standard, None);
     assert!(!ctx.is_in_html_block(1));
     assert!(ctx.line_info(1).unwrap().list_item.is_some());
+    assert!(ctx.is_in_html_block(2));
+    for content in ["1. <div>\n   # gamma\n   </div>\n", "- <div>\n  - x\n  </div>\n"] {
+        let ctx = LintContext::new(content, MarkdownFlavor::Standard, None);
+        assert!(!ctx.is_in_html_block(1), "{content:?}");
+        assert!(ctx.line_info(1).unwrap().list_item.is_some(), "{content:?}");
+        assert!(ctx.is_in_html_block(2) && ctx.is_in_html_block(3), "{content:?}");
+        assert!(
+            ctx.lines[1].heading.is_none() && ctx.lines[1].list_item.is_none(),
+            "{content:?}"
+        );
+    }
 
     // MDX reads the same line as JSX.
     let ctx = LintContext::new("<Card>\ntext\n", MarkdownFlavor::MDX, None);
@@ -8432,6 +8469,41 @@ fn test_mdx_list_in_jsx_reads_every_item_including_the_first() {
 }
 
 #[test]
+fn test_jsx_list_root_reads_elements_open_at_the_line_start() {
+    // `{unclosed` leaves no MDX parse, so the tag scan answers instead.
+    for ending in ["", "\n{unclosed\n"] {
+        for (content, expected) in [
+            ("- <Pic />\n- <Pic />\n  - c\n", [None, None, None]),
+            ("- <Pic>a</Pic>\n- <Pic>b</Pic>\n  - c\n", [None, None, None]),
+            (
+                "<A>\n\n  - <Pic />\n  - <Pic />\n  - c\n\n</A>\n",
+                [Some(3), Some(3), Some(3)],
+            ),
+        ] {
+            let content = format!("{content}{ending}");
+            let ctx = LintContext::new(&content, MarkdownFlavor::MDX, None);
+            let first = if expected[0].is_some() { 3 } else { 1 };
+            let roots: Vec<_> = (first..first + 3).map(|line| ctx.jsx_list_root(line)).collect();
+            assert_eq!(roots, expected, "{content:?}");
+        }
+
+        // The line that opens an element starts outside it, the closing line inside.
+        let content = format!("- <A>\n  text\n  </A>\n- <Pic />\n{ending}");
+        let ctx = LintContext::new(&content, MarkdownFlavor::MDX, None);
+        let starts: Vec<_> = ctx.lines[..4].iter().map(|line| line.jsx_element.is_some()).collect();
+        assert_eq!(starts, [false, true, true, false], "{content:?}");
+
+        // Each line has the innermost element, and the outer one again after it.
+        let content = format!("<A>\n\n<B>\n\n- x\n\n</B>\n<B>\n\n- y\n\n</B>\n\n- z\n\n</A>\n{ending}");
+        let ctx = LintContext::new(&content, MarkdownFlavor::MDX, None);
+        let [outer, first, second, after] = [3, 5, 10, 14].map(|line| ctx.lines[line - 1].jsx_element);
+        assert!(outer.is_some() && first.is_some() && second.is_some(), "{content:?}");
+        assert!(first != outer && second != outer && first != second, "{content:?}");
+        assert_eq!(after, outer, "{content:?}");
+    }
+}
+
+#[test]
 fn test_mdx_list_in_jsx_controls() {
     let item_lines = |content: &str, flavor| list_and_break_lines(content, flavor).0;
     // The same text outside a component keeps its CommonMark reading: four
@@ -8534,76 +8606,114 @@ mod highlight_bodies {
     const BEFORE: &str = "# Title\n\nA [link][ref], a $x$ and a note[^2].\n\n";
     const AFTER: &str = "\n\n## Next  part ##\n\nA line\\\nand [another][other] with $y$ , a note[^1] and `code`.\n\n#### Deeper\n\n* one\nlazy\n* two\n\n> quote\nlazy\n\n$$\nz  =  1\n$$\n\n    indented  code\n\n```c\nx\n```\n\n~~~\ny\n~~~\nA “quoted” [ref] and https://example.com/x here…\n\n### Ends. <!-- c -->\n\nA [b][missing] and [missing], cost $`c  d`$ \"x\".\n\nText\n{% if a %}\n[ref]: https://example.com/again\n{% endif %}\n\n[^1]: First  note\n    # Heading in note\n[^2]: Second.\n\n[ref]: https://example.com/ref\n[other]: <https://example.com/оther>\n";
 
-    #[test]
-    fn a_body_changes_no_warning_outside_it() {
+    /// One test for each flavor and configuration, so they run in parallel. The
+    /// `match` fails to compile when a flavor is missing.
+    macro_rules! a_body_changes_no_warning_outside_it {
+        ($($name:ident: $flavor:ident,)*) => {
+            const _: fn(MarkdownFlavor) = |flavor| match flavor {
+                $(MarkdownFlavor::$flavor => (),)*
+            };
+
+            mod default_styles {
+                use super::*;
+                $(#[test]
+                fn $name() {
+                    assert_bodies_are_opaque_with_default_styles(MarkdownFlavor::$flavor);
+                })*
+            }
+
+            mod explicit_styles {
+                use super::*;
+                $(#[test]
+                fn $name() {
+                    assert_bodies_are_opaque_with_explicit_styles(MarkdownFlavor::$flavor);
+                })*
+            }
+        };
+    }
+
+    a_body_changes_no_warning_outside_it! {
+        standard: Standard,
+        hugo: Hugo,
+        kramdown: Kramdown,
+        obsidian: Obsidian,
+        mkdocs: MkDocs,
+        pandoc: Pandoc,
+        quarto: Quarto,
+        myst: MyST,
+        azure_devops: AzureDevOps,
+        mdx: MDX,
+        mdg: MDG,
+        gh_aw: GhAw,
+    }
+
+    fn assert_bodies_are_opaque_with_default_styles(flavor: MarkdownFlavor) {
         assert_bodies_are_opaque(
             &crate::config::Config::default(),
+            flavor,
             &[
                 "MD001", "MD003", "MD022", "MD034", "MD046", "MD048", "MD052", "MD064", "MD067", "MD095",
             ],
         );
     }
 
-    #[test]
-    fn a_body_changes_no_warning_outside_it_with_explicit_styles() {
+    fn assert_bodies_are_opaque_with_explicit_styles(flavor: MarkdownFlavor) {
         let styled = toml::from_str(
             "[MD003]\nstyle = \"setext_with_atx\"\n[MD004]\nstyle = \"plus\"\n[MD035]\nstyle = \"***\"\n\
              [MD046]\nstyle = \"fenced\"\n[MD048]\nstyle = \"backtick\"\n[MD063]\nstyle = \"title_case\"\n\
              [MD013]\nreflow = true\nreflow-mode = \"normalize\"\n",
         )
         .unwrap();
-        assert_bodies_are_opaque(&styled, &["MD003", "MD004", "MD013", "MD046", "MD048", "MD063"]);
+        assert_bodies_are_opaque(&styled, flavor, &["MD003", "MD004", "MD013", "MD046", "MD048", "MD063"]);
     }
 
     /// Runs every rule on each body and on plain words of the same shape. The body
     /// stays as it is and the text around it gets the same warnings and fixes.
     /// `reporting` names rules that must have something to report, as evidence that
     /// the comparison covers them.
-    fn assert_bodies_are_opaque(config: &crate::config::Config, reporting: &[&str]) {
+    fn assert_bodies_are_opaque(config: &crate::config::Config, flavor: MarkdownFlavor, reporting: &[&str]) {
         let rules = crate::rules::all_rules(config);
         let mut seen = std::collections::BTreeSet::new();
         let mut differ = Vec::new();
         let edited = std::cell::RefCell::new(Vec::new());
         for body in BODIES {
             let plain: String = body.chars().map(|c| if c.is_whitespace() { c } else { 'x' }).collect();
-            for flavor in FLAVORS {
-                for (before, after) in [(BEFORE, AFTER), (TOUCHING_BEFORE, TOUCHING_AFTER)] {
-                    let read = |body: &str| {
-                        let source = format!("{before}{{{{< highlight c >}}}}\n{body}\n{{{{< /highlight >}}}}{after}");
-                        let first = before.lines().count() + 2;
-                        let last = first + body.lines().count() - 1;
-                        let ctx = LintContext::new(&source, flavor, None);
-                        rules
-                            .iter()
-                            .map(|rule| {
-                                // A rule without a fix reports that as an error.
-                                let fixed = rule.fix(&ctx).unwrap_or_else(|_| source.clone());
-                                let highlight = |body: &str| format!("\n{body}\n{{{{< /highlight >}}}}");
-                                if !fixed.contains(&highlight(body)) {
-                                    edited.borrow_mut().push(format!("{flavor:?} {body:?} {}", rule.name()));
-                                }
-                                let warnings = rule
-                                    .check(&ctx)
-                                    .unwrap()
-                                    .into_iter()
-                                    .filter(|warning| !(first..=last).contains(&warning.line))
-                                    .map(|warning| {
-                                        let fix = warning.fix.map(|fix| (fix.range, fix.replacement));
-                                        (rule.name(), warning.line, warning.column, warning.message, fix)
-                                    })
-                                    .collect::<Vec<_>>();
-                                (warnings, fixed.replacen(&highlight(body), "", 1))
-                            })
-                            .collect::<Vec<_>>()
-                    };
-                    for ((actual, expected), rule) in read(body).into_iter().zip(read(&plain)).zip(&rules) {
-                        seen.extend(expected.0.iter().map(|warning| warning.0));
-                        if actual != expected {
-                            let name = rule.name();
-                            differ.push(format!(
-                                "{name} {flavor:?} {body:?}\n  got  {actual:?}\n  want {expected:?}"
-                            ));
-                        }
+            for (before, after) in [(BEFORE, AFTER), (TOUCHING_BEFORE, TOUCHING_AFTER)] {
+                let read = |body: &str| {
+                    let source = format!("{before}{{{{< highlight c >}}}}\n{body}\n{{{{< /highlight >}}}}{after}");
+                    let first = before.lines().count() + 2;
+                    let last = first + body.lines().count() - 1;
+                    let ctx = LintContext::new(&source, flavor, None);
+                    rules
+                        .iter()
+                        .map(|rule| {
+                            // A rule without a fix reports that as an error.
+                            let fixed = rule.fix(&ctx).unwrap_or_else(|_| source.clone());
+                            let highlight = |body: &str| format!("\n{body}\n{{{{< /highlight >}}}}");
+                            if !fixed.contains(&highlight(body)) {
+                                edited.borrow_mut().push(format!("{flavor:?} {body:?} {}", rule.name()));
+                            }
+                            let warnings = rule
+                                .check(&ctx)
+                                .unwrap()
+                                .into_iter()
+                                .filter(|warning| !(first..=last).contains(&warning.line))
+                                .map(|warning| {
+                                    let fix = warning.fix.map(|fix| (fix.range, fix.replacement));
+                                    (rule.name(), warning.line, warning.column, warning.message, fix)
+                                })
+                                .collect::<Vec<_>>();
+                            (warnings, fixed.replacen(&highlight(body), "", 1))
+                        })
+                        .collect::<Vec<_>>()
+                };
+                for ((actual, expected), rule) in read(body).into_iter().zip(read(&plain)).zip(&rules) {
+                    seen.extend(expected.0.iter().map(|warning| warning.0));
+                    if actual != expected {
+                        let name = rule.name();
+                        differ.push(format!(
+                            "{name} {flavor:?} {body:?}\n  got  {actual:?}\n  want {expected:?}"
+                        ));
                     }
                 }
             }
@@ -8611,7 +8721,9 @@ mod highlight_bodies {
         let edited = edited.into_inner();
         assert!(differ.is_empty(), "{}\nedited: {edited:#?}", differ.join("\n"));
         assert!(edited.is_empty(), "{edited:#?}");
-        for rule in reporting {
+        // MDX has no indented code for MD046 to report.
+        let exempt = (flavor == MarkdownFlavor::MDX).then_some("MD046");
+        for rule in reporting.iter().filter(|rule| Some(**rule) != exempt) {
             assert!(seen.contains(rule), "{rule} reported nothing: {seen:?}");
         }
     }
@@ -9110,6 +9222,119 @@ mod highlight_bodies {
             assert_eq!(ctx.images().len(), 1, "{code}");
             assert!(ctx.unresolved_links().is_empty(), "{code}");
             assert!(ctx.unresolved_images().is_empty(), "{code}");
+        }
+    }
+
+    #[test]
+    fn an_admonition_below_front_matter_holding_html_is_found() {
+        for value in ["<div>", "<!--", "<pre>", "```"] {
+            let source = format!("---\ndescription: |\n  {value}\n---\n\n- Item.\n\n    !!! note\n\n        Body.\n");
+            let ctx = LintContext::new(&source, MarkdownFlavor::MkDocs, None);
+            let lines: Vec<_> = ctx.lines.iter().map(|line| line.in_admonition).collect();
+            assert_eq!(
+                lines,
+                [false, false, false, false, false, false, false, true, true, true],
+                "{value}"
+            );
+        }
+    }
+
+    #[test]
+    fn html_in_front_matter_leaves_the_page_markdown() {
+        let source = "---\ndescription: |\n  <div>\n---\n\nText.\n\n<div>\nraw\n</div>\n";
+        let ctx = LintContext::new(source, MarkdownFlavor::MkDocs, None);
+        let expected = [false, false, false, false, false, false, false, true, true, true];
+        assert_eq!(ctx.python_markdown_raw_html_lines(), expected);
+        assert_eq!(ctx.kramdown_raw_html_lines(), expected);
+    }
+
+    #[test]
+    fn a_tag_in_a_colon_fence_opens_no_html() {
+        for body in ["<div>", "```\n<div>\n```"] {
+            let source = format!("::: m\n{body}\n:::\n\nText.\n");
+            let ctx = LintContext::new(&source, MarkdownFlavor::AzureDevOps, None);
+            assert!(!ctx.python_markdown_raw_html_lines().contains(&true), "{source:?}");
+            assert!(!ctx.kramdown_raw_html_lines().contains(&true), "{source:?}");
+        }
+    }
+
+    #[test]
+    fn a_pymdown_block_below_front_matter_is_found() {
+        for value in ["<div>", "/// details", "```"] {
+            let source = format!(
+                "---\ndescription: |\n  {value}\n---\n\n- Item.\n\n    /// details\n    Body.\n    ///\n\nEnd.\n"
+            );
+            let ctx = LintContext::new(&source, MarkdownFlavor::MkDocs, None);
+            let lines: Vec<_> = ctx.lines.iter().map(|line| line.in_pymdown_block).collect();
+            assert_eq!(
+                lines,
+                [
+                    false, false, false, false, false, false, false, true, true, true, false, false
+                ],
+                "{value}"
+            );
+        }
+    }
+
+    #[test]
+    fn literal_text_that_looks_like_a_pymdown_block_is_left_alone() {
+        // Per line of the source: whether it is protected like a block.
+        for (source, expected) in [
+            // The list cannot interrupt the paragraph, so this is a code sample.
+            (
+                "Text\n- item\n\n    /// details\n    # Header\n\n    ///\n    # More\n\nEnd\n",
+                [false, false, false, true, true, true, true, true, false, false].as_slice(),
+            ),
+            (
+                "<div>\n\n/// details\n\n#Bad\n\n///\n\n</div>\n\nEnd\n",
+                &[false, false, true, true, true, true, true, true, true, false, false],
+            ),
+            // Not a marker anywhere, but literal here all the same.
+            (
+                "<div>\n\n/// Doc. Two\n#Bad\n</div>\n",
+                &[false, false, true, true, true],
+            ),
+            // Code and raw HTML without a marker are not looked at.
+            (
+                "Text\n- item\n\n    # Header\n\nEnd\n\n/// a\n///\n",
+                &[false, false, false, false, false, false, false, true, true],
+            ),
+            // A marker line in a paragraph is prose.
+            ("Text\n- item\n    /// details\n    prose\n", &[false; 4]),
+        ] {
+            let ctx = LintContext::new(source, MarkdownFlavor::MkDocs, None);
+            let lines: Vec<_> = ctx.lines.iter().map(|line| line.in_pymdown_block).collect();
+            assert_eq!(lines, expected, "{source}");
+        }
+        // A fence of SuperFences goes on below the CommonMark one, or ends with it.
+        for (source, expected) in [
+            (
+                "~~~markdown\n~~~~\n/// details\nOne. Two.\n///\n~~~~\n~~~\n\nEnd\n",
+                &[false, false, true, true, true, false, false, false, false][..],
+            ),
+            ("~~~markdown\n/// details\nOne. Two.\n///\n~~~\n\nEnd\n", &[false; 7]),
+            // The prose between two of them is not a sample.
+            (
+                "~~~markdown\n/// details\n~~~\n\nProse\n\n~~~markdown\n/// details\n~~~\n",
+                &[false; 9],
+            ),
+            (
+                "!!! note\n\n    ~~~markdown\n    /// details\n    One. Two.\n    ///\n    ~~~\n\nEnd\n",
+                &[false; 9],
+            ),
+        ] {
+            let ctx = LintContext::new(source, MarkdownFlavor::MkDocs, None);
+            let lines: Vec<_> = ctx.lines.iter().map(|line| line.in_pymdown_block).collect();
+            assert_eq!(lines, expected, "{source}");
+        }
+        // Neither of the two is a block.
+        for source in [
+            "Text\n- item\n\n    /// details\n    ///\n",
+            "<div>\n/// details\n///\n</div>\n",
+        ] {
+            let blocks = crate::utils::pymdown_blocks::detect_blocks(source);
+            assert!(blocks.ranges.is_empty(), "{source}");
+            assert_eq!(blocks.literal_ranges.len(), 1, "{source}");
         }
     }
 }

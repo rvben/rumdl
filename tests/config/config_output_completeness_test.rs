@@ -896,10 +896,17 @@ fn config_get_invalid_rule_does_not_return_an_ignored_value() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
         dir.path().join(".rumdl.toml"),
-        "[MD007]\nindent=0\n[MD048]\nstyle='invalid'\n",
+        "[MD007]\nindent=0\n[MD048]\nstyle='invalid'\n[MD004]\nstyle='invalid'\n[MD049]\nstyle='invalid'\n[MD076]\nallow-loose-continuation=12\n",
     )
     .unwrap();
-    for (format, key) in [("json", "MD007.indent"), ("toml", "MD007.indent"), ("json", "MD048")] {
+    for (format, key) in [
+        ("json", "MD007.indent"),
+        ("toml", "MD007.indent"),
+        ("json", "MD048"),
+        ("json", "MD004.style"),
+        ("json", "MD049.style"),
+        ("json", "MD076.allow-loose-continuation"),
+    ] {
         let output = Command::new(env!("CARGO_BIN_EXE_rumdl"))
             .current_dir(dir.path())
             .args(["config", "--output", format, "get", key])
@@ -949,20 +956,11 @@ fn config_get_mkdocs_implicit_style_is_parent_dependent() {
 #[test]
 fn config_get_uses_the_values_parsed_by_non_serde_rules() {
     let dir = tempfile::tempdir().unwrap();
-    std::fs::write(
-        dir.path().join(".rumdl.toml"),
-        "[MD073]\nmin-level=0\nmax-level=12\n[MD076]\nstyle='invalid'\n",
-    )
-    .unwrap();
+    std::fs::write(dir.path().join(".rumdl.toml"), "[MD073]\nmin-level=0\nmax-level=12\n").unwrap();
     let get = |key| run_config(dir.path(), &["--output", "json", "get", key]);
     assert_eq!(get("MD073.min-level"), "1\n");
     assert_eq!(get("MD073.max-level"), "6\n");
-    assert_eq!(get("MD076.style"), "\"consistent\"\n");
-    for (key, value) in [
-        ("MD073.max-level", "'invalid'"),
-        ("MD076.allow-loose-continuation", "12"),
-        ("MD001.enabled", "'yes'"),
-    ] {
+    for (key, value) in [("MD073.max-level", "'invalid'"), ("MD001.enabled", "'yes'")] {
         let output = Command::new(env!("CARGO_BIN_EXE_rumdl"))
             .current_dir(dir.path())
             .args([
@@ -1101,11 +1099,14 @@ fn config_json_rejects_non_finite_values_including_nested_exports() {
 fn config_get_keeps_independent_settings_when_one_option_is_invalid() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join(".rumdl.toml");
-    std::fs::write(&path, "[MD004]\nstyle='invalid'\n[MD036]\nfix=true\nheading-level=9\n[MD007]\nindent=0\nenabled=true\nseverity='info'\n").unwrap();
+    std::fs::write(
+        &path,
+        "[MD036]\nfix=true\nheading-level=9\n[MD007]\nindent=0\nenabled=true\nseverity='info'\n",
+    )
+    .unwrap();
     let get = |key| run_config(dir.path(), &["--output", "json", "get", key]);
     assert_eq!(get("MD036.fix"), "true\n");
     assert_eq!(get("MD036.heading-level"), "2\n");
-    assert_eq!(get("MD004.style"), "\"consistent\"\n");
     assert_eq!(get("MD007.severity"), "\"info\"\n");
     assert_eq!(get("MD007.enabled"), "true\n");
     assert!(run_config(dir.path(), &["get", "MD036"]).contains("heading-level = 2 [from default]"));
@@ -1225,13 +1226,11 @@ fn config_get_uses_normalized_styles_and_empty_title_pattern_semantics() {
     let path = dir.path().join(".rumdl.toml");
     std::fs::write(
         &path,
-        "[MD049]\nstyle='bogus'\n[MD001]\nfront-matter-title-pattern=''\n[MD007]\nstyle='text-aligned'\nindent=4\n",
+        "[MD001]\nfront-matter-title-pattern=''\n[MD007]\nstyle='text-aligned'\nindent=4\n",
     )
     .unwrap();
     let get = |key| run_config(dir.path(), &["--output", "json", "get", key]);
     let raw = |key| run_config(dir.path(), &["--no-defaults", "--output", "json", "get", key]);
-    assert_eq!(get("MD049.style"), "\"consistent\"\n");
-    assert_eq!(raw("MD049.style"), "\"bogus\"\n");
     assert_eq!(get("MD001.front-matter-title-pattern"), "null\n");
     assert_eq!(raw("MD001.front-matter-title-pattern"), "\"\"\n");
     assert_eq!(get("MD007.indent"), "null\n");
@@ -1381,14 +1380,14 @@ fn config_get_explicit_listing_omits_inherited_rule_settings() {
 
 #[test]
 fn config_get_warns_when_a_style_falls_back_to_default() {
-    for (rule, spelling, fallback) in [
-        ("MD049", "bogus", true),
-        ("MD049", " Asterisk ", false),
-        ("MD049", "Consistent", false),
-        ("MD076", "sublist", true),
-        ("MD076", "tight", false),
+    for (rule, key, spelling, fallback) in [
+        ("MD036", "heading-style", "setext", true),
+        ("MD036", "heading-style", "atx", false),
+        ("MD049", "style", " Asterisk ", false),
+        ("MD049", "style", "Consistent", false),
+        ("MD076", "style", "tight", false),
     ] {
-        let field = format!("{rule}.style");
+        let field = format!("{rule}.{key}");
         for format in ["text", "json"] {
             let mut command = Command::new(env!("CARGO_BIN_EXE_rumdl"));
             command.args(["config", "--isolated", "--config", &format!("{field}='{spelling}'")]);
@@ -1611,4 +1610,31 @@ fn config_json_rejects_toml_dates_and_times_before_writing_output() {
         ),
         "\"2026-01-01\"\n"
     );
+}
+
+#[test]
+fn check_warns_about_a_misspelled_list_or_emphasis_style() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.md"), "# Title\n\n* one\n* two\n").unwrap();
+    for rule in ["MD004", "MD049", "MD076"] {
+        for (style, warns) in [("consistent", false), ("consistant", true)] {
+            std::fs::write(
+                dir.path().join(".rumdl.toml"),
+                format!("[{rule}]\nstyle = \"{style}\"\n"),
+            )
+            .unwrap();
+            let output = Command::new(env!("CARGO_BIN_EXE_rumdl"))
+                .current_dir(dir.path())
+                .args(["check", "--no-cache", "a.md"])
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(
+                stderr.contains(&format!("Invalid configuration for rule {rule}")),
+                warns,
+                "{rule} {style}: {stderr}"
+            );
+        }
+    }
 }

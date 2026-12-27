@@ -226,6 +226,7 @@ impl LabelGenerator {
         // Plain CommonMark can see a shortcut inside math or a wiki link.
         // Returning None keeps the original parse intact while collecting labels.
         let body = reference_body(ctx, start);
+        let body = crate::utils::parser_options::closing_fence_view(&body, Options::empty());
         let parser = Parser::new_with_broken_link_callback(
             &body,
             Options::empty(),

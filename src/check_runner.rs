@@ -406,6 +406,7 @@ pub fn perform_check_run(ctx: &CheckRunContext<'_>) -> CheckRunOutcome {
         groups: mut config_groups,
         config_warning: resolution_config_warning,
         failed_configs: _,
+        load_warnings: _,
     } = resolved;
 
     // Configuration and CLI2 ignore globs refer to the supplied pathname,
@@ -523,6 +524,7 @@ pub fn perform_check_run(ctx: &CheckRunContext<'_>) -> CheckRunOutcome {
     let resolution_config_warning = resolution_config_warning
         | crate::resolution::report_only_mode_without_tools(&config_groups, args)
         | crate::resolution::report_missing_tool_binaries(&config_groups, args)
+        | crate::resolution::report_cancelled_extend_enable(config_groups.iter().map(|group| &group.config), args)
         | crate::resolution::report_site_config_problems(&config_groups, args);
 
     // A subdirectory config can opt in on its own, so the answer is only known

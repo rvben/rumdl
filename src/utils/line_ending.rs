@@ -304,11 +304,10 @@ impl NormalizedLineEndingMap {
 /// A footnote move stops at the last character of the definition. The
 /// newline after it separates blocks and stays at the destination.
 fn footnote_slots<'a>(text: &'a str, lines: &[&str], starts: &[usize]) -> Vec<(&'a str, std::ops::Range<usize>)> {
-    use pulldown_cmark::{Event, Parser, Tag};
+    use pulldown_cmark::{Event, Tag};
 
     let mut covered = 0;
-    Parser::new_ext(text, super::rumdl_parser_options_for(text))
-        .into_offset_iter()
+    super::parser_options::document_events(text, super::rumdl_parser_options_for(text))
         .filter_map(|(event, range)| {
             let Event::Start(Tag::FootnoteDefinition(_)) = event else {
                 return None;
@@ -665,6 +664,20 @@ mod tests {
             }
         }
         assert_eq!(line_ending_before("no newline", 3), "\n");
+    }
+
+    #[test]
+    fn footnotes_after_a_closing_fence_with_a_tab_are_slots() {
+        let text = "```\n[^a]: code\n```\t\n\n[^b]: one\n\n[^c]: two\n";
+        let lines: Vec<&str> = text.split_inclusive('\n').collect();
+        let mut starts = vec![0];
+        for line in &lines {
+            starts.push(starts.last().unwrap() + line.len());
+        }
+        assert_eq!(
+            footnote_slots(text, &lines, &starts),
+            [("[^b]: one", 4..4), ("[^c]: two", 6..6)]
+        );
     }
 
     #[test]

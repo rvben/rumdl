@@ -19,22 +19,18 @@
 //! * Covered as well: every option carries the doc comment of its field and the
 //!   default the loader falls back to, because the rule config structs derive
 //!   `schemars::JsonSchema`. The struct that deserializes a section is the one
-//!   that describes it ([`Rule::config_json_schema`](crate::rule::Rule::config_json_schema)),
+//!   that describes it ([`Rule::config_json_schema`]),
 //!   so the keys an editor offers and the keys the loader takes cannot drift
 //!   apart. Options are still typed from the rule's own registry entry when a
 //!   struct does not derive the trait.
-//! * Option values that are enums are described, not enumerated
-//!   (`relax_value_enums`): `#[serde(alias)]` on a variant widens the spellings
-//!   the loader accepts and `schemars` does not report aliases, so a published
-//!   list would reject input rumdl takes. The spellings move into the
-//!   description, where an editor still shows them.
-//! * Polymorphic options and nullable options without a concrete TOML schema
-//!   keep their descriptions without a type constraint. A nullable field can
-//!   declare a concrete schema for its value when present.
-//! * MD073 is the one rule without a config struct: it builds its section by
-//!   hand, so its options stay typed from the rule's validation schema and stay
-//!   undescribed. `test_schema_describes_the_options_it_derives` names it as the
-//!   only allowed gap, so a newly added rule cannot join it silently.
+//! * An option with a fixed set of values lists them, so `[MD003] style = "atxx"` is an
+//!   error in the editor. The rule's own deserializer decides which spellings are valid
+//!   (`publish_spellings`): `schemars` reports neither a `#[serde(alias)]` nor what a
+//!   hand-written parser normalizes, and a list without them would reject input rumdl
+//!   takes.
+//! * TOML has no null, so a nullable option publishes only the schema of its value.
+//! * `MD102` boundaries need a non-empty `source` and `deny`. The loader reads a
+//!   boundary without them, and then reports that it is not applied.
 //! * Not covered: a misspelled *key*. rumdl matches option keys case- and
 //!   separator-insensitively (`RuleRegistry::canonical_config_key`,
 //!   [`super::flavor::normalize_key`]), so the spellings it takes for one key
@@ -54,13 +50,24 @@
 //!   one spelling — `[MD013] enabled = false`, or `disable = ["MD013"]` in
 //!   `[global]`. The open-set argument above is about *names* the schema cannot
 //!   rule in or out; this is the *shape* of a name it does model.
-//! * `global.enable`/`disable`/`fixable`/`unfixable` and `per-file-ignores` keep
-//!   `{"type": "string"}` for rule names. A case-insensitive `pattern` naming
-//!   the 90 IDs and their 95 name aliases is buildable — `relax_severity`
-//!   shows how — so the reason is parity rather than expressiveness: rumdl only
-//!   warns about a rule name it does not know (`validation.rs`), and an editor
-//!   error would then be stricter than the loader. Same argument as the
-//!   misspelled key above.
+//! * Heading levels are bounded to 1-6 for every rule, and a tool's `command` to
+//!   at least one element. MD063, MD080 and MD082 load a level outside that range
+//!   and an empty command only fails when the tool runs, but no heading or
+//!   program can match either value.
+//! * Two more values are rejected although the file loads, because rumdl does not
+//!   use them as written: an `MD073` `indent` above 8 is clamped, and any `MD036`
+//!   `heading-style` other than `atx` is ignored.
+//! * An `output-format` is judged by the parser that resolves it, not by
+//!   the loader, which stores any string.
+//! * Where a parser ignores case or surrounding whitespace, the pattern covers ASCII
+//!   letters and the whitespace of ECMAScript's `\s`. Rust folds and trims a few other
+//!   Unicode characters, such as the Kelvin sign.
+//! * The lists of rule names (`enable`, `disable`, `per-file-ignores`, …) offer
+//!   every ID and name alias for completion and accept any other string next to
+//!   them (see `rule_selector_definition`). rumdl only warns about a rule name it
+//!   does not know (`validation.rs`) and reads names in any case and with either
+//!   separator, so a closed list would be stricter than the loader. Same argument
+//!   as the misspelled key above.
 //! * The markdownlint-style wrapper the parser also accepts, `[rules.MD013]`,
 //!   gets the same properties as the root (see `rules_wrapper_schema`).
 //!   Without it the wrapper would still validate — it lands on the root
@@ -75,9 +82,12 @@ use std::collections::{BTreeMap, HashMap};
 
 use serde_json::{Map, Value, json};
 
+use super::flavor::MarkdownFlavor;
 use super::registry::{RULE_ALIAS_MAP, default_registry};
 use super::types::Config;
-use crate::rule_config_serde::{is_nullable_sentinel, is_sentinel};
+use crate::output_format::OutputFormat;
+use crate::rule::{Rule, Severity};
+use crate::rule_config_serde::{SpellingProbe, is_sentinel};
 
 /// Build the JSON Schema document for `rumdl.toml` / `.rumdl.toml`.
 pub fn config_schema_json() -> Value {
@@ -99,20 +109,35 @@ pub fn config_schema_json() -> Value {
     );
 
     let global_properties = root
-        .get("$defs")
-        .and_then(|defs| defs.get("GlobalConfig"))
-        .and_then(|global| global.get("properties"))
-        .and_then(Value::as_object)
-        .expect("schemars emits $defs/GlobalConfig.properties")
-        .clone();
+        .get_mut("$defs")
+        .and_then(|defs| defs.get_mut("GlobalConfig"))
+        .and_then(|global| global.get_mut("properties"))
+        .and_then(Value::as_object_mut)
+        .expect("schemars emits $defs/GlobalConfig.properties");
+    for key in RULE_LIST_KEYS {
+        global_properties
+            .get_mut(key)
+            .expect("`RULE_LIST_KEYS` and `GlobalConfig` agree on the rule lists")["items"] =
+            json!({ "$ref": "#/$defs/RuleSelector" });
+    }
+    publish_output_format(global_properties);
+    let global_properties = global_properties.clone();
 
     let defs = root
         .get_mut("$defs")
         .and_then(Value::as_object_mut)
         .expect("schemars emits $defs");
     add_rule_config_keys(defs);
-    relax_severity(defs);
+    publish_severity(defs);
+    publish_flavor(defs);
     defs.extend(rule_section_definitions());
+    defs.insert("RuleSelector".to_string(), rule_selector_definition());
+
+    root.get_mut("properties")
+        .and_then(|properties| properties.get_mut("per-file-ignores"))
+        .and_then(|ignores| ignores.get_mut("additionalProperties"))
+        .expect("schemars emits the rule lists of `per-file-ignores`")["items"] =
+        json!({ "$ref": "#/$defs/RuleSelector" });
 
     if let Some(properties) = root.get_mut("properties").and_then(Value::as_object_mut) {
         let sections = rule_section_properties();
@@ -137,6 +162,28 @@ pub fn config_schema_json() -> Value {
     }
 
     schema
+}
+
+/// The `GlobalConfig` properties that list rules.
+const RULE_LIST_KEYS: [&str; 6] = [
+    "enable",
+    "disable",
+    "extend-enable",
+    "extend-disable",
+    "fixable",
+    "unfixable",
+];
+
+/// An entry of a rule list: a rule's ID or name, or `ALL`. The names are
+/// suggestions: an editor completes them, and the plain string beside them keeps
+/// every other spelling valid.
+fn rule_selector_definition() -> Value {
+    let mut names = vec!["ALL".to_string()];
+    names.extend(rule_section_properties().into_iter().map(|(name, _)| name));
+    json!({
+        "description": "A rule ID such as `MD013`, its name such as `line-length`, or `ALL` for every rule.",
+        "anyOf": [{ "type": "string", "enum": names }, { "type": "string" }]
+    })
 }
 
 /// Root-level shorthand: rumdl reads the global keys from the document root as
@@ -169,12 +216,18 @@ fn global_shorthand_properties(global: &Map<String, Value>) -> Map<String, Value
 /// One `$defs` entry per rule, named by its canonical ID (`MD013`).
 fn rule_section_definitions() -> BTreeMap<String, Value> {
     let registry = default_registry();
+    let rules = crate::rules::all_rules(&Config::default());
 
     registry
         .rule_schemas
         .iter()
         .map(|(name, options)| {
             let definition = rule_section_definition(
+                rules
+                    .iter()
+                    .find(|rule| rule.name() == name)
+                    .expect("the registry is built from the same rules")
+                    .as_ref(),
                 options,
                 registry.rule_json_schemas.get(name),
                 registry.rule_descriptions.get(name).map(String::as_str),
@@ -189,12 +242,12 @@ fn rule_section_definitions() -> BTreeMap<String, Value> {
 /// the rule reports, `description` taken from the rule itself.
 ///
 /// `derived` is the JSON Schema the rule's config struct produces through
-/// `schemars` (see [`Rule::config_json_schema`](crate::rule::Rule::config_json_schema)).
+/// `schemars` (see [`Rule::config_json_schema`]).
 /// Where it has an entry for a key, that entry is used: it carries the doc comment
 /// of the field and the variants of any enum behind it, which a value read off a
-/// serialized default cannot express. Nullable fields can declare a concrete
-/// type for values present in TOML. Polymorphic fields remain untyped.
+/// serialized default cannot express.
 fn rule_section_definition(
+    rule: &dyn Rule,
     options: &toml::map::Map<String, toml::Value>,
     derived: Option<&Value>,
     description: Option<&str>,
@@ -210,31 +263,16 @@ fn rule_section_definition(
     let typed_option = |key: &str, value: &toml::Value| -> Value {
         let derived = derived_properties.and_then(|properties| properties.get(key));
 
-        let has_concrete_type = derived
-            .and_then(|schema| schema.get("type"))
-            .is_some_and(Value::is_string);
-        let typed_nullable = is_nullable_sentinel(value) && has_concrete_type;
-        if is_sentinel(value) && !typed_nullable {
-            return match derived.and_then(|derived| derived.get("description")) {
-                Some(description) => json!({ "description": description.clone() }),
-                None => json!({}),
-            };
-        }
-
-        match derived {
-            Some(derived) => {
-                let mut schema = derived.clone();
-                if typed_nullable && schema.get("default").is_some_and(Value::is_null) {
-                    schema
-                        .as_object_mut()
-                        .expect("option schema is an object")
-                        .remove("default");
-                }
-                relax_value_enums(&mut schema);
-                schema
-            }
-            None => option_schema(value),
-        }
+        let Some(derived) = derived else {
+            return option_schema(value);
+        };
+        let mut schema = derived.clone();
+        drop_null(&mut schema);
+        publish_spellings(&mut schema, &|spelling| {
+            rule.probe_config_spelling(key, spelling)
+                .unwrap_or_else(|| panic!("{}.{key} lists its values but has no typed config section", rule.name()))
+        });
+        schema
     };
 
     for (key, value) in options {
@@ -310,108 +348,237 @@ fn rule_ref(name: &str) -> Value {
     json!({ "$ref": format!("#/$defs/{name}") })
 }
 
-/// Replaces every enumerated set of spellings with the plain JSON type it
-/// constrains, moving the spellings into the description.
-///
-/// `schemars` lists what a variant is *renamed* to, but a `#[serde(alias)]` on the
-/// variant — which the loader honours — widens that set without telling the
-/// schema, so publishing the list would reject configs rumdl accepts. The values
-/// stay readable in the description (an editor shows them on hover) while the type
-/// check keeps working. `$defs/Severity` is widened by [`relax_severity`] for the
-/// same reason: a list of spellings is only as complete as the list.
-///
-/// Recurses into nested objects and arrays, because an option can be an object of
-/// its own (`[MD022]`) and hold enums one level down.
-fn relax_value_enums(value: &mut Value) {
-    let Some(map) = value.as_object_mut() else {
-        if let Some(items) = value.as_array_mut() {
-            for item in items {
-                relax_value_enums(item);
-            }
-        }
-        return;
-    };
-
-    if let Some((kind, spellings)) = enumerated_spellings(map) {
-        map.remove("enum");
-        map.remove("oneOf");
-        map.remove("anyOf");
-        map.remove("const");
-        map.insert("type".to_string(), Value::String(kind));
-        let sentence = format!("One of {spellings}.");
-        let existing = map.get("description").and_then(Value::as_str).map(str::to_string);
-        let description = match existing {
-            Some(description) => format!("{description} {sentence}"),
-            None => sentence,
-        };
-        map.insert("description".to_string(), Value::String(description));
-        return;
-    }
-
-    for key in [
-        "properties",
-        "patternProperties",
-        "$defs",
-        "definitions",
-        "dependentSchemas",
-    ] {
-        if let Some(Value::Object(map)) = map.get_mut(key) {
-            for nested in map.values_mut() {
-                relax_value_enums(nested);
-            }
+/// Calls `visit` on every direct subschema of `schema`.
+fn for_each_subschema(schema: &mut Map<String, Value>, visit: &mut dyn FnMut(&mut Value)) {
+    for key in ["properties", "patternProperties"] {
+        if let Some(Value::Object(named)) = schema.get_mut(key) {
+            named.values_mut().for_each(&mut *visit);
         }
     }
     for key in ["items", "additionalProperties", "propertyNames", "contains"] {
-        if let Some(nested) = map.get_mut(key) {
-            relax_value_enums(nested);
+        if let Some(nested) = schema.get_mut(key) {
+            visit(nested);
         }
     }
-    // A list of subschemas, whether alternatives or tuples.
     for key in ["anyOf", "oneOf", "allOf", "prefixItems"] {
-        if let Some(Value::Array(subschemas)) = map.get_mut(key) {
-            for subschema in subschemas {
-                relax_value_enums(subschema);
-            }
+        if let Some(Value::Array(subschemas)) = schema.get_mut(key) {
+            subschemas.iter_mut().for_each(&mut *visit);
         }
     }
 }
 
-/// The JSON type an enumerated subschema constrains, plus its spellings rendered
-/// as a comma-separated list. `None` when the subschema is not one.
-fn enumerated_spellings(map: &Map<String, Value>) -> Option<(String, String)> {
-    let values: Vec<&Value> = if let Some(values) = map.get("enum").and_then(Value::as_array) {
-        values.iter().collect()
-    } else {
-        let variants = map.get("oneOf").or_else(|| map.get("anyOf"))?.as_array()?;
-        let mut constants = Vec::with_capacity(variants.len());
-        for variant in variants {
-            constants.push(variant.get("const")?);
-        }
-        constants
+/// Removes the null that `schemars` adds for an `Option`, and a null default.
+fn drop_null(schema: &mut Value) {
+    let Some(map) = schema.as_object_mut() else {
+        return;
     };
 
-    if values.is_empty() {
+    if map.get("default").is_some_and(Value::is_null) {
+        map.remove("default");
+    }
+    if let Some(Value::Array(types)) = map.get_mut("type") {
+        types.retain(|kind| kind != "null");
+        if let [kind] = types.as_slice() {
+            let kind = kind.clone();
+            map.insert("type".to_string(), kind);
+        }
+    }
+    if let Some(Value::Array(values)) = map.get_mut("enum") {
+        values.retain(|value| !value.is_null());
+    }
+    for key in ["anyOf", "oneOf"] {
+        let Some(Value::Array(alternatives)) = map.get_mut(key) else {
+            continue;
+        };
+        let before = alternatives.len();
+        alternatives.retain(|alternative| alternative.get("type").is_none_or(|kind| kind != "null"));
+        if alternatives.len() < before
+            && let [Value::Object(only)] = alternatives.as_slice()
+        {
+            let only = only.clone();
+            map.remove(key);
+            for (key, value) in only {
+                // The option's own description and default win over those of its type.
+                map.entry(key).or_insert(value);
+            }
+        }
+    }
+
+    for_each_subschema(map, &mut drop_null);
+}
+
+/// Publishes the spellings an option value accepts, for every subschema that
+/// enumerates strings.
+///
+/// `probe` is the parser that reads the value. The spellings `schemars` reports go into
+/// the description, and into a list that an editor completes from. Every other spelling
+/// the parser takes stays valid: the aliases of a derived enum join the list, and what a
+/// hand-written parser normalizes (case, `-` for `_`, surrounding space) becomes a
+/// pattern beside it. A schema that already has that shape is left as its rule wrote it.
+fn publish_spellings(schema: &mut Value, probe: &dyn Fn(&str) -> SpellingProbe) {
+    let Some(map) = schema.as_object_mut() else {
+        return;
+    };
+    if let Some(Value::Array(alternatives)) = map.get("anyOf")
+        && alternatives
+            .iter()
+            .any(|alternative| alternative.get("pattern").is_some())
+    {
+        return;
+    }
+    let Some(spellings) = enumerated_spellings(map) else {
+        for_each_subschema(map, &mut |nested| publish_spellings(nested, probe));
+        return;
+    };
+
+    let mut listed: Vec<String> = Vec::new();
+    let mut patterns: Vec<String> = Vec::new();
+    for spelling in &spellings {
+        let result = probe(spelling);
+        assert!(result.accepted, "the schema offers `{spelling}`, which does not load");
+
+        let accepted: Vec<String> = match (result.variants, spelling_pattern(spelling, probe)) {
+            (Some(variants), _) => variants.iter().map(ToString::to_string).collect(),
+            (None, Some(pattern)) => {
+                patterns.push(pattern);
+                Vec::new()
+            }
+            (None, None) => other_separator(spelling)
+                .filter(|other| probe(other).accepted)
+                .into_iter()
+                .collect(),
+        };
+        for spelling in std::iter::once(spelling.clone()).chain(accepted) {
+            if !listed.contains(&spelling) {
+                listed.push(spelling);
+            }
+        }
+    }
+
+    for keyword in ["enum", "oneOf", "anyOf", "const"] {
+        map.remove(keyword);
+    }
+    map.insert("type".to_string(), json!("string"));
+    if patterns.is_empty() {
+        map.insert("enum".to_string(), json!(listed));
+    } else {
+        let pattern = format!("^(?:{})$", patterns.join("|"));
+        map.insert("anyOf".to_string(), json!([{ "enum": listed }, { "pattern": pattern }]));
+    }
+
+    let sentence = format!("One of `{}`.", spellings.join("`, `"));
+    let description = match map.get("description").and_then(Value::as_str) {
+        Some(description) if description.ends_with("```") => format!("{description}\n\n{sentence}"),
+        Some(description) if description.ends_with('.') => format!("{description} {sentence}"),
+        Some(description) => format!("{description}. {sentence}"),
+        None => sentence,
+    };
+    map.insert("description".to_string(), Value::String(description));
+}
+
+/// The pattern for the spellings that a normalizing parser reads as `spelling`, or
+/// `None` for a parser that takes the exact text. JSON Schema has no `(?i)`, so
+/// character classes express the case.
+fn spelling_pattern(spelling: &str, probe: &dyn Fn(&str) -> SpellingProbe) -> Option<String> {
+    let any_case = probe(&spelling.to_ascii_uppercase()).accepted;
+    let any_space = probe(&format!(" {spelling}\t")).accepted;
+    if !any_case && !any_space {
         return None;
     }
+    let any_separator = other_separator(spelling).is_some_and(|other| probe(&other).accepted);
 
-    let kind = match values[0] {
-        Value::String(_) => "string",
-        Value::Number(number) if number.is_i64() || number.is_u64() => "integer",
-        Value::Number(_) => "number",
-        Value::Bool(_) => "boolean",
-        _ => return None,
-    };
-
-    let mut rendered = Vec::with_capacity(values.len());
-    for value in values {
-        let spelling = match value {
-            Value::String(text) => format!("`{text}`"),
-            other => format!("`{other}`"),
-        };
-        rendered.push(spelling);
+    let mut pattern = String::new();
+    for character in spelling.chars() {
+        match character {
+            '-' | '_' if any_separator => pattern.push_str("[_-]"),
+            letter if letter.is_ascii_alphabetic() && any_case => {
+                pattern.extend(['[', letter.to_ascii_uppercase(), letter.to_ascii_lowercase(), ']']);
+            }
+            other => {
+                assert!(
+                    other.is_ascii_alphanumeric() || matches!(other, '-' | '_'),
+                    "`{spelling}` needs escaping in a pattern"
+                );
+                pattern.push(other);
+            }
+        }
     }
+    Some(if any_space {
+        format!("\\s*{pattern}\\s*")
+    } else {
+        pattern
+    })
+}
 
-    Some((kind.to_string(), rendered.join(", ")))
+/// `spelling` with `-` and `_` exchanged, or `None` when it has neither.
+fn other_separator(spelling: &str) -> Option<String> {
+    spelling.contains(['-', '_']).then(|| {
+        spelling
+            .chars()
+            .map(|character| match character {
+                '-' => '_',
+                '_' => '-',
+                other => other,
+            })
+            .collect()
+    })
+}
+
+/// The strings an enumerated subschema lists. `None` when it is not one, or when it
+/// lists numbers, which have one spelling.
+///
+/// `schemars` writes a variant with a doc comment as a `const` of its own, and collects
+/// the others in one `enum`, so the alternatives can be of both kinds.
+fn enumerated_spellings(map: &Map<String, Value>) -> Option<Vec<String>> {
+    let text = |value: &Value| value.as_str().map(str::to_string);
+
+    if let Some(value) = map.get("const") {
+        return Some(vec![text(value)?]);
+    }
+    if let Some(values) = map.get("enum") {
+        return values.as_array()?.iter().map(text).collect();
+    }
+    let mut spellings = Vec::new();
+    for alternative in map.get("oneOf").or_else(|| map.get("anyOf"))?.as_array()? {
+        spellings.extend(enumerated_spellings(alternative.as_object()?)?);
+    }
+    Some(spellings)
+}
+
+/// A probe for a value that a plain parser reads, outside any rule section.
+fn parses_with(accepts: impl Fn(&str) -> bool) -> impl Fn(&str) -> SpellingProbe {
+    move |spelling| SpellingProbe {
+        accepted: accepts(spelling),
+        variants: None,
+    }
+}
+
+/// `output-format` loads through `FromStr`, which matches in any case.
+fn publish_output_format(properties: &mut Map<String, Value>) {
+    let output_format = properties
+        .get_mut("output-format")
+        .expect("schemars emits `output-format`");
+    drop_null(output_format);
+    output_format["enum"] = json!(OutputFormat::SPELLINGS);
+    publish_spellings(
+        output_format,
+        &parses_with(|value| value.parse::<OutputFormat>().is_ok()),
+    );
+}
+
+/// `flavor` and `[per-file-flavor]` share `$defs/MarkdownFlavor`, because both load
+/// through `FromStr`, which matches in any case.
+fn publish_flavor(defs: &mut Map<String, Value>) {
+    let flavor = defs
+        .get_mut("MarkdownFlavor")
+        .expect("schemars emits $defs/MarkdownFlavor");
+    publish_spellings(flavor, &parses_with(|value| value.parse::<MarkdownFlavor>().is_ok()));
+    // An empty flavor and `none` load as the default one. Both are valid, but
+    // `standard` is the name to suggest.
+    flavor["anyOf"]
+        .as_array_mut()
+        .expect("the flavor is matched in any case")
+        .push(json!({ "pattern": "^(?:[Nn][Oo][Nn][Ee])?$" }));
 }
 
 /// `[rules.MD013]` is accepted as an alias for `[MD013]` (`parsers.rs`), which is
@@ -450,34 +617,25 @@ fn enabled_schema() -> Value {
     })
 }
 
-/// Replace the lowercase `Severity` enum with a case-insensitive pattern.
-///
-/// rumdl lowercases the value before matching
-/// ([`Severity`](crate::rule::Severity)'s hand-written `Deserialize`), so
-/// `severity = "WARNING"` loads. A plain enum would reject it, and JSON Schema
-/// has no `(?i)` flag — but character classes express the same thing, so the
-/// three values stay constrained without the schema being stricter than rumdl.
-/// The cost is value completion: an editor can no longer list the three
-/// options, only reject a fourth.
-fn relax_severity(defs: &mut Map<String, Value>) {
-    defs.insert(
-        "Severity".to_string(),
-        json!({
-            "description": "Severity of the findings a rule reports: `error`, `warning` or `info`.\nMatched case-insensitively.",
-            "type": "string",
-            "pattern": "^(?:[Ee][Rr][Rr][Oo][Rr]|[Ww][Aa][Rr][Nn][Ii][Nn][Gg]|[Ii][Nn][Ff][Oo])$"
-        }),
+/// Lets `severity` load in any case, as its hand-written `Deserialize` does.
+fn publish_severity(defs: &mut Map<String, Value>) {
+    let mut schema = json!({
+        "description": "Severity of the findings a rule reports, in any case.",
+        "enum": [Severity::Error, Severity::Warning, Severity::Info],
+    });
+    publish_spellings(
+        &mut schema,
+        &parses_with(|value| serde_json::from_value::<Severity>(json!(value)).is_ok()),
     );
+    defs.insert("Severity".to_string(), schema);
 }
 
 /// Schema for one option, inferred from the value the rule reports for it.
 ///
 /// Those values are the rule's default config serialized to TOML, which is the
 /// same table the loader type-checks user values against, so the inferred type
-/// matches what rumdl enforces. Keys whose default is a placeholder leave the
-/// value unconstrained: their deserializer accepts more than a serialized
-/// default can express, which is exactly when the loader skips the type check
-/// too.
+/// matches what rumdl enforces. A placeholder leaves the value unconstrained, as
+/// the loader does.
 fn option_schema(value: &toml::Value) -> Value {
     if is_sentinel(value) {
         return json!({});

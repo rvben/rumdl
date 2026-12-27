@@ -28,7 +28,7 @@ struct MD096Config {
     // Config::apply_per_rule_enabled folds this into the global rule lists.
     #[serde(default)]
     pub(super) enabled: bool,
-    /// No implicit first column: enabling the rule alone must not reorder tables.
+    /// Header of the column to sort by. Without it, the rule changes nothing.
     #[serde(default)]
     pub(super) column: Option<String>,
     #[serde(default)]

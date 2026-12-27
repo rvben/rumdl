@@ -73,10 +73,11 @@ pub enum MarkdownFlavor {
     GhAw,
 }
 
-/// Custom JSON schema for MarkdownFlavor that includes all accepted values and aliases
+/// Custom JSON schema for MarkdownFlavor: the names and aliases worth suggesting.
+/// `config::schema_gen` adds the other spellings that load.
 fn markdown_flavor_schema(_gen: &mut schemars::SchemaGenerator) -> schemars::Schema {
     schemars::json_schema!({
-        "description": "Markdown flavor/dialect. Accepts: standard, gfm, mkdocs, mdx, pandoc, quarto, obsidian, kramdown, azure_devops, myst, hugo, mdg, gh-aw (preview). Aliases: commonmark/github map to standard, qmd/rmd/rmarkdown map to quarto, jekyll maps to kramdown, azure-devops/azure/ado map to azure_devops, mystmd maps to myst, goldmark maps to hugo, markdown_with_gherkin maps to mdg.",
+        "description": "Markdown flavor/dialect. Accepts: standard, gfm, mkdocs, mdx, pandoc, quarto, obsidian, kramdown, azure_devops, myst, hugo, mdg, gh-aw (preview). Aliases: commonmark/github map to standard, qmd/rmd/rmarkdown map to quarto, jekyll maps to kramdown, azure-devops/azure/ado map to azure_devops, mystmd maps to myst, goldmark maps to hugo, markdown_with_gherkin maps to mdg. Names match in any case.",
         "type": "string",
         "enum": ["standard", "gfm", "github", "commonmark", "mkdocs", "mdx", "pandoc", "quarto", "qmd", "rmd", "rmarkdown", "obsidian", "kramdown", "jekyll", "azure_devops", "azure-devops", "azure", "ado", "myst", "mystmd", "hugo", "goldmark", "mdg", "markdown_with_gherkin", "gh-aw"]
     })
@@ -89,6 +90,19 @@ impl schemars::JsonSchema for MarkdownFlavor {
 
     fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
         markdown_flavor_schema(generator)
+    }
+}
+
+impl schemars::JsonSchema for DollarMath {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("DollarMath")
+    }
+
+    fn json_schema(_generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({
+            "type": "string",
+            "enum": ["any-pair-of-dollar-signs", "pandoc", "arithmatex"]
+        })
     }
 }
 
@@ -137,7 +151,79 @@ impl FromStr for MarkdownFlavor {
     }
 }
 
+/// Rule for deciding when a pair of `$` delimiters is an inline-math span.
+///
+/// CommonMark has no math syntax, so dialects disagree on whether prose such as
+/// "costs $5 to $10" contains a math span. This only affects code that must keep
+/// a math span unbroken (for example MD013 reflow).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum DollarMath {
+    /// Any `$...$` pair is math, as long as neither `$` touches another `$`.
+    /// This is the long-standing behavior and the default for every flavor.
+    #[default]
+    AnyPairOfDollarSigns,
+    /// Pandoc `tex_math_dollars`: the opening `$` is followed by a non-space,
+    /// the closing `$` is preceded by a non-space and not followed by a digit.
+    Pandoc,
+    /// Python-Markdown `pymdownx.arithmatex` with `smart_dollar`: the opening `$`
+    /// is followed by a non-space and the closing `$` is preceded by a non-space.
+    Arithmatex,
+}
+
+impl FromStr for DollarMath {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.to_lowercase().as_str() {
+            "any-pair-of-dollar-signs" => Ok(Self::AnyPairOfDollarSigns),
+            "pandoc" => Ok(Self::Pandoc),
+            "arithmatex" => Ok(Self::Arithmatex),
+            _ => Err(format!(
+                "Unknown dollar-math value: {s} (expected any-pair-of-dollar-signs, pandoc or arithmatex)"
+            )),
+        }
+    }
+}
+
+impl fmt::Display for DollarMath {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::AnyPairOfDollarSigns => "any-pair-of-dollar-signs",
+            Self::Pandoc => "pandoc",
+            Self::Arithmatex => "arithmatex",
+        })
+    }
+}
+
+impl DollarMath {
+    /// Regex matching one inline-math span under this rule. Display math (`$$`)
+    /// is never matched.
+    pub fn inline_math_regex(self) -> &'static fancy_regex::Regex {
+        use std::sync::LazyLock;
+        static ANY: LazyLock<fancy_regex::Regex> =
+            LazyLock::new(|| fancy_regex::Regex::new(r"(?<!\$)\$(?!\$)([^\$]+)\$(?!\$)").unwrap());
+        static PANDOC: LazyLock<fancy_regex::Regex> =
+            LazyLock::new(|| fancy_regex::Regex::new(r"(?<!\$)\$(?![\$\s])([^\$]+)(?<!\s)\$(?![\$0-9])").unwrap());
+        static ARITH: LazyLock<fancy_regex::Regex> =
+            LazyLock::new(|| fancy_regex::Regex::new(r"(?<!\$)\$(?![\$\s])([^\$]+)(?<!\s)\$(?!\$)").unwrap());
+        match self {
+            Self::AnyPairOfDollarSigns => &ANY,
+            Self::Pandoc => &PANDOC,
+            Self::Arithmatex => &ARITH,
+        }
+    }
+}
+
 impl MarkdownFlavor {
+    /// Rule for `$...$` inline math when `[global] dollar-math` is unset.
+    ///
+    /// Every flavor maps to the current behavior, so adding the option changes
+    /// nothing. A flavor can be switched here later without touching callers.
+    pub fn default_dollar_math(self) -> DollarMath {
+        DollarMath::AnyPairOfDollarSigns
+    }
+
     /// Detect flavor from file extension
     pub fn from_extension(ext: &str) -> Self {
         match ext.to_lowercase().as_str() {
@@ -253,28 +339,64 @@ pub fn normalize_key(key: &str) -> String {
     }
 }
 
-/// Warns if a per-file-ignores pattern contains a comma but no braces.
+/// The warning for a per-file-ignores pattern that contains a comma but no braces.
 /// This is a common mistake where users expect "A.md,B.md" to match both files,
 /// but glob syntax requires "{A.md,B.md}" for brace expansion.
 ///
 /// The pattern is a key out of the config file, so for one reached through
 /// `extends` it is named rather than shown, and the suggestion that would have
 /// rewritten it becomes a description of the rewrite.
-pub(super) fn warn_comma_without_brace_in_pattern(pattern: &str, config_file: super::types::ConfigRef<'_>) {
-    if pattern.contains(',') && !pattern.contains('{') {
-        if config_file.may_quote_contents() {
-            eprintln!("Warning: Pattern \"{pattern}\" in {config_file} contains a comma but no braces.");
-            eprintln!("  To match multiple files, use brace expansion: \"{{{pattern}}}\"");
-        } else {
-            eprintln!("Warning: A pattern in {config_file} contains a comma but no braces.");
-            eprintln!("  To match multiple files, wrap the pattern in braces for brace expansion.");
-        }
-        eprintln!("  Or use separate entries for each file.");
+pub(super) fn comma_without_brace_warning(pattern: &str, config_file: super::types::ConfigRef<'_>) -> Option<String> {
+    if !pattern.contains(',') || pattern.contains('{') {
+        return None;
     }
+    Some(if config_file.may_quote_contents() {
+        format!(
+            "Pattern \"{pattern}\" in {config_file} contains a comma but no braces. To match multiple files, \
+             use brace expansion: \"{{{pattern}}}\", or use separate entries for each file."
+        )
+    } else {
+        format!(
+            "A pattern in {config_file} contains a comma but no braces. To match multiple files, wrap the \
+             pattern in braces for brace expansion, or use separate entries for each file."
+        )
+    })
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn every_flavor_defaults_to_any_pair_of_dollar_signs() {
+        // Regression pin: adding the dollar-math option must not change any flavor's behavior.
+        for f in [
+            MarkdownFlavor::Standard,
+            MarkdownFlavor::MkDocs,
+            MarkdownFlavor::MDX,
+            MarkdownFlavor::Pandoc,
+            MarkdownFlavor::Quarto,
+            MarkdownFlavor::Obsidian,
+            MarkdownFlavor::Kramdown,
+            MarkdownFlavor::AzureDevOps,
+            MarkdownFlavor::MyST,
+            MarkdownFlavor::Hugo,
+            MarkdownFlavor::MDG,
+            MarkdownFlavor::GhAw,
+        ] {
+            assert_eq!(f.default_dollar_math(), DollarMath::AnyPairOfDollarSigns, "{f:?}");
+        }
+    }
+
+    #[test]
+    fn dollar_math_parses_kebab_case_values() {
+        assert_eq!(
+            "any-pair-of-dollar-signs".parse::<DollarMath>().unwrap(),
+            DollarMath::AnyPairOfDollarSigns
+        );
+        assert_eq!("pandoc".parse::<DollarMath>().unwrap(), DollarMath::Pandoc);
+        assert_eq!("arithmatex".parse::<DollarMath>().unwrap(), DollarMath::Arithmatex);
+        assert!("lenient".parse::<DollarMath>().is_err());
+    }
+
     use super::*;
 
     /// Every MarkdownFlavor variant must produce a lowercase, unquoted string via Display.

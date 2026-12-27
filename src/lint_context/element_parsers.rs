@@ -3,9 +3,9 @@ use crate::config::MarkdownFlavor;
 use crate::utils::code_block_utils::CodeBlockUtils;
 use crate::utils::mkdocs_admonitions;
 use crate::utils::mkdocs_tabs;
-use crate::utils::parser_options::rumdl_parser_options_for;
+use crate::utils::parser_options::{document_events, rumdl_parser_options_for};
 use crate::utils::regex_cache::URL_SIMPLE_REGEX;
-use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{Event, Options, Tag, TagEnd};
 use regex::Regex;
 use std::sync::LazyLock;
 
@@ -252,7 +252,7 @@ pub(super) fn container_inlines(
         // drops excess cells, so retain code in those cells independently.
         let table = mkdocs && source.contains('|') && source.contains("](");
         if table && source.contains('`') {
-            for (event, range) in Parser::new(source).into_offset_iter() {
+            for (event, range) in document_events(source, Options::empty()) {
                 if matches!(event, Event::Code(_)) {
                     add_code(&range);
                 }
@@ -264,7 +264,7 @@ pub(super) fn container_inlines(
             Options::empty()
         };
         let mut child_end = 0;
-        for (event, range) in Parser::new_ext(source, options).into_offset_iter() {
+        for (event, range) in document_events(source, options) {
             if !table && matches!(event, Event::Code(_)) {
                 add_code(&range);
             } else if mkdocs
@@ -470,7 +470,7 @@ pub(super) fn parse_math_spans(source: &str, content: &str, lines: &[LineInfo]) 
     // Use pulldown-cmark with ENABLE_MATH option
     let mut options = Options::empty();
     options.insert(Options::ENABLE_MATH);
-    let parser = Parser::new_ext(content, options).into_offset_iter();
+    let parser = document_events(content, options);
 
     let mut positions = SourcePositions::new(source, lines);
     for (event, range) in parser {
@@ -765,13 +765,13 @@ pub(super) fn detect_lazy_continuation_lines(
     use crate::utils::blockquote::effective_indent_in_blockquote;
 
     let mut lazy_lines = Vec::new();
-    let parser = Parser::new_ext(content, rumdl_parser_options_for(content));
+    let parser = document_events(content, rumdl_parser_options_for(content));
 
     // Stack of (expected_indent_within_context, blockquote_level) for nested items
     let mut item_stack: Vec<(usize, usize)> = vec![];
     let mut after_soft_break = false;
 
-    for (event, range) in parser.into_offset_iter() {
+    for (event, range) in parser {
         match event {
             Event::Start(Tag::Item) => {
                 let line_num = byte_to_line(line_offsets, range.start);

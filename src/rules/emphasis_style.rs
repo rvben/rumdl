@@ -1,4 +1,5 @@
 use std::fmt;
+use std::str::FromStr;
 
 /// The style for emphasis (MD049)
 #[derive(Debug, PartialEq, Eq, Clone, Copy, Default, Hash, schemars::JsonSchema)]
@@ -25,12 +26,17 @@ impl fmt::Display for EmphasisStyle {
     }
 }
 
-impl From<&str> for EmphasisStyle {
-    fn from(s: &str) -> Self {
+impl FromStr for EmphasisStyle {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.trim().to_ascii_lowercase().as_str() {
-            "asterisk" => EmphasisStyle::Asterisk,
-            "underscore" => EmphasisStyle::Underscore,
-            _ => EmphasisStyle::Consistent,
+            "asterisk" => Ok(EmphasisStyle::Asterisk),
+            "underscore" => Ok(EmphasisStyle::Underscore),
+            "consistent" => Ok(EmphasisStyle::Consistent),
+            _ => Err(format!(
+                "Invalid emphasis style: {s}. Valid options: asterisk, underscore, consistent"
+            )),
         }
     }
 }
@@ -41,9 +47,11 @@ mod tests {
 
     #[test]
     fn test_emphasis_style_from_str() {
-        assert_eq!(EmphasisStyle::from("asterisk"), EmphasisStyle::Asterisk);
-        assert_eq!(EmphasisStyle::from("underscore"), EmphasisStyle::Underscore);
-        assert_eq!(EmphasisStyle::from(""), EmphasisStyle::Consistent);
-        assert_eq!(EmphasisStyle::from("unknown"), EmphasisStyle::Consistent);
+        assert_eq!("asterisk".parse(), Ok(EmphasisStyle::Asterisk));
+        assert_eq!(" Underscore ".parse(), Ok(EmphasisStyle::Underscore));
+        assert_eq!("CONSISTENT".parse(), Ok(EmphasisStyle::Consistent));
+        for unknown in ["", "unknown", "asterix"] {
+            assert!(unknown.parse::<EmphasisStyle>().is_err(), "{unknown:?}");
+        }
     }
 }

@@ -93,6 +93,7 @@ present. A clean run emits zero records (an empty stream).
 for static-analysis tooling such as GitHub code scanning. Shape:
 
 - `$schema` and `version` (`"2.1.0"`).
+- `runs[0].columnKind` is `unicodeCodePoints`. An emoji such as 📖 counts as one column.
 - `runs[0].tool.driver`: `name` (`rumdl`), `version`, `informationUri`, and
   `rules[]` (the deduplicated set of rules that fired; array order is not
   significant).
@@ -113,6 +114,7 @@ emitted as `file:` URIs. `$schema` names the immutable official OASIS schema.
   "version": "2.1.0",
   "runs": [
     {
+      "columnKind": "unicodeCodePoints",
       "tool": {
         "driver": {
           "name": "rumdl",
@@ -183,7 +185,8 @@ expected by their target platform. They are stable but track upstream format
 changes.
 
 `gitlab` writes a Code Quality report. rumdl severities map onto GitLab's scale
-as `error` to `major`, `warning` to `minor`, and `info` to `info`.
+as `error` to `major`, `warning` to `minor`, and `info` to `info`. Every issue
+in a report has its own `fingerprint`, which is how GitLab tells issues apart.
 
 `text` (the default), `full`, `concise`, and `grouped` are human-readable and may
 be adjusted for readability at any time. Do not parse them; use a machine-readable

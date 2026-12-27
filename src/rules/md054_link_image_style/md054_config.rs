@@ -29,7 +29,7 @@ pub enum PreferredStyle {
 /// that is allowed *and* reachable from the source style wins; `Auto` expands
 /// inline to the source-aware default ordering, so `[autolink, auto]` means
 /// "prefer autolink, else fall back to the normal Auto behaviour".
-#[derive(Debug, Clone, PartialEq, Eq, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreferredStyles(Vec<PreferredStyle>);
 
 impl PreferredStyles {
@@ -62,7 +62,7 @@ impl Default for PreferredStyles {
 
 impl<'de> Deserialize<'de> for PreferredStyles {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        #[derive(Deserialize, schemars::JsonSchema)]
+        #[derive(Deserialize)]
         #[serde(untagged)]
         enum Either {
             Single(PreferredStyle),
@@ -78,6 +78,23 @@ impl<'de> Deserialize<'de> for PreferredStyles {
             ));
         }
         Ok(Self(parsed))
+    }
+}
+
+/// The TOML forms the hand-written `Deserialize` reads: one style, or a non-empty list.
+impl schemars::JsonSchema for PreferredStyles {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "PreferredStyles".into()
+    }
+
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        let style = generator.subschema_for::<PreferredStyle>();
+        schemars::json_schema!({
+            "anyOf": [
+                style,
+                { "type": "array", "items": style, "minItems": 1 }
+            ]
+        })
     }
 }
 

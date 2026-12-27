@@ -12695,3 +12695,751 @@ fn front_matter_non_finite_numbers_do_not_disable_wrapping() {
         assert_front_matter_idempotent(&rule, &fixed);
     }
 }
+
+/// Fix `input` in the MkDocs flavor, and require the result to be stable.
+fn mkdocs_reflow(input: &str, mode: ReflowMode, line_length: usize) -> String {
+    let rule = MD013LineLength::from_config_struct(MD013Config {
+        line_length: crate::types::LineLength::new(line_length),
+        reflow: true,
+        reflow_mode: mode,
+        ..Default::default()
+    });
+    let fix = |text: &str| {
+        let ctx = LintContext::new(text, MarkdownFlavor::MkDocs, None);
+        rule.fix(&ctx).unwrap()
+    };
+    let fixed = fix(input);
+    assert_eq!(fix(&fixed), fixed, "{mode:?} is not stable for {input:?}");
+    fixed
+}
+
+/// PyMdown reads this header, so the line stays whole and its body stays below it.
+#[test]
+fn a_details_header_with_only_a_title_keeps_its_body() {
+    for header in ["??? \"Title\"", "???+ \"Title\""] {
+        for mode in [ReflowMode::SemanticLineBreaks, ReflowMode::SentencePerLine] {
+            assert_eq!(
+                mkdocs_reflow(&format!("{header}\n    One. Two.\n"), mode, 80),
+                format!("{header}\n    One.\n    Two.\n"),
+                "{mode:?}"
+            );
+            let block = format!("{header}\n\n    /// html | pre\n    One. Two.\n    ///\n");
+            assert_eq!(mkdocs_reflow(&block, mode, 80), block, "{mode:?}");
+        }
+    }
+}
+
+/// The HTML block that holds a PyMdown block goes on below it, and its lines are kept.
+#[test]
+fn html_in_a_list_item_goes_on_below_a_pymdown_block() {
+    for (open, close) in [("<pre>", "</pre>"), ("<div>", "</div>"), ("<div markdown>", "</div>")] {
+        let block = "    /// details | Info\n    One. Two.\n    ///\n";
+        let html = format!("    {open}\n{block}    left\n    right\n    {close}\n");
+        assert_eq!(
+            mkdocs_reflow(&format!("- One. Two.\n\n{html}"), ReflowMode::SemanticLineBreaks, 80),
+            format!("- One.\n    Two.\n\n{html}"),
+        );
+    }
+}
+
+/// Every kind of block a content tab in a list item can hold, and nested tabs.
+const TAB_BODIES: [&str; 11] = [
+    "One. Two.\nThree.",
+    "/// details | One. Two.\nOne. Two.\n///",
+    "/// caption\nOne. Two.\n///\n\nOne. Two.",
+    "!!! note \"One. Two.\"\n    One. Two.\n\nOne. Two.",
+    "One. Two.\n\n| a. B. | b |\n| --- | --- |\n| One. Two. | c |",
+    "- One. Two.\n\n    One. Two.\n- Three. Four.\n\nOne. Two.",
+    "``` { .py title=\"One. Two.\" }\none. Two.  \n\nthree. Four.\n```",
+    "$$\nx. Y.\n$$\n\n> One. Two.\n> Three.",
+    "--8<--\none.md\n--8<--\n\n--8<-- \"one.md\"",
+    "[one]: https://example.com \"One. Two.\"\n*[A]: One. Two.\n\n{: .one }  ",
+    "=== \"One. Two.\"\n\n    One. Two.\n\n=== \"Three. Four.\"\n\n    Three. Four.",
+];
+
+fn indented(text: &str, columns: usize) -> String {
+    let mut out = String::new();
+    for line in text.lines() {
+        if !line.is_empty() {
+            out.push_str(&" ".repeat(columns));
+            out.push_str(line);
+        }
+        out.push('\n');
+    }
+    out
+}
+
+const TAB_MODES: [ReflowMode; 4] = [
+    ReflowMode::Default,
+    ReflowMode::Normalize,
+    ReflowMode::SemanticLineBreaks,
+    ReflowMode::SentencePerLine,
+];
+
+/// A content tab in a list item is kept as written, and the text of the item around
+/// it is still reflowed.
+#[test]
+fn a_content_tab_in_a_list_item_is_kept_as_written() {
+    for header in ["===", "===!", "===+", "===+!"] {
+        for body in TAB_BODIES {
+            for gap in ["", "\n"] {
+                let tab = format!("    {header} \"One. Two! Three\"\n{gap}{}", indented(body, 8));
+                for mode in TAB_MODES {
+                    let fix = |first: &str, last: &str| format!("- {first}\n\n{tab}\n    {last}\n- Next.\n");
+                    let one = fix("First text. Second text.", "Third text. Fourth text.");
+                    let split = fix("First text.\n    Second text.", "Third text.\n    Fourth text.");
+                    let expected = match mode {
+                        ReflowMode::SemanticLineBreaks | ReflowMode::SentencePerLine => &split,
+                        _ => &one,
+                    };
+                    assert_eq!(&mkdocs_reflow(&one, mode, 80), expected, "{mode:?}");
+                }
+            }
+        }
+    }
+}
+
+/// The same for lines in HTML that look like a tab. The HTML goes on below them.
+#[test]
+fn html_in_a_list_item_goes_on_below_a_content_tab() {
+    for (open, close) in [("<pre>", "</pre>"), ("<div>", "</div>"), ("<div markdown>", "</div>")] {
+        for tab in [
+            "    === \"Tab\"\n",
+            "    === \"Tab\"\n        One. Two.\n",
+            "    === \"Tab\"\n\n        One. Two.\n\n",
+            "     === \"Tab\"\n",
+            "     === \"Tab\"\n        One. Two.\n",
+        ] {
+            let html = format!("    {open}\n{tab}    left\n    right\n    {close}\n");
+            assert_eq!(
+                mkdocs_reflow(&format!("- One. Two.\n\n{html}"), ReflowMode::SemanticLineBreaks, 80),
+                format!("- One.\n    Two.\n\n{html}"),
+            );
+        }
+    }
+}
+
+/// The same for a tab right below the text, in a nested item, in an admonition and
+/// on the line of the marker.
+#[test]
+fn a_content_tab_is_kept_wherever_the_list_item_holds_it() {
+    let tab = "=== \"One. Two\"\n    One. Two.\n    Three.\n=== \"Three. Four\"\n\n    Three. Four.\n";
+    for mode in TAB_MODES {
+        for source in [
+            format!("- Text.\n{}", indented(tab, 4)),
+            format!("1. Text.\n    - Text.\n\n{}\n    Text.\n", indented(tab, 8)),
+            format!(
+                "- Text.\n\n    !!! note\n        Text.\n\n{}\n        Text.\n",
+                indented(tab, 8)
+            ),
+            "- === \"One. Two\"\n\n        One. Two.\n        Three.\n\n    Text.\n".to_string(),
+            "- - === \"One. Two\"\n\n            One. Two.\n            Three.\n".to_string(),
+        ] {
+            assert_eq!(mkdocs_reflow(&source, mode, 80), source, "{mode:?}");
+        }
+    }
+}
+
+/// A tab in an admonition is kept as written, and the text around it is still reflowed.
+#[test]
+fn text_around_a_content_tab_in_an_admonition_is_reflowed() {
+    let tab = "        === \"One. Two\"\n\n            First. Second.\n";
+    assert_eq!(
+        mkdocs_reflow(
+            &format!("- Item. One.\n\n    !!! note\n\n{tab}\n        After. Tab.\n"),
+            ReflowMode::SentencePerLine,
+            80
+        ),
+        format!("- Item.\n    One.\n\n    !!! note\n\n{tab}\n        After.\n        Tab.\n"),
+    );
+}
+
+/// The body of a tab on the line of the marker starts one level past the item, and two
+/// levels past it below a blank line. Text short of that is outside the tab.
+#[test]
+fn text_below_a_content_tab_on_the_marker_line_stays_outside_it() {
+    for mode in TAB_MODES {
+        for source in [
+            "- === \"Tab\"\n    Inside\n  Outside.\n",
+            "1. === \"Tab\"\n    Inside\n   Outside.\n",
+            "- === \"Tab\"\n    Inside\n\n    Outside.\n",
+            "- === \"Tab\"\n\n        Inside\n    Outside.\n",
+        ] {
+            assert_eq!(mkdocs_reflow(source, mode, 20), source, "{mode:?}");
+        }
+        assert_eq!(
+            mkdocs_reflow("- === \"Tab\"\n\n    Outside.\n    More\n", ReflowMode::Normalize, 20),
+            "- === \"Tab\"\n\n    Outside. More\n",
+        );
+    }
+}
+
+/// Text that ends a tab on the line of the marker keeps its indent when it is wrapped, as
+/// it would be in the tab any further in.
+#[test]
+fn wrapped_text_below_a_content_tab_on_the_marker_line_stays_outside_it() {
+    for mode in [
+        ReflowMode::Default,
+        ReflowMode::Normalize,
+        ReflowMode::SemanticLineBreaks,
+    ] {
+        for body in ["<div>text</div>", "Inside", "```\n    x\n    ```"] {
+            for (marker, indent) in [("-", "  "), ("1.", "   ")] {
+                let head = format!("{marker} === \"Tab\"\n    {body}\n{indent}");
+                assert_eq!(
+                    mkdocs_reflow(&format!("{head}Text that belongs outside\n"), mode, 20),
+                    format!("{head}Text that belongs\n{indent}outside\n"),
+                    "{mode:?}"
+                );
+            }
+        }
+    }
+}
+
+/// A line that is kept on its own below such a tab stays outside it too, and the
+/// paragraph after it is wrapped.
+#[test]
+fn a_kept_line_below_a_content_tab_on_the_marker_line_stays_outside_it() {
+    for mode in [
+        ReflowMode::Default,
+        ReflowMode::Normalize,
+        ReflowMode::SemanticLineBreaks,
+    ] {
+        for line in ["NOTE: Outside.", "::: name", "--8<--"] {
+            for (marker, indent) in [("-", "  "), ("1.", "   ")] {
+                let head = format!("{marker} === \"Tab\"\n    > Inside\n{indent}{line}\n\n    ");
+                assert_eq!(
+                    mkdocs_reflow(&format!("{head}Words words words words\n"), mode, 20),
+                    format!("{head}Words words\n    words words\n"),
+                    "{mode:?} {line}"
+                );
+            }
+        }
+    }
+}
+
+/// A PyMdown block in a content tab is kept as written, whatever modifiers the tab has.
+#[test]
+fn a_block_in_a_content_tab_in_html_is_kept_as_written() {
+    for header in ["===", "===!", "===+"] {
+        for gap in ["", "\n"] {
+            let source = format!(
+                "<div markdown>\n{header} \"Tab\"\n{gap}    /// html | pre\n\n    One. Two.\n\n    ///\n</div>\n"
+            );
+            for mode in TAB_MODES {
+                assert_eq!(mkdocs_reflow(&source, mode, 80), source, "{mode:?}");
+            }
+        }
+    }
+}
+
+/// Text that is no tab header is reflowed.
+#[test]
+fn text_that_looks_like_a_content_tab_is_reflowed_as_text() {
+    assert_eq!(
+        mkdocs_reflow("- Text.\n    === Tab\n    More text.\n", ReflowMode::Normalize, 80),
+        "- Text. === Tab More text.\n"
+    );
+}
+
+/// A code span goes on across a line that looks like a tab header, and is not split
+/// around it. A backtick in the title of a tab opens no span that hides the tab.
+#[test]
+fn a_code_span_across_a_line_like_a_content_tab_is_not_split() {
+    for indent in ["  ", "    "] {
+        for source in [
+            format!("- This is `code. More.\n{indent}=== \"Tab\"\n{indent}end` here. Done.\n"),
+            format!("- Text.\n\n    A `code. More.\n{indent}=== \"Tab\"\n{indent}end` here. Done.\n"),
+        ] {
+            for mode in TAB_MODES {
+                let fixed = mkdocs_reflow(&source, mode, 80);
+                let span = |text: &str| -> String {
+                    let words: Vec<_> = text.split('`').nth(1).unwrap().split_whitespace().collect();
+                    words.join(" ")
+                };
+                assert_eq!(span(&fixed), span(&source), "{mode:?}");
+                assert!(!fixed.contains("`code.\n"), "{mode:?}: {source:?} became {fixed:?}");
+            }
+        }
+    }
+    let tab = "- Text.\n\n    === \"One ` Two\"\n        One. Two ` three. Four.\n";
+    for mode in TAB_MODES {
+        assert_eq!(mkdocs_reflow(tab, mode, 80), tab, "{mode:?}");
+    }
+}
+
+/// The header of a tab right below text is not joined into that text outside a list
+/// item either.
+#[test]
+fn a_content_tab_header_right_below_text_is_not_joined() {
+    for header in ["===", "===!", "===+"] {
+        for (before, indent) in [
+            ("", 0),
+            ("!!! note\n\n    ", 4),
+            ("=== \"Outer\"\n\n    ", 4),
+            (": ", 4),
+        ] {
+            let below = indented(&format!("{header} \"Tab\"\nMore text."), indent);
+            let source = format!("{before}Some text.\n{below}");
+            for width in [23, 80] {
+                assert_eq!(mkdocs_reflow(&source, ReflowMode::Normalize, width), source, "{width}");
+            }
+        }
+    }
+}
+
+/// The modes that keep the indentation the author gave the lines under the
+/// marker.
+const INDENT_KEEPING_MODES: [ReflowMode; 3] = [
+    ReflowMode::SemanticLineBreaks,
+    ReflowMode::SentencePerLine,
+    ReflowMode::SentencePack,
+];
+
+/// Python-Markdown ends an item at a paragraph after a blank line that is
+/// indented less than four columns, whatever the lines under the marker use.
+#[test]
+fn mkdocs_list_paragraph_after_a_blank_line_keeps_its_four_column_indent() {
+    for between in [
+        "",
+        "    | A |\n    | - |\n    | b |\n\n",
+        "    ```text\n    code\n    ```\n\n",
+    ] {
+        for (marker, indent) in [("- ", "  "), ("1. ", "   ")] {
+            let input = format!(
+                "{marker}First paragraph. It\n{indent}continues here.\n\n{between}    Second paragraph. It\n    goes on.\n"
+            );
+            for mode in [ReflowMode::SemanticLineBreaks, ReflowMode::SentencePerLine] {
+                assert_eq!(
+                    mkdocs_reflow(&input, mode, 80),
+                    format!(
+                        "{marker}First paragraph.\n{indent}It continues here.\n\n{between}    Second paragraph.\n    It goes on.\n"
+                    ),
+                    "{mode:?}"
+                );
+            }
+        }
+    }
+}
+
+/// A paragraph wraps, and is judged to fit, at the indentation it is written
+/// with.
+#[test]
+fn mkdocs_list_paragraph_wraps_at_the_indent_it_is_written_with() {
+    // Two sentences of 14 and 15 columns are 30 joined: they share a line of
+    // 32 columns at an indentation of two and not at four.
+    assert_eq!(
+        mkdocs_reflow(
+            "- One two\n  three.\n\n    Aaaa bbbb ccc. Dddd eeee ffff.\n",
+            ReflowMode::SentencePack,
+            32
+        ),
+        "- One two three.\n\n    Aaaa bbbb ccc.\n    Dddd eeee ffff.\n"
+    );
+    // A sentence of 30 columns that does not fit on a line keeps the author's
+    // lines, and one of 28 is joined.
+    assert_eq!(
+        mkdocs_reflow(
+            "- One two\n  three.\n\n    Aaaa bbbb cccc dddd eeee\n    ffff.\n",
+            ReflowMode::SentencePerLine,
+            32
+        ),
+        "- One two three.\n\n    Aaaa bbbb cccc dddd eeee\n    ffff.\n"
+    );
+    assert_eq!(
+        mkdocs_reflow(
+            "- One two\n  three.\n\n    Aaaa bbbb cccc dddd eeee\n    f.\n",
+            ReflowMode::SentencePerLine,
+            32
+        ),
+        "- One two three.\n\n    Aaaa bbbb cccc dddd eeee f.\n"
+    );
+}
+
+/// The lines kept on their own move with the block they open, not with the
+/// first paragraph.
+#[test]
+fn mkdocs_list_marker_lines_after_a_blank_line_keep_their_four_column_indent() {
+    for line in ["NOTE: read this.", "--8<-- \"part.md\"", "::: package.module"] {
+        for mode in INDENT_KEEPING_MODES {
+            let input = format!("- First paragraph\n  goes on.\n\n    {line}\n");
+            assert_eq!(
+                mkdocs_reflow(&input, mode, 80),
+                format!("- First paragraph goes on.\n\n    {line}\n"),
+                "{mode:?}"
+            );
+        }
+    }
+}
+
+/// Outside the strict flavors a later paragraph is written at the indentation
+/// of the first one's lines, where it is the item's as well.
+#[test]
+fn standard_list_paragraphs_share_the_first_paragraph_indent() {
+    let rule = MD013LineLength::from_config_struct(MD013Config {
+        reflow: true,
+        reflow_mode: ReflowMode::SemanticLineBreaks,
+        ..Default::default()
+    });
+    let input = "- First paragraph. It\n  continues here.\n\n    Second paragraph. More.\n";
+    let ctx = LintContext::new(input, MarkdownFlavor::Standard, None);
+    assert_eq!(
+        rule.fix(&ctx).unwrap(),
+        "- First paragraph.\n  It continues here.\n\n  Second paragraph.\n  More.\n"
+    );
+}
+
+/// A PyMdown block's markers and options are read only on lines of their own,
+/// so a block in a list item is kept as written while the prose around it is
+/// still reflowed.
+#[test]
+fn mkdocs_pymdown_block_in_a_list_item_is_kept_as_written() {
+    for block in [
+        "    /// html | figure#id\n    ![Image](image.png)\n    *Figure 1. A caption.*\n    ///\n",
+        "    /// caption\n        attrs: {id: my-id}\n\n    One line  \n    two lines. More.\n    ///\n",
+        "    //// details | Title\n    > quote. More.\n\n    - nested\n      item. More.\n\n    /// html | div\n    in. ner.\n    ///\n    ////\n",
+        "    /// admonition | Title\n\n    !!! note\n        Body one\n        two. More.\n\n    ///\n",
+        "    /// details | Title\n    ---\n    Body one\n    two. More.\n    ///\n",
+        "    /// html | pre\n    /// details | Title\n    Body one\n    two. More.\n    ///\n",
+    ] {
+        for mode in [ReflowMode::SemanticLineBreaks, ReflowMode::SentencePerLine] {
+            let input = format!("1. First paragraph. It\n   goes on.\n\n{block}\n    After it. More.\n");
+            assert_eq!(
+                mkdocs_reflow(&input, mode, 80),
+                format!("1. First paragraph.\n   It goes on.\n\n{block}\n    After it.\n    More.\n"),
+                "{mode:?}"
+            );
+        }
+        let input = format!("1. First paragraph\n    goes on.\n\n{block}\n    After\n    it.\n");
+        assert_eq!(
+            mkdocs_reflow(&input, ReflowMode::Normalize, 80),
+            format!("1. First paragraph goes on.\n\n{block}\n    After it.\n")
+        );
+    }
+}
+
+/// The renderer reads a block marker less than four columns into an item before it
+/// reads the list, so the item ends there. Text below the block is not moved to four
+/// columns, where it would be a code sample.
+#[test]
+fn mkdocs_pymdown_marker_short_of_four_columns_ends_the_list_item() {
+    let block = "  /// details | Info\n  Body\n  two.\n  ///\n";
+    for (list, fixed) in [
+        ("- First\n  paragraph.\n", "- First paragraph.\n"),
+        ("1. First\n   paragraph.\n", "1. First paragraph.\n"),
+    ] {
+        for block in [block.to_string(), block.replace("  ", "   ")] {
+            let after = if block.starts_with("   ") {
+                "   After."
+            } else {
+                "  After."
+            };
+            assert_eq!(
+                mkdocs_reflow(&format!("{list}{block}{after}\n"), ReflowMode::Normalize, 80),
+                format!("{fixed}{block}{after}\n")
+            );
+        }
+    }
+    // The container of a nested item starts at four columns.
+    let nested = block.replace("  ", "      ");
+    assert_eq!(
+        mkdocs_reflow(
+            &format!("- a\n\n    - First\n      paragraph.\n{nested}      After.\n"),
+            ReflowMode::Normalize,
+            80
+        ),
+        format!("- a\n\n    - First paragraph.\n{nested}      After.\n")
+    );
+    // A block opened in the item does not end it with its closing marker, nor does
+    // a marker in a code sample.
+    for own in [
+        "- /// details | Info\n  Body\n  two.\n  ///\n\n    After\n    it.\n",
+        "- /// details | Info\n  ```\n  /// details\n  ```\n  ///\n\n    After\n    it.\n",
+    ] {
+        assert_eq!(
+            mkdocs_reflow(own, ReflowMode::Normalize, 80),
+            own.replace("After\n    it.", "After it.")
+        );
+    }
+}
+
+/// A PyMdown block in a footnote is kept as written, wherever the note's own
+/// text starts, and that text is still reflowed.
+#[test]
+fn mkdocs_pymdown_block_in_a_footnote_is_kept_as_written() {
+    for block in [
+        "    /// details | Title\n    Body one\n    two. More.\n    ///\n",
+        "    /// html | pre\n    # Body one\n    two. More.\n    ///\n",
+        "    /// caption\n        attrs: {id: my-id}\n\n    One line  \n    two lines. More.\n\n    Three. Four.\n\n    ///\n",
+    ] {
+        for mode in [ReflowMode::SemanticLineBreaks, ReflowMode::SentencePerLine] {
+            for (note, fixed) in [
+                ("\n", "\n"),
+                (" Note. It\n    goes on.\n", " Note.\n    It goes on.\n"),
+                (" Note. It\n    goes on.\n\n", " Note.\n    It goes on.\n\n"),
+            ] {
+                assert_eq!(
+                    mkdocs_reflow(
+                        &format!("Text[^a].\n\n[^a]:{note}{block}\n    After it. More.\n\nEnd. More.\n"),
+                        mode,
+                        80
+                    ),
+                    format!("Text[^a].\n\n[^a]:{fixed}{block}\n    After it.\n    More.\n\nEnd.\nMore.\n"),
+                    "{mode:?}"
+                );
+            }
+        }
+    }
+}
+
+/// A PyMdown block in an admonition's body is kept as written too, and the
+/// text around it stays in the admonition.
+#[test]
+fn mkdocs_pymdown_block_in_an_admonition_is_kept_as_written() {
+    let block =
+        "    /// html | figure#id\n    ![Image](image.png)  \n    *Figure 1. A caption.*\n\n    More. Text.\n    ///\n";
+    let nested = block.replace("    ", "        ");
+    for mode in [ReflowMode::SemanticLineBreaks, ReflowMode::SentencePerLine] {
+        assert_eq!(
+            mkdocs_reflow(
+                &format!(
+                    "- Item. It\n  goes on.\n\n    !!! note\n\n        Body. More.\n\n{nested}\n        Tail. End.\n"
+                ),
+                mode,
+                80
+            ),
+            format!(
+                "- Item.\n  It goes on.\n\n    !!! note\n\n        Body.\n        More.\n\n{nested}\n        Tail.\n        End.\n"
+            ),
+            "{mode:?}"
+        );
+        // Text between two blocks stays between them.
+        assert_eq!(
+            mkdocs_reflow(
+                &format!("- Item. It\n  goes on.\n\n    !!! note\n\n{nested}\n        Mid. Text.\n\n{nested}"),
+                mode,
+                80
+            ),
+            format!("- Item.\n  It goes on.\n\n    !!! note\n\n{nested}\n        Mid.\n        Text.\n\n{nested}"),
+            "{mode:?}"
+        );
+        // The block's edges get no blank line that the source does not have.
+        assert_eq!(
+            mkdocs_reflow(
+                &format!("- Item. It\n  goes on.\n\n    !!! note\n{nested}        Tail. End.\n"),
+                mode,
+                80
+            ),
+            format!("- Item.\n  It goes on.\n\n    !!! note\n{nested}        Tail.\n        End.\n"),
+            "{mode:?}"
+        );
+        // A marker inside an indented code sample is code.
+        let code = "            mod m {\n            /// details\n            fn f() {}\n";
+        assert_eq!(
+            mkdocs_reflow(&format!("- Item. It\n  goes on.\n\n    !!! note\n\n{code}"), mode, 80),
+            format!("- Item.\n  It goes on.\n\n    !!! note\n\n{code}"),
+            "{mode:?}"
+        );
+        // Python-Markdown reads text that touches the block as one paragraph with
+        // it, so that text is left as written.
+        assert_eq!(
+            mkdocs_reflow(
+                &format!("!!! note\n\n    Body. More.\n{block}\n    Tail. End.\n"),
+                mode,
+                80
+            ),
+            format!("!!! note\n\n    Body. More.\n{block}\n    Tail.\n    End.\n"),
+            "{mode:?}"
+        );
+    }
+}
+
+/// `///` marks a block in the MkDocs flavor only.
+#[test]
+fn slashes_in_a_list_item_are_prose_outside_mkdocs() {
+    let rule = MD013LineLength::from_config_struct(MD013Config {
+        reflow: true,
+        reflow_mode: ReflowMode::SemanticLineBreaks,
+        ..Default::default()
+    });
+    let ctx = LintContext::new("- Item.\n\n  /// html\n  text\n  ///\n", MarkdownFlavor::Standard, None);
+    assert_eq!(rule.fix(&ctx).unwrap(), "- Item.\n\n  /// html text ///\n");
+}
+
+/// A line holding only `>` is code, or an empty line of a quote. It is not a
+/// blank line, so reflowing the item keeps it.
+#[test]
+fn a_lone_quote_marker_in_an_item_is_kept() {
+    let code = "    ```text\n    > first\n    >\n    > last\n\n    >\n    end\n    ```\n";
+    let indented = "        > first\n        >\n        > last\n";
+    let admonition = format!("    !!! note\n\n{indented}");
+    for mode in [ReflowMode::SemanticLineBreaks, ReflowMode::SentencePerLine] {
+        for body in [code, indented, &admonition] {
+            assert_eq!(
+                mkdocs_reflow(&format!("- Item. It\n  goes on.\n\n{body}\n    Tail. End.\n"), mode, 80),
+                format!("- Item.\n  It goes on.\n\n{body}\n    Tail.\n    End.\n"),
+                "{mode:?}"
+            );
+        }
+        let rule = MD013LineLength::from_config_struct(MD013Config {
+            reflow: true,
+            reflow_mode: mode,
+            ..Default::default()
+        });
+        for body in [
+            "\n  ```text\n  > first\n  >\n  > last\n  ```\n",
+            // An empty quote ends the paragraph, inside the item or below it.
+            "  >\n\n  Tail.\n",
+            ">\n\n  Tail.\n",
+        ] {
+            let source = format!("- Item. It\n  goes on.\n{body}");
+            let ctx = LintContext::new(&source, MarkdownFlavor::Standard, None);
+            assert_eq!(
+                rule.fix(&ctx).unwrap(),
+                format!("- Item.\n  It goes on.\n{body}"),
+                "{mode:?}"
+            );
+        }
+    }
+}
+
+/// An empty quote in an admonition or a tab ends the paragraph above it.
+#[test]
+fn a_lone_quote_marker_in_a_container_body_is_kept() {
+    for mode in [
+        ReflowMode::Normalize,
+        ReflowMode::SemanticLineBreaks,
+        ReflowMode::SentencePerLine,
+        ReflowMode::SentencePack,
+    ] {
+        for header in ["!!! note", "??? note", "=== \"Tab\""] {
+            for body in [
+                "    Other. More.\n    >\n",
+                "    Other.\n    More.\n    >\n    Next. Last.\n",
+            ] {
+                let source = format!("{header}\n\n{body}");
+                assert_eq!(mkdocs_reflow(&source, mode, 80), source, "{mode:?}");
+            }
+        }
+    }
+    let body = "    !!! note\n\n        Other. More.\n        >\n";
+    assert_eq!(
+        mkdocs_reflow(&format!("- One. Two.\n\n{body}"), ReflowMode::SemanticLineBreaks, 80),
+        format!("- One.\n    Two.\n\n{body}")
+    );
+}
+
+#[test]
+fn a_no_break_space_on_a_code_line_in_an_item_is_kept() {
+    let code = "    ```text\n    a\n    \u{a0}\n    b\n    ```\n";
+    for mode in [ReflowMode::SemanticLineBreaks, ReflowMode::SentencePerLine] {
+        assert_eq!(
+            mkdocs_reflow(&format!("- Item. It\n  goes on.\n\n{code}"), mode, 80),
+            format!("- Item.\n  It goes on.\n\n{code}"),
+            "{mode:?}"
+        );
+    }
+}
+
+/// The same line inside a PyMdown block belongs to the block.
+#[test]
+fn a_lone_quote_marker_in_a_pymdown_block_in_an_item_is_kept() {
+    let block = "    /// html | pre\n    > first\n    >\n    > last\n    ///\n";
+    for mode in [ReflowMode::SemanticLineBreaks, ReflowMode::SentencePerLine] {
+        assert_eq!(
+            mkdocs_reflow(&format!("- Item. It\n  goes on.\n\n{block}"), mode, 80),
+            format!("- Item.\n  It goes on.\n\n{block}"),
+            "{mode:?}"
+        );
+    }
+}
+
+/// Prose that starts with slashes is not made a PyMdown block marker, neither by
+/// joining the rest of a marker to them nor by ending the line after one.
+#[test]
+fn mkdocs_reflow_keeps_pymdown_markers_below_text() {
+    for text in [
+        // A block right below text, which joining the lines would dissolve.
+        "/// Example text\n/// details\nOne. Two.\n///\n",
+        "Example text\n/// details\nOne. Two.\n///\n",
+        // Text for its indent, which a smaller one would turn into a block.
+        "/// simple text\n    /// details\n\nBody. Text.\n\n///\n",
+        "Simple text here\n    /// details\n\nBody. Text.\n\n///\n",
+    ] {
+        let item: String = std::iter::once("- Item\n\n".to_string())
+            .chain(text.split_inclusive('\n').map(|line| match line {
+                "\n" => line.to_string(),
+                _ => format!("    {line}"),
+            }))
+            .collect();
+        for input in [text.to_string(), item] {
+            let markers = |text: &str| -> Vec<String> {
+                text.lines()
+                    .filter(|line| {
+                        let line = line.trim();
+                        crate::utils::pymdown_blocks::is_block_open(line)
+                            || crate::utils::pymdown_blocks::is_block_close(line)
+                    })
+                    .map(str::to_string)
+                    .collect()
+            };
+            for width in [15, 80] {
+                let fixed = mkdocs_reflow(&input, ReflowMode::Normalize, width);
+                assert_eq!(markers(&fixed), markers(&input), "{input:?} became {fixed:?}");
+            }
+        }
+    }
+}
+
+/// The renderer reads a marker in front of a closing tag, so joining it to the text above
+/// would dissolve the block.
+#[test]
+fn a_pymdown_marker_before_a_closing_tag_is_kept_below_text() {
+    for source in [
+        "<div markdown>\n\nFirst line\n/// details</div>\n\nOne. Two.\n\n///\n",
+        "<div markdown>\n\n/// details\n\nFirst line\n///</div>\n",
+        "- Item\n\n    <div markdown>\n\n    First line\n    /// details</div>\n\n    One.\n\n    ///\n",
+    ] {
+        for width in [15, 80] {
+            assert_eq!(mkdocs_reflow(source, ReflowMode::Normalize, width), source);
+        }
+    }
+}
+
+#[test]
+fn mkdocs_prose_with_slashes_does_not_become_a_pymdown_block() {
+    for (text, mode, width) in [
+        ("/// html\n| pre\n\nOne.\n", ReflowMode::Normalize, 80),
+        ("/// details about this topic.\n", ReflowMode::Normalize, 14),
+        ("Some text and /// details about it here.\n", ReflowMode::Normalize, 14),
+        ("Some text and ///\nmore of it here now.\n", ReflowMode::Normalize, 13),
+    ] {
+        for indent in ["", "    "] {
+            let item = if indent.is_empty() { "" } else { "- Item\n\n" };
+            let body: String = text
+                .split_inclusive('\n')
+                .map(|line| {
+                    if line == "\n" {
+                        line.to_string()
+                    } else {
+                        format!("{indent}{line}")
+                    }
+                })
+                .collect();
+            let input = format!("{item}{body}");
+            let fixed = mkdocs_reflow(&input, mode, width + indent.len());
+            assert!(
+                !fixed.lines().any(|line| {
+                    crate::utils::pymdown_blocks::is_block_open(line)
+                        || crate::utils::pymdown_blocks::is_block_close(line)
+                }),
+                "{input:?} became {fixed:?}"
+            );
+        }
+    }
+    // Prose around the same words is still wrapped.
+    assert_eq!(
+        mkdocs_reflow("Some text /// and more of it.\n", ReflowMode::Normalize, 18),
+        "Some text /// and\nmore of it.\n"
+    );
+}

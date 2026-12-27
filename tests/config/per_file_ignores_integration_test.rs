@@ -301,6 +301,152 @@ fn test_per_file_ignores_honored_by_stdin_fmt() {
     );
 }
 
+#[test]
+fn all_in_per_file_ignores_silences_every_rule_for_the_file() {
+    let temp_dir = tempdir().unwrap();
+    let dir = temp_dir.path();
+    // Trailing space, HTML and no final newline.
+    let content = "#Title \n<b>x</b>";
+    let conflict = "# Title\n\n<<<<<<< HEAD\na\n=======\nb\n>>>>>>> other\n";
+    fs::write(dir.join("a.md"), content).unwrap();
+    fs::write(dir.join("b.md"), content).unwrap();
+    fs::write(dir.join("a-conflict.md"), conflict).unwrap();
+    fs::write(dir.join("b-conflict.md"), conflict).unwrap();
+
+    for all in ["ALL", "all"] {
+        fs::write(
+            dir.join(".rumdl.toml"),
+            format!("[global]\nenable = [\"ALL\"]\n[per-file-ignores]\n\"a*.md\" = [\"MD013\", \"{all}\"]\n"),
+        )
+        .unwrap();
+        let (stdout, stderr) = run_check_output(dir, &["."]);
+        assert!(!stdout.contains("a.md:"), "{all}: {stdout}");
+        assert!(!stdout.contains("a-conflict.md:"), "{all}: {stdout}");
+        assert!(reports(&stdout, "b.md", "MD033"), "{all}: {stdout}");
+        assert!(reports(&stdout, "b-conflict.md", "MD092"), "{all}: {stdout}");
+        assert!(!stderr.contains("Unknown rule"), "{all}: {stderr}");
+
+        let args = ["fmt", "--no-cache", "--silent", "--stdin", "--stdin-filename"];
+        let formatted = |name| run_with_stdin(dir, content, &[&args[..], &[name]].concat()).0;
+        assert_eq!(formatted("a.md"), content, "{all}");
+        assert_ne!(formatted("b.md"), content, "{all}");
+    }
+}
+
+/// `ALL` gives the name of every rule there is, opt-in rules included.
+#[test]
+fn all_in_per_file_ignores_names_every_rule() {
+    let mut config = Config::default();
+    config
+        .per_file_ignores
+        .insert("a.md".to_string(), vec!["ALL".to_string()]);
+    let ignored = config.get_ignored_rules_for_file(Path::new("a.md"));
+    for rule in rules::all_rules(&config) {
+        assert!(ignored.contains(rule.name()), "{}", rule.name());
+    }
+    assert!(config.get_ignored_rules_for_file(Path::new("b.md")).is_empty());
+}
+
+/// A library caller can pass rules of its own. A list covers one by its name, and
+/// `ALL` covers it like any other, whatever else the list holds.
+#[test]
+fn all_in_per_file_ignores_covers_a_rule_of_the_caller() {
+    use rumdl_lib::config::MarkdownFlavor;
+    use rumdl_lib::lint_context::LintContext;
+    use rumdl_lib::rule::{CrossFileScope, Fix, LintError, LintResult, LintWarning, Rule, Severity};
+    use rumdl_lib::workspace_index::{FileIndex, WorkspaceIndex};
+
+    #[derive(Clone)]
+    struct Custom;
+    impl Custom {
+        fn finding() -> LintResult {
+            Ok(vec![LintWarning {
+                line: 1,
+                column: 1,
+                end_line: 1,
+                end_column: 2,
+                rule_name: Some("MD999".into()),
+                message: "custom".into(),
+                severity: Severity::Warning,
+                fix: Some(Fix::new(0..1, "B".into())),
+            }])
+        }
+    }
+    impl Rule for Custom {
+        fn name(&self) -> &'static str {
+            "MD999"
+        }
+        fn description(&self) -> &'static str {
+            "custom"
+        }
+        fn check(&self, ctx: &LintContext) -> LintResult {
+            if ctx.content.starts_with('a') {
+                Self::finding()
+            } else {
+                Ok(vec![])
+            }
+        }
+        fn fix(&self, ctx: &LintContext) -> Result<String, LintError> {
+            Ok(ctx.content.replacen('a', "B", 1))
+        }
+        fn cross_file_scope(&self) -> CrossFileScope {
+            CrossFileScope::Workspace
+        }
+        fn cross_file_check(&self, _: &Path, _: &FileIndex, _: &WorkspaceIndex) -> LintResult {
+            Self::finding()
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    let rules: Vec<Box<dyn Rule>> = vec![Box::new(Custom)];
+    let path = Path::new("a.md");
+    for (list, ignored) in [
+        (&["MD013"][..], false),
+        (&["MD999"], true),
+        (&["ALL"], true),
+        (&["all"], true),
+        (&["MD999", "ALL"], true),
+    ] {
+        let mut config = Config::default();
+        config
+            .per_file_ignores
+            .insert("a.md".to_string(), list.iter().map(ToString::to_string).collect());
+        let expected = usize::from(!ignored);
+
+        let warnings = rumdl_lib::lint(
+            "abc\n",
+            &rules,
+            false,
+            MarkdownFlavor::Standard,
+            Some(path.to_path_buf()),
+            Some(&config),
+        )
+        .unwrap();
+        assert_eq!(warnings.len(), expected, "lint {list:?}");
+
+        let kept = rules::filter_rules_for_file(&rules, &config, path);
+        assert_eq!(kept.len(), expected, "filter {list:?}");
+
+        let warnings = rumdl_lib::run_cross_file_checks(
+            path,
+            &FileIndex::default(),
+            &rules,
+            &WorkspaceIndex::default(),
+            Some(&config),
+        )
+        .unwrap();
+        assert_eq!(warnings.len(), expected, "cross-file {list:?}");
+
+        let mut content = "abc\n".to_string();
+        rumdl_lib::fix_coordinator::FixCoordinator::new()
+            .apply_fixes_iterative(&rules, &[], &mut content, &config, 10, Some(path))
+            .unwrap();
+        assert_eq!(content, if ignored { "abc\n" } else { "Bbc\n" }, "fix {list:?}");
+    }
+}
+
 /// Test for issue #246: per-file-ignores doesn't work when config is in a subdirectory
 /// and loaded via relative path (e.g., `--config .config/rumdl.toml`)
 #[test]

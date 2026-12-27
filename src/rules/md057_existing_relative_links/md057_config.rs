@@ -31,7 +31,6 @@ pub struct MD057Config {
     /// - "relative-to-docs" or "relative_to_docs": Resolve relative to MkDocs docs_dir and validate
     /// - "relative-to-roots" or "relative_to_roots": Resolve relative to one or more configured root directories
     #[serde(alias = "absolute_links")]
-    #[schemars(with = "String")]
     pub absolute_links: AbsoluteLinksOption,
 
     /// Warn when relative links contain unnecessary path traversal.
@@ -161,6 +160,13 @@ pub struct MD057Config {
 
 impl RuleConfig for MD057Config {
     const RULE_NAME: &'static str = "MD057";
+
+    fn patterns(&self) -> Vec<(&'static str, &str)> {
+        self.ignore_patterns
+            .iter()
+            .map(|pattern| ("ignore-patterns", pattern.as_str()))
+            .collect()
+    }
 }
 
 #[cfg(test)]

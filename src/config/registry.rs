@@ -1,4 +1,4 @@
-use std::sync::LazyLock;
+use std::sync::{LazyLock, OnceLock};
 
 use crate::rule::Rule;
 
@@ -8,7 +8,7 @@ use super::flavor::normalize_key;
 ///
 /// Rule config schemas (valid keys, types, aliases) are intrinsic to each rule type
 /// and do not change based on runtime configuration. This static registry avoids
-/// repeatedly constructing 90 rule instances just to extract their schemas.
+/// repeatedly constructing every rule to extract its schema.
 static DEFAULT_REGISTRY: LazyLock<RuleRegistry> = LazyLock::new(|| {
     let default_config = super::types::Config::default();
     let rules = crate::rules::all_rules(&default_config);
@@ -24,8 +24,34 @@ pub fn default_registry() -> &'static RuleRegistry {
     &DEFAULT_REGISTRY
 }
 
+/// Built-in validation uses TOML types and aliases. Only an array containing
+/// a table needs the JSON schema of the rule that owns the option.
+/// Keep this registry private so callers of `default_registry` always get
+/// the complete public schema map.
+pub(crate) fn validation_registry() -> &'static RuleRegistry {
+    static VALIDATION: LazyLock<RuleRegistry> = LazyLock::new(|| {
+        let rules = crate::rules::all_rules(&super::types::Config::default());
+        RuleRegistry::collect(&rules, true)
+    });
+    &VALIDATION
+}
+
+/// Canonical option names for one built-in rule, excluding aliases and the
+/// shared `enabled` and `severity` settings. Unknown rules return `None`.
+pub fn builtin_config_keys(rule: &str) -> Option<impl Iterator<Item = &'static str>> {
+    Some(validation_registry().rule_schemas.get(rule)?.keys().map(String::as_str))
+}
+
+/// Resolve an option or alias for a built-in rule without building JSON schemas.
+pub fn canonical_config_key(rule: &str, key: &str) -> Option<&'static str> {
+    validation_registry().canonical_config_key(rule, key)
+}
+
 /// Registry of all known rules and their config schemas
 pub struct RuleRegistry {
+    // Only the built-in registry can recreate a rule by name. Custom registries
+    // must use exactly the schemas provided by their own rule instances.
+    deferred_schemas: std::collections::BTreeMap<String, OnceLock<Option<serde_json::Value>>>,
     /// Map of rule name (e.g. "MD013") to set of valid config keys and their TOML value types
     pub rule_schemas: std::collections::BTreeMap<String, toml::map::Map<String, toml::Value>>,
     /// Map of rule name to config key aliases
@@ -33,18 +59,26 @@ pub struct RuleRegistry {
     /// Map of rule name to the one-line summary the rule reports about itself
     pub rule_descriptions: std::collections::BTreeMap<String, String>,
     /// Map of rule name to a JSON Schema for its config section, for rules whose config
-    /// struct derives `schemars::JsonSchema`. Collected here, next to the other per-rule
-    /// metadata, so building the published schema never has to construct a rule.
+    /// struct derives `schemars::JsonSchema`. Both [`default_registry`] and
+    /// [`RuleRegistry::from_rules`] populate this map from the supplied rules.
     pub rule_json_schemas: std::collections::BTreeMap<String, serde_json::Value>,
+    /// Map of rule name to the check of its config section, for rules with a typed one
+    rule_config_checks: std::collections::BTreeMap<String, crate::rule_config_serde::ConfigCheck>,
 }
 
 impl RuleRegistry {
     /// Build a registry from a list of rules
     pub fn from_rules(rules: &[Box<dyn Rule>]) -> Self {
+        Self::collect(rules, false)
+    }
+
+    fn collect(rules: &[Box<dyn Rule>], defer_json: bool) -> Self {
         let mut rule_schemas = std::collections::BTreeMap::new();
         let mut rule_aliases = std::collections::BTreeMap::new();
         let mut rule_descriptions = std::collections::BTreeMap::new();
         let mut rule_json_schemas = std::collections::BTreeMap::new();
+        let mut deferred_schemas = std::collections::BTreeMap::new();
+        let mut rule_config_checks = std::collections::BTreeMap::new();
 
         for rule in rules {
             let norm_name = if let Some((name, toml::Value::Table(mut table))) = rule.config_schema() {
@@ -75,8 +109,14 @@ impl RuleRegistry {
             // The same instance also carries a JSON Schema for its section when its config
             // struct derives `schemars::JsonSchema`; rules that do not derive it fall back
             // to the types inferred from `config_schema()`.
-            if let Some((name, json_schema)) = rule.config_json_schema() {
+            if defer_json {
+                deferred_schemas.insert(norm_name.clone(), OnceLock::new());
+            } else if let Some((name, json_schema)) = rule.config_json_schema() {
                 rule_json_schemas.insert(normalize_key(&name), json_schema);
+            }
+
+            if let Some(check) = rule.config_check() {
+                rule_config_checks.insert(norm_name.clone(), check);
             }
 
             // Store aliases if the rule provides them
@@ -86,11 +126,69 @@ impl RuleRegistry {
         }
 
         RuleRegistry {
+            deferred_schemas,
             rule_schemas,
             rule_aliases,
             rule_descriptions,
             rule_json_schemas,
+            rule_config_checks,
         }
+    }
+
+    /// What is wrong with the rule sections of `config`, as (rule name, message).
+    ///
+    /// A section can have the right keys and types and still be refused, such as a
+    /// style that no variant spells. The rule then runs with its defaults and
+    /// without a word, so whatever takes in the settings reports this.
+    pub fn section_problems(&self, config: &super::types::Config) -> Vec<(String, String)> {
+        config
+            .rules
+            .keys()
+            .flat_map(|rule| {
+                self.rule_problems(rule, config)
+                    .into_iter()
+                    .map(|message| (rule.clone(), message))
+            })
+            .collect()
+    }
+
+    /// What is wrong with the section of one rule in `config`.
+    /// See [`Self::section_problems`].
+    pub fn rule_problems(&self, rule: &str, config: &super::types::Config) -> Vec<String> {
+        self.rule_config_checks.get(rule).map_or_default(|check| check(config))
+    }
+
+    /// What is wrong with the section of `rule` in `merged` that is not already
+    /// wrong in `base`. `merged` is `base` with the settings of a document or an
+    /// editor, and `apply` makes those settings in another config.
+    pub(crate) fn added_problems(
+        &self,
+        rule: &str,
+        base: &super::types::Config,
+        merged: &super::types::Config,
+        apply: impl FnOnce(&mut super::types::Config),
+    ) -> Vec<String> {
+        let mut problems = self.rule_problems(rule, merged);
+        if problems.is_empty() {
+            return problems;
+        }
+        let known = self.rule_problems(rule, base);
+        problems.retain(|problem| !known.contains(problem));
+
+        // A section reports one unusable value at a time, and withholds it when the
+        // section also holds text that may not be quoted. The added settings by
+        // themselves hold no such text.
+        if problems.is_empty() || merged.withheld_rule_values.contains_key(rule) {
+            let mut alone = super::types::Config::default();
+            alone.global.flavor = merged.global.flavor;
+            alone.per_file_flavor.clone_from(&merged.per_file_flavor);
+            apply(&mut alone);
+            let own = self.rule_problems(rule, &alone);
+            if !own.is_empty() {
+                return own;
+            }
+        }
+        problems
     }
 
     /// Get all known rule names
@@ -198,9 +296,17 @@ impl RuleRegistry {
     /// when the option is not an array of tables.
     pub fn table_array_keys_for(&self, rule: &str, key: &str) -> Option<std::collections::BTreeSet<String>> {
         let canonical = self.canonical_config_key(rule, key)?;
-        let properties = self
-            .rule_json_schemas
-            .get(rule)?
+        let schema = if let Some(cell) = self.deferred_schemas.get(rule) {
+            cell.get_or_init(|| {
+                let built_in = crate::rules::create_rule_by_name(rule, &super::types::Config::default())?;
+                let (name, schema) = built_in.config_json_schema()?;
+                (normalize_key(&name) == rule).then_some(schema)
+            })
+            .as_ref()?
+        } else {
+            self.rule_json_schemas.get(rule)?
+        };
+        let properties = schema
             .get("properties")?
             .get(canonical)?
             .get("items")?
@@ -767,5 +873,89 @@ mod canonicalize_tests {
         canonicalize_rule_list_in_place(&mut unknown);
         // Both normalize to the same kebab-case form, so they dedupe.
         assert_eq!(unknown, vec!["custom-rule".to_string()]);
+    }
+}
+
+#[cfg(test)]
+mod validation_registry_tests {
+    use super::{RuleRegistry, default_registry, validation_registry};
+
+    #[test]
+    fn validation_resolves_nested_keys_without_prebuilding_json_schemas() {
+        let registry = validation_registry();
+        assert!(
+            registry.rule_json_schemas.is_empty(),
+            "validation prebuilt JSON schemas"
+        );
+        let keys = registry.table_array_keys_for("MD102", "boundaries").unwrap();
+        assert!(keys.contains("reason"));
+        assert!(!keys.contains("reasn"));
+        assert!(registry.table_array_keys_for("MD033", "allowed-elements").is_none());
+
+        let full = default_registry();
+        assert!(full.rule_json_schemas.contains_key("MD102"));
+        assert_eq!(registry.rule_aliases, full.rule_aliases);
+        assert_eq!(registry.rule_schemas, full.rule_schemas);
+        for (rule, schema) in &full.rule_schemas {
+            for key in schema.keys() {
+                assert_eq!(
+                    registry.table_array_keys_for(rule, key),
+                    full.table_array_keys_for(rule, key),
+                    "{rule}.{key}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn table_lookups_initialize_only_the_requested_schema_once() {
+        let rules = crate::rules::all_rules(&crate::config::Config::default());
+        let registry = RuleRegistry::collect(&rules, true);
+        let boundary = &registry.deferred_schemas["MD102"];
+        assert!(boundary.get().is_none());
+        for _ in 0..2 {
+            assert!(registry.table_array_keys_for("MD102", "boundaries").is_some());
+            assert!(boundary.get().is_some_and(Option::is_some));
+            assert!(registry.deferred_schemas["MD013"].get().is_none());
+        }
+    }
+
+    #[test]
+    fn builtin_queries_match_the_published_keys_and_aliases() {
+        let full = default_registry();
+        for (rule, schema) in &full.rule_schemas {
+            let keys = super::builtin_config_keys(rule).unwrap();
+            assert!(keys.eq(schema.keys().map(String::as_str)), "{rule}");
+        }
+        for (rule, aliases) in &full.rule_aliases {
+            for alias in aliases.keys() {
+                assert_eq!(
+                    super::canonical_config_key(rule, alias),
+                    full.canonical_config_key(rule, alias),
+                    "{rule}.{alias}"
+                );
+            }
+        }
+        assert_eq!(super::canonical_config_key("MD013", "enable-reflow"), Some("reflow"));
+        assert!(super::builtin_config_keys("unknown").is_none());
+    }
+
+    #[test]
+    fn custom_table_keys_come_only_from_the_supplied_registry() {
+        let mut custom = RuleRegistry::from_rules(&[]);
+        let rule = "MD102";
+        let key = "boundaries";
+        custom
+            .rule_schemas
+            .insert(rule.into(), default_registry().rule_schemas[rule].clone());
+        assert!(custom.table_array_keys_for(rule, key).is_none());
+        custom.rule_json_schemas.insert(
+            rule.into(),
+            serde_json::json!({"properties":{"boundaries":{"items":{"properties":{"custom":{}}}}}}),
+        );
+        assert_eq!(
+            custom.table_array_keys_for(rule, key).unwrap(),
+            ["custom".to_string()].into()
+        );
     }
 }

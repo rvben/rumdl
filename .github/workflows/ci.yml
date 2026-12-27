@@ -545,8 +545,8 @@ jobs:
         with:
           shared-key: ci-wasm
 
-      - name: Build browser wasm package
-        run: make build-wasm
+      - name: Build and test browser wasm package
+        run: make test-wasm-package
 
       - name: Test wasm bindings (host)
         run: make test-wasm

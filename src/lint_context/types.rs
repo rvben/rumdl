@@ -2,6 +2,25 @@ use pulldown_cmark::LinkType;
 use std::borrow::Cow;
 use std::ops::Range;
 
+/// A JSX element that holds blocks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct JsxElement {
+    /// Unique in the document.
+    pub(crate) id: usize,
+    /// From 1, and larger than that of the elements around it.
+    pub(crate) depth: usize,
+}
+
+/// A list item in the content of a JSX element. Lines are 1-indexed.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct JsxListItem {
+    pub(crate) line: usize,
+    /// The first item of the outermost list around it in that element.
+    pub(crate) root: usize,
+    /// Whether it is in an item of that list rather than in the list itself.
+    pub(crate) nested: bool,
+}
+
 /// Pre-computed information about a line
 #[derive(Debug, Clone)]
 pub struct LineInfo {
@@ -102,7 +121,8 @@ pub struct LineInfo {
     pub in_definition_list: bool,
     /// Whether this line is inside an Obsidian comment (%%...%% syntax, Obsidian flavor only)
     pub in_obsidian_comment: bool,
-    /// Whether this line is inside a PyMdown Blocks region (/// ... ///, MkDocs flavor only)
+    /// Whether this line is inside a PyMdown Blocks region (/// ... ///, MkDocs flavor only),
+    /// or in a code sample or raw HTML that looks like one
     pub in_pymdown_block: bool,
     /// Whether this line is inside a kramdown extension block ({::comment}...{:/comment}, {::nomarkdown}...{:/nomarkdown})
     pub in_kramdown_extension_block: bool,
@@ -110,6 +130,10 @@ pub struct LineInfo {
     pub is_kramdown_block_ial: bool,
     /// Whether this line is inside a JSX component block (MDX only, e.g. `<Tabs>...</Tabs>`)
     pub in_jsx_block: bool,
+    /// The innermost JSX element that opened on an earlier line and is still open
+    /// where this line starts. Unlike `in_jsx_block`, elements that open on this
+    /// line do not count, and neither do elements in a line of text.
+    pub(crate) jsx_element: Option<JsxElement>,
     /// Whether a line holds JSX flow tags or a flow expression.
     pub(crate) is_mdx_flow: bool,
     /// Whether this line is inside a footnote definition body (continuation lines)
@@ -125,6 +149,15 @@ pub struct LineInfo {
 }
 
 impl LineInfo {
+    /// The JSX element that a list item on this line is measured in. A quote that
+    /// starts in the first column wraps the component, so its items are measured
+    /// after the `> ` prefix like any other; a quote indented with the component is
+    /// content of the component instead.
+    pub(crate) fn list_element(&self) -> Option<JsxElement> {
+        self.jsx_element
+            .filter(|_| self.blockquote.as_ref().is_none_or(|quote| quote.marker_column == 0))
+    }
+
     /// Whether this line is MyST block-level syntax that holds no prose: a `%`
     /// comment, a `(label)=` target or a `+++` block break. Each ends the
     /// paragraph above it, and what it holds is a label, metadata or a note

@@ -7,6 +7,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.4](https://github.com/rvben/rumdl/compare/v0.4.3...v0.4.4) - 2026-12-23
+
+### Security
+
+- Repository configuration or symlinks could make rumdl delete or overwrite files outside the repository ([GHSA-295v-wm9h-qg3w](https://github.com/rvben/rumdl/security/advisories/GHSA-295v-wm9h-qg3w)). A project's `cache-dir` must now be inside the project. `--cache-dir`, `RUMDL_CACHE_DIR` and user configuration can still name any location. Reported privately by [lawswit](https://github.com/lawswit).
+
+### Added
+
+- **schema**: suggest rule names in the lists that take them ([7ad7a52](https://github.com/rvben/rumdl/commit/7ad7a5262997dc50e5f032b82224f081ab0bb391))
+- **MD010**: name the code block language in the message ([2fef430](https://github.com/rvben/rumdl/commit/2fef430603eaba512d8f32ad56be487a547d8061))
+
+### Fixed
+
+- **MD060**: keep the indentation of a table in a list item ([45bdeb9](https://github.com/rvben/rumdl/commit/45bdeb9af4e3dd5f873d50a24ac6bbf708e7f37c))
+- **MD054**: keep a link in a heading or table when its title spans lines ([e770955](https://github.com/rvben/rumdl/commit/e770955425393c79e8d3a08b40f2d60fe729a8b0))
+- **MD054**: keep a link whose title needs its indentation ([dd9730d](https://github.com/rvben/rumdl/commit/dd9730d6e673549d04297c2d7df1b857e9cba236))
+- **config**: honour ALL in per-file-ignores ([e283f6f](https://github.com/rvben/rumdl/commit/e283f6f78e8f5866fc7225c6ecaf00760736da01))
+- **ci**: match publish output without a pipe ([8529b88](https://github.com/rvben/rumdl/commit/8529b889d543a2a45dc776c8770f9c42759e0c59))
+- read a tab after a closing fence as CommonMark does ([edba060](https://github.com/rvben/rumdl/commit/edba060636921ebc7b306a241548cb852bea15a3))
+- **MD013**: add no space between CJK characters when joining short lines ([c4aba16](https://github.com/rvben/rumdl/commit/c4aba16430be5c963089c9f9fa9cb9e51e398dc9))
+- **MD013**: keep short parentheticals inside their sentence ([22c701f](https://github.com/rvben/rumdl/commit/22c701f5123a77ab88b3a2a911393a1b358d9368))
+- **schema**: correct ranges, defaults and keyword descriptions ([6fb9a14](https://github.com/rvben/rumdl/commit/6fb9a148598ee3ac6e71f4f577e2abe521a5a459))
+- **config**: reject an `extends` that is not a string ([ced539d](https://github.com/rvben/rumdl/commit/ced539d141be22ab9151acb773db8d869ffd38b5))
+- **MD063**: keep the end of a word that starts in code or a link ([8dcb230](https://github.com/rvben/rumdl/commit/8dcb2302a00476ab3ab203abfa2035f53609def7))
+- **MD013**: keep a {{% %}} shortcode whole when splitting sentences ([3c086e9](https://github.com/rvben/rumdl/commit/3c086e99a44e5213e6c2ed9a39932a578267b059))
+- **MD063**: keep math and autolinks in a heading as written ([cfd3f32](https://github.com/rvben/rumdl/commit/cfd3f329ea40c486dfa5a4f26c235984a1a4f08d))
+- treat the body of a Hugo highlight shortcode as code ([8e98f4a](https://github.com/rvben/rumdl/commit/8e98f4afd67dac9277e9295692f1df1c4abd7a31))
+- **MD063**: keep the destination of a linked image in a heading ([6566e0a](https://github.com/rvben/rumdl/commit/6566e0a79736bf14c92d1543dff3bc6bd9045f70))
+- **MD020**: keep a # that belongs to the heading text ([44de005](https://github.com/rvben/rumdl/commit/44de00510a483bca008dd08fc47e13b68ed8c182))
+- **config**: apply inline severity overrides to lint diagnostics ([199ed3a](https://github.com/rvben/rumdl/commit/199ed3a782380a54845b69c8efdf8ccc4b59c07c))
+- **cli**: preserve explicit settings and rule examples in command output ([43ac95a](https://github.com/rvben/rumdl/commit/43ac95a9dc3f0d33e1c04a18214bbc547bfe1e01))
+- **python**: run the installed wheel binary with python -m rumdl ([5c18e28](https://github.com/rvben/rumdl/commit/5c18e282830b191c2ed56dcd8bd8a2c79fb97e99))
+- **cli**: show full rule documentation from any directory ([78f634d](https://github.com/rvben/rumdl/commit/78f634dbb5971ffa5f7694a17d65775b3463a581))
+
+### Performance
+
+- **MD013**: search a long line for a break only once ([87b7303](https://github.com/rvben/rumdl/commit/87b730324655aba8b723116c946143e877422912))
+
 ## [0.4.3](https://github.com/rvben/rumdl/compare/v0.4.2...v0.4.3) - 2026-12-20
 
 ### Added

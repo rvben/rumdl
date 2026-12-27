@@ -13,8 +13,4 @@ pub(super) struct MD004Config {
 
 impl RuleConfig for MD004Config {
     const RULE_NAME: &'static str = "MD004";
-
-    fn for_query(config: &crate::config::Config, _field: Option<&str>) -> Option<Self> {
-        Some(super::MD004UnorderedListStyle::from_document_config(config).config)
-    }
 }

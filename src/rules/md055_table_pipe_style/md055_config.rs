@@ -2,16 +2,26 @@ use crate::rule_config_serde::RuleConfig;
 use serde::ser::Serializer;
 use serde::{Deserialize, Serialize};
 
+/// The documented spellings of `style`.
+const VALID_STYLES: [&str; 5] = [
+    "consistent",
+    "leading-and-trailing",
+    "no-leading-or-trailing",
+    "leading-only",
+    "trailing-only",
+];
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, schemars::JsonSchema)]
 pub struct MD055Config {
     /// Pipe style every row must use: `consistent` (the most common style in each
     /// table), `leading-and-trailing`, `no-leading-or-trailing`, `trailing-only` or
-    /// `leading-only`. Kebab-case and snake_case are both read.
+    /// `leading-only`.
     #[serde(
         default = "default_style",
         serialize_with = "serialize_style",
         deserialize_with = "deserialize_style"
     )]
+    #[schemars(extend("enum" = VALID_STYLES))]
     pub style: String,
 }
 
@@ -38,20 +48,12 @@ where
     D: serde::Deserializer<'de>,
 {
     let s = String::deserialize(deserializer)?;
-    // Normalize both kebab-case and snake_case to snake_case, which is what
-    // the rule's match arms and determine_pipe_style() use internally.
-    let normalized = s.trim().to_ascii_lowercase().replace('-', "_");
+    // The config uses kebab-case or snake_case. The rule's match arms and
+    // determine_pipe_style() use snake_case.
+    let normalized = s.trim().to_ascii_lowercase().replace('_', "-");
 
-    let valid_styles = [
-        "consistent",
-        "leading_and_trailing",
-        "no_leading_or_trailing",
-        "leading_only",
-        "trailing_only",
-    ];
-
-    if valid_styles.contains(&normalized.as_str()) {
-        Ok(normalized)
+    if VALID_STYLES.contains(&normalized.as_str()) {
+        Ok(normalized.replace('-', "_"))
     } else {
         Err(serde::de::Error::custom(format!(
             "Invalid table pipe style: {s}. Valid options: consistent, \

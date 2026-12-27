@@ -1,6 +1,6 @@
 [package]
 name = "rumdl"
-version = "0.4.3"
+version = "0.4.4"
 edition = "2024"
 rust-version = "1.98.0"
 description = "A fast Markdown linter and formatter written in Rust"
@@ -36,6 +36,20 @@ codegen-units = 1    # One unit, so LTO sees everything. Fat LTO + 1 unit costs
                      # artifact size is worth more here than release build time;
                      # the dev profile is unaffected. Do not lower opt-level to
                      # shrink further: "s" costs 15% CPU and "z" costs 113%.
+
+# Nextest starts a fresh process for each test. Speed up repeated regex
+# compilation and Markdown parsing while keeping debug assertions enabled.
+[profile.test.package.regex-automata]
+opt-level = 2
+
+[profile.test.package.regex-syntax]
+opt-level = 2
+
+[profile.test.package.memchr]
+opt-level = 2
+
+[profile.test.package.pulldown-cmark]
+opt-level = 2
 
 # CodSpeed benchmarks (`make bench-codspeed`). Thin LTO keeps the eight bench
 # binaries buildable in CI; comparisons are between two builds of this same

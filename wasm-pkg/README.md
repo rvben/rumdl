@@ -8,67 +8,50 @@ Fast markdown linter with 60+ rules, compiled to WebAssembly.
 npm install rumdl-wasm
 ```
 
-## Quick Start
+## Quick start
+
+In a browser bundle, initialize the module once and reuse a linter across documents.
+For Node.js, [load the WebAssembly bytes from disk](#nodejs-usage).
 
 ```javascript
-import init, { lint_markdown, apply_all_fixes } from 'rumdl-wasm';
+import init, { Linter } from 'rumdl-wasm';
 
-// Initialize the WASM module
 await init();
-
-// Lint markdown content
+const linter = new Linter({});
 const content = '# Hello World\n\nSome text here...';
-const warnings = JSON.parse(lint_markdown(content));
 
-// Apply all auto-fixes
-const fixed = apply_all_fixes(content);
+const warnings = JSON.parse(linter.check(content));
+console.log(warnings.map(w => w.rule_name)); // Includes MD047
+const fixed = linter.fix(content);           // Adds the final newline
+linter.free();
 ```
 
-## API Reference
+## API reference
 
-### `init()`
+### `new Linter(options)`
 
-Initialize the WASM module. Must be called before using other functions.
+Pass `{}` for the defaults or supply [configuration](#configuration).
+Call `linter.free()` when you finish using the instance.
 
-```javascript
-await init();
-```
+### `linter.check(content, path?)`
 
-### `lint_markdown(content: string): string`
+Returns a JSON string containing an array of [warnings](#warning-format).
+An excluded path returns `"[]"`. A check failure can return an array with a
+single `{ error: string }` object. Check for that before displaying results.
 
-Lint markdown content and return warnings as JSON.
+### `linter.fix(content, path?)`
 
-```javascript
-const warnings = JSON.parse(lint_markdown(content));
-```
-
-Returns a JSON array of warnings (see Warning Format below).
-
-### `apply_all_fixes(content: string): string`
-
-Apply all available auto-fixes to the content.
-
-```javascript
-const fixed = apply_all_fixes(content);
-```
-
-Returns the fixed content string.
-
-### `apply_fix(content: string, fix_json: string): string`
-
-Apply a single fix to the content.
-
-```javascript
-const fix = JSON.stringify({ start: 0, end: 5, replacement: 'Hello' });
-const fixed = apply_fix(content, fix);
-```
+Returns the fixed Markdown string. An excluded path leaves the input unchanged.
+To apply just one finding, use the edits in that warning's `fix` object.
 
 ### `get_version(): string`
 
-Get the rumdl version.
+Once the module is initialized, read the rumdl version.
 
 ```javascript
-const version = get_version(); // e.g., "0.0.185"
+import { get_version } from 'rumdl-wasm';
+
+const version = get_version();
 ```
 
 ### `get_available_rules(): string`
@@ -76,15 +59,15 @@ const version = get_version(); // e.g., "0.0.185"
 Get list of available rules as JSON.
 
 ```javascript
+import { get_available_rules } from 'rumdl-wasm';
+
 const rules = JSON.parse(get_available_rules());
 // [{ name: "MD001", description: "Heading levels should only increment by one level at a time" }, ...]
 ```
 
 ## Configuration
 
-`lint_markdown` and `apply_all_fixes` use rumdl's defaults. For configured
-linting, create a `Linter` with an options object that mirrors the `[global]`
-section of `.rumdl.toml` plus per-rule tables:
+The options object accepts global settings and per-rule tables together.
 
 ```javascript
 import init, { Linter } from 'rumdl-wasm';
@@ -98,14 +81,16 @@ const linter = new Linter({
   MD013: { 'line-length': 100 },
 });
 
+const content = '# Guide';
 const warnings = JSON.parse(linter.check(content, 'docs/guide.md'));  // path is optional
 const fixed = linter.fix(content, 'docs/guide.md');
 
 JSON.parse(linter.get_config());           // the effective configuration
 JSON.parse(linter.get_config_warnings());  // e.g. unknown rule options
+linter.free();
 ```
 
-Passing a path lets `exclude` and `per-file-ignores` patterns apply.
+Passing a path lets `exclude` patterns apply. Configuration files can also specify `per-file-ignores`.
 
 The constructor throws when it cannot honour the options: a value of the
 wrong type, or a `flavor` rumdl does not know. Unknown rule options are not
@@ -122,9 +107,10 @@ asynchronously:
 
 ```javascript
 import init, { Linter, resolve_config_chain } from 'rumdl-wasm';
-import { readFile } from 'fs/promises';
+import { readFile } from 'node:fs/promises';
 
-await init();
+const wasm = new URL('./rumdl_lib_bg.wasm', import.meta.resolve('rumdl-wasm'));
+await init({ module_or_path: await readFile(wasm) });
 
 const root = '.rumdl.toml';
 const files = { [root]: await readFile(root, 'utf-8') };
@@ -136,7 +122,12 @@ for (;;) {
     // r.path is resolved already: relative to the declaring file's directory,
     // with `$VAR` expanded from `env` and `~/` from `home`. Store null for a
     // file that does not exist.
-    files[r.path] = await readFile(r.path, 'utf-8').catch(() => null);
+    try {
+      files[r.path] = await readFile(r.path, 'utf-8');
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw error;
+      files[r.path] = null;
+    }
   } else if (r.status === 'error') {
     throw new Error(r.message);   // parse error, missing target, cycle, ...
   } else {
@@ -151,69 +142,70 @@ const linter = Linter.from_config_files({ ...request(), 'default-flavor': 'mkdoc
 `root` may also be a `pyproject.toml` (its `[tool.rumdl]` table is used).
 `default-flavor` applies only when no file in the chain sets a flavor.
 
-## Warning Format
-
-Each warning object contains:
+## Warning format
 
 ```typescript
 interface Warning {
-  rule: string;        // Rule name (e.g., "MD001")
-  message: string;     // Warning message
-  line: number;        // 1-indexed line number
-  column: number;      // 1-indexed column number
-  end_line: number;    // 1-indexed end line
-  end_column: number;  // 1-indexed end column
-  severity: string;    // "Error" or "Warning"
-  fix?: {              // Optional auto-fix
-    start: number;     // Byte offset start
-    end: number;       // Byte offset end
-    replacement: string;
-  };
+  rule_name?: string;
+  message: string;
+  line: number;
+  column: number;
+  end_line: number;
+  end_column: number;
+  severity: 'error' | 'warning' | 'info';
+  fix?: Fix;
+}
+
+interface Fix {
+  range: { start: number; end: number };
+  replacement: string;
+  additional_edits?: Fix[];
 }
 ```
 
-## Browser Usage
+Lines and columns start at one. Fix ranges start at zero and exclude the end.
+They count Unicode code points in the original document, including a leading
+byte order mark. Use `Array.from(content)` to index by code point. JavaScript
+string indices count an emoji like 🌳 as two UTF-16 units.
 
-### ES Module
+Apply a primary edit and all its additional edits together, from the end of the
+document toward the start. Recheck after each fix to refresh the other ranges.
 
-```html
-<script type="module">
-  import init, { lint_markdown } from './rumdl_wasm.js';
+## Browser usage
 
-  async function main() {
-    await init();
-    const warnings = JSON.parse(lint_markdown('# Test'));
-    console.log(warnings);
-  }
-
-  main();
-</script>
-```
-
-### With CDN (unpkg)
+Serve the generated JavaScript and `rumdl_lib_bg.wasm` side by side.
+For a CDN import, replace the local module path with
+`https://unpkg.com/rumdl-wasm@VERSION/rumdl_lib.js` using your installed version.
 
 ```html
 <script type="module">
-  import init, { lint_markdown } from 'https://unpkg.com/rumdl-wasm/rumdl_wasm.js';
+  import init, { Linter } from './rumdl_lib.js';
 
   await init();
-  console.log(JSON.parse(lint_markdown('# Test')));
+  const linter = new Linter({});
+  console.log(JSON.parse(linter.check('# Test')));
+  linter.free();
 </script>
 ```
 
-## Node.js Usage
+## Node.js usage
+
+In an ES module, pass the binary directly to the web build's initializer.
 
 ```javascript
-import init, { lint_markdown, apply_all_fixes } from 'rumdl-wasm';
-import { readFile } from 'fs/promises';
+import init, { Linter } from 'rumdl-wasm';
+import { readFile } from 'node:fs/promises';
 
-await init();
+const wasm = new URL('./rumdl_lib_bg.wasm', import.meta.resolve('rumdl-wasm'));
+await init({ module_or_path: await readFile(wasm) });
 
-const content = await readFile('README.md', 'utf-8');
-const warnings = JSON.parse(lint_markdown(content));
-
+const content = await readFile('README.md', 'utf8');
+const linter = new Linter({});
+const warnings = JSON.parse(linter.check(content, 'README.md'));
+linter.free();
+if (warnings[0]?.error) throw new Error(warnings[0].error);
 for (const w of warnings) {
-  console.log(`${w.line}:${w.column} ${w.rule} ${w.message}`);
+  console.log(`${w.line}:${w.column} ${w.rule_name} ${w.message}`);
 }
 ```
 
@@ -230,14 +222,6 @@ export default {
 };
 ```
 
-```javascript
-// main.js
-import init, { lint_markdown } from 'rumdl-wasm';
-
-await init();
-const warnings = JSON.parse(lint_markdown(content));
-```
-
 ### Webpack 5
 
 ```javascript
@@ -251,17 +235,9 @@ module.exports = {
 
 ## TypeScript
 
-TypeScript definitions are included. The package exports all functions with proper types.
-
-```typescript
-import init, { lint_markdown, apply_all_fixes, get_version } from 'rumdl-wasm';
-
-await init();
-
-const warnings: Warning[] = JSON.parse(lint_markdown(content));
-const fixed: string = apply_all_fixes(content);
-const version: string = get_version();
-```
+The package includes declarations for the JavaScript bindings. The return
+type of `linter.check` is `string`. Use the [warning format](#warning-format)
+above for the parsed results.
 
 ## License
 

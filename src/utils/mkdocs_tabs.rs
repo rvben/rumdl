@@ -21,6 +21,15 @@ static TAB_MARKER: LazyLock<Regex> = LazyLock::new(|| {
     .unwrap()
 });
 
+/// The header PyMdown opens a tab with: a quoted label, and modifiers that start a
+/// new set of tabs (`!`) or select the tab (`+`).
+static TAB_HEADER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"^[ \t]*===(?:\+!?|!\+?)? +".*" *\r?$"#).unwrap());
+
+/// Whether PyMdown opens a content tab with a line, at whatever indent it has.
+pub(crate) fn opens_tab(line: &str) -> bool {
+    line.contains("===") && TAB_HEADER.is_match(line)
+}
+
 /// Check if a line is a tab marker
 pub fn is_tab_marker(line: &str) -> bool {
     // First check if it starts like a tab marker
@@ -125,6 +134,30 @@ mod tests {
         assert!(!is_tab_marker("== \"Not a tab\""));
         assert!(!is_tab_marker("==== \"Too many equals\""));
         assert!(!is_tab_marker("Regular text"));
+    }
+
+    #[test]
+    fn a_tab_opens_with_a_quoted_label_and_modifiers() {
+        for line in [
+            "=== \"Tab\"",
+            "===+ \"Tab\"",
+            "===! \"Tab\"",
+            "===+! \"Tab\" ",
+            "    ===!+  \"One. \"Two\"\"\r",
+        ] {
+            assert!(opens_tab(line), "{line:?}");
+        }
+        for line in [
+            "===",
+            "=== Tab",
+            "===++ \"Tab\"",
+            "===+\"Tab\"",
+            "===! \"Tab\" text",
+            "==== \"Tab\"",
+            "text === \"Tab\"",
+        ] {
+            assert!(!opens_tab(line), "{line:?}");
+        }
     }
 
     #[test]

@@ -228,6 +228,13 @@ reapplied relative to each nested configuration directory. A nested `ignores`
 list replaces that inherited list; `ignores: []` clears it without
 undoing the root's exclusions.
 
+In all of these files, a key can be a rule ID, a rule alias or a markdownlint tag
+such as `whitespace`, in any letter case. Entries apply from top to bottom, and the
+last entry for a rule replaces the ones before it. A tag takes `true`, `false`,
+`"error"` or `"warning"` for all its rules. Only a tag with a single rule, such as
+`line_length`, also takes the options of that rule. rumdl warns about a key that is
+not a rule, alias or tag, and about `extends`, which it does not apply.
+
 **Conversion Tool:**
 
 ```bash
@@ -239,6 +246,7 @@ rumdl import .markdownlint.json --output .rumdl.toml
 
 - Native: `.rumdl.toml` (TOML, with JSON schema support)
 - Python projects: `pyproject.toml` with `[tool.rumdl]` section
+- JSON: the settings of `.rumdl.toml` in a [JSON file](configuration/index.md#json-files), named with `--config`
 - Markdownlint: Automatic compatibility mode
 
 ### 5. Editor Integration
@@ -452,6 +460,10 @@ uvx rumdl check .
 
 rumdl discovers supported `.markdownlint.*` and `.markdownlint-cli2.*` files.
 The check does not edit Markdown or replace the configuration.
+
+A rule can be `true`, `false`, `"error"`, `"warning"`, or an object with options,
+`enabled` and `severity`, as in markdownlint. A value that rumdl cannot use is
+reported as a `[config warning]`, and `--deny-config-warnings` makes it fail the run.
 
 ### 3. Explain differences before suppressing them
 

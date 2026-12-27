@@ -10,12 +10,13 @@ use super::link_parser::{self, ParsedLinks};
 use super::types::{BrokenLinkInfo, LineInfo, SourceEmphasisSpan};
 use crate::config::MarkdownFlavor;
 use crate::utils::code_block_utils::{CodeBlockUtils, ParseResult};
-use crate::utils::parser_options::{MarkdownBody, rumdl_parser_options_for};
+use crate::utils::parser_options::{MarkdownBody, closing_fence_view, rumdl_parser_options_for};
 use crate::utils::shortcode_utils::{
     HighlightPair, active_highlights, likely_highlights, mask_highlight_bodies, unclosed_highlights,
 };
 use crate::utils::skip_context::ByteRange;
 use pulldown_cmark::{BrokenLink, CowStr, Event, LinkType, Parser, Tag, TagEnd};
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::ops::Range;
 
@@ -410,13 +411,47 @@ impl<'a> ParsedDocument<'a> {
         (parsed, references)
     }
 
+    // `Event::into_static` as a function item would tie `'a` to `'static`.
+    #[allow(clippy::redundant_closure_for_method_calls)]
     fn parse_pulldown_observing_refs(
         body: MarkdownBody<'a>,
+        line_offsets: &[usize],
+        observe: impl FnMut(&Event<'a>, &Range<usize>),
+        references: Option<&mut Vec<Range<usize>>>,
+    ) -> Self {
+        let options = rumdl_parser_options_for(body.text());
+        match closing_fence_view(body.text(), options) {
+            Cow::Borrowed(_) => {
+                Self::parse_view_observing_refs(body, body.source, |event| event, line_offsets, observe, references)
+            }
+            Cow::Owned(text) => Self::parse_view_observing_refs(
+                MarkdownBody {
+                    source: &format!("{}{text}", &body.source[..body.start]),
+                    ..body
+                },
+                body.source,
+                |event| event.into_static(),
+                line_offsets,
+                observe,
+                references,
+            ),
+        }
+    }
+
+    /// Parse `view`, the [`closing_fence_view`] of the body of `content`, with `own`
+    /// giving its events the lifetime of `content`.
+    fn parse_view_observing_refs<'v>(
+        view: MarkdownBody<'v>,
+        content: &'a str,
+        own: impl Fn(Event<'v>) -> Event<'a>,
         line_offsets: &[usize],
         mut observe: impl FnMut(&Event<'a>, &Range<usize>),
         references: Option<&mut Vec<Range<usize>>>,
     ) -> Self {
-        let content = body.source;
+        let body = MarkdownBody {
+            source: content,
+            ..view
+        };
         let options = rumdl_parser_options_for(body.text());
         let mut events = Vec::new();
 
@@ -429,7 +464,7 @@ impl<'a> ParsedDocument<'a> {
         let mut has_math = false;
         let mut text_start_lines = (body.text().contains("]:") && body.text().contains('|')).then(Vec::new);
         let parser = Parser::new_with_broken_link_callback(
-            body.text(),
+            view.text(),
             options,
             Some(|link: BrokenLink<'_>| {
                 let span = body.source_range(link.span);
@@ -460,7 +495,10 @@ impl<'a> ParsedDocument<'a> {
         let events_in_source = parser
             .into_offset_iter()
             .map(|(event, range)| (event, body.source_range(range)));
-        let document_events = body.metadata_events().chain(events_in_source);
+        let document_events = view
+            .metadata_events()
+            .chain(events_in_source)
+            .map(|(event, range)| (own(event), range));
         let mut parser = document_events.inspect(|(event, range)| {
             if let Some(event) = LineEvent::from_event(event, range) {
                 pending_lines.push(event);

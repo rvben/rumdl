@@ -1265,3 +1265,56 @@ fn a_title_with_lines_and_code_is_not_rewritten() {
         );
     }
 }
+
+/// A hard-wrapped line starting with an issue reference or a hashtag continues
+/// its paragraph. A heading may interrupt a paragraph, so adding a space would
+/// split it and hand the rest to the heading rules.
+#[test]
+fn a_paragraph_line_starting_with_a_hash_stays_in_its_paragraph() {
+    for source in [
+        "# Release notes\n\nThis release fixes the crash reported in\n#123 and the leak from #124.\n",
+        "# Notes\n\nSee the discussion in\n#todo-list later.\n",
+        "# Notes\n\n- An item whose text wraps\n  #onto-a-tag here.\n",
+    ] {
+        assert_eq!(stable(source, &[]), source);
+    }
+    // Control: a malformed heading that starts its own block is still fixed.
+    assert_eq!(
+        stable("# Release notes\n\nText.\n\n#Changes\n", &[]),
+        "# Release notes\n\nText.\n\n## Changes\n"
+    );
+}
+
+/// The body of an HTML block opened on a list item's marker line is raw HTML: a
+/// `#` line in it is text, not a heading, and a list-like line opens no list.
+#[test]
+fn an_html_block_opened_on_a_marker_line_keeps_its_body() {
+    for source in [
+        "# Doc\n\n1. <div>\n   # gamma\n   </div>\n",
+        "# Doc\n\n- <div>\n  # gamma\n  </div>\n",
+        "# Doc\n\n- <div>\n  - not an item\n  #tag\n  </div>\n\nText.\n",
+    ] {
+        assert_eq!(stable(source, &[]), source);
+        for rule in ["MD018", "MD022", "MD025", "MD032"] {
+            assert_eq!(warnings(source, rule), 0, "{rule} in {source:?}");
+        }
+    }
+}
+
+/// The spaces after a nested marker on one line (`- -  foo`) set the column the
+/// inner item's content starts at, so a code block indented under it keeps its
+/// text only while they stay.
+#[test]
+fn the_spaces_after_a_nested_marker_keep_the_code_below_it() {
+    for source in [
+        "# T\n\n- -  foo\n\n         code\n",
+        "# T\n\n> - -  foo\n>\n>          code\n",
+    ] {
+        assert_eq!(stable(source, &[]), source);
+    }
+    // MD030 moves the content and the lines below it together.
+    assert_eq!(
+        stable("# T\n\n1. -  foo\n\n          code\n", &[]),
+        "# T\n\n1. - foo\n\n         code\n"
+    );
+}

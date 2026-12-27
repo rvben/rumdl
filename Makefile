@@ -1,5 +1,11 @@
 .PHONY: build test clean fmt check doc doc-check dev-install setup-mise dev-setup dev-verify build-static-linux-x64 build-static-linux-arm64 build-static-all docker-binaries docker-binaries-release docker-binfmt docker-builder docker-build docker-verify docker-push schema check-schema sync-code-block-tools check-code-block-tools test-code-block-tools check-versions benchmark benchmark-run benchmark-chart bench-codspeed bench-codspeed-build bench-codspeed-run lint-actions lint-actions-all fuzz fuzz-long fuzz-reflow fuzz-sentence-layout fuzz-seed-corpus reflow-sweep check-links docs-check docs-sanitize docs-sanitize-test docs-sitemap docs-sitemap-test docs-benchmark-test docs-playground docs-smoke docs-descriptions docs-discoverability docs-analytics docs-search-test docs-site sync-rule-docs check-rule-docs test-release-scripts test-dependency-scripts release-patch release-minor release-major test-idempotency test-doc test-doc-completeness fuzz-all check-fuzz audit msrv-check smoke-wasi parity
 
+# Local builds and test suites run one at a time across all checkouts, on half
+# the CPUs; scripts/heavy_job.py explains how. CI runners are not shared, so
+# there, and where Python is missing, the commands run directly.
+HEAVY := $(if $(CI),,$(if $(shell command -v python3 2>/dev/null),python3 scripts/heavy_job.py))
+HEAVY_TESTS := $(if $(HEAVY),$(HEAVY) --tests)
+
 # Development environment setup
 setup-mise:
 	@echo "Checking if mise is installed..."
@@ -35,7 +41,7 @@ dev-verify:
 	@echo "===================="
 
 build:
-	cargo build --release
+	$(HEAVY) cargo build --release
 
 # Build the CLI for WASI (wasm32-wasip1-threads). The `wasi` feature drops the
 # native LSP/tokio/jemalloc stack. Run in CI so wasm support can't silently regress.
@@ -49,6 +55,14 @@ build-wasi:
 build-wasm:
 	rustup target add wasm32-unknown-unknown 2>/dev/null || true
 	wasm-pack build --target web --no-default-features --features wasm
+
+# Exercise the npm/browser API against the generated JavaScript and WebAssembly.
+.PHONY: test-wasm-package test-wasm-performance
+test-wasm-package: build-wasm
+	node --test scripts/wasm_package_test.mjs
+
+test-wasm-performance: build-wasm
+	RUMDL_WASM_PERF=1 node --test scripts/wasm_package_test.mjs
 
 # Run the wasm binding host tests (native target, `wasm` feature). These exercise
 # the JS-facing column/offset conversion and config parsing in src/wasm.rs, which
@@ -267,22 +281,26 @@ report-deps-tooling:
 	if [ $$status -gt 1 ]; then echo "Report incomplete: upd exited with status $$status."; exit $$status; fi
 
 test:
-	cargo nextest run --profile dev
+	$(HEAVY_TESTS) cargo nextest run --profile dev
 
 test-quick:
-	cargo nextest run --profile quick
+	$(HEAVY_TESTS) cargo nextest run --profile quick
 
 test-prek:
-	cargo nextest run --profile prek
+	$(HEAVY_TESTS) cargo nextest run --profile prek
 
 test-smoke:
-	cargo nextest run --profile smoke
+	$(HEAVY_TESTS) cargo nextest run --profile smoke
 
 test-push:
 	@echo "Running CI test suite (excludes performance tests)..."
-	cargo nextest archive --archive-file /tmp/rumdl-nextest-archive.tar.zst --profile ci
-	cargo nextest run --archive-file /tmp/rumdl-nextest-archive.tar.zst --profile ci
-	@rm -f /tmp/rumdl-nextest-archive.tar.zst
+	$(HEAVY_TESTS) sh -ec '\
+		dir=$$(mktemp -d "$${TMPDIR:-/tmp}/rumdl-nextest.XXXXXX"); \
+		trap "rm -rf \"$$dir\"" EXIT; \
+		trap "exit 130" INT; \
+		trap "exit 143" TERM; \
+		cargo nextest archive --archive-file "$$dir/tests.tar.zst" --profile ci; \
+		cargo nextest run --archive-file "$$dir/tests.tar.zst" --profile ci'
 
 # CI partitions the same selection across runners. Local and release
 # invocations without a partition run the entire selection.
@@ -290,7 +308,7 @@ CI_PARTITION_ARG = $(if $(CI_PARTITION),--partition $(CI_PARTITION))
 
 .PHONY: test-ci
 test-ci:
-	cargo nextest run --profile ci $(CI_PARTITION_ARG)
+	$(HEAVY_TESTS) cargo nextest run --profile ci $(CI_PARTITION_ARG)
 
 .PHONY: check-test-selection
 check-test-selection:
@@ -301,21 +319,21 @@ check-test-selection:
 # gate; without this they compile-rot silently (the crate has runnable `///`
 # examples with assertions).
 test-doc:
-	cargo test --doc
+	$(HEAVY_TESTS) cargo test --doc
 
 .PHONY: test-ci-no-fail-fast
 test-ci-no-fail-fast:
-	cargo nextest run --profile ci --no-fail-fast $(CI_PARTITION_ARG)
+	$(HEAVY_TESTS) cargo nextest run --profile ci --no-fail-fast $(CI_PARTITION_ARG)
 
 test-performance:
 	@echo "Running performance tests (this may take a few minutes)..."
 	@echo "Tests run serially to reduce noise - be patient!"
-	cargo nextest run --profile performance
+	$(HEAVY) cargo nextest run --profile performance
 
 test-complexity:
 	@echo "Running O(n²) complexity regression tests..."
 	@echo "These tests verify all rules maintain linear O(n) complexity."
-	cargo nextest run --profile performance -E 'test(linear_complexity)'
+	$(HEAVY) cargo nextest run --profile performance -E 'test(linear_complexity)'
 
 # Build and run the criterion benches through CodSpeed. Inside the CodSpeed
 # GitHub Action this produces instruction-count measurements; run locally it
@@ -332,7 +350,7 @@ bench-codspeed-run:
 # This is on-demand because 2000 cases per rule is slow.
 test-idempotency:
 	@echo "Running idempotency property tests (2000 cases each, may take several minutes)..."
-	PROPTEST_CASES=2000 cargo nextest run \
+	PROPTEST_CASES=2000 $(HEAVY_TESTS) cargo nextest run \
 		--test lib \
 		--run-ignored all \
 		-E 'test(/rules::(formatter_proptest|idempotency_pipeline|idempotency_corpus)::/)'
@@ -386,7 +404,7 @@ reflow-sweep:
 	RUMDL_REFLOW_SWEEP_PATHS="$(REFLOW_SWEEP_PATHS)" \
 	RUMDL_REFLOW_SWEEP_OUT="$(abspath $(REFLOW_SWEEP_OUT))" \
 	RUMDL_REFLOW_SWEEP_BIN="$(if $(REFLOW_SWEEP_BIN),$(abspath $(REFLOW_SWEEP_BIN)))" \
-	cargo nextest run --profile dev --run-ignored only -E 'test(reflow_sweep)' --no-capture
+	$(HEAVY_TESTS) cargo nextest run --profile dev --run-ignored only -E 'test(reflow_sweep)' --no-capture
 
 # Fuzz every target for a bounded time. Used by the scheduled fuzz workflow so
 # the fix/lint/config/context paths get adversarial coverage on a cadence, not
@@ -499,7 +517,7 @@ clean:
 
 fmt:
 	cargo fmt
-	cargo clippy --fix --allow-dirty --allow-staged -- -D clippy::uninlined_format_args
+	$(HEAVY) cargo clippy --fix --allow-dirty --allow-staged -- -D clippy::uninlined_format_args
 	cargo fix --allow-dirty --allow-staged
 
 # Verify Rust sources are rustfmt-clean (no changes applied). Run in CI so an
@@ -516,15 +534,15 @@ lint-actions-all:
 	uvx zizmor .github/workflows/
 
 lint:
-	cargo clippy --workspace --lib --bins --tests -- -D warnings -D clippy::uninlined_format_args
+	$(HEAVY) cargo clippy --workspace --lib --bins --tests -- -D warnings -D clippy::uninlined_format_args
 	$(MAKE) lint-actions
 
 lint-all:
-	cargo clippy --all-targets --all-features -- -D warnings -D clippy::uninlined_format_args
+	$(HEAVY) cargo clippy --all-targets --all-features -- -D warnings -D clippy::uninlined_format_args
 	$(MAKE) lint-actions
 
 check:
-	cargo check --all-targets --all-features
+	$(HEAVY) cargo check --all-targets --all-features
 
 # Generate JSON schema for rumdl.toml
 schema:
@@ -546,7 +564,7 @@ check-code-block-tools:
 # skips when its tool is absent unless RUMDL_REQUIRE_CODE_BLOCK_TOOLS requires it.
 # CI lists its provisioned tools; optional tools still skip.
 test-code-block-tools:
-	cargo nextest run --locked --profile ci --test lib --no-tests fail -E 'test(code_block_tools_execution)'
+	$(HEAVY_TESTS) cargo nextest run --locked --profile ci --test lib --no-tests fail -E 'test(code_block_tools_execution)'
 
 # Verify version references in vership-tracked files are in sync with Cargo.toml.
 # Guards against vership's text-mode version_files silently no-op'ing when the
@@ -586,20 +604,21 @@ test-release-scripts:
 	python3 scripts/schemastore_pr_test.py
 	python3 scripts/release_assets_test.py
 	python3 scripts/artifact_sizes_test.py
+	python3 scripts/heavy_job_test.py
 
 test-dependency-scripts:
 	python3 scripts/deps_branch_test.py
 
 doc:
-	cargo doc --no-deps
+	$(HEAVY) cargo doc --no-deps
 
 # Deny every rustdoc warning in two builds: the published docs (default
 # features, where a public item linking to a private one renders a dead link)
 # and the contributor docs (all features and private items), so no doc link,
 # public or internal, rots silently.
 doc-check:
-	RUSTDOCFLAGS="-D warnings" cargo doc --no-deps
-	RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features --document-private-items
+	RUSTDOCFLAGS="-D warnings" $(HEAVY) cargo doc --no-deps
+	RUSTDOCFLAGS="-D warnings" $(HEAVY) cargo doc --no-deps --all-features --document-private-items
 
 dev-install:
 	maturin develop --release
@@ -615,19 +634,22 @@ benchmark-chart:
 	@echo "Generating benchmark chart..."
 	@uv run --with matplotlib python3 scripts/generate_benchmark_chart.py
 
-# The real lychee binary, not mise's shim: the link check runs lychee inside an
-# untrusted snapshot of the repository, where the shim refuses to read the
-# snapshot's .mise.toml.
-LYCHEE := $(shell mise which lychee 2>/dev/null || command -v lychee 2>/dev/null || echo "mise exec -- lychee")
-
-.PHONY: setup-link-check check-links-external test-link-check
+.PHONY: setup-link-check resolve-lychee check-links-external test-link-check
 setup-link-check:
 	./scripts/mise-install.sh rust python cargo:lychee
 
-check-links:
+# Share one lookup across link checks without probing mise on every Make run.
+# The shim refuses to read .mise.toml inside an untrusted Git snapshot,
+# so resolve the real binary before running the checker there.
+resolve-lychee:
+ifneq ($(origin LYCHEE),command line)
+	$(eval LYCHEE := $$(shell mise which lychee 2>/dev/null || command -v lychee 2>/dev/null || echo "mise exec -- lychee"))
+endif
+
+check-links: resolve-lychee
 	python3 scripts/check_links.py push $(LYCHEE)
 
-check-links-external:
+check-links-external: resolve-lychee
 	python3 scripts/check_links.py external $(LYCHEE)
 
 test-link-check:
@@ -637,7 +659,7 @@ test-link-check:
 # harness, so the module is selected by name filter rather than by --test.
 # `make test` covers this too; this target runs it alone with output shown.
 test-doc-completeness:
-	cargo test --test lib config::config_documentation_completeness -- --nocapture
+	$(HEAVY_TESTS) cargo test --test lib config::config_documentation_completeness -- --nocapture
 
 # Assert the `docs/` tree is fmt-clean with the current rumdl code.
 # Catches cases where someone hand-edits a docs file without running fmt,
@@ -655,10 +677,17 @@ docs-check:
 # wasm package (build-wasm) and the editor bundle compiled against its JS glue,
 # which must come from the same build as the wasm. The playground therefore
 # runs the same rumdl as the docs around it. Run after `zensical build`.
-docs-playground: build-wasm
+docs-playground: build-wasm playground-deps
 	@test -d site || { echo "site/ not found; run 'zensical build' first"; exit 1; }
-	cd web/playground && npm ci && npm run build
+	cd web/playground && npm run build
 	cp pkg/rumdl_lib_bg.wasm site/javascripts/rumdl_lib_bg.wasm
+
+.PHONY: playground-deps test-playground
+playground-deps:
+	cd web/playground && npm ci
+
+test-playground: playground-deps
+	cd web/playground && ./node_modules/.bin/playwright-core install --only-shell --no-remove chromium && npm test
 
 docs-smoke:
 	@test -d site || { echo "site/ not found; run 'zensical build' first"; exit 1; }
@@ -724,7 +753,7 @@ docs-site:
 	zensical build --clean
 	$(MAKE) docs-sanitize
 	$(MAKE) docs-sitemap
-	$(MAKE) docs-playground
+	$(MAKE) docs-playground test-playground
 	$(MAKE) docs-smoke
 	$(MAKE) docs-descriptions
 	$(MAKE) docs-discoverability

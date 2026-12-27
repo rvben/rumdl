@@ -62,6 +62,65 @@ fn test_full_output_format_alias() {
 }
 
 #[test]
+fn full_output_aligns_carets_to_display_cells_but_reports_character_columns() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("doc.md");
+    fs::write(&path, "中文   \nCafe\u{301}   \na\tb   \n").unwrap();
+
+    let mut cmd = cargo_bin_cmd!("rumdl");
+    cmd.args([
+        "check",
+        "--isolated",
+        "--no-cache",
+        "--enable",
+        "MD009",
+        "--output-format",
+        "full",
+    ])
+    .arg(&path);
+    cmd.assert()
+        .code(1)
+        .stdout(predicate::str::contains("doc.md:1:3\n"))
+        .stdout(predicate::str::contains(" 1 | 中文   \n   |     ^^^\n"))
+        .stdout(predicate::str::contains("doc.md:2:6\n"))
+        .stdout(predicate::str::contains(" 2 | Cafe\u{301}   \n   |     ^^^\n"))
+        .stdout(predicate::str::contains("doc.md:3:4\n"))
+        .stdout(predicate::str::contains(" 3 | a   b   \n   |      ^^^\n"));
+}
+
+#[test]
+fn full_output_underlines_only_the_visible_part_of_a_link() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("doc.md");
+    fs::write(
+        &path,
+        "Test [hello\nworld of examples]()\n\nText [中文]() and [test]()\n",
+    )
+    .unwrap();
+
+    let mut cmd = cargo_bin_cmd!("rumdl");
+    cmd.args([
+        "check",
+        "--isolated",
+        "--no-cache",
+        "--enable",
+        "MD042",
+        "--output-format",
+        "full",
+    ])
+    .arg(&path);
+    cmd.assert()
+        .code(1)
+        .stdout(predicate::str::contains(" 1 | Test [hello\n   |      ^^^^^^\n"))
+        .stdout(predicate::str::contains(
+            " 4 | Text [中文]() and [test]()\n   |      ^^^^^^^^\n",
+        ))
+        .stdout(predicate::str::contains(
+            " 4 | Text [中文]() and [test]()\n   |                   ^^^^^^^^\n",
+        ));
+}
+
+#[test]
 fn test_concise_output_format() {
     let (_temp_dir, test_file) = create_test_file();
 
@@ -174,6 +233,27 @@ fn test_gitlab_output_format() {
     assert!(stdout.starts_with('['));
     assert!(stdout.contains(r#""check_name": "MD022""#));
     assert!(stdout.contains(r#""check_name": "MD009""#));
+}
+
+#[test]
+fn test_gitlab_fingerprints_are_unique() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let file = temp_dir.path().join("test.md");
+    // The heading lacks the blank line above it and the one below it.
+    std::fs::write(&file, "# Title\n\ntext\n## Section\ntext\n").unwrap();
+
+    let mut cmd = cargo_bin_cmd!("rumdl");
+    cmd.args(["check", "--no-config", "--no-cache", "--output-format", "gitlab"])
+        .arg(&file);
+    let output = cmd.assert().failure().get_output().stdout.clone();
+    let issues: Vec<serde_json::Value> = serde_json::from_slice(&output).unwrap();
+    let fingerprints: std::collections::HashSet<&str> = issues
+        .iter()
+        .map(|issue| issue["fingerprint"].as_str().unwrap())
+        .collect();
+
+    assert_eq!(issues.len(), 2, "{issues:?}");
+    assert_eq!(fingerprints.len(), issues.len(), "{issues:?}");
 }
 
 #[test]

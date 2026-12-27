@@ -25,7 +25,7 @@
 use crate::rule::{Fix, FixCapability, LintError, LintResult, LintWarning, Rule, RuleCategory, Severity};
 use crate::rules::md066_footnote_validation::{FOOTNOTE_DEF_PATTERN, footnote_def_position, strip_blockquote_prefix};
 use crate::utils::fix_utils::{apply_warning_fixes, filter_warnings_by_inline_config};
-use pulldown_cmark::{Event, Parser, Tag};
+use pulldown_cmark::{Event, Tag};
 use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Default, Clone)]
@@ -229,7 +229,7 @@ fn reordering_fix(
     let mut parsed = HashMap::new();
     let options = crate::utils::parser_options::rumdl_parser_options_for(ctx.content);
     let input = ctx.parser_input();
-    for (event, range) in Parser::new_ext(input, options).into_offset_iter() {
+    for (event, range) in crate::utils::parser_options::document_events(input, options) {
         match event {
             Event::Start(tag) => {
                 if let Tag::FootnoteDefinition(id) = &tag {

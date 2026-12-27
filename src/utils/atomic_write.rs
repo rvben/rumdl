@@ -143,6 +143,19 @@ fn create_temp(
     ))
 }
 
+/// Create the file at `path` for writing, never through a symlink found there.
+///
+/// Whatever holds the name is removed first (the link itself, not its target)
+/// and the file is then created exclusively. For temporary files with
+/// predictable names in a directory whose contents may come from someone else.
+pub fn create_unlinked(path: &Path) -> io::Result<fs::File> {
+    match fs::remove_file(path) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    fs::OpenOptions::new().write(true).create_new(true).open(path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

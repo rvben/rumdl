@@ -7,7 +7,7 @@ use std::fmt;
 /// This type enforces that constraint at both compile time (after construction) and runtime
 /// (during config deserialization).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, schemars::JsonSchema)]
-pub struct HeadingLevel(u8);
+pub struct HeadingLevel(#[schemars(range(min = 1, max = 6))] u8);
 
 impl HeadingLevel {
     /// Create a new heading level, validating it's in the range 1-6.

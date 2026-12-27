@@ -758,7 +758,35 @@ impl MD046CodeBlockStyle {
         (misplaced_dedent, contains_fences)
     }
 
-    fn check_unclosed_code_blocks(&self, ctx: &crate::lint_context::LintContext) -> Vec<LintWarning> {
+    fn check_unclosed_code_blocks(&self, source: &crate::lint_context::LintContext) -> Vec<LintWarning> {
+        if !source
+            .code_block_details
+            .iter()
+            .any(|d| d.is_fenced && !d.closed && d.end == source.content.len())
+        {
+            return Vec::new();
+        }
+
+        // CommonMark also ends lines at a lone CR. Give the fence and its
+        // containers the same line boundaries, retaining every byte offset
+        // so diagnostics and edits still address the original document.
+        let mut text = std::borrow::Cow::Borrowed(source.content);
+        for (i, _) in source.content.match_indices('\r') {
+            if !source.content[i + 1..].starts_with('\n') {
+                text.to_mut().replace_range(i..=i, "\n");
+            }
+        }
+        let normalized;
+        let ctx = if let std::borrow::Cow::Owned(ref text) = text {
+            normalized = crate::lint_context::LintContext::new(
+                text,
+                source.flavor,
+                source.source_file().map(std::path::Path::to_path_buf),
+            );
+            &normalized
+        } else {
+            source
+        };
         let mut warnings = Vec::new();
         let lines = ctx.raw_lines();
         let ambiguity_limit = crate::rules::code_fence_utils::fence_ambiguity_limit(ctx);
@@ -793,7 +821,7 @@ impl MD046CodeBlockStyle {
             }
 
             // Only check blocks that extend to EOF
-            if detail.end != ctx.content.len() {
+            if detail.closed || detail.end != ctx.content.len() {
                 continue;
             }
 
@@ -847,7 +875,9 @@ impl MD046CodeBlockStyle {
                     continue;
                 }
 
-                let (start_line, start_col, end_line, end_col) = calculate_line_range(opening_line_idx + 1, line);
+                let line_start = ctx.line_offsets[opening_line_idx];
+                let (start_line, start_col) = source.offset_to_line_col(line_start);
+                let (end_line, end_col) = source.offset_to_line_col(line_start + line.trim_end().len());
 
                 warnings.push(LintWarning {
                     rule_name: Some(self.name().to_string()),
@@ -857,15 +887,15 @@ impl MD046CodeBlockStyle {
                     end_column: end_col,
                     message: format!("Code block opened with '{fence_marker}' but never closed"),
                     severity: Severity::Warning,
-                    fix: Some(Fix::new(ctx.content.len()..ctx.content.len(), {
+                    fix: Some(Fix::new(source.content.len()..source.content.len(), {
                         // Replace a list marker with equal-width indentation;
                         // retain quote markers and the opener's indentation.
                         let prefix: String = line[..fence_pos]
                             .chars()
                             .map(|ch| if ch == '>' || ch.is_whitespace() { ch } else { ' ' })
                             .collect();
-                        let newline = crate::utils::detect_line_ending(ctx.content);
-                        if ctx.content.ends_with('\n') {
+                        let newline = crate::utils::detect_line_ending(source.content);
+                        if source.content.ends_with(['\n', '\r']) {
                             format!("{prefix}{fence_marker}{newline}")
                         } else {
                             format!("{newline}{prefix}{fence_marker}")
@@ -1201,14 +1231,6 @@ impl MD046CodeBlockStyle {
 
         for (i, _) in lines.iter().enumerate() {
             let in_container = ictx.in_comment_or_html.get(i).copied().unwrap_or(false);
-
-            // Lines inside Azure DevOps colon code fences are verbatim content.
-            // Any fence markers they contain are not real block delimiters and
-            // must not influence the fenced/indented style tally.
-            if ctx.flavor.supports_colon_code_fences() && ctx.lines.get(i).is_some_and(|l| l.in_code_block) {
-                prev_block = None;
-                continue;
-            }
 
             // Lines inside MyST colon directives are structural containers, not code blocks.
             if ctx.flavor.supports_myst_directives() && ctx.lines.get(i).is_some_and(|l| l.in_myst_directive) {
@@ -1866,18 +1888,21 @@ impl MD046CodeBlockStyle {
         }
 
         if converted_fenced_to_indented {
-            let reparsed_block_count =
-                if ctx.flavor == crate::config::MarkdownFlavor::Obsidian && content.contains("%%") {
-                    // Compare visible blocks on both sides. A hidden fence can
-                    // change which blocks the plain Markdown parser recognizes.
-                    crate::lint_context::LintContext::new(&result, ctx.flavor, None)
-                        .code_block_details
-                        .len()
-                } else {
-                    crate::utils::CodeBlockUtils::detect_code_blocks_and_spans(&result)
-                        .code_block_details
-                        .len()
-                };
+            let reparsed_block_count = if (ctx.flavor == crate::config::MarkdownFlavor::Obsidian
+                && content.contains("%%"))
+                || !ctx.colon_fence_details().is_empty()
+            {
+                // Compare visible blocks on both sides. A hidden fence can
+                // change which blocks the plain Markdown parser recognizes,
+                // and that parser reads blocks in a colon fence's body.
+                crate::lint_context::LintContext::new(&result, ctx.flavor, None)
+                    .code_block_details
+                    .len()
+            } else {
+                crate::utils::CodeBlockUtils::detect_code_blocks_and_spans(&result)
+                    .code_block_details
+                    .len()
+            };
             if reparsed_block_count != ctx.code_block_details.len() {
                 // A fenced block can interrupt structures that an indented
                 // block cannot. In consistent mode, fenced is the only
@@ -2110,6 +2135,69 @@ mod tests {
                 assert!(rule.check(&fixed_ctx).unwrap().is_empty(), "{expected:?}");
                 assert_eq!(rule.fix(&fixed_ctx).unwrap(), expected);
             }
+        }
+    }
+
+    #[test]
+    fn a_lone_cr_separates_a_fence_from_the_preceding_text() {
+        let rule = MD046CodeBlockStyle::new(CodeBlockStyle::Fenced);
+        for (content, suffix) in [
+            ("- a\r~~~\n~~~", ""),
+            ("- a\r~~~\r~~~", ""),
+            ("- > ~~~\n  > ~~~", ""),
+            ("> x\r- > ~~~\n  > ~~~", ""),
+            ("text\r-   ~~~\n    ~~~", ""),
+            ("g>\r~~~", "\n~~~"),
+            ("é>\r```rust\rbody", "\n```"),
+            ("text\r> ~~~~\r> code", "\n> ~~~~"),
+            ("text\r~~~\rbody\r~~~", ""),
+            ("text\r~~~\rbody\r~~~\n", ""),
+            ("text\r~~~\rbody\r\n~~~\r\n", ""),
+        ] {
+            let ctx = LintContext::new(content, crate::config::MarkdownFlavor::Standard, None);
+            let warnings = rule.check(&ctx).unwrap();
+            let expected = format!("{content}{suffix}");
+            assert_eq!(warnings.len(), usize::from(!suffix.is_empty()), "{content:?}");
+            if let Some(warning) = warnings.first() {
+                let start = content.find('\r').unwrap() + 1;
+                let end = start + content[start..].find('\r').unwrap_or(content.len() - start);
+                assert_eq!(
+                    (warning.line, warning.column),
+                    (1, content[..start].chars().count() + 1)
+                );
+                assert_eq!(
+                    (warning.end_line, warning.end_column),
+                    (1, content[..end].chars().count() + 1)
+                );
+            }
+            assert_eq!(rule.fix(&ctx).unwrap(), expected, "{content:?}");
+            assert_eq!(
+                crate::utils::fix_utils::apply_warning_fixes(content, &warnings).unwrap(),
+                expected
+            );
+            let repaired = LintContext::new(&expected, crate::config::MarkdownFlavor::Standard, None);
+            assert!(rule.check(&repaired).unwrap().is_empty(), "{expected:?}");
+            assert_eq!(rule.fix(&repaired).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn a_final_carriage_return_already_ends_the_code_line() {
+        let rule = MD046CodeBlockStyle::new(CodeBlockStyle::Fenced);
+        for (content, expected) in [
+            ("~~~\r\nbody\r", "~~~\r\nbody\r~~~\r\n"),
+            ("~~~\rbody\r", "~~~\rbody\r~~~\n"),
+        ] {
+            let ctx = LintContext::new(content, crate::config::MarkdownFlavor::Standard, None);
+            let warnings = rule.check(&ctx).unwrap();
+            assert_eq!(warnings.len(), 1);
+            assert_eq!(rule.fix(&ctx).unwrap(), expected);
+            assert_eq!(
+                crate::utils::fix_utils::apply_warning_fixes(content, &warnings).unwrap(),
+                expected
+            );
+            let repaired = LintContext::new(expected, crate::config::MarkdownFlavor::Standard, None);
+            assert!(rule.check(&repaired).unwrap().is_empty());
         }
     }
 

@@ -35,7 +35,7 @@ where
     D: serde::Deserializer<'de>,
 {
     let s = String::deserialize(deserializer)?;
-    Ok(EmphasisStyle::from(s.as_str()))
+    s.parse().map_err(serde::de::Error::custom)
 }
 
 impl RuleConfig for MD049Config {

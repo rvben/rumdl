@@ -235,6 +235,61 @@ async fn test_valid_inline_config_is_not_a_diagnostic() {
     );
 }
 
+/// An inline option is read together with what the project's config sets for the
+/// rule: an indent is fine by itself, and does nothing next to that style.
+#[tokio::test]
+async fn test_inline_option_that_the_config_defeats_is_a_diagnostic() {
+    let uri = Url::parse("file:///test.md").unwrap();
+    let text = "# Title\n\n<!-- rumdl-configure-file { \"MD007\": { \"indent\": 4 } } -->\n";
+    let inline = async |style: Option<&str>| {
+        let server = create_test_server();
+        if let Some(style) = style {
+            server.rumdl_config.write().await.rules.insert(
+                "MD007".to_string(),
+                crate::config::RuleConfig {
+                    severity: None,
+                    values: [("style".to_string(), toml::Value::from(style))].into(),
+                },
+            );
+        }
+        let mut diagnostics = server.lint_document(&uri, text, false).await.unwrap();
+        diagnostics.retain(|d| d.code == Some(NumberOrString::String("inline-config".to_string())));
+        diagnostics
+    };
+
+    let told = inline(Some("text-aligned")).await;
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(told[0].message.contains("'indent' has no effect"), "{told:?}");
+    assert_eq!(told[0].range.start, Position { line: 2, character: 0 });
+    assert_eq!(inline(None).await, []);
+}
+
+/// Linting goes on while the client leaves what it was told about the
+/// configuration unread.
+#[tokio::test]
+async fn test_linting_does_not_wait_for_the_clients_log() {
+    let (service, _unread) = LspService::new(|client| RumdlLanguageServer::new(client, None));
+    let server = service.inner();
+    let settings = serde_json::json!({
+        "settings": {
+            "MD003": { "style": "hunter1" },
+            "MD004": { "style": "hunter2" },
+            "MD035": { "severity": "hunter3" }
+        }
+    });
+    *server.config.write().await = serde_json::from_value(settings).unwrap();
+    let uri = Url::parse("file:///test.md").unwrap();
+
+    let lint = server.lint_document(&uri, "#Title\n", false);
+    let diagnostics = tokio::time::timeout(std::time::Duration::from_secs(20), lint)
+        .await
+        .expect("linting should not wait for the client")
+        .unwrap();
+
+    assert!(!diagnostics.is_empty());
+    assert_eq!(server.config_resolver.problems.recorded().len(), 3);
+}
+
 /// Configuration decides the rule set, and an inline enable cannot bring back a
 /// rule it disabled. The server reports that no-op the way the CLI does.
 #[tokio::test]
@@ -664,6 +719,51 @@ async fn test_get_code_actions_outside_range() {
         !fix_all_actions.is_empty(),
         "fixAll is document-wide and should appear regardless of requested range"
     );
+}
+
+#[tokio::test]
+async fn quick_fixes_respect_the_exclusive_end_of_a_line_selection() {
+    let server = create_test_server();
+    let uri = Url::parse("untitled:selection.md").unwrap();
+    let text = "# Title\n\nTabbed\ttext\n";
+    for (start, end, expect_quick_fix) in [
+        (Position::new(0, 0), Position::new(2, 1), true),
+        (Position::new(2, 0), Position::new(2, 0), true),
+        (Position::new(0, 0), Position::new(2, 0), false),
+    ] {
+        let actions = server
+            .get_code_actions(&uri, text, Range::new(start, end))
+            .await
+            .unwrap();
+        assert!(
+            actions
+                .iter()
+                .any(|action| action.kind == Some(CodeActionKind::new("source.fixAll.rumdl")))
+        );
+        assert_eq!(
+            actions
+                .iter()
+                .any(|action| action.kind == Some(CodeActionKind::QUICKFIX)),
+            expect_quick_fix,
+            "selection from {start:?} to {end:?}"
+        );
+    }
+}
+
+/// MD012's range ends at the start of the paragraph after the excess blanks.
+#[tokio::test]
+async fn quick_fixes_respect_the_exclusive_end_of_a_warning() {
+    let server = create_test_server();
+    let uri = Url::parse("untitled:excess-blanks.md").unwrap();
+    let text = "# Title\n\n\n\nAfter\n";
+    for (line, expected) in [(2, true), (3, true), (4, false)] {
+        let cursor = Position::new(line, 0);
+        let actions = server
+            .requested_code_actions(&uri, text, Range::new(cursor, cursor), &[CodeActionKind::QUICKFIX])
+            .await
+            .unwrap();
+        assert_eq!(!actions.is_empty(), expected, "cursor on line {line}: {actions:?}");
+    }
 }
 
 #[tokio::test]
@@ -2320,7 +2420,7 @@ fn test_lsp_toml_config_parity_generic() {
     }
 }
 
-/// Test apply_rule_config_if_absent preserves all existing config
+/// Under `filesystemFirst`, the config keeps the severity and the options it has.
 #[test]
 fn test_lsp_config_if_absent_preserves_existing() {
     use crate::config::RuleConfig;
@@ -2339,11 +2439,12 @@ fn test_lsp_config_if_absent_preserves_existing() {
     );
 
     // LSP tries to override with different values
-    let lsp_json = serde_json::json!({
+    let settings = serde_json::json!({"MD013": {
         "severity": "info",
         "lineLength": 120
-    });
-    crate::lsp::configuration::apply_rule_config_if_absent(&mut config, "MD013", &lsp_json);
+    }});
+    let settings = serde_json::from_value(settings).unwrap();
+    crate::lsp::configuration::apply_lsp_settings_if_absent(&mut config, &settings);
 
     let rule = config.rules.get("MD013").expect("Rule should exist");
 
@@ -2736,6 +2837,15 @@ fn test_detect_code_fence_language_position_basic() {
 }
 
 #[test]
+fn a_closing_fence_with_a_tab_takes_no_language_and_the_next_fence_does() {
+    let text = "```py\ncode\n```\t\n\n```ru\ncode\n```\n";
+    let at =
+        |line, character| RumdlLanguageServer::detect_code_fence_language_position(text, Position { line, character });
+    assert_eq!(at(2, 3), None);
+    assert_eq!(at(4, 5), Some((3, "ru".to_string())));
+}
+
+#[test]
 fn test_detect_code_fence_language_position_partial_lang() {
     // Cursor in the middle of typing a language
     let text = "```py\ncode\n```";
@@ -2980,7 +3090,8 @@ async fn test_completion_provides_language_items() {
     // Get completions at position after ```
     let items = server
         .get_language_completions(&uri, "py", 3, Position { line: 0, character: 5 })
-        .await;
+        .await
+        .items;
 
     // Should have python-related items
     assert!(!items.is_empty(), "Should return completion items");
@@ -3002,7 +3113,8 @@ async fn test_completion_filters_by_prefix() {
     // Get completions filtered by "ru"
     let items = server
         .get_language_completions(&uri, "ru", 3, Position { line: 0, character: 5 })
-        .await;
+        .await
+        .items;
 
     // All items should start with "ru"
     for item in &items {
@@ -3021,7 +3133,7 @@ async fn test_completion_filters_by_prefix() {
 }
 
 #[tokio::test]
-async fn test_completion_empty_prefix_returns_all() {
+async fn test_completion_empty_prefix_limits_items() {
     let temp_dir = tempfile::tempdir().unwrap();
     let test_file = temp_dir.path().join("test.md");
     std::fs::write(&test_file, "```\ncode\n```").unwrap();
@@ -3032,7 +3144,8 @@ async fn test_completion_empty_prefix_returns_all() {
     // Get completions with empty prefix
     let items = server
         .get_language_completions(&uri, "", 3, Position { line: 0, character: 3 })
-        .await;
+        .await
+        .items;
 
     // Should have many items (up to the limit of 100)
     assert!(items.len() >= 10, "Should return multiple language options");
@@ -3067,7 +3180,7 @@ async fn completion_follows_the_md040_settings_diagnostics_use() {
         let prefix = language[..2].to_lowercase();
         let position = Position { line: 0, character: 5 };
         offered(
-            &server.get_language_completions(&uri, &prefix, 3, position).await,
+            &server.get_language_completions(&uri, &prefix, 3, position).await.items,
             language,
         )
     };
@@ -3111,6 +3224,7 @@ async fn completion_gives_the_md040_allowlist_precedence() {
         server
             .get_language_completions(&uri, "py", 3, position)
             .await
+            .items
             .iter()
             .any(|item| item.detail.as_deref().is_some_and(|d| d.starts_with("Python (")))
     };
@@ -3188,6 +3302,7 @@ async fn completion_follows_the_documents_inline_md040_overrides() {
             server
                 .get_language_completions(&uri, &prefix, 3, position)
                 .await
+                .items
                 .iter()
                 .any(|item| {
                     item.detail
@@ -3233,7 +3348,8 @@ allowed-languages = ["Python", "Rust", "Go"]
     // Get completions
     let items = server
         .get_language_completions(&uri, "", 3, Position { line: 0, character: 3 })
-        .await;
+        .await
+        .items;
 
     // Should only have items for Python, Rust, Go and their aliases
     for item in &items {
@@ -3281,7 +3397,8 @@ disallowed-languages = ["Python"]
     // Get completions filtered by "py"
     let items = server
         .get_language_completions(&uri, "py", 3, Position { line: 0, character: 5 })
-        .await;
+        .await
+        .items;
 
     // Should NOT include Python or py
     for item in &items {
@@ -3313,7 +3430,8 @@ async fn test_completion_offers_custom_languages() {
     let (server, uri, _dir) = server_with_md040_config("[MD040]\ncustom-languages = [\"cddl\"]\n").await;
     let items = server
         .get_language_completions(&uri, "cd", 3, Position { line: 0, character: 5 })
-        .await;
+        .await
+        .items;
     let cddl = items
         .iter()
         .find(|item| item.label == "cddl")
@@ -3324,7 +3442,8 @@ async fn test_completion_offers_custom_languages() {
     let (plain, plain_uri, _plain_dir) = server_with_md040_config("[MD040]\n").await;
     let items = plain
         .get_language_completions(&plain_uri, "cd", 3, Position { line: 0, character: 5 })
-        .await;
+        .await
+        .items;
     assert!(
         !items.iter().any(|item| item.label == "cddl"),
         "an undeclared label must not be offered"
@@ -3338,7 +3457,8 @@ async fn test_completion_offers_custom_languages_with_an_empty_prefix() {
     let (server, uri, _dir) = server_with_md040_config("[MD040]\ncustom-languages = [\"cddl\"]\n").await;
     let items = server
         .get_language_completions(&uri, "", 3, Position { line: 0, character: 3 })
-        .await;
+        .await
+        .items;
     assert!(
         items.iter().any(|item| item.label == "cddl"),
         "a custom language must survive the result cap"
@@ -3353,7 +3473,8 @@ async fn test_completion_applies_language_lists_to_custom_languages() {
     .await;
     let items = allowed
         .get_language_completions(&allowed_uri, "", 3, Position { line: 0, character: 3 })
-        .await;
+        .await
+        .items;
     assert!(items.iter().any(|item| item.label == "cddl"));
     assert!(
         !items.iter().any(|item| item.label == "jsonnet"),
@@ -3364,7 +3485,8 @@ async fn test_completion_applies_language_lists_to_custom_languages() {
         server_with_md040_config("[MD040]\ncustom-languages = [\"cddl\"]\ndisallowed-languages = [\"cddl\"]\n").await;
     let items = denied
         .get_language_completions(&denied_uri, "", 3, Position { line: 0, character: 3 })
-        .await;
+        .await
+        .items;
     assert!(
         !items.iter().any(|item| item.label == "cddl"),
         "a disallowed custom language must not be offered"
@@ -3379,7 +3501,8 @@ async fn test_completion_ignores_an_invalid_preferred_alias() {
         server_with_md040_config("[MD040]\npreferred-aliases = { Shell = \"invalid_alias\" }\n").await;
     let items = server
         .get_language_completions(&uri, "invalid", 3, Position { line: 0, character: 10 })
-        .await;
+        .await
+        .items;
     assert!(
         !items.iter().any(|item| item.label == "invalid_alias"),
         "an invalid alias must not be offered"
@@ -3390,12 +3513,115 @@ async fn test_completion_ignores_an_invalid_preferred_alias() {
         server_with_md040_config("[MD040]\npreferred-aliases = { Shell = \"zsh\" }\n").await;
     let items = valid
         .get_language_completions(&valid_uri, "zsh", 3, Position { line: 0, character: 6 })
-        .await;
+        .await
+        .items;
     assert!(
         items
             .iter()
             .any(|item| item.label == "zsh" && item.detail.as_deref() == Some("Shell (GitHub Linguist)")),
         "a valid preference is offered"
+    );
+}
+
+/// Request completion at the end of one line as an editor does, including
+/// the distinction between complete and incomplete responses on the wire.
+async fn completions_after(server: &RumdlLanguageServer, uri: &Url, line: &str) -> CompletionList {
+    server.documents.write().await.insert(
+        uri.clone(),
+        DocumentEntry {
+            content: line.to_string(),
+            version: None,
+            from_disk: false,
+        },
+    );
+    let params = CompletionParams {
+        text_document_position: TextDocumentPositionParams {
+            text_document: TextDocumentIdentifier { uri: uri.clone() },
+            position: Position::new(0, line.encode_utf16().count() as u32),
+        },
+        work_done_progress_params: WorkDoneProgressParams::default(),
+        partial_result_params: PartialResultParams::default(),
+        context: None,
+    };
+    match server.completion(params).await.unwrap().expect("completion response") {
+        CompletionResponse::Array(items) => CompletionList {
+            is_incomplete: false,
+            items,
+        },
+        CompletionResponse::List(list) => list,
+    }
+}
+
+#[tokio::test]
+async fn fence_completion_registers_both_markers_independently_of_link_completion() {
+    for links in [true, false] {
+        let server = create_test_server();
+        let init = server
+            .initialize(InitializeParams {
+                initialization_options: Some(serde_json::json!({ "enableLinkCompletions": links })),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let triggers = init
+            .capabilities
+            .completion_provider
+            .unwrap()
+            .trigger_characters
+            .unwrap();
+        for marker in ["`", "~"] {
+            assert!(triggers.iter().any(|t| t == marker), "missing {marker} in {triggers:?}");
+        }
+        assert_eq!(triggers.iter().any(|t| t == "#"), links);
+    }
+}
+
+#[tokio::test]
+async fn capped_language_completions_allow_a_narrower_request() {
+    let (server, uri, _dir) = server_with_md040_config("[MD040]\n").await;
+    let narrow = completions_after(&server, &uri, "```py").await;
+    assert!(!narrow.is_incomplete);
+    assert!(narrow.items.iter().any(|item| item.label == "python"));
+
+    let broad = completions_after(&server, &uri, "```").await;
+    assert_eq!(broad.items.len(), 100);
+    assert!(
+        broad.is_incomplete,
+        "the editor must re-query when the language prefix changes"
+    );
+}
+
+#[tokio::test]
+async fn capped_anchor_completions_allow_a_narrower_request() {
+    let server = create_test_server();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().resolve_like_server();
+    let uri = Url::from_file_path(root.join("index.md")).unwrap();
+    let target = root.join("guide.md");
+    let mut guide = String::new();
+    for i in 0..50 {
+        use std::fmt::Write as _;
+        writeln!(guide, "## Section {i}\n").unwrap();
+    }
+    guide.push_str("## Appendix\n");
+    let index = index_for(&guide, &target);
+    server.workspace_index.write().await.insert_file(target, index);
+
+    let narrow = completions_after(&server, &uri, "[see](guide.md#app").await;
+    assert!(!narrow.is_incomplete);
+    assert_eq!(narrow.items.len(), 1);
+    assert_eq!(narrow.items[0].insert_text.as_deref(), Some("appendix"));
+
+    let exact = completions_after(&server, &uri, "[see](guide.md#sec").await;
+    assert_eq!(exact.items.len(), 50);
+    assert!(!exact.is_incomplete, "exactly 50 matches fit without truncation");
+
+    let broad = completions_after(&server, &uri, "[see](guide.md#").await;
+    assert_eq!(broad.items.len(), 50);
+    assert!(broad.items.iter().all(|item| item.label != "Appendix"));
+    assert!(
+        broad.is_incomplete,
+        "the editor must re-query to find the omitted appendix"
     );
 }
 
@@ -3435,13 +3661,13 @@ async fn test_completion_method_integration() {
     let result = server.completion(params).await.unwrap();
     assert!(result.is_some(), "Completion should return items");
 
-    if let Some(CompletionResponse::Array(items)) = result {
+    if let Some(CompletionResponse::List(CompletionList { items, .. })) = result {
         assert!(!items.is_empty(), "Should have completion items");
         // Check python is in the results
         let has_python = items.iter().any(|i| i.label.to_lowercase() == "python");
         assert!(has_python, "Should include python as completion");
     } else {
-        panic!("Expected CompletionResponse::Array");
+        panic!("Expected CompletionResponse::List");
     }
 }
 
@@ -4088,7 +4314,8 @@ async fn test_get_anchor_completions_returns_headings() {
     // Completions for all anchors in guide.md (empty prefix)
     let items = server
         .get_anchor_completions(&uri, "guide.md", "", 27, Position { line: 0, character: 27 })
-        .await;
+        .await
+        .items;
 
     assert_eq!(items.len(), 3, "Should return all 3 headings");
 
@@ -4137,7 +4364,8 @@ async fn test_get_anchor_completions_resolves_absolute_path_against_content_root
     // root, not the OS filesystem root.
     let items = server
         .get_anchor_completions(&uri, "/guide.md", "", 27, Position { line: 0, character: 27 })
-        .await;
+        .await
+        .items;
 
     assert_eq!(
         items.iter().map(|i| i.insert_text.as_deref()).collect::<Vec<_>>(),
@@ -4180,7 +4408,8 @@ async fn test_get_anchor_completions_absolute_falls_back_to_disk_outside_workspa
 
     let items = server
         .get_anchor_completions(&uri, "/guide.md", "", 27, Position { line: 0, character: 27 })
-        .await;
+        .await
+        .items;
 
     assert_eq!(
         items.iter().map(|i| i.insert_text.as_deref()).collect::<Vec<_>>(),
@@ -4246,7 +4475,8 @@ async fn test_get_anchor_completions_disk_fallback_uses_the_target_scope() {
 
     let items = server
         .get_anchor_completions(&uri, "/guide.md", "", 27, Position { line: 0, character: 27 })
-        .await;
+        .await
+        .items;
 
     assert_eq!(
         items.iter().map(|i| i.insert_text.as_deref()).collect::<Vec<_>>(),
@@ -4294,7 +4524,8 @@ async fn test_get_anchor_completions_absolute_rejects_parent_traversal() {
     // `/../secret.md#` would escape the content root; anchors must not leak.
     let items = server
         .get_anchor_completions(&uri, "/../secret.md", "", 27, Position { line: 0, character: 27 })
-        .await;
+        .await
+        .items;
 
     assert!(
         items.is_empty(),
@@ -4357,7 +4588,8 @@ async fn test_get_anchor_completions_filters_by_prefix() {
 
     let items = server
         .get_anchor_completions(&uri, "guide.md", "in", 27, Position { line: 0, character: 27 })
-        .await;
+        .await
+        .items;
 
     assert_eq!(items.len(), 2, "Should return installation and introduction");
     let labels: Vec<&str> = items.iter().map(|i| i.label.as_str()).collect();
@@ -4401,7 +4633,8 @@ async fn test_get_anchor_completions_uses_custom_anchor() {
 
     let items = server
         .get_anchor_completions(&uri, "guide.md", "", 10, Position { line: 0, character: 10 })
-        .await;
+        .await
+        .items;
 
     assert_eq!(items.len(), 1);
     // Should use custom_anchor "start", not auto_anchor "getting-started"
@@ -4453,7 +4686,8 @@ async fn test_get_anchor_completions_empty_file_path_uses_current() {
     // Empty file_path means "anchor in the current file"
     let items = server
         .get_anchor_completions(&uri, "", "", 8, Position { line: 0, character: 8 })
-        .await;
+        .await
+        .items;
 
     assert_eq!(items.len(), 2);
     let insert_texts: Vec<&str> = items.iter().map(|i| i.insert_text.as_deref().unwrap_or("")).collect();
@@ -4473,7 +4707,8 @@ async fn test_get_anchor_completions_unknown_file_returns_empty() {
     // Don't populate the workspace index — file not found should return empty
     let items = server
         .get_anchor_completions(&uri, "nonexistent.md", "", 10, Position { line: 0, character: 10 })
-        .await;
+        .await
+        .items;
 
     assert!(items.is_empty(), "Unknown file should return no completions");
 }
@@ -4578,7 +4813,7 @@ async fn test_code_fence_completion_works_when_link_completions_disabled() {
     };
 
     let result = server.completion(params).await.unwrap();
-    let Some(CompletionResponse::Array(items)) = result else {
+    let Some(CompletionResponse::List(CompletionList { items, .. })) = result else {
         panic!("code-fence completion should still return items when link completions are off");
     };
     assert!(
@@ -4698,6 +4933,107 @@ async fn test_link_navigation_disabled_rename_returns_none() {
         result.is_none(),
         "Rename should be suppressed when link navigation is disabled"
     );
+}
+
+/// The server records what it drops from the project config, the editor's settings
+/// and `.editorconfig` for the document it lints, each problem once.
+#[tokio::test]
+async fn a_setting_that_cannot_be_used_for_a_document_is_reported() {
+    use crate::lsp::types::ConfigurationPreference::{EditorFirst, EditorOnly, FilesystemFirst};
+
+    let nothing = serde_json::Value::Null;
+    let dash = serde_json::json!({"MD035": {"style": "dash"}, "MD003": {"style": "atx"}});
+    let usable = serde_json::json!({"MD013": {"lineLength": 120}});
+    let fatal = serde_json::json!({"MD035": {"severity": "fatal"}});
+    let unset = serde_json::json!({"MD035": {"severity": null}});
+    let indent = |indent: i64| serde_json::json!({"MD007": {"indent": indent}});
+    let aligned = serde_json::json!({"MD007": {"style": "text-aligned"}});
+    let disabled = serde_json::json!({"disable": ["MD007"]});
+
+    let bad_project = "[MD035]\nstyle = \"dash\"\n";
+    let good_project = "[MD035]\nstyle = \"---\"\n";
+    let mkdocs = "[global]\nflavor = \"mkdocs\"\n";
+    let mkdocs_elsewhere = "[per-file-flavor]\n\"other.md\" = \"mkdocs\"\n";
+    let reads = |config: &str| format!("editorconfig = true\n{config}");
+    let ignored = reads(&format!("{mkdocs}[per-file-ignores]\n\"doc.md\" = [\"MD007\"]\n"));
+
+    let unusable: &[&str] = &["Invalid configuration for rule MD035"];
+    let too_small: &[&str] = &["MkDocs flavor requires indent >= 4"];
+    let too_small_there: &[&str] = &["MkDocs flavor requires indent >= 4", ".editorconfig"];
+    let no_effect_there: &[&str] = &["'indent' has no effect", ".editorconfig"];
+    let none: &[&str] = &[];
+    // (project config, `indent_size` in `.editorconfig`, preference, editor settings,
+    // the text of the one problem)
+    let rows = [
+        ("", 4, EditorFirst, &dash, unusable),
+        ("", 4, EditorFirst, &usable, none),
+        ("", 4, EditorFirst, &nothing, none),
+        (
+            "",
+            4,
+            EditorFirst,
+            &fatal,
+            &["Invalid severity \"fatal\" for rule MD035", "error, warning, info"],
+        ),
+        ("", 4, EditorFirst, &unset, none),
+        // The same problem in both places is one problem.
+        (bad_project, 4, EditorFirst, &nothing, unusable),
+        (bad_project, 4, EditorFirst, &dash, unusable),
+        // Only the one that applies counts.
+        (good_project, 4, FilesystemFirst, &dash, none),
+        (good_project, 4, EditorFirst, &dash, unusable),
+        (bad_project, 4, EditorOnly, &nothing, none),
+        // Whether this one is a problem depends on the project's flavor.
+        ("", 4, EditorFirst, &indent(2), none),
+        (mkdocs, 4, EditorFirst, &indent(2), too_small),
+        (mkdocs, 4, EditorOnly, &indent(2), none),
+        // The same from `.editorconfig`, for a project that reads it.
+        (mkdocs, 2, EditorFirst, &nothing, none),
+        (&reads(mkdocs), 2, EditorFirst, &nothing, too_small_there),
+        (&reads(mkdocs), 4, EditorFirst, &nothing, none),
+        (&reads(mkdocs_elsewhere), 2, EditorFirst, &nothing, none),
+        (&reads(mkdocs), 2, EditorFirst, &indent(4), none),
+        (&reads(""), 4, EditorFirst, &aligned, no_effect_there),
+        // It is nobody's problem where MD007 does not run.
+        (&reads(mkdocs), 2, EditorFirst, &disabled, none),
+        (&ignored, 2, EditorFirst, &nothing, none),
+    ];
+    for (project_config, indent_size, preference, settings, expected) in rows {
+        let row = format!("{project_config}indent_size = {indent_size}\n{preference:?} {settings}");
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().resolve_like_server();
+        std::fs::write(project.join(".rumdl.toml"), project_config).unwrap();
+        std::fs::write(
+            project.join(".editorconfig"),
+            format!("root = true\n[*]\nindent_size = {indent_size}\n"),
+        )
+        .unwrap();
+        let isolated = project.join(".isolated");
+        std::fs::create_dir(&isolated).unwrap();
+
+        let server = create_test_server();
+        server.workspace_roots.write().await.push(project.clone());
+        {
+            let mut config = server.config.write().await;
+            config.settings = serde_json::from_value(settings.clone()).unwrap();
+            config.configuration_preference = preference;
+        }
+        server
+            .load_configuration_impl(false, Some(&isolated), Some(&isolated))
+            .await;
+
+        let page = Url::from_file_path(project.join("doc.md")).unwrap();
+        for _ in 0..2 {
+            server.lint_document(&page, "# Title\n", false).await.unwrap();
+        }
+        let problems = &server.config_resolver.problems;
+        let recorded = problems.recorded();
+        assert_eq!(recorded.len(), usize::from(!expected.is_empty()), "{row}\n{recorded:?}");
+        for text in expected {
+            assert!(recorded[0].contains(text), "{row}\n{recorded:?}");
+        }
+        assert!(problems.take_unsent().is_empty(), "{row}: linting tells the client");
+    }
 }
 
 #[tokio::test]
@@ -5850,6 +6186,125 @@ async fn test_goto_definition_cursor_not_on_link() {
 
     let result = server.handle_goto_definition(&uri, position).await;
     assert!(result.is_none(), "Should return None when cursor is not on a link");
+}
+
+/// Issue #1127: the definition of an inline link is found from anywhere on the
+/// link, its text included, and not only from its destination.
+#[tokio::test]
+async fn test_goto_definition_cursor_on_link_text() {
+    let server = create_test_server();
+
+    let docs_dir = test_temp_path("rumdl-nav-link-text/docs");
+    let current_uri = Url::from_file_path(docs_dir.join("index.md")).unwrap();
+    let target_uri = Url::from_file_path(docs_dir.join("file.md")).unwrap();
+
+    let content = "# Index\n\n[Link](./file.md)\n";
+    server.documents.write().await.insert(
+        current_uri.clone(),
+        DocumentEntry {
+            content: content.to_string(),
+            version: Some(1),
+            from_disk: false,
+        },
+    );
+
+    // Line 2: `[` is column 0, `Link` is columns 1 to 4 and `)` is column 16.
+    for character in 0..=16 {
+        let position = Position { line: 2, character };
+        let Some(GotoDefinitionResponse::Scalar(location)) =
+            server.handle_goto_definition(&current_uri, position).await
+        else {
+            panic!("Expected a definition at column {character}");
+        };
+        assert_eq!(location.uri, target_uri, "column {character}");
+        assert_eq!(location.range.start.line, 0, "column {character}");
+    }
+
+    // After the closing `)` the cursor is no longer on the link.
+    let position = Position { line: 2, character: 17 };
+    assert!(server.handle_goto_definition(&current_uri, position).await.is_none());
+}
+
+#[tokio::test]
+async fn test_goto_definition_cursor_on_link_text_follows_the_anchor() {
+    use crate::workspace_index::{FileIndex, HeadingIndex};
+
+    let server = create_test_server();
+
+    let docs_dir = test_temp_path("rumdl-nav-link-text-anchor/docs");
+    let current_uri = Url::from_file_path(docs_dir.join("index.md")).unwrap();
+    let target_file = docs_dir.join("guide.md");
+
+    // The emoji before the link is two UTF-16 code units.
+    let content = "# Index\n\n🎉 See [how to install](guide.md#installation) here.\n";
+    server.documents.write().await.insert(
+        current_uri.clone(),
+        DocumentEntry {
+            content: content.to_string(),
+            version: Some(1),
+            from_disk: false,
+        },
+    );
+
+    {
+        let mut index = server.workspace_index.write().await;
+        let mut fi = FileIndex::default();
+        fi.add_heading(HeadingIndex {
+            text: "Installation".to_string(),
+            auto_anchor: "installation".to_string(),
+            custom_anchor: None,
+            line: 10,
+            text_lines: 1,
+            is_setext: false,
+        });
+        index.insert_file(target_file.clone(), fi);
+    }
+
+    // Line 2: `[` is column 7, so column 12 is the `t` of "to".
+    let position = Position { line: 2, character: 12 };
+    let Some(GotoDefinitionResponse::Scalar(location)) = server.handle_goto_definition(&current_uri, position).await
+    else {
+        panic!("Expected a definition on the link text");
+    };
+    assert_eq!(location.uri, Url::from_file_path(&target_file).unwrap());
+    // The heading is on line 10 (1-indexed), which is line 9 for the client.
+    assert_eq!(location.range.start.line, 9);
+
+    // Column 6 is the space before the link.
+    let position = Position { line: 2, character: 6 };
+    assert!(server.handle_goto_definition(&current_uri, position).await.is_none());
+}
+
+/// A reference link inside the text of an inline link, or right before its
+/// `(`, still leads to its own definition.
+#[tokio::test]
+async fn test_goto_definition_reference_link_wins_over_link_text() {
+    let server = create_test_server();
+
+    let docs_dir = test_temp_path("rumdl-nav-link-text-ref/docs");
+    let current_uri = Url::from_file_path(docs_dir.join("index.md")).unwrap();
+
+    let content = "[see [1]](notes.md) and [the guide][g](optional)\n\n[1]: ref.md\n[g]: guide.md\n";
+    server.documents.write().await.insert(
+        current_uri.clone(),
+        DocumentEntry {
+            content: content.to_string(),
+            version: Some(1),
+            from_disk: false,
+        },
+    );
+
+    // Line 0: column 6 is the `1` of `[1]` and column 36 is the `g` of `[g]`.
+    for (character, target) in [(6, "ref.md"), (36, "guide.md")] {
+        let position = Position { line: 0, character };
+        let Some(GotoDefinitionResponse::Scalar(location)) =
+            server.handle_goto_definition(&current_uri, position).await
+        else {
+            panic!("Expected a definition at column {character}");
+        };
+        let target_uri = Url::from_file_path(docs_dir.join(target)).unwrap();
+        assert_eq!(location.uri, target_uri, "column {character}");
+    }
 }
 
 /// Index columns count characters, so a reference from a line with multibyte
@@ -7495,6 +7950,60 @@ async fn test_find_references_from_link_position() {
 }
 
 #[tokio::test]
+async fn test_find_references_cursor_on_link_text() {
+    use crate::workspace_index::{CrossFileLinkIndex, FileIndex, LinkOrigin};
+
+    let server = create_test_server();
+
+    let docs_dir = test_temp_path("rumdl-nav-link-text-refs/docs");
+    let current_file = docs_dir.join("index.md");
+    let other_file = docs_dir.join("faq.md");
+
+    let current_uri = Url::from_file_path(&current_file).unwrap();
+
+    let content = "# Index\n\nSee [guide](guide.md) for info.\n";
+    server.documents.write().await.insert(
+        current_uri.clone(),
+        DocumentEntry {
+            content: content.to_string(),
+            version: Some(1),
+            from_disk: false,
+        },
+    );
+
+    // Both files link to guide.md
+    {
+        let mut index = server.workspace_index.write().await;
+        for (file, line, column) in [(&current_file, 3, 12), (&other_file, 7, 5)] {
+            let mut fi = FileIndex::default();
+            fi.cross_file_links.push(CrossFileLinkIndex {
+                target_path: "guide.md".to_string(),
+                fragment: "".to_string(),
+                line,
+                column,
+                origin: LinkOrigin::Body,
+            });
+            index.insert_file(file.clone(), fi);
+        }
+    }
+
+    // Cursor on "guide" in the link text, then on "guide.md" in `](guide.md)`
+    let on_text = server
+        .handle_references(&current_uri, Position { line: 2, character: 7 })
+        .await;
+    let on_target = server
+        .handle_references(&current_uri, Position { line: 2, character: 16 })
+        .await;
+
+    assert_eq!(
+        on_text.as_ref().map(Vec::len),
+        Some(2),
+        "Should find both links to guide.md"
+    );
+    assert_eq!(on_text, on_target, "Link text and target should find the same links");
+}
+
+#[tokio::test]
 async fn test_find_references_from_target_file_without_selecting_link() {
     use crate::workspace_index::{CrossFileLinkIndex, FileIndex, LinkOrigin};
 
@@ -8859,6 +9368,56 @@ async fn test_hover_inline_link_to_file() {
             markup.value.contains("This is the guide"),
             "Should contain file content"
         );
+    } else {
+        panic!("Expected Markup hover contents");
+    }
+}
+
+#[tokio::test]
+async fn test_hover_cursor_on_link_text() {
+    let (server, uri) = setup_line_anchor_hover("See [the code](sample.py) here.", "print('hello')\n").await;
+
+    // Cursor on "code" in the link text, then on "sample.py" in `](sample.py)`
+    let on_text = server.handle_hover(&uri, Position { line: 0, character: 10 }).await;
+    let on_target = server.handle_hover(&uri, Position { line: 0, character: 18 }).await;
+
+    let Some(hover) = &on_text else {
+        panic!("Should return hover on the link text");
+    };
+    let HoverContents::Markup(markup) = &hover.contents else {
+        panic!("Expected Markup hover contents");
+    };
+    assert!(markup.value.contains("print('hello')"), "Should contain file content");
+    assert_eq!(on_text, on_target, "Link text and target should show the same preview");
+}
+
+#[tokio::test]
+async fn test_hover_cursor_on_external_link_text() {
+    let server = create_test_server();
+
+    let file = test_temp_path("rumdl-hover-link-text-url/readme.md");
+    let uri = Url::from_file_path(&file).unwrap();
+
+    let content = "Visit [example](https://example.com) for more.\n";
+    server.documents.write().await.insert(
+        uri.clone(),
+        DocumentEntry {
+            content: content.to_string(),
+            version: Some(1),
+            from_disk: false,
+        },
+    );
+
+    // Cursor on "example"
+    let position = Position { line: 0, character: 10 };
+
+    let result = server.handle_hover(&uri, position).await;
+    assert!(result.is_some(), "Should return hover on the text of an external link");
+
+    let hover = result.unwrap();
+    if let HoverContents::Markup(markup) = hover.contents {
+        assert!(markup.value.contains("https://example.com"), "Should show the URL");
+        assert!(markup.value.contains("External link"), "Should indicate it's external");
     } else {
         panic!("Expected Markup hover contents");
     }
@@ -15685,7 +16244,8 @@ async fn test_navigation_resolves_percent_encoded_destinations() {
             30,
             Position { line: 6, character: 30 },
         )
-        .await;
+        .await
+        .items;
     assert!(
         anchors
             .iter()
@@ -16053,7 +16613,20 @@ async fn test_range_formatting_insertion_touches_both_neighbors() {
 /// beside it, with the target indexed the way the workspace index builds it,
 /// and return the preview text.
 async fn hover_preview(dir: &str, target_name: &str, target_content: &str, link_target: &str) -> String {
+    let standard = crate::config::MarkdownFlavor::Standard;
+    hover_preview_in_flavor(standard, dir, target_name, target_content, link_target).await
+}
+
+/// `hover_preview` with the documents read in `flavor`.
+async fn hover_preview_in_flavor(
+    flavor: crate::config::MarkdownFlavor,
+    dir: &str,
+    target_name: &str,
+    target_content: &str,
+    link_target: &str,
+) -> String {
     let server = create_test_server();
+    server.rumdl_config.write().await.global.flavor = flavor;
     let docs_dir = test_temp_path(dir);
     let current_uri = Url::from_file_path(docs_dir.join("index.md")).unwrap();
     let target_file = docs_dir.join(target_name);
@@ -16070,12 +16643,7 @@ async fn hover_preview(dir: &str, target_name: &str, target_content: &str, link_
         );
     }
     let rules = crate::rules::all_rules(&crate::config::Config::default());
-    let index = crate::build_file_index_only(
-        target_content,
-        &rules,
-        crate::config::MarkdownFlavor::Standard,
-        Some(target_file.clone()),
-    );
+    let index = crate::build_file_index_only(target_content, &rules, flavor, Some(target_file.clone()));
     server.workspace_index.write().await.insert_file(target_file, index);
 
     let hover = server
@@ -16139,6 +16707,37 @@ async fn test_hover_file_preview_closes_a_truncated_fence() {
     let target = format!("# Guide\n\n```\n{}```\n\nMore.\n", "code\n".repeat(11));
     let preview = hover_preview("rumdl-hover-fence-closed/docs", "guide.md", &target, "guide.md").await;
     assert!(preview.ends_with("code\n```\n\n..."), "{preview:?}");
+}
+
+/// An editor renders the lines of an Azure DevOps colon fence as Markdown, so a
+/// fence opened inside one is closed when the preview cuts it off.
+#[tokio::test]
+async fn test_hover_preview_closes_a_truncated_fence_inside_a_colon_fence() {
+    let azure = crate::config::MarkdownFlavor::AzureDevOps;
+    let code = numbered_lines(20);
+    let target = format!("# Guide\n\n::: mermaid\n```py\n{code}```\n:::\n");
+
+    let dir = "rumdl-hover-colon-fence/docs";
+    let preview = hover_preview_in_flavor(azure, dir, "guide.md", &target, "guide.md").await;
+    let shown = numbered_lines(11);
+    assert_eq!(
+        preview,
+        format!("**guide.md**\n\n# Guide\n\n::: mermaid\n```py\n{shown}```\n\n...")
+    );
+
+    let dir = "rumdl-hover-colon-anchor/docs";
+    let preview = hover_preview_in_flavor(azure, dir, "guide.md", &target, "guide.md#guide").await;
+    let shown = numbered_lines(12);
+    assert_eq!(
+        preview,
+        format!("**guide.md**\n\n# Guide\n\n::: mermaid\n```py\n{shown}```\n\n...")
+    );
+
+    // A colon fence cut off outside any inner fence adds no line of its own.
+    let target = format!("# Guide\n\n::: mermaid\n{code}:::\n");
+    let dir = "rumdl-hover-colon-plain/docs";
+    let preview = hover_preview_in_flavor(azure, dir, "guide.md", &target, "guide.md").await;
+    assert!(preview.ends_with("line 12\n\n..."), "{preview:?}");
 }
 
 /// The anchor preview names its file like the file and line previews do,
@@ -17429,16 +18028,14 @@ async fn an_unreadable_site_config_is_reported_once_per_configuration_load() {
         "an unreadable config means standard"
     );
     md007_count(&server, &page).await;
-    let reported: Vec<String> = server.reported_site_problems.lock().unwrap().iter().cloned().collect();
+    let problems = &server.config_resolver.problems;
+    let reported = problems.recorded();
     assert_eq!(reported.len(), 1, "{reported:?}");
     assert!(reported[0].contains("mkdocs.yml"), "{reported:?}");
     assert!(reported[0].contains("standard Markdown"), "{reported:?}");
 
     server.reload_configuration().await;
-    assert!(
-        server.reported_site_problems.lock().unwrap().is_empty(),
-        "a reload reports every problem again"
-    );
+    assert!(problems.recorded().is_empty(), "a reload reports every problem again");
 }
 
 /// The client only sends the events it was asked for, so the registered

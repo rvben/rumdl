@@ -481,6 +481,86 @@ fn test_silent_flag_suppresses_cli_warnings() {
     );
 }
 
+/// Rule flags that cancel each other out are reported, count as a config problem
+/// for `--deny-config-warnings`, and stay quiet under `--silent`.
+#[test]
+fn test_conflicting_rule_flags_warn() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("test.md"), "# Title\n").unwrap();
+    let run = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_rumdl"))
+            .current_dir(dir.path())
+            .args(["check", "--no-cache", "--isolated", "test.md"])
+            .args(args)
+            .output()
+            .unwrap();
+        (
+            output.status.success(),
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        )
+    };
+    let both = ["--enable", "MD004", "--disable", "ul-style"];
+
+    let (success, stderr) = run(&both);
+    assert!(success, "a warning alone does not fail the run: {stderr}");
+    assert_eq!(stderr.matches("[cli warning]").count(), 1, "{stderr}");
+    assert!(stderr.contains("In both --enable and --disable: MD004."), "{stderr}");
+
+    let (success, stderr) = run(&[&both[..], &["--deny-config-warnings"]].concat());
+    assert!(!success, "{stderr}");
+
+    let (_, stderr) = run(&[&both[..], &["--silent"]].concat());
+    assert!(!stderr.contains("[cli warning]"), "{stderr}");
+
+    let (success, stderr) = run(&["--enable", "MD004", "--disable", "all", "--deny-config-warnings"]);
+    assert!(success && !stderr.contains("[cli warning]"), "{stderr}");
+}
+
+/// `--extend-enable` is judged against the configs that govern the files checked,
+/// not against the root config alone.
+#[test]
+fn test_extend_enable_warns_only_when_no_config_lets_it_through() {
+    let dir = tempfile::tempdir().unwrap();
+    let write = |name: &str, text: &str| std::fs::write(dir.path().join(name), text).unwrap();
+    std::fs::create_dir(dir.path().join("sub")).unwrap();
+    write(".rumdl.toml", "[global]\ndisable = ['ALL']\n");
+    write("sub/.rumdl.toml", "[global]\nline-length = 100\n");
+    write("root.md", "# Title\n");
+    write("sub/nested.md", "# Title\n");
+    let run = |args: &[&str], stdin: &str| {
+        use std::io::Write;
+        let mut child = Command::new(env!("CARGO_BIN_EXE_rumdl"))
+            .current_dir(dir.path())
+            .args([
+                "check",
+                "--no-cache",
+                "--extend-enable",
+                "MD063",
+                "--deny-config-warnings",
+            ])
+            .args(args)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(stdin.as_bytes()).unwrap();
+        let output = child.wait_with_output().unwrap();
+        (
+            output.status.success(),
+            String::from_utf8_lossy(&output.stderr)
+                .matches("[cli warning] --extend-enable has no effect")
+                .count(),
+        )
+    };
+    assert_eq!(run(&["root.md"], ""), (false, 1));
+    assert_eq!(run(&["sub"], ""), (true, 0));
+    assert_eq!(run(&["."], ""), (true, 0));
+    assert_eq!(run(&["-"], "# Title\n"), (false, 1));
+    assert_eq!(run(&["--stdin-batch"], "root.md\0# Title\n\0"), (false, 1));
+    assert_eq!(run(&["--stdin-batch"], "sub/nested.md\0# Title\n\0"), (true, 0));
+}
+
 /// Test that inline config comments with unknown rules produce warnings
 #[test]
 fn test_inline_config_unknown_rule_warning() {

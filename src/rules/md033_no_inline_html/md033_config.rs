@@ -225,6 +225,9 @@ pub struct MD033Config {
     /// - `Some([...])`: only the listed tags are permitted inside table
     ///   cells; `allowed` is ignored for in-table contexts.
     ///
+    /// The keyword `"no-markdown-equivalent"` permits the elements Markdown has no
+    /// syntax for.
+    ///
     /// Tags outside GFM tables are never affected by this option.
     // Config keys reach serde already normalized to lowercase kebab-case, so the
     // kebab spelling of every accepted key has to be declared; a snake_case-only

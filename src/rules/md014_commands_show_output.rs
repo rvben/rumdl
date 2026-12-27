@@ -175,11 +175,7 @@ impl Rule for MD014CommandsShowOutput {
         let mut fences: Vec<_> = ctx
             .code_block_details
             .iter()
-            .filter(|block| {
-                let outer = ctx.colon_fence_details();
-                let i = outer.partition_point(|fence| fence.start <= block.start);
-                block.is_fenced && block.closed && (i == 0 || outer[i - 1].end <= block.start)
-            })
+            .filter(|block| block.is_fenced && block.closed)
             .map(|block| {
                 (
                     ctx.line_number_at_offset(block.start),

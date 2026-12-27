@@ -207,13 +207,39 @@ invalid_property = "should not exist"
 
 #[test]
 fn test_invalid_flavor_value() {
-    for flavor in ["invalid_flavor", "gaw"] {
-        let toml = format!("[global]\nflavor = \"{flavor}\"\n");
-        assert!(
-            validate_toml_config(&toml).is_err(),
-            "Undocumented flavor '{flavor}' should fail validation"
-        );
+    for flavor in ["invalid_flavor", "gaw", "nonesuch", " "] {
+        for toml in flavor_settings(flavor) {
+            assert!(
+                validate_toml_config(&toml).is_err(),
+                "Undocumented flavor should fail validation: {toml}"
+            );
+        }
     }
+}
+
+/// Every place a config can name a flavor.
+fn flavor_settings(flavor: &str) -> [String; 3] {
+    [
+        format!("flavor = \"{flavor}\"\n"),
+        format!("[global]\nflavor = \"{flavor}\"\n"),
+        format!("[per-file-flavor]\n\"*.md\" = \"{flavor}\"\n"),
+    ]
+}
+
+/// `none` and an empty value are old spellings of `standard`: they stay valid, and
+/// an editor does not offer them.
+#[test]
+fn test_flavor_settings_accept_the_same_spellings() {
+    for flavor in ["mkdocs", "MkDocs", "Azure-DevOps", "none", "None", ""] {
+        for toml in flavor_settings(flavor) {
+            assert_eq!(validate_toml_config(&toml), Ok(()), "{toml}");
+        }
+    }
+
+    let offered = &load_schema()["$defs"]["MarkdownFlavor"]["anyOf"][0]["enum"];
+    let offered = offered.as_array().expect("the schema lists the flavors to complete");
+    assert!(offered.contains(&"standard".into()));
+    assert!(!offered.contains(&"none".into()) && !offered.contains(&"".into()));
 }
 
 #[test]
@@ -496,4 +522,176 @@ Another paragraph.
     // Verify config is actually being loaded by checking that a configured rule
     // (MD013 with line_length=100) doesn't trigger on a line under 100 chars
     // but the test file content is intentionally short so this is implicitly tested
+}
+
+#[test]
+fn test_schema_bounds_heading_levels() {
+    let configs = |level: u8| {
+        [
+            format!("[MD025]\nlevel = {level}\n"),
+            format!("[MD036]\nheading-level = {level}\n"),
+            format!("[MD041]\nlevel = {level}\n"),
+            format!("[MD063]\nmin-level = {level}\n"),
+            format!("[MD063]\nmax-level = {level}\n"),
+            format!("[MD080]\nlevels = [2, {level}]\n"),
+            format!("[MD082]\nlevel = {level}\n"),
+        ]
+    };
+    for config in [1, 6].into_iter().flat_map(configs) {
+        assert_eq!(validate_toml_config(&config), Ok(()), "{config}");
+    }
+    for config in [0, 7].into_iter().flat_map(configs) {
+        assert!(validate_toml_config(&config).is_err(), "{config}");
+    }
+    // MD007 counts spaces, not heading levels.
+    assert_eq!(validate_toml_config("[MD007]\nindent = 8\n"), Ok(()));
+}
+
+#[test]
+fn test_schema_requires_a_tool_command() {
+    let config = |command: &str| format!("[code-block-tools.tools.example]\ncommand = {command}\n");
+    assert_eq!(validate_toml_config(&config(r#"["example"]"#)), Ok(()));
+    assert!(validate_toml_config(&config("[]")).is_err());
+}
+
+/// The first property named `name` found anywhere in the schema whose
+/// description contains `text`.
+fn property_described<'a>(value: &'a serde_json::Value, name: &str, text: &str) -> Option<&'a serde_json::Value> {
+    let children: Vec<&serde_json::Value> = match value {
+        serde_json::Value::Object(map) => map.values().collect(),
+        serde_json::Value::Array(items) => items.iter().collect(),
+        _ => return None,
+    };
+    value
+        .get("properties")
+        .and_then(|properties| properties.get(name))
+        .filter(|property| {
+            property
+                .get("description")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|description| description.contains(text))
+        })
+        .or_else(|| {
+            children
+                .into_iter()
+                .find_map(|child| property_described(child, name, text))
+        })
+}
+
+#[test]
+fn test_schema_states_defaults_and_keywords() {
+    let schema = load_schema();
+    for (name, text, default) in [
+        ("output-format", "Output format", Some(serde_json::json!("text"))),
+        ("binary-preferences", "uses \"only-system\"", None),
+        ("extend-enable", "\"ALL\"", None),
+        ("extend-disable", "\"ALL\"", None),
+        (
+            "length-mode",
+            "(default: \"visual\")",
+            Some(serde_json::json!("visual")),
+        ),
+        (
+            "reflow-mode",
+            "(default: \"default\")",
+            Some(serde_json::json!("default")),
+        ),
+        ("lines-above", "`-1` allows any number", Some(serde_json::json!(1))),
+        ("lines-below", "`-1` allows any number", Some(serde_json::json!(1))),
+        ("table-allowed-elements", "no-markdown-equivalent", None),
+        ("preferred-style", "", Some(serde_json::json!("auto"))),
+    ] {
+        let property = property_described(&schema, name, text)
+            .unwrap_or_else(|| panic!("no `{name}` property is described with {text:?}"));
+        if let Some(default) = default {
+            assert_eq!(property.get("default"), Some(&default), "{name}: {property}");
+        }
+    }
+}
+
+/// The names an editor can complete in a list described by `list`.
+fn suggested_rule_names(schema: &serde_json::Value, list: &serde_json::Value) -> Vec<String> {
+    let reference = list["items"]["$ref"].as_str().unwrap_or_else(|| panic!("{list}"));
+    let definition = schema.pointer(reference.trim_start_matches('#')).expect(reference);
+    definition["anyOf"][0]["enum"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{definition}"))
+        .iter()
+        .map(|name| name.as_str().unwrap().to_string())
+        .collect()
+}
+
+const RULE_LISTS: [&str; 6] = [
+    "enable",
+    "disable",
+    "extend-enable",
+    "extend-disable",
+    "fixable",
+    "unfixable",
+];
+
+#[test]
+fn test_schema_suggests_rule_names_in_rule_lists() {
+    let schema = load_schema();
+    let global = &schema["$defs"]["GlobalConfig"]["properties"];
+    let root = &schema["properties"];
+    let mut lists = Vec::new();
+    for key in RULE_LISTS {
+        lists.push((key, &global[key]));
+        lists.push((key, &root[key]));
+        lists.push((key, &root[key.replace('-', "_")]));
+    }
+    let ignores = &root["per-file-ignores"]["additionalProperties"];
+    lists.push(("per-file-ignores", ignores));
+
+    let rules = rumdl_lib::rules::all_rules(&rumdl_lib::config::Config::default());
+    for (key, list) in lists {
+        let names = suggested_rule_names(&schema, list);
+        for rule in &rules {
+            assert!(names.iter().any(|name| name == rule.name()), "{key}: {}", rule.name());
+        }
+        assert!(names.iter().any(|name| name == "line-length"), "{key}: {names:?}");
+        assert!(names.iter().any(|name| name == "ALL"), "{key}: {names:?}");
+        for name in names.iter().filter(|name| *name != "ALL") {
+            assert!(
+                rumdl_lib::config::is_valid_rule_name(name),
+                "{key} suggests `{name}`, which names no rule"
+            );
+        }
+    }
+}
+
+#[test]
+fn test_schema_accepts_every_spelling_of_a_rule_name() {
+    // rumdl reads these spellings, and only warns about a name it does not know.
+    for name in [
+        "MD013",
+        "md013",
+        "line-length",
+        "line_length",
+        "LINE-LENGTH",
+        "ALL",
+        "all",
+        "MD999",
+    ] {
+        for key in RULE_LISTS {
+            for section in ["", "[global]\n"] {
+                validate_toml_config(&format!("{section}{key} = [\"{name}\"]"))
+                    .unwrap_or_else(|error| panic!("{section}{key} = [{name}]: {error}"));
+            }
+        }
+        validate_toml_config(&format!("[per-file-ignores]\n\"a.md\" = [\"{name}\"]"))
+            .unwrap_or_else(|error| panic!("per-file-ignores {name}: {error}"));
+    }
+}
+
+#[test]
+fn test_schema_rejects_a_rule_name_that_is_not_a_string() {
+    for key in RULE_LISTS {
+        for section in ["", "[global]\n"] {
+            let config = format!("{section}{key} = [13]");
+            assert!(validate_toml_config(&config).is_err(), "{config}");
+        }
+    }
+    assert!(validate_toml_config("[per-file-ignores]\n\"a.md\" = [13]").is_err());
 }

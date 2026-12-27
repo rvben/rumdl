@@ -6,7 +6,7 @@ mod md018_config;
 pub(super) use md018_config::MD018Config;
 
 use crate::config::MarkdownFlavor;
-use crate::lint_context::{AtxMissingSpace, LineInfo};
+use crate::lint_context::{AtxMissingSpace, HeadingStyle, LineInfo};
 use crate::rule::{Fix, LintError, LintResult, LintWarning, Rule, RuleCategory, Severity};
 use crate::utils::obsidian_tag::TAG_PATTERN;
 use crate::utils::range_utils::{byte_to_char_count, calculate_single_line_range};
@@ -203,6 +203,87 @@ impl MD018NoMissingSpaceAtx {
     }
 }
 
+/// Whether the paragraph text on the line above `line_num` runs on into it, so
+/// that the line is a continuation of that paragraph rather than the start of a
+/// block.
+///
+/// An ATX heading can interrupt a paragraph, so adding the missing space to such
+/// a line would split the paragraph and turn the rest of it into a heading. In
+/// hard-wrapped prose a line starting with `#123` or `#tag` is ordinary text, and
+/// CommonMark renders it as part of the paragraph above.
+///
+/// `opens_quote` says whether the line opens a blockquote of its own in front of
+/// the `#` (a deeper quote than the line above, or a quote in a list item opened
+/// on this line); a new container interrupts the paragraph, so the text starts a
+/// block there. `fixed_above` says whether this rule rewrites the line above into
+/// a heading, which then ends no paragraph into this line.
+fn continues_paragraph_above(
+    ctx: &crate::lint_context::LintContext,
+    line_num: usize,
+    opens_quote: bool,
+    fixed_above: bool,
+) -> bool {
+    if line_num == 0 || opens_quote || fixed_above {
+        return false;
+    }
+    let prev = &ctx.lines[line_num - 1];
+    // A setext underline is recorded on the heading's last text line, above it.
+    let is_setext_underline = line_num >= 2
+        && ctx.lines[line_num - 2]
+            .heading
+            .as_ref()
+            .is_some_and(|heading| matches!(heading.style, HeadingStyle::Setext1 | HeadingStyle::Setext2));
+    !prev.is_blank
+        && !is_setext_underline
+        && prev.is_paragraph_context()
+        && crate::lint_context::is_paragraph_text_line(prev.content(ctx.content))
+}
+
+/// The quote markers written in front of a line's text, counted through the
+/// list markers between them (`2. - > text` holds one), and whether the line
+/// writes any marker at all.
+fn written_quote_markers(line: &str) -> (usize, bool) {
+    let mut rest = line;
+    let mut quotes = 0;
+    let mut any = false;
+    loop {
+        rest = rest.trim_start_matches([' ', '\t']);
+        if let Some(after) = rest.strip_prefix('>') {
+            quotes += 1;
+            any = true;
+            rest = after;
+            continue;
+        }
+        let token = rest.split([' ', '\t']).next().unwrap_or("");
+        let is_list_marker = matches!(token, "-" | "+" | "*")
+            || token
+                .strip_suffix(['.', ')'])
+                .is_some_and(|digits| (1..=9).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit()));
+        if is_list_marker {
+            any = true;
+            rest = &rest[token.len()..];
+            continue;
+        }
+        return (quotes, any);
+    }
+}
+
+/// How many blockquotes hold the paragraph on line `line_num`: the quote
+/// markers written on the line, or for a lazy continuation line written
+/// without any markers, those of the line its paragraph runs on from.
+fn quote_depth(ctx: &crate::lint_context::LintContext, line_num: usize) -> usize {
+    for line in ctx.lines[..=line_num].iter().rev() {
+        if line.is_blank {
+            break;
+        }
+        let (quotes, any) = written_quote_markers(line.content(ctx.content));
+        if any {
+            return quotes;
+        }
+    }
+    0
+}
+
 impl Rule for MD018NoMissingSpaceAtx {
     fn native_format_policy(&self) -> Option<crate::format_proof::NativeFormatPolicy> {
         (self.config == Default::default()).then_some(crate::format_proof::NativeFormatPolicy::for_rule::<Self>(18))
@@ -234,7 +315,11 @@ impl Rule for MD018NoMissingSpaceAtx {
             .iter()
             .map(|&index| (index, &ctx.lines[index]));
 
+        // The line whose fix this rule last offered, which turns it into a heading.
+        let mut last_fixed = None;
+
         for (line_num, line_info) in source {
+            let fixed_above = line_num > 0 && last_fixed == Some(line_num - 1);
             if line_info.atx_missing_space.is_none()
                 && (!Self::may_be_unrecorded_missing_space(line_info)
                     || (line_info.blockquote.is_none()
@@ -278,6 +363,19 @@ impl Rule for MD018NoMissingSpaceAtx {
                         0, // Zero-width to indicate missing space
                     );
 
+                    let fix = (!continues_paragraph_above(ctx, line_num, false, fixed_above)).then(|| {
+                        Fix::new(ctx.line_content_byte_range(line_num + 1), {
+                            // Preserve original indentation (including tabs)
+                            let original_indent = &line[..line_info.indent];
+                            format!(
+                                "{original_indent}{marker} {}",
+                                Self::without_leading_unicode_space(after_marker)
+                            )
+                        })
+                    });
+                    if fix.is_some() {
+                        last_fixed = Some(line_num);
+                    }
                     warnings.push(LintWarning {
                         rule_name: Some(self.name().to_string()),
                         message: format!("No space after {marker} in heading"),
@@ -286,14 +384,7 @@ impl Rule for MD018NoMissingSpaceAtx {
                         end_line,
                         end_column: end_col,
                         severity: Severity::Warning,
-                        fix: Some(Fix::new(ctx.line_content_byte_range(line_num + 1), {
-                            // Preserve original indentation (including tabs)
-                            let original_indent = &line[..line_info.indent];
-                            format!(
-                                "{original_indent}{marker} {}",
-                                Self::without_leading_unicode_space(after_marker)
-                            )
-                        })),
+                        fix,
                     });
                 }
             } else if Self::may_be_unrecorded_missing_space(line_info) {
@@ -319,11 +410,11 @@ impl Rule for MD018NoMissingSpaceAtx {
                     (0, line)
                 };
                 // A quote opened inside a list item (`- > #Bad`) holds the candidate.
-                let (prefix_len, quoted_content) = match line_info
+                let quote_in_new_item = line_info
                     .list_item
                     .as_ref()
-                    .and_then(|_| crate::utils::blockquote::quote_text_start_in_items(line, prefix_len))
-                {
+                    .and_then(|_| crate::utils::blockquote::quote_text_start_in_items(line, prefix_len));
+                let (prefix_len, quoted_content) = match quote_in_new_item {
                     Some(_) if quoted_setext_lines.contains(&line_num) => continue,
                     Some(start) => (start, &line[start..]),
                     None => (prefix_len, quoted_content),
@@ -337,7 +428,18 @@ impl Rule for MD018NoMissingSpaceAtx {
                         0,                // Zero-width to indicate missing space
                     );
 
-                    let fixed = format!("{}{}", &line[..prefix_len], fixed_line);
+                    let depth = written_quote_markers(line).0;
+                    let opens_quote =
+                        quote_in_new_item.is_some() || (line_num > 0 && depth > quote_depth(ctx, line_num - 1));
+                    let fix = (!continues_paragraph_above(ctx, line_num, opens_quote, fixed_above)).then(|| {
+                        Fix::new(
+                            ctx.line_content_byte_range(line_num + 1),
+                            format!("{}{}", &line[..prefix_len], fixed_line),
+                        )
+                    });
+                    if fix.is_some() {
+                        last_fixed = Some(line_num);
+                    }
                     warnings.push(LintWarning {
                         rule_name: Some(self.name().to_string()),
                         message: "No space after hash in heading".to_string(),
@@ -346,7 +448,7 @@ impl Rule for MD018NoMissingSpaceAtx {
                         end_line,
                         end_column: end_col,
                         severity: Severity::Warning,
-                        fix: Some(Fix::new(ctx.line_content_byte_range(line_num + 1), fixed)),
+                        fix,
                     });
                 }
             }
@@ -1238,7 +1340,7 @@ More content.
     #[test]
     fn test_mkdocs_vs_standard_fix_comparison() {
         // Compare fix output between magiclink enabled and disabled
-        let content = "#10 is an issue\n#Summary";
+        let content = "#10 is an issue\n\n#Summary";
         let ctx = LintContext::new(content, MarkdownFlavor::Standard, None);
 
         // With magiclink: preserves #10, fixes #Summary
@@ -1247,12 +1349,21 @@ More content.
             ..Default::default()
         });
         let fixed_magiclink = rule_magiclink.fix(&ctx).unwrap();
-        assert_eq!(fixed_magiclink, "#10 is an issue\n# Summary");
+        assert_eq!(fixed_magiclink, "#10 is an issue\n\n# Summary");
 
         // Without magiclink: fixes both
         let rule_default = MD018NoMissingSpaceAtx::new();
         let fixed_default = rule_default.fix(&ctx).unwrap();
-        assert_eq!(fixed_default, "# 10 is an issue\n# Summary");
+        assert_eq!(fixed_default, "# 10 is an issue\n\n# Summary");
+
+        // Directly under the reference, `#Summary` continues its paragraph, so
+        // with magiclink it is reported but left as written. Without magiclink
+        // the reference becomes a heading and `#Summary` starts a block.
+        let content = "#10 is an issue\n#Summary";
+        let ctx = LintContext::new(content, MarkdownFlavor::Standard, None);
+        assert_eq!(rule_magiclink.check(&ctx).unwrap().len(), 1);
+        assert_eq!(rule_magiclink.fix(&ctx).unwrap(), content);
+        assert_eq!(rule_default.fix(&ctx).unwrap(), "# 10 is an issue\n# Summary");
     }
 
     // ==================== Tags config tests ====================
@@ -1519,17 +1630,27 @@ More content.
         // Use a pattern that clearly shows the difference:
         // - #hey tag: single-hash, looks like Obsidian tag followed by text
         // - ##Introduction: multi-hash, clearly a malformed heading
-        let content = "#hey tag\n##Introduction";
+        let content = "#hey tag\n\n##Introduction";
 
         // Obsidian: preserves #hey tag (single-hash tag syntax), fixes ##Introduction
         let ctx_obsidian = LintContext::new(content, MarkdownFlavor::Obsidian, None);
         let fixed_obsidian = rule.fix(&ctx_obsidian).unwrap();
-        assert_eq!(fixed_obsidian, "#hey tag\n## Introduction");
+        assert_eq!(fixed_obsidian, "#hey tag\n\n## Introduction");
 
         // Standard: fixes both (no tag awareness)
         let ctx_standard = LintContext::new(content, MarkdownFlavor::Standard, None);
         let fixed_standard = rule.fix(&ctx_standard).unwrap();
-        assert_eq!(fixed_standard, "# hey tag\n## Introduction");
+        assert_eq!(fixed_standard, "# hey tag\n\n## Introduction");
+
+        // Directly under the tag, `##Introduction` continues the tag's paragraph:
+        // Obsidian reports it but leaves it as written. Standard turns the tag
+        // into a heading first, so `##Introduction` starts a block of its own.
+        let content = "#hey tag\n##Introduction";
+        let ctx_obsidian = LintContext::new(content, MarkdownFlavor::Obsidian, None);
+        assert_eq!(rule.check(&ctx_obsidian).unwrap().len(), 1);
+        assert_eq!(rule.fix(&ctx_obsidian).unwrap(), content);
+        let ctx_standard = LintContext::new(content, MarkdownFlavor::Standard, None);
+        assert_eq!(rule.fix(&ctx_standard).unwrap(), "# hey tag\n## Introduction");
     }
 
     #[test]
@@ -1829,9 +1950,12 @@ More content.
             ("> #Bad\n", vec![(1, 4)], "> # Bad\n"),
             ("> > ##Bad\n", vec![(1, 7)], "> > ## Bad\n"),
             (">#Bad\n", vec![(1, 3)], "># Bad\n"),
-            ("> text\n> #Bad\n", vec![(2, 4)], "> text\n> # Bad\n"),
+            // Under quoted text the candidate continues that paragraph, so it is
+            // reported but left as written.
+            ("> text\n> #Bad\n", vec![(2, 4)], "> text\n> #Bad\n"),
+            ("> text\n>\n> #Bad\n", vec![(3, 4)], "> text\n>\n> # Bad\n"),
             ("> > #Bad\n> > text\n", vec![(1, 6)], "> > # Bad\n> > text\n"),
-            ("> é #x\n> #Bad\n", vec![(2, 4)], "> é #x\n> # Bad\n"),
+            ("> é #x\n> #Bad\n", vec![(2, 4)], "> é #x\n> #Bad\n"),
             ("-   text\n\n    > #Bad\n", vec![(3, 8)], "-   text\n\n    > # Bad\n"),
         ];
         for (input, flagged, fixed) in cases {

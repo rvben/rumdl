@@ -248,3 +248,19 @@ fn test_md023_visible_dynamic_heading_indentation_remains_lintable() {
         assert_eq!(rule.fix(&ctx).unwrap(), expected, "{source}");
     }
 }
+
+#[test]
+fn test_md023_indented_level_one_heading_flagged_whatever_its_first_word() {
+    let rule = MD023HeadingStartLeft;
+    for (source, expected) in [
+        ("Some text\n\n  # summary\n", "Some text\n\n# summary\n"),
+        ("Some text\n\n  # 2026 plans\n", "Some text\n\n# 2026 plans\n"),
+        ("Some text\n\n   # iOS support\n", "Some text\n\n# iOS support\n"),
+    ] {
+        let ctx = LintContext::new(source, rumdl_lib::config::MarkdownFlavor::Standard, None);
+        let warnings = rule.check(&ctx).unwrap();
+        assert_eq!(warnings.len(), 1, "{source:?}");
+        assert_eq!(warnings[0].line, 3, "{source:?}");
+        assert_eq!(rule.fix(&ctx).unwrap(), expected, "{source:?}");
+    }
+}

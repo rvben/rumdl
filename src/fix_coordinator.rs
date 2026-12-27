@@ -342,109 +342,61 @@ impl FixCoordinator {
         {
             return ordered;
         }
-        // Build a map of rule names to rules for quick lookup
-        let rule_map: HashMap<&str, &dyn Rule> = rules.iter().map(|r| (r.name(), r.as_ref())).collect();
-        // Input position of each rule. Prerequisites are visited in this order so
-        // that rules the dependency table leaves unordered keep their input order,
-        // and so the result is the same on every run: the sets below are hashed,
-        // and iterating them directly would let the hasher's per-process seed pick
-        // the order of the whole rule set.
-        let position: HashMap<&str, usize> = rules.iter().enumerate().map(|(i, r)| (r.name(), i)).collect();
-
-        // Build reverse dependencies (rule -> rules it depends on)
-        let mut reverse_deps: HashMap<&str, HashSet<&str>> = HashMap::new();
-        for (prereq, dependents) in self.dependencies.iter() {
-            for dependent in dependents {
-                reverse_deps.entry(dependent).or_default().insert(prereq);
-            }
-        }
-
-        // A layout rule runs after every rule that is not downstream of it. Rules
-        // downstream of a layout rule (its dependents, transitively) are excluded so
-        // the declared edges MD013 -> MD009/MD012 stay acyclic.
-        let downstream_of_layout = self.downstream_of(LAYOUT_RULES);
-        for &layout_rule in LAYOUT_RULES {
-            let prereqs = reverse_deps.entry(layout_rule).or_default();
-            prereqs.extend(
-                rule_map
-                    .keys()
-                    .copied()
-                    .filter(|name| *name != layout_rule && !downstream_of_layout.contains(name)),
-            );
-        }
-
-        // Perform topological sort
-        let mut sorted = Vec::new();
-        let mut visited: HashSet<&str> = HashSet::new();
-        let mut visiting: HashSet<&str> = HashSet::new();
-
-        fn visit<'a, 'b>(
-            rule_name: &'b str,
-            rule_map: &HashMap<&str, &'a dyn Rule>,
-            position: &HashMap<&str, usize>,
-            reverse_deps: &HashMap<&'b str, HashSet<&'b str>>,
-            visited: &mut HashSet<&'b str>,
-            visiting: &mut HashSet<&'b str>,
-            sorted: &mut Vec<&'a dyn Rule>,
-        ) where
-            'a: 'b,
-        {
-            if visited.contains(rule_name) {
-                return;
-            }
-
-            if visiting.contains(rule_name) {
-                // Cycle detected, but we'll just skip it
-                return;
-            }
-
-            visiting.insert(rule_name);
-
-            // Visit dependencies first, in input order
-            if let Some(deps) = reverse_deps.get(rule_name) {
-                let mut deps: Vec<&'b str> = deps.iter().copied().filter(|dep| rule_map.contains_key(dep)).collect();
-                deps.sort_by_key(|dep| position[dep]);
-                for dep in deps {
-                    visit(dep, rule_map, position, reverse_deps, visited, visiting, sorted);
+        // A name selects its last configured instance, even when its first
+        // occurrence starts the traversal. The same indices serve as cache entries.
+        let names: Vec<_> = rules.iter().map(|rule| rule.name()).collect();
+        let position: HashMap<_, _> = names.iter().enumerate().map(|(i, &name)| (name, i)).collect();
+        let mut prerequisites = vec![Vec::new(); names.len()];
+        for (prerequisite, dependents) in self.dependencies.iter() {
+            if let Some(&before) = position.get(prerequisite) {
+                for dependent in dependents {
+                    if let Some(&after) = position.get(dependent) {
+                        prerequisites[after].push(before);
+                    }
                 }
             }
+        }
 
-            visiting.remove(rule_name);
-            visited.insert(rule_name);
-
-            // Add this rule to sorted list
-            if let Some(&rule) = rule_map.get(rule_name) {
-                sorted.push(rule);
+        // Layout follows all content rewrites except its own transitive
+        // dependents. Compute the closure on the full graph even if the
+        // selection omits an intermediate rule.
+        for layout in LAYOUT_RULES {
+            if let Some(&index) = position.get(layout) {
+                let downstream = self.downstream_of(LAYOUT_RULES);
+                for (name, &before) in &position {
+                    if !downstream.contains(name) {
+                        prerequisites[index].push(before);
+                    }
+                }
             }
         }
 
-        // Visit all rules
-        for rule in rules {
-            visit(
-                rule.name(),
-                &rule_map,
-                &position,
-                &reverse_deps,
-                &mut visited,
-                &mut visiting,
-                &mut sorted,
-            );
-        }
-
-        // Add any rules not in dependency graph
-        for rule in rules {
-            if !sorted.iter().any(|r| r.name() == rule.name()) {
-                sorted.push(rule.as_ref());
+        // Prerequisites follow input order regardless of the hash seed.
+        // Marking on entry also breaks cycles. Each visit appends its own
+        // rule after all previously unseen prerequisites.
+        fn visit(index: usize, prerequisites: &[Vec<usize>], seen: &mut [bool], sorted: &mut Vec<usize>) {
+            if seen[index] {
+                return;
             }
+            seen[index] = true;
+            for &before in &prerequisites[index] {
+                visit(before, prerequisites, seen, sorted);
+            }
+            sorted.push(index);
         }
 
+        for deps in &mut prerequisites {
+            deps.sort_unstable();
+        }
+        let mut seen = vec![false; names.len()];
+        let mut positions = Vec::with_capacity(position.len());
+        for name in &names {
+            visit(position[name], &prerequisites, &mut seen, &mut positions);
+        }
+
+        let sorted = positions.iter().map(|&index| rules[index].as_ref()).collect();
         if shared_graph {
-            RULE_ORDER.with_borrow_mut(|cache| {
-                *cache = Some(CachedRuleOrder {
-                    names: rules.iter().map(|rule| rule.name()).collect(),
-                    positions: sorted.iter().map(|rule| position[rule.name()]).collect(),
-                });
-            });
+            RULE_ORDER.with_borrow_mut(|cache| *cache = Some(CachedRuleOrder { names, positions }));
         }
         sorted
     }
@@ -625,7 +577,7 @@ impl FixCoordinator {
 
             let has_pending = ordered_rules.iter().enumerate().any(|(index, rule)| {
                 config_allows_fix(config, rule.name())
-                    && !ignored_for_file.contains(rule.name())
+                    && !crate::config::ignores_rule(&ignored_for_file, rule.name())
                     && rule.fix_capability() != FixCapability::Unfixable
                     && !proof_skips[index]
             });
@@ -725,7 +677,7 @@ impl FixCoordinator {
                     continue;
                 }
                 // Skip rules excluded for this file via [per-file-ignores].
-                if ignored_for_file.contains(rule.name()) {
+                if crate::config::ignores_rule(&ignored_for_file, rule.name()) {
                     continue;
                 }
                 // Use the inline-config-recreated instance when present so checks and
@@ -1297,6 +1249,70 @@ mod tests {
 
         fn as_any(&self) -> &dyn std::any::Any {
             self
+        }
+    }
+
+    #[test]
+    fn ordering_a_new_selection_bounds_rule_name_lookups() {
+        #[derive(Clone)]
+        struct CountedName(&'static str, std::sync::Arc<AtomicUsize>);
+
+        impl Rule for CountedName {
+            fn name(&self) -> &'static str {
+                self.1.fetch_add(1, Ordering::Relaxed);
+                self.0
+            }
+            fn description(&self) -> &'static str {
+                "Counts name lookups while ordering rules"
+            }
+            fn check(&self, _: &LintContext) -> LintResult {
+                unreachable!()
+            }
+            fn fix(&self, _: &LintContext) -> Result<String, LintError> {
+                unreachable!()
+            }
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+        }
+
+        let reads = std::sync::Arc::new(AtomicUsize::new(0));
+        let rules: Vec<Box<dyn Rule>> = crate::rules::all_rules(&Config::default())
+            .iter()
+            .map(|r| Box::new(CountedName(r.name(), reads.clone())) as Box<dyn Rule>)
+            .collect();
+        let coordinator = FixCoordinator::new();
+        coordinator.get_optimal_order(&rules[..1]);
+        reads.store(0, Ordering::Relaxed);
+        let ordered = coordinator.get_optimal_order(&rules);
+        assert_eq!(ordered.len(), rules.len());
+        let calls = reads.load(Ordering::Relaxed);
+        assert!(
+            calls <= 8 * rules.len(),
+            "{calls} name lookups for {} rules",
+            rules.len()
+        );
+    }
+
+    #[test]
+    fn duplicate_names_keep_the_last_instance_at_the_first_visit() {
+        let rules: Vec<Box<dyn Rule>> = ["custom", "MD013", "other", "custom", "MD009"]
+            .into_iter()
+            .map(|name| {
+                Box::new(MockRule {
+                    name,
+                    warnings: vec![],
+                    fix_content: String::new(),
+                }) as Box<dyn Rule>
+            })
+            .collect();
+        let coordinator = FixCoordinator::new();
+        for _ in 0..2 {
+            let ordered = coordinator.get_optimal_order(&rules);
+            assert_eq!(ordered.len(), 4);
+            for (rule, index) in ordered.iter().zip([3, 2, 1, 4]) {
+                assert!(std::ptr::eq(*rule, rules[index].as_ref()));
+            }
         }
     }
 
@@ -2062,17 +2078,26 @@ mod tests {
 
     #[test]
     fn optimal_order_is_the_same_on_every_call() {
-        // The prerequisite sets are hashed, and every HashMap gets its own seed, so
-        // an ordering that iterated them directly would differ from one call (and
-        // one process) to the next. That showed up as `rumdl fmt` producing two
-        // different outputs for the same file. Rules the table leaves unordered
-        // keep their input order instead.
-        let rules = crate::rules::all_rules(&Config::default());
-        let coordinator = FixCoordinator::new();
+        // An owned graph bypasses the worker cache so every call exercises a
+        // fresh hash seed. Unrelated prerequisites must keep their input order.
+        let config = Config::default();
+        let rules = crate::rules::all_rules(&config);
+        let mut coordinator = FixCoordinator::new();
+        coordinator.dependencies.to_mut();
+        let reflow_first: Vec<_> = ["MD013", "MD054", "MD034", "MD009"]
+            .iter()
+            .map(|name| crate::rules::create_rule_by_name(name, &config).unwrap())
+            .collect();
         let first: Vec<&str> = coordinator.get_optimal_order(&rules).iter().map(|r| r.name()).collect();
         for _ in 0..20 {
             let again: Vec<&str> = coordinator.get_optimal_order(&rules).iter().map(|r| r.name()).collect();
             assert_eq!(again, first);
+            let names: Vec<_> = coordinator
+                .get_optimal_order(&reflow_first)
+                .iter()
+                .map(|r| r.name())
+                .collect();
+            assert_eq!(names, ["MD054", "MD034", "MD013", "MD009"]);
         }
     }
 

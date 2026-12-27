@@ -8,14 +8,19 @@ use rumdl_lib::exit_codes::exit;
 
 use crate::{CheckArgs, CodeBlockToolsMode};
 
+/// Apply `--flavor`. Validation needs it: whether a flavor overrides a setting
+/// depends on the flavor the run uses.
+pub fn apply_cli_flavor(sourced: &mut rumdl_config::SourcedConfig, args: &CheckArgs) {
+    if let Some(flavor) = args.flavor {
+        sourced.global.flavor = rumdl_config::SourcedValue::new(flavor.into(), rumdl_config::ConfigSource::Cli);
+    }
+}
+
 /// Apply CLI argument overrides to a sourced config.
 /// This centralizes the logic for CLI args overriding config values,
 /// ensuring consistency between regular check and watch mode.
 pub fn apply_cli_overrides(sourced: &mut rumdl_config::SourcedConfig, args: &CheckArgs) {
-    // Apply --flavor override if provided
-    if let Some(flavor) = args.flavor {
-        sourced.global.flavor = rumdl_config::SourcedValue::new(flavor.into(), rumdl_config::ConfigSource::Cli);
-    }
+    apply_cli_flavor(sourced, args);
 
     // Apply --respect-gitignore override if provided
     // This allows CLI to override config file setting

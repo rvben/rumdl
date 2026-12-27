@@ -1,6 +1,7 @@
 //! Source coordinates shared by the CLI and editor. Resolve document
 //! structure before any producer starts collecting paragraph text.
 
+use super::attr_guard::{AttrGuard, Dialect};
 use super::{footnotes, line_ends_in_code_span};
 use crate::config::MarkdownFlavor;
 use crate::lint_context::LintContext;
@@ -32,6 +33,7 @@ pub(super) struct ReflowPlan {
     locked: Vec<bool>,
     tab_breaks: Vec<bool>,
     pub note_columns: Vec<usize>,
+    attributes: Option<AttrGuard>,
 }
 
 impl ReflowPlan {
@@ -120,7 +122,32 @@ impl ReflowPlan {
             locked,
             tab_breaks,
             note_columns,
+            attributes: None,
         }
+    }
+
+    /// Guard attribute lists against sentence reflow in this dialect.
+    pub(super) fn guard_attr_lists(&mut self, ctx: &LintContext, dialect: Dialect) {
+        self.attributes = Some(AttrGuard::new(ctx, dialect));
+    }
+
+    /// An attribute line at the edge of a paragraph, which stays out of it.
+    pub(super) fn attr_edge_line(&self, index: usize) -> bool {
+        self.attributes.as_ref().is_some_and(|guard| guard.is_edge_line(index))
+    }
+
+    /// Whether an edit keeps the gaps around every attribute list.
+    pub(super) fn preserves_attr_lists(&self, ctx: &LintContext, range: Range<usize>, replacement: &str) -> bool {
+        self.attributes
+            .as_ref()
+            .is_none_or(|guard| guard.preserves(ctx.content, range, replacement))
+    }
+
+    /// Edits that share a gap next to an attribute list.
+    pub(super) fn attr_conflicts<'a>(&self, ctx: &LintContext, edits: impl Iterator<Item = &'a Fix>) -> HashSet<usize> {
+        self.attributes
+            .as_ref()
+            .map_or_else(HashSet::new, |guard| guard.conflicts(ctx.content, edits))
     }
 
     /// Multiple diagnostics can share a fix. Assemble each distinct edit
@@ -242,13 +269,38 @@ impl ReflowPlan {
     /// words share a line and on how far a line is indented.
     pub(super) fn preserves_line_meaning(&self, ctx: &LintContext, range: Range<usize>, replacement: &str) -> bool {
         let source = &ctx.content[range.clone()];
-        self.phrases
-            .as_ref()
-            .is_none_or(|phrases| phrases.preserves(source, replacement))
+        self.preserves_attr_lists(ctx, range.clone(), replacement)
+            && (ctx.flavor != MarkdownFlavor::MkDocs || keeps_block_markers(source, replacement))
+            && self
+                .phrases
+                .as_ref()
+                .is_none_or(|phrases| phrases.preserves(source, replacement))
             && (!ctx.flavor.is_pandoc_compatible()
                 || (text_reflow::preserves_pandoc_abbreviations(source, replacement)
                     && footnotes::preserves_note_ends(ctx, &self.note_columns, range, replacement)))
     }
+}
+
+/// Whether an edit leaves the lines that read as PyMdown block markers or content tab
+/// headers as they are: the same ones in the same order, each as far in. Slashes in
+/// prose open or close a block when a break, a join or a smaller indent completes a
+/// marker, and a marker right below text is lost when it joins that text.
+fn keeps_block_markers(source: &str, replacement: &str) -> bool {
+    use crate::utils::mkdocs_tabs::opens_tab;
+    use crate::utils::pymdown_blocks::{is_block_close, is_block_open, text_after_labels};
+
+    fn markers(text: &str) -> impl Iterator<Item = &str> {
+        text.lines()
+            .filter(|line| {
+                // The renderer takes a closing tag off the line before it looks for markers.
+                let line = line.split_once("</").map_or(*line, |(before, _)| before);
+                let text = text_after_labels(line);
+                is_block_close(line) || is_block_open(text) || opens_tab(text)
+            })
+            .map(str::trim_end)
+    }
+    let may_have_markers = |text: &str| text.contains("///") || text.contains("===");
+    !(may_have_markers(source) || may_have_markers(replacement)) || markers(source).eq(markers(replacement))
 }
 
 /// A list writer also lays out non-prose blocks and their separating
@@ -410,7 +462,7 @@ fn body_lines(ctx: &LintContext, raw: &[bool], lines: &[String]) -> Option<Vec<B
                 if !note && extracted[i] {
                     ""
                 } else if raw[i] || ctx.lines[i].in_front_matter {
-                    "\u{2}html\u{3}"
+                    python_markdown_lists::HTML_PLACEHOLDER
                 } else if note
                     && i == start
                     && text.trim_start().starts_with("[^")
@@ -460,7 +512,7 @@ fn body_lines(ctx: &LintContext, raw: &[bool], lines: &[String]) -> Option<Vec<B
 fn mark_container_blocks(ctx: &LintContext, lines: &[String], bodies: &[BodyLine], keep: &mut [bool]) {
     let member = |i: usize| {
         let info = &ctx.lines[i];
-        (info.in_admonition || info.in_content_tab) && !info.is_container_marker && !info.is_blank
+        (info.in_admonition || info.in_content_tab) && !info.is_container_marker && !super::is_blank_source_line(ctx, i)
     };
     let mut start = 0;
     while start < lines.len() {

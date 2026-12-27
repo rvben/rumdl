@@ -7,7 +7,7 @@ use std::fmt;
 /// indentation, values outside 1-8 are either mistakes or impractical. Common values
 /// are 2 (default) and 4.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, schemars::JsonSchema)]
-pub struct IndentSize(u8);
+pub struct IndentSize(#[schemars(range(min = 1, max = 8))] u8);
 
 impl IndentSize {
     /// Minimum indentation (1 space)

@@ -249,6 +249,12 @@ rumdl uses [cargo-nextest](https://nexte.st/) with optimized test profiles:
 | `make test`            | ~30s     | Development default (dev profile)   |
 | `make test-ci`         | varies   | CI environment                      |
 
+Outside CI, the make targets that compile or test take a per-user lock, so runs
+started from several checkouts wait for each other. They use half the CPUs. Set
+`CARGO_BUILD_JOBS` and `NEXTEST_TEST_THREADS` to choose other limits, for example
+`NEXTEST_TEST_THREADS=12 make test`. Commands that call `cargo` directly do not
+take the lock.
+
 **⚠️ Never use `cargo test` directly** - it's 30-100x slower!
 
 ### Writing Tests

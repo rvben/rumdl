@@ -1124,9 +1124,7 @@ fn test_direct_config_unknown_key_is_still_named() {
     );
 }
 
-/// The warnings that repeat a config *value* go through `log`, so they need
-/// `RUST_LOG` to be visible and this test drives the binary rather than the
-/// library. An invalid value in a file reached through `extends` is reported
+/// An invalid value in a file reached through `extends` is reported on every run,
 /// without echoing what the file said.
 #[test]
 fn test_extends_invalid_value_warning_does_not_echo_the_value() {
@@ -1150,7 +1148,7 @@ fn test_extends_invalid_value_warning_does_not_echo_the_value() {
             .args(["check", "--no-cache", "--config"])
             .arg(config)
             .arg(&doc)
-            .env("RUST_LOG", "warn")
+            .env_remove("RUST_LOG")
             .env("RUMDL_TEST_EXTENDS_FLAVOR_DIR", &target_dir)
             .output()
             .expect("failed to run the rumdl binary");
@@ -1248,7 +1246,7 @@ fn test_extends_invalid_glob_pattern_is_withheld() {
             .args(["check", "--no-cache", "--config"])
             .arg(config)
             .arg(&doc)
-            .env("RUST_LOG", "warn")
+            .env_remove("RUST_LOG")
             .env("RUMDL_TEST_EXTENDS_GLOB_DIR", &target_dir)
             .output()
             .expect("failed to run the rumdl binary");
@@ -1705,8 +1703,7 @@ fn test_extends_invalid_rule_option_value_is_withheld() {
     let doc = dir.path().join("doc.md");
     fs::write(&doc, "# Title\n").unwrap();
 
-    // No RUST_LOG: the rule prints straight to stderr, so the message standing
-    // in for it has to be as visible as the one it replaces.
+    // No RUST_LOG: only what every user sees counts.
     let run = |config: &std::path::Path| -> String {
         let output = std::process::Command::new(env!("CARGO_BIN_EXE_rumdl"))
             .args(["check", "--no-cache", "--config"])
@@ -1735,6 +1732,65 @@ fn test_extends_invalid_rule_option_value_is_withheld() {
         directly.contains(SECRET),
         "a directly named config should still name the invalid value, got: {directly}"
     );
+}
+
+/// A rule can also name a value it did read, or report its options one by one.
+/// Neither message repeats text out of the extends target, and one that is about the
+/// project's own text does.
+#[test]
+fn test_extends_values_stay_out_of_the_messages_rules_write_themselves() {
+    let dir = tempdir().unwrap();
+    let target_dir = dir.path().join("secrets");
+    fs::create_dir(&target_dir).unwrap();
+
+    let base = target_dir.join("base.rumdl.toml");
+    fs::write(
+        &base,
+        format!(
+            "[global]\nflavor = \"mkdocs\"\n[MD007]\nindent = 3\nstyle = \"text-aligned\"\n\
+             [MD036]\nheading-level = \"{SECRET}\"\n"
+        ),
+    )
+    .unwrap();
+    let child = dir.path().join("child.rumdl.toml");
+    fs::write(
+        &child,
+        "extends = '$RUMDL_TEST_EXTENDS_VALUE4_DIR/base.rumdl.toml'\n[MD036]\nheading-style = \"own-typo\"\n",
+    )
+    .unwrap();
+    let doc = dir.path().join("doc.md");
+    fs::write(&doc, "# Title\n").unwrap();
+
+    let run = |config: &std::path::Path| -> String {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_rumdl"))
+            .args(["check", "--no-cache", "--config"])
+            .arg(config)
+            .arg(&doc)
+            .env("RUMDL_TEST_EXTENDS_VALUE4_DIR", &target_dir)
+            .output()
+            .expect("failed to run the rumdl binary");
+        String::from_utf8_lossy(&output.stderr).into_owned()
+    };
+
+    let through_extends = run(&child);
+    for expected in [
+        "To use fixed increments, either remove 'style'",
+        "MkDocs files use indent=4.",
+        "Invalid configuration for rule MD036: <withheld>. Using the default value of 'heading-level'.",
+        "Invalid configuration for rule MD036: unknown variant `own-typo`",
+    ] {
+        assert!(through_extends.contains(expected), "{expected}\n{through_extends}");
+    }
+    assert!(!through_extends.contains(SECRET), "{through_extends}");
+
+    let directly = run(&base);
+    for expected in [
+        "To use fixed 3 space increments, either remove 'style'",
+        "MkDocs files use indent=4 instead of indent=3.",
+        SECRET,
+    ] {
+        assert!(directly.contains(expected), "{expected}\n{directly}");
+    }
 }
 
 /// Marking a rule option's value is not dropping it: the rule still reads what
@@ -1804,17 +1860,15 @@ fn test_rule_option_value_named_by_the_extending_config_is_shown() {
     );
 }
 
-/// Some option values deserialize cleanly and only fail when the rule tries to
-/// use them. Those are reported by the rule itself, long past the point where the
-/// section was read, so the rule has to be told what it may quote.
+/// Some option values deserialize cleanly and are only found unusable when they
+/// are compiled. A report of one must not quote it either.
 #[test]
 fn test_extends_uncompilable_rule_pattern_is_withheld() {
     let dir = tempdir().unwrap();
     let target_dir = dir.path().join("secrets");
     fs::create_dir(&target_dir).unwrap();
 
-    // A well-formed string, and not a regex: MD051 accepts the value and only
-    // finds out it cannot compile when it builds its filter.
+    // A well-formed string, and not a regex.
     let base = target_dir.join("base.rumdl.toml");
     fs::write(&base, format!("[MD051]\nignored-pattern = \"[{SECRET}\"\n")).unwrap();
 
@@ -1829,7 +1883,7 @@ fn test_extends_uncompilable_rule_pattern_is_withheld() {
             .args(["check", "--no-cache", "--config"])
             .arg(config)
             .arg(&doc)
-            .env("RUST_LOG", "warn")
+            .env_remove("RUST_LOG")
             .env("RUMDL_TEST_EXTENDS_REGEX_DIR", &target_dir)
             .output()
             .expect("failed to run the rumdl binary");
@@ -2102,5 +2156,155 @@ fn test_extends_nested_undefined_variable_is_withheld() {
             assert_eq!(var, "$RUMDL_TEST_UNSET_CUSTOMER_ACME_INTERNAL");
         }
         other => panic!("Expected ExtendsUndefinedVar, got: {other:?}"),
+    }
+}
+
+/// Loads `config` and returns its validation warnings plus the rules that run.
+fn rule_list_outcome(config: &std::path::Path) -> (Vec<String>, Vec<String>) {
+    let sourced = SourcedConfig::load_with_discovery(Some(config.to_str().unwrap()), None, false).unwrap();
+    let config_value: rumdl_lib::config::Config = sourced.into_validated_unchecked().into();
+    let running = rumdl_lib::rules::filter_rules(&rumdl_lib::all_rules(&config_value), &config_value.global)
+        .iter()
+        .map(|rule| rule.name().to_string())
+        .collect();
+    (validation_warnings(config), running)
+}
+
+/// Writes `text` as the only config of a fresh directory and loads it.
+fn single_file_outcome(name: &str, text: &str) -> (Vec<String>, Vec<String>) {
+    let dir = tempdir().unwrap();
+    let config = dir.path().join(name);
+    fs::write(&config, text).unwrap();
+    rule_list_outcome(&config)
+}
+
+#[test]
+fn test_rule_in_enable_and_disable_of_one_file_warns_and_runs() {
+    for (name, text) in [
+        (
+            ".rumdl.toml",
+            "[global]\nenable = ['MD004', 'MD010']\ndisable = ['MD004']\n",
+        ),
+        (
+            ".rumdl.toml",
+            "[global]\nenable = ['ul-style', 'MD010']\ndisable = ['md004']\n",
+        ),
+        (
+            "pyproject.toml",
+            "[tool.rumdl]\nenable = ['MD004', 'MD010']\ndisable = ['MD004']\n",
+        ),
+    ] {
+        let (warnings, running) = single_file_outcome(name, text);
+        assert_eq!(warnings.len(), 1, "{text}: {warnings:?}");
+        assert!(
+            warnings[0].contains("global.enable and global.disable: MD004.") && warnings[0].contains("enable wins"),
+            "{text}: {warnings:?}"
+        );
+        assert_eq!(running, ["MD004", "MD010"], "{text}");
+    }
+}
+
+#[test]
+fn test_all_in_enable_and_disable_of_one_file_warns_and_runs_everything() {
+    let (warnings, running) = single_file_outcome(".rumdl.toml", "[global]\nenable = ['ALL']\ndisable = ['all']\n");
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains("global.disable: ALL."), "{warnings:?}");
+    assert_eq!(
+        running.len(),
+        rumdl_lib::all_rules(&rumdl_lib::config::Config::default()).len()
+    );
+}
+
+#[test]
+fn test_rule_lists_that_agree_do_not_warn() {
+    for (text, expected) in [
+        ("[global]\nenable = ['MD004']\ndisable = ['ALL']\n", vec!["MD004"]),
+        ("[global]\nenable = ['MD004']\ndisable = ['MD010']\n", vec!["MD004"]),
+        ("[global]\ndisable = ['ALL']\n", vec![]),
+        (
+            "[global]\nenable = ['MD004']\nextend-enable = ['MD004']\ndisable = ['ALL']\n[MD004]\nenabled = true\n",
+            vec!["MD004"],
+        ),
+        ("[global]\ndisable = ['ALL']\n[MD004]\nenabled = false\n", vec![]),
+    ] {
+        let (warnings, running) = single_file_outcome(".rumdl.toml", text);
+        assert!(warnings.is_empty(), "{text}: {warnings:?}");
+        assert_eq!(running, expected, "{text}");
+    }
+    let (warnings, running) = single_file_outcome(".rumdl.toml", "[global]\nenable = ['ALL']\ndisable = ['MD004']\n");
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert!(!running.contains(&"MD004".to_string()) && running.contains(&"MD010".to_string()));
+}
+
+#[test]
+fn test_disable_all_warns_about_the_rules_it_cancels() {
+    for (text, expected) in [
+        (
+            "[global]\ndisable = ['ALL']\nextend-enable = ['ul-style']\n",
+            "global.extend-enable has no effect with global.disable = [\"ALL\"]: MD004.",
+        ),
+        (
+            "[global]\ndisable = ['ALL']\nextend-enable = ['ALL']\n",
+            "global.extend-enable has no effect with global.disable = [\"ALL\"]: ALL.",
+        ),
+        (
+            "[global]\ndisable = ['ALL']\n[ul-style]\nenabled = true\n",
+            "MD004.enabled = true has no effect with global.disable = [\"ALL\"].",
+        ),
+    ] {
+        let (warnings, running) = single_file_outcome(".rumdl.toml", text);
+        assert_eq!(warnings.len(), 1, "{text}: {warnings:?}");
+        assert!(warnings[0].starts_with(expected), "{text}: {warnings:?}");
+        assert!(running.is_empty(), "{text}: {running:?}");
+    }
+}
+
+/// Overriding an inherited list is what `extends` is for, so only a file that
+/// contradicts itself, or adds a rule its base has cancelled, is reported.
+#[test]
+fn test_extends_rule_list_overrides_warn_only_when_they_have_no_effect() {
+    let cases: [(&str, &str, Option<&str>, &[&str]); 7] = [
+        ("disable = ['MD004']", "enable = ['MD004']", None, &["MD004"]),
+        ("enable = ['MD004']", "disable = ['MD004']", None, &["MD004"]),
+        ("extend-enable = ['MD060']", "disable = ['ALL']", None, &[]),
+        (
+            "disable = ['ALL']",
+            "extend-enable = ['MD004']",
+            Some("global.extend-enable has no effect"),
+            &[],
+        ),
+        (
+            "disable = ['ALL']\nextend-enable = ['MD004']",
+            "enable = ['MD004']",
+            None,
+            &["MD004"],
+        ),
+        (
+            "enable = ['MD004']\ndisable = ['MD004']",
+            "line-length = 100",
+            Some("In both global.enable and global.disable"),
+            &["MD004"],
+        ),
+        (
+            "enable = ['MD004']\ndisable = ['MD004']",
+            "enable = ['MD010']",
+            None,
+            &["MD010"],
+        ),
+    ];
+    for (base, child, expected, runs) in cases {
+        let dir = tempdir().unwrap();
+        fs::write(dir.path().join("base.toml"), format!("[global]\n{base}\n")).unwrap();
+        let config = dir.path().join(".rumdl.toml");
+        fs::write(&config, format!("extends = 'base.toml'\n[global]\n{child}\n")).unwrap();
+        let (warnings, running) = rule_list_outcome(&config);
+        match expected {
+            None => assert!(warnings.is_empty(), "{base} <- {child}: {warnings:?}"),
+            Some(text) => assert!(
+                warnings.len() == 1 && warnings[0].starts_with(text),
+                "{base} <- {child}: {warnings:?}"
+            ),
+        }
+        assert_eq!(running, runs, "{base} <- {child}");
     }
 }

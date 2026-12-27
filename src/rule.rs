@@ -346,6 +346,13 @@ pub trait Rule: DynClone + Send + Sync {
         Some(toml::Table::new())
     }
 
+    /// The check that reports what is wrong with this rule's section of a config.
+    /// `None` for a rule without a typed section.
+    #[doc(hidden)]
+    fn config_check(&self) -> Option<crate::rule_config_serde::ConfigCheck> {
+        None
+    }
+
     /// Returns the rule name and a JSON Schema for its config section.
     ///
     /// This is what `rumdl.schema.json` publishes for `[MD###]`, so an editor can
@@ -358,6 +365,13 @@ pub trait Rule: DynClone + Send + Sync {
     /// describe them. Use [`impl_rule_config_schema`](crate::impl_rule_config_schema!) and
     /// derive `schemars::JsonSchema` on the struct to opt in.
     fn config_json_schema(&self) -> Option<(String, serde_json::Value)> {
+        None
+    }
+
+    /// Whether this rule's config section loads with `key = spelling`, for the
+    /// published schema. `None` for a rule without a typed section.
+    #[doc(hidden)]
+    fn probe_config_spelling(&self, _key: &str, _spelling: &str) -> Option<crate::rule_config_serde::SpellingProbe> {
         None
     }
 

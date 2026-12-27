@@ -68,6 +68,11 @@ impl RuleConfig for MD036Config {
     fn for_query(config: &crate::config::Config, _field: Option<&str>) -> Option<Self> {
         Some(super::MD036NoEmphasisAsHeading::from_document_config(config).config)
     }
+
+    /// `from_document_config` reads each option on its own.
+    fn config_problems(config: &crate::config::Config) -> Vec<String> {
+        crate::rule_config_serde::option_problems::<Self>(config)
+    }
 }
 
 #[cfg(test)]

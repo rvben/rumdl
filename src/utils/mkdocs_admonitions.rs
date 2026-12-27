@@ -34,6 +34,9 @@ static VALID_TYPE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[a-zA-Z][a-z
 static COMPACT_SUFFIX: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"^[\p{L}\p{N}_-]+(?:[ \t]+[\p{L}\p{N}_-]+)*(?:[ \t]+".*")?[ \t]*\z"#).unwrap());
 
+/// PyMdown details can have only a title.
+static UNTYPED_DETAILS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"^\s*\?\?\?\+? +".*" *\r?$"#).unwrap());
+
 fn suffix(line: &str) -> Option<&str> {
     let text = line.trim_start();
     text.strip_prefix("!!!")
@@ -55,12 +58,22 @@ pub fn is_admonition_start(line: &str) -> bool {
     if !suffix.starts_with(char::is_whitespace) {
         return is_compact(suffix);
     }
+    if UNTYPED_DETAILS.is_match(line) {
+        return true;
+    }
     // Retain lenient spaced headers, including an unfinished title.
     suffix
         .split_whitespace()
         .next()
         .is_some_and(|kind| VALID_TYPE.is_match(kind))
         && ADMONITION_START.is_match(line)
+}
+
+/// Whether the renderer opens an admonition with a line, at whatever indent it has.
+/// Unlike `is_admonition_start`, this accepts no unfinished title or other text.
+pub(crate) fn opens_admonition(line: &str) -> bool {
+    UNTYPED_DETAILS.is_match(line)
+        || suffix(line).is_some_and(|suffix| is_compact(suffix.strip_prefix([' ', '\t']).unwrap_or(suffix)))
 }
 
 /// Check if a line contains any admonition marker.
@@ -74,7 +87,8 @@ pub(crate) fn indent_columns(line: &str) -> usize {
 
 /// Extract the indentation level of an admonition (for tracking nested content).
 pub fn get_admonition_indent(line: &str) -> Option<usize> {
-    (ADMONITION_START.is_match(line) || is_compact_admonition_start(line)).then(|| indent_columns(line))
+    (ADMONITION_START.is_match(line) || is_compact_admonition_start(line) || UNTYPED_DETAILS.is_match(line))
+        .then(|| indent_columns(line))
 }
 
 /// An indented header is structural only at the margin of a Markdown container.
@@ -95,9 +109,9 @@ pub(crate) fn opener_lines(lines: &[&str], in_fence: &[bool]) -> Vec<bool> {
         super::pymdown_blocks::add_nested_fences(lines, &mut openers, &mut inside);
         (openers, inside)
     });
-    let raw_html = LazyCell::new(|| {
+    let html = LazyCell::new(|| {
         lines.iter().any(|line| line.trim_start().starts_with('<')).then(|| {
-            super::mkdocs_html_markdown::raw_block_lines(
+            super::mkdocs_html_markdown::block_html_lines(
                 lines,
                 &fences.1,
                 super::mkdocs_html_markdown::HtmlBlockReader::PythonMarkdown,
@@ -105,22 +119,10 @@ pub(crate) fn opener_lines(lines: &[&str], in_fence: &[bool]) -> Vec<bool> {
         })
     });
     let nested = LazyCell::new(|| {
-        // Raw HTML is stashed before Python-Markdown parses lists. A list
-        // marker inside it cannot own an indented block after the closing tag.
-        let visible: Vec<_> = lines
-            .iter()
-            .enumerate()
-            .map(|(i, &line)| {
-                let Some(raw) = raw_html.as_ref() else { return line };
-                if !raw[i] {
-                    line
-                } else if i > 0 && raw[i - 1] {
-                    ""
-                } else {
-                    "\u{2}html\u{3}"
-                }
-            })
-            .collect();
+        let visible = match html.as_ref() {
+            Some(html) => super::mkdocs_html_markdown::stash_html(lines, html),
+            None => lines.to_vec(),
+        };
         super::python_markdown_lists::directive_lines(&super::python_markdown_lists::Source {
             lines: &visible,
             fence_openers: &fences.0,
@@ -132,7 +134,7 @@ pub(crate) fn opener_lines(lines: &[&str], in_fence: &[bool]) -> Vec<bool> {
         .enumerate()
         .map(|(i, &line)| {
             is_admonition_start(line)
-                && !raw_html.as_ref().is_some_and(|raw| raw[i])
+                && !html.as_ref().is_some_and(|html| html.raw[i])
                 && !fences.1.contains(&i)
                 && (line.starts_with(['!', '?']) || nested.as_ref().is_some_and(|open| open[i]))
         })
@@ -166,6 +168,29 @@ pub fn is_within_admonition(content: &str, position: usize) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A closing tag at the end of its line ends the paragraph, so a list can start
+    /// right below it and hold an admonition.
+    #[test]
+    fn a_list_below_the_closing_tag_of_an_element_holds_an_admonition() {
+        for above in ["<div markdown>\nText\n</div>\n", "<div markdown>\nText</div>\n"] {
+            let content = format!("{above}- Item\n\n    !!! note\n        Text\n");
+            let lines: Vec<&str> = content.lines().collect();
+            let expected: Vec<bool> = lines.iter().map(|line| line.contains("!!!")).collect();
+            assert_eq!(opener_lines(&lines, &vec![false; lines.len()]), expected, "{content:?}");
+        }
+    }
+
+    #[test]
+    fn details_can_have_only_a_title() {
+        for line in ["??? \"Title\"", "???+ \"Title\"", "    ??? \"A \"b\" c\" \r"] {
+            assert!(is_admonition_start(line), "{line:?}");
+            assert_eq!(get_admonition_indent(line), Some(indent_columns(line)), "{line:?}");
+        }
+        for line in ["!!! \"Title\"", "???\"Title\"", "??? \"Title", "??? \"Title\" text"] {
+            assert!(!is_admonition_start(line), "{line:?}");
+        }
+    }
 
     #[test]
     fn marker_prefilter_preserves_whitespace_and_prefix_boundaries() {
@@ -430,5 +455,16 @@ Outside."#;
         assert!(!openers_of("- foo\n\n<!-- c -->\n    !!! foo\n\n        body\n")[3]);
         // Control: the same item without a comment owns the admonition.
         assert!(openers_of("- foo\n\n    !!! foo\n\n        body\n")[2]);
+    }
+
+    #[test]
+    fn raw_html_above_a_list_does_not_join_its_paragraph() {
+        // Python-Markdown sets the tag apart, so the item below it is a list
+        // item and owns the admonition.
+        for html in ["<div markdown>", "text\n<div>raw</div>", "<hr>"] {
+            let doc = format!("{html}\n- foo\n\n    !!! foo\n\n        body\n");
+            let line = doc.lines().position(|line| line.contains("!!!")).unwrap();
+            assert!(openers_of(&doc)[line], "{doc}");
+        }
     }
 }

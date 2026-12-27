@@ -62,6 +62,9 @@ pub enum EmptyCell {
     Padded,
 }
 
+/// The documented spellings of `style`.
+const VALID_STYLES: [&str; 5] = ["aligned", "aligned-no-space", "compact", "tight", "any"];
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, schemars::JsonSchema)]
 pub struct MD060Config {
     #[serde(default = "default_enabled")]
@@ -75,6 +78,7 @@ pub struct MD060Config {
         serialize_with = "serialize_style",
         deserialize_with = "deserialize_style"
     )]
+    #[schemars(extend("enum" = VALID_STYLES))]
     pub style: String,
 
     /// Maximum table width before switching to compact mode.
@@ -199,6 +203,7 @@ pub struct MD060Config {
     /// pad-width = 2  # |  Name  |  Age  |
     /// ```
     #[serde(default, rename = "pad-width", deserialize_with = "deserialize_pad_width")]
+    #[schemars(range(max = 255))]
     pub pad_width: Option<usize>,
 
     /// Empty cells in unaligned rows with one space of cell padding.
@@ -262,9 +267,7 @@ where
     let s = String::deserialize(deserializer)?;
     let normalized = s.trim().to_ascii_lowercase().replace('_', "-");
 
-    let valid_styles = ["aligned", "aligned-no-space", "compact", "tight", "any"];
-
-    if valid_styles.contains(&normalized.as_str()) {
+    if VALID_STYLES.contains(&normalized.as_str()) {
         Ok(normalized)
     } else {
         Err(serde::de::Error::custom(format!(

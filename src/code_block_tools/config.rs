@@ -35,6 +35,7 @@ pub struct CodeBlockToolsConfig {
     pub on_missing_tool_binary: OnMissing,
 
     /// Select already-installed project/PATH executables per underlying binary.
+    /// A binary that is not listed uses "only-system".
     #[serde(default, alias = "binary_preferences")]
     pub binary_preferences: BTreeMap<String, BinaryPreference>,
 
@@ -333,6 +334,7 @@ impl Default for LanguageToolConfig {
 #[serde(rename_all = "kebab-case")]
 pub struct ToolDefinition {
     /// Command to run (first element is the binary, rest are arguments)
+    #[schemars(length(min = 1))]
     pub command: Vec<String>,
 
     /// Whether the tool reads from stdin (default: true)

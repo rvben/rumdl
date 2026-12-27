@@ -3,7 +3,8 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "build": "esbuild src/editor.js --bundle --format=esm --minify --legal-comments=eof --outfile=../../site/javascripts/playground-editor.js"
+    "build": "esbuild src/editor.js --bundle --format=esm --minify --legal-comments=eof --outfile=../../site/javascripts/playground-editor.js",
+    "test": "node --test test/*.test.js"
   },
   "dependencies": {
     "@codemirror/autocomplete": "6.20.3",
@@ -17,6 +18,7 @@
     "@lezer/highlight": "1.2.3"
   },
   "devDependencies": {
-    "esbuild": "0.28.2"
+    "esbuild": "0.28.2",
+    "playwright-core": "1.66.1"
   }
 }

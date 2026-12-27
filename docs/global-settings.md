@@ -23,26 +23,27 @@ order. These settings control file selection, rule enablement, and general linti
 
 ## Quick Reference
 
-| Setting                                   | Type       | Default        | Description                               |
-| ----------------------------------------- | ---------- | -------------- | ----------------------------------------- |
-| [`extends`](#extends)                     | `string`   | not set        | Inherit settings from another config file |
-| [`enable`](#enable)                       | `string[]` | not set        | Enable only specific rules                |
-| [`disable`](#disable)                     | `string[]` | `[]`           | Disable specific rules                    |
-| [`extend-enable`](#extend-enable)         | `string[]` | `[]`           | Additional rules to enable (additive)     |
-| [`extend-disable`](#extend-disable)       | `string[]` | `[]`           | Additional rules to disable (additive)    |
-| [`fixable`](#fixable)                     | `string[]` | `[]`           | Limit which rules may apply fixes         |
-| [`unfixable`](#unfixable)                 | `string[]` | `[]`           | Prevent fixes from specific rules         |
-| [`per-file-ignores`](#per-file-ignores)   | `table`    | `{}`           | Disable specific rules for specific files |
-| [`exclude`](#exclude)                     | `string[]` | `[]`           | Files/directories to exclude              |
-| [`include`](#include)                     | `string[]` | `[]`           | Files/directories to include              |
-| [`respect-gitignore`](#respect-gitignore) | `boolean`  | `true`         | Respect .gitignore files                  |
-| [`line-length`](#line-length)             | `integer`  | `80`           | Default line length for rules             |
-| [`flavor`](#flavor)                       | `string`   | `"standard"`   | Markdown flavor to use                    |
-| [`per-file-flavor`](#per-file-flavor)     | `table`    | `{}`           | Per-file flavor overrides                 |
-| [`output-format`](#output-format)         | `string`   | `"text"`       | Output format for linting results         |
-| [`cache`](#cache)                         | `boolean`  | `true`         | Enable result caching                     |
-| [`cache-dir`](#cache-dir)                 | `string`   | `.rumdl_cache` | Directory for cache files                 |
-| [`editorconfig`](#editorconfig)           | `boolean`  | `false`        | Read settings from `.editorconfig` files  |
+| Setting                                   | Type       | Default                      | Description                               |
+| ----------------------------------------- | ---------- | ---------------------------- | ----------------------------------------- |
+| [`extends`](#extends)                     | `string`   | not set                      | Inherit settings from another config file |
+| [`enable`](#enable)                       | `string[]` | not set                      | Enable only specific rules                |
+| [`disable`](#disable)                     | `string[]` | `[]`                         | Disable specific rules                    |
+| [`extend-enable`](#extend-enable)         | `string[]` | `[]`                         | Additional rules to enable (additive)     |
+| [`extend-disable`](#extend-disable)       | `string[]` | `[]`                         | Additional rules to disable (additive)    |
+| [`fixable`](#fixable)                     | `string[]` | `[]`                         | Limit which rules may apply fixes         |
+| [`unfixable`](#unfixable)                 | `string[]` | `[]`                         | Prevent fixes from specific rules         |
+| [`per-file-ignores`](#per-file-ignores)   | `table`    | `{}`                         | Disable specific rules for specific files |
+| [`exclude`](#exclude)                     | `string[]` | `[]`                         | Files/directories to exclude              |
+| [`include`](#include)                     | `string[]` | `[]`                         | Files/directories to include              |
+| [`respect-gitignore`](#respect-gitignore) | `boolean`  | `true`                       | Respect .gitignore files                  |
+| [`line-length`](#line-length)             | `integer`  | `80`                         | Default line length for rules             |
+| [`flavor`](#flavor)                       | `string`   | `"standard"`                 | Markdown flavor to use                    |
+| [`per-file-flavor`](#per-file-flavor)     | `table`    | `{}`                         | Per-file flavor overrides                 |
+| [`dollar-math`](#dollar-math)             | `string`   | `"any-pair-of-dollar-signs"` | Which `$...$` spans count as inline math  |
+| [`output-format`](#output-format)         | `string`   | `"text"`                     | Output format for linting results         |
+| [`cache`](#cache)                         | `boolean`  | `true`                       | Enable result caching                     |
+| [`cache-dir`](#cache-dir)                 | `string`   | `.rumdl_cache`               | Directory for cache files                 |
+| [`editorconfig`](#editorconfig)           | `boolean`  | `false`                      | Read settings from `.editorconfig` files  |
 
 ## Configuration Examples
 
@@ -186,27 +187,48 @@ applies to rule lists such as `enable` and `disable`, which accept `"emphasis-st
 
 rumdl uses four settings to control which rules are active. These follow the same model as [Ruff's lint rule selection](https://docs.astral.sh/ruff/settings/#lint_select):
 
-| rumdl            | Ruff equivalent | CLI flag    | Behavior                      |
-| ---------------- | --------------- | ----------- | ----------------------------- |
-| `enable`         | `select`        | `--enable`  | Set the enabled rules         |
-| `disable`        | `ignore`        | `--disable` | Set the disabled rules        |
-| `extend-enable`  | `extend-select` | (none)      | Add rules to the enabled set  |
-| `extend-disable` | `extend-ignore` | (none)      | Add rules to the disabled set |
+| rumdl            | Ruff equivalent | CLI flag           | Behavior                      |
+| ---------------- | --------------- | ------------------ | ----------------------------- |
+| `enable`         | `select`        | `--enable`         | Set the enabled rules         |
+| `disable`        | `ignore`        | `--disable`        | Set the disabled rules        |
+| `extend-enable`  | `extend-select` | `--extend-enable`  | Add rules to the enabled set  |
+| `extend-disable` | `extend-ignore` | `--extend-disable` | Add rules to the disabled set |
 
 ### How rules are resolved
 
 1. **Start with the base set.** If `enable` is omitted, the base set is all rules except [opt-in rules](#opt-in-rules). If `enable` is set, only the listed rules form the base set.
 2. **Merge `extend-enable`.** Any rules listed in `extend-enable` are added to the base set. This is the way to activate opt-in rules without replacing the entire default set.
-3. **Apply `disable` and `extend-disable`.** Rules in either list are removed. Disabling always wins over enabling.
+3. **Apply `disable`.** Listed rules are removed, except rules that `enable` names. `disable = ["ALL"]` removes everything that `enable` does not name, including rules from `extend-enable`.
+4. **Apply `extend-disable`.** Listed rules are removed, whatever the other lists say.
 
 Key behaviors:
 
 - **`enable` omitted**: all non-opt-in rules are active (the default)
-- **`enable = []`** (empty list): *no rules are active*; this is an explicit empty allowlist, not the same as omitting `enable`
+- **`enable = []`** (empty list): *no rules are active* unless `extend-enable` adds them; this is an explicit empty allowlist, not the same as omitting `enable`
 - **`enable = ["ALL"]`**: every rule is active, including opt-in rules
 - **`extend-enable = ["ALL"]`**: every rule is active (same effect as `enable = ["ALL"]`)
 - **`disable = ["all"]`** with no `enable`: no rules are active
-- **Disabling wins**: if a rule appears in both an enable list and a disable list, it is disabled
+- **`disable = ["ALL"]`** with `enable = ["MD001"]`: only MD001 is active
+- **`disable = ["ALL"]`** with `extend-enable = ["MD001"]`: no rules are active; name the rule in `enable` instead
+
+When a rule appears in two lists:
+
+| Lists                                | Result                   |
+| ------------------------------------ | ------------------------ |
+| `enable` and `disable`               | The rule is **enabled**  |
+| `extend-enable` and `disable`        | The rule is **disabled** |
+| `enable` and `extend-disable`        | The rule is **disabled** |
+| `extend-enable` and `extend-disable` | The rule is **disabled** |
+
+`enable` wins over `disable` so that a project can turn on a rule that the config it
+[extends](#extends) turns off. Within one config file, naming a rule in both lists is a
+mistake, and rumdl warns about it. It also warns when `disable = ["ALL"]` cancels an
+`extend-enable` entry or an `enabled = true` in a rule section.
+
+An empty list does not mean the same for every setting. `enable = []` starts from no rules, so only
+rules from `extend-enable` run. `fixable = []` allows every fix, because [`fixable`](#fixable) is a
+restriction that applies only when it names rules. In a config that [extends](#extends) another, an
+empty `disable` list replaces the inherited one, so the rules it disabled run again.
 
 ### Config precedence and merging
 
@@ -215,16 +237,23 @@ rumdl loads configuration from config files
 then applies CLI overrides on top.
 When CLI flags overlap with file settings:
 
-- `--enable` and `--disable` **replace** the config file value entirely.
-- `extend-enable` and `extend-disable` (config file only) **merge** additively with the base `enable`/`disable` values.
+- `--enable` **replaces** the whole rule selection of the config file: `enable`, `disable`, `extend-enable` and `extend-disable`.
+  Any other rule flags in the command then apply to that new selection.
+- Without `--enable`, `--disable`, `--extend-enable` and `--extend-disable` each **add** to the config file list of the same name.
 
 ```bash
 # Config file has disable = ["MD013"]
-# CLI replaces it: only MD033 is disabled, MD013 is re-enabled
+# Both MD013 and MD033 are disabled
 rumdl check --disable MD033 .
+
+# Only MD013 runs, although the config file disables it
+rumdl check --enable MD013 .
 ```
 
-To disable MD033 *in addition to* whatever the config file disables, use `extend-disable` in the config file instead of CLI `--disable`.
+On the command line, a rule in both `--enable` and `--disable` is **disabled**, unlike in a config
+file. With `ALL`, the config file rules apply: `--enable MD013 --disable all` runs only MD013.
+rumdl warns when a rule or `ALL` is in both flags, and when `--disable all`, or
+`disable = ["ALL"]` in the config file, cancels `--extend-enable`.
 
 ### Opt-in rules
 
@@ -354,6 +383,8 @@ resolve and matches the path as written.
 
 Specifies a base configuration file to inherit settings from. The current config file's settings are merged on top of the base config.
 
+The value is the path of one file. Any other type, such as an array of paths, is an error. To inherit from several files, [chain them](#extends-chains).
+
 This is a **top-level key** (not inside `[global]`).
 
 **In `.rumdl.toml`:**
@@ -450,6 +481,8 @@ When config B extends config A:
 - **Unspecified fields**: A's values are kept
 - **Rule-specific settings**: B's `[MD007]` overrides A's `[MD007]` (per-key)
 
+<a id="extends-chains"></a>
+
 **Chains**:
 
 Configs can chain: A extends B extends C. The base config is loaded first recursively, then each child merges on top. Maximum chain depth is 10.
@@ -496,10 +529,10 @@ enable = ["MD001", "MD003", "MD013", "MD022"]
 **Usage Notes**:
 
 - Rule IDs are case-insensitive but conventionally uppercase (e.g., "MD001")
-- `enable = []` (empty list) disables **all** rules; nothing will be linted
+- `enable = []` (empty list) disables all rules except those in `extend-enable`
 - Omitting `enable` entirely uses the default: all non-opt-in rules enabled, `disable` applied normally
-- `enable = ["ALL"]` explicitly enables every rule including [opt-in rules](#opt-in-rules); `disable` still applies on top
-- If `enable` lists specific rules, only those rules run (subject to `disable` and `extend-disable`)
+- `enable = ["ALL"]` explicitly enables every rule including [opt-in rules](#opt-in-rules); `disable` still applies to the rules it names
+- If `enable` lists specific rules, only those rules run, even if `disable` also names them; `extend-disable` can still remove them
 - When `enable` is set, `extend-enable` entries are merged into the allowlist
 - To add opt-in rules without replacing the defaults, use [`extend-enable`](#extend-enable) instead
 
@@ -513,14 +546,13 @@ rumdl check --enable MD001,MD003,MD013 .
 
 **Type**: `string[]`
 **Default**: `[]` (no additional rules)
-**CLI Equivalent**: None (configuration file only)
+**CLI Equivalent**: `--extend-enable`
 
 Adds rules to the enabled set.
 This is the primary way to activate [opt-in rules](#opt-in-rules)
 (MD060, MD063, MD072, MD073, MD074) without replacing the default rule set.
 
-When CLI `--enable` is used, it replaces the config file's `enable` list entirely.
-`extend-enable` in the config file is always additive;
+CLI `--enable` replaces the config file's `extend-enable` list as well as its `enable` list;
 see [Config precedence and merging](#config-precedence-and-merging).
 
 ```toml
@@ -532,7 +564,8 @@ extend-enable = ["MD060", "MD063"]
 
 - `extend-enable = ["ALL"]` enables every rule including opt-in rules (same as `enable = ["ALL"]`)
 - Can be combined with `enable`: when both are set, `extend-enable` entries are merged into the `enable` allowlist
-- Disabling always wins: if a rule appears in both `extend-enable` and `disable`/`extend-disable`, it is disabled
+- If a rule appears in both `extend-enable` and `disable` or `extend-disable`, it is disabled
+- `extend-enable` has no effect with `disable = ["ALL"]`; name the rules in `enable` instead
 - Rule IDs are case-insensitive but conventionally uppercase
 
 **Example: Enable opt-in rules alongside defaults**:
@@ -571,8 +604,9 @@ disable = ["MD013", "MD033", "MD041"]
     - `MD013`: Line length (for projects with longer lines)
     - `MD033`: Inline HTML (for projects that use HTML in Markdown)
     - `MD041`: First line heading (for files that don't start with headings)
-- Disabling always wins over enabling: if a rule appears in both `enable` and `disable`, it is disabled
-- CLI `--disable` replaces the config file's `disable` list; use [`extend-disable`](#extend-disable) in the config file for values that shouldn't be overridden by CLI
+- If a rule appears in both `enable` and `disable`, it is **enabled**, and rumdl warns when both lists are in the same config file
+- If a rule appears in both `extend-enable` and `disable`, it is disabled
+- CLI `--disable` adds to the config file's `disable` list
 
 **Example CLI usage**:
 
@@ -584,10 +618,11 @@ rumdl check --disable MD013,MD033 .
 
 **Type**: `string[]`
 **Default**: `[]` (no additional rules disabled)
-**CLI Equivalent**: None (configuration file only)
+**CLI Equivalent**: `--extend-disable`
 
-Adds rules to the disabled set. Always merges additively with `disable`, regardless of source.
-Useful for adding disabled rules that survive CLI `--disable` overrides;
+Adds rules to the disabled set, and wins over every other rule list.
+When a config [extends](#extends) another, the two `extend-disable` lists are combined, while a
+`disable` list replaces the inherited one. CLI `--enable` ignores the config file's `extend-disable` list;
 see [Config precedence and merging](#config-precedence-and-merging).
 
 ```toml
@@ -598,24 +633,26 @@ extend-disable = ["MD033", "MD041"]
 **Usage Notes**:
 
 - `extend-disable = ["ALL"]` disables every rule (effectively stops all linting)
-- Disabling always wins over enabling: if a rule appears in both `extend-enable` and `extend-disable`, it is disabled
+- If a rule appears in `extend-disable` and in `enable` or `extend-enable`, it is disabled
 - Rule IDs are case-insensitive but conventionally uppercase
 
-**Example: Disable rules that survive CLI overrides**:
+**Example: Keep the rules that a shared config disables**:
 
 ```toml
+extends = "../shared.rumdl.toml"  # disable = ["MD013"]
+
 [global]
-disable = ["MD013"]
-extend-disable = ["MD033"]  # Always disabled, even if --disable overrides the list above
+extend-disable = ["MD033"]  # MD013 stays disabled
 ```
 
-With `rumdl check --disable MD041 .`, the result is: MD013 replaced by MD041 (from CLI), plus MD033 (from `extend-disable`, always additive). Final disabled set: MD041, MD033.
+With `disable = ["MD033"]` instead, the list would replace the inherited one, and MD013 would run again.
 
 ### `fixable`
 
 An empty list (the default) allows all enabled rules that offer fixes to apply
 them. A nonempty list restricts `rumdl fmt` and `rumdl check --fix` to fixes
 from the listed rules. Other enabled rules still report violations.
+`fixable = ["ALL"]` allows every rule, the same as an empty list.
 
 ### `unfixable`
 
@@ -627,6 +664,8 @@ For example, to keep MD010 diagnostics and leave tab fixes to another tool:
 [global]
 unfixable = ["MD010"]
 ```
+
+`unfixable = ["ALL"]` blocks every fix.
 
 ### `per-file-ignores`
 
@@ -650,6 +689,9 @@ Disables specific rules for specific files or file patterns. This is useful when
 
 # Disable heading style check for legacy documentation
 "docs/legacy/**/*.md" = ["MD003", "MD022"]
+
+# Disable every rule for imported files
+"imported/**/*.md" = ["ALL"]
 ```
 
 **Pattern Syntax**:
@@ -688,7 +730,9 @@ Alternatively, use separate entries (more verbose but equivalent):
 **Usage Notes**:
 
 - Rule IDs are case-insensitive but conventionally uppercase
-- More specific patterns take precedence over general ones
+- `"ALL"` stands for every rule. To leave a file out altogether, use
+  [`exclude`](#exclude): links into an excluded file are not checked against
+  its headings
 - Useful for handling special files like:
     - `README.md` files (often contain badges, HTML, custom formatting)
     - Generated documentation (API docs, changelogs)
@@ -1025,9 +1069,11 @@ flavor = "mkdocs"  # Use MkDocs flavor
 - `"mdg"`: Markdown with Gherkin; steers headings, Doc String fences, and Gherkin tables toward the one spelling Gherkin accepts, and withholds corrections that are not safe
 - `"gh-aw"`: GitHub Agentic Workflows; preserves runtime imports, conditionals, and Markdown-looking message templates (preview)
 
-**Aliases**: `"gfm"`, `"commonmark"`, and `"github"` map to `"standard"`; `"qmd"`, `"rmd"`, and `"rmarkdown"` map to `"quarto"`; `"jekyll"` maps to `"kramdown"`.
+**Aliases**: `"gfm"`, `"commonmark"`, `"github"`, and the older `"none"` map to `"standard"`, as does an empty value;
+`"qmd"`, `"rmd"`, and `"rmarkdown"` map to `"quarto"`; `"jekyll"` maps to `"kramdown"`.
 The aliases `"azure-devops"`, `"azure"`, and `"ado"` map to `"azure_devops"`.
-`"mystmd"` maps to `"myst"`; `"goldmark"` maps to `"hugo"`; and `"markdown_with_gherkin"` maps to `"mdg"`
+`"mystmd"` maps to `"myst"`; `"goldmark"` maps to `"hugo"`; and `"markdown_with_gherkin"` maps to `"mdg"`.
+Names match in any case, and [`per-file-flavor`](#per-file-flavor) accepts the same ones.
 
 **Behavior**:
 
@@ -1141,6 +1187,66 @@ flavor = "standard"  # Default for files not matching any pattern
 "packages/api/docs/**/*.md" = "standard"
 ```
 
+### `dollar-math`
+
+**Type**: `string`
+**Default**: `"any-pair-of-dollar-signs"` (for every flavor)
+**CLI Equivalent**: None (configuration file only)
+
+Chooses which `$...$` spans rumdl treats as inline math. Math is unbreakable, so MD013 does not wrap it. Markdown dialects disagree on the rule, and CommonMark has none.
+
+```toml
+[global]
+dollar-math = "pandoc"  # "$5 to $10" is prose, "$x^2$" is still math
+```
+
+**Values**:
+
+- `"any-pair-of-dollar-signs"` (default): any two single `$` on a line enclose math. `$5 to $10` is read as one math span, which is the behavior of earlier releases.
+- `"pandoc"`: the [Pandoc `tex_math_dollars`](https://pandoc.org/MANUAL.html#extension-tex_math_dollars) rule.
+  The opening `$` must not be followed by whitespace.
+  The closing `$` must not be preceded by whitespace and must not be followed by a digit. Currency such as `$5 to $10` stays prose and can be wrapped.
+- `"arithmatex"`: the Python-Markdown `pymdownx.arithmatex` `smart_dollar` rule. The same whitespace rules as `"pandoc"`, without the digit rule on the closing `$`.
+
+**Behavior**:
+
+- Setting this changes no flavor's default. Unset, every flavor behaves as `"any-pair-of-dollar-signs"`.
+- It affects how MD013 measures and reflows paragraphs. Other rules that skip math are unchanged.
+- With a strict value, `$` inside an attribute list is no longer hidden as math, so MD013's sentence
+  modes (`sentence-per-line`, `sentence-pack` and `semantic-line-breaks`) leave alone any paragraph
+  where a split could land inside an attribute list. In `mkdocs` that is any paragraph holding a `{`
+  outside a code span, including math braces and placeholders such as `{name}`; in `kramdown` any
+  `{:` attribute list or extension, and any complete list without the colon, such as
+  `{title="One. Two"}`, that runs over a line break. A single attribute line at the start or end of a
+  plain-prose paragraph is the exception: the lines between it and the other edge are still split. Some lines
+  rumdl skips may belong to the paragraph in the renderer: indented code, a bare `>`, a line holding
+  only a form feed, TOML or JSON front matter (MkDocs and Jekyll remove YAML front matter only, and
+  MkDocs keeps a `---` block whose YAML is not a mapping), and fenced code. When such a line touches
+  a paragraph with no blank line between (Python-Markdown leaves a placeholder for fenced code in
+  the paragraph around it), a code span in the paragraph no longer hides a brace. In `mkdocs` an
+  attribute list ends at its line and rumdl leaves the skipped line as it is, so a brace on it does
+  not hold the paragraph. In `kramdown` an attribute list or extension on such a line keeps the
+  paragraph as written, as it does every paragraph it reaches across blank lines, unless the line is
+  in fenced code kramdown certainly reads as rumdl does. kramdown pairs fences in order, so from the
+  first fence it may read differently on, none is certain: a fence is certain only if it is a `~`
+  fence at the margin after a blank line, with a one-word info string, an equal closing fence and no
+  earlier closing line, no attribute list or extension opened before it reaches it, and no line
+  before it outside certain fences that may open raw HTML, a `$$` math block or a fence at the
+  margin. In the flavors with attribute lists, including `hugo`, no sentence ends inside a complete
+  list such as `{title="One. Two"}` that starts outside a code span, link or HTML tag, even where it
+  starts in a math span.
+  With `"arithmatex"` in the `mkdocs` flavor, a brace closed inside the same `$...$` or
+  `\(...\)` math span, such as `$\text{a}$`, is not an attribute list, unless a backtick, an escaped
+  `\$`, a `|` (arithmatex scans each table cell on its own), a `[^` (a footnote definition's marker
+  is removed first), raw HTML that may start or end in the paragraph (a block-level tag, a comment
+  or a tag that closes itself at the start of a line), a blockquote, a math span across lines or
+  such a skipped line touching the paragraph makes the math spans uncertain.
+  Python-Markdown reads `markdown="span"`, and `markdown="1"` on an element such as `p`, `li` or
+  `td`, as one inline text, so inside any element with a `markdown` attribute a blank line does not
+  end a paragraph for these checks. Both renderers read a lone carriage return as a line end, so in
+  a file holding one every paragraph that holds such a brace stays as written.
+- An unrecognized value is ignored with a warning, like other global keys.
+
 ### `output-format`
 
 **Type**: `string`
@@ -1162,7 +1268,7 @@ output-format = "github"  # Use GitHub Actions format
 - `"concise"`: Minimal output (one line per warning, no brackets)
 - `"grouped"`: Warnings grouped by file with a header per file
 - `"json"`: JSON array of all warnings (collected across files)
-- `"json-lines"`: One JSON object per warning (streaming)
+- `"json-lines"` (or `"jsonlines"`): One JSON object per warning (streaming)
 - `"github"`: GitHub Actions annotation format (`::warning`/`::error`)
 - `"gitlab"`: GitLab Code Quality report (JSON)
 - `"pylint"`: Pylint-compatible format
@@ -1249,9 +1355,19 @@ Specifies the directory where rumdl stores cache files.
 [global]
 cache-dir = ".rumdl_cache"      # Default location
 # or
-cache-dir = "/tmp/rumdl-cache"  # Custom location
-# or
-cache-dir = "~/.cache/rumdl"    # Shared across projects
+cache-dir = "build/rumdl"       # Another directory in the project
+```
+
+A project's configuration can only place the cache inside the project. To keep
+it elsewhere, for example shared across projects, set `RUMDL_CACHE_DIR`, or pass
+`--cache-dir` to `rumdl check` or `rumdl fmt`. For projects without a rumdl
+configuration of their own, `cache-dir` in your
+[user configuration](configuration/index.md#user-level-configuration) works too:
+
+```toml
+# ~/.config/rumdl/rumdl.toml
+[global]
+cache-dir = "~/.cache/rumdl"
 ```
 
 See [Paths and the Home Directory](#paths-and-the-home-directory). A relative
@@ -1264,6 +1380,9 @@ current working directory instead of the config file's directory.
 
 - Cache files are stored in this directory
 - Directory is created automatically if it doesn't exist
+- A location outside the project is not used when the project's configuration names it or a symlink in the project leads to it
+- In that case `rumdl check` prints a configuration warning and runs without a cache, and `rumdl clean` exits with an error
+- Pruning after an upgrade and `rumdl clean` remove only files rumdl created, so other files in the directory are kept
 - Each file's cache entry is based on its content hash and the flavor it is linted as
 
 **Usage Notes**:
@@ -1693,7 +1812,7 @@ find . -name "*.md" -o -name "*.markdown" | head -10
 
 ```yaml
 - repo: https://github.com/rvben/rumdl-pre-commit
-  rev: v0.4.3
+  rev: v0.4.4
   hooks:
     - id: rumdl
       args: [--config=.rumdl.toml]

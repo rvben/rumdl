@@ -10,7 +10,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use rumdl_lib::config as rumdl_config;
-use rumdl_lib::config::editorconfig::{self, EditorConfigSettings, EditorConfigWarning};
+use rumdl_lib::config::editorconfig::{self, EditorConfigSettings, EditorConfigWarning, indent_problems};
+use rumdl_lib::discovery::resolve_for_matching;
 use rumdl_lib::rule::Rule;
 
 use crate::cache::LintCache;
@@ -296,9 +297,10 @@ pub fn resolve_config_groups(
         .reported
         .extend(root.sourced.discovery_warnings.iter().cloned());
     grouping.reported.extend(
-        rumdl_config::validate_config_sourced_validated(root.sourced, rumdl_config::default_registry())
-            .into_iter()
-            .map(|warning| warning.message),
+        root.sourced
+            .validation_warnings
+            .iter()
+            .map(|warning| warning.message.clone()),
     );
 
     let grouping_root = grouping_root.unwrap();
@@ -351,12 +353,16 @@ pub fn resolve_config_groups(
                     .unwrap_or(grouping_root);
                 match rumdl_config::SourcedConfig::load_sourced_for_path(&path, subconfig_root) {
                     Ok(mut sourced) => {
-                        // Layer inline `--config` overrides on top at CLI precedence
-                        // (as the global config does), then convert and apply the
-                        // flavor / gitignore overrides that take effect everywhere.
+                        // Validate the file and inline settings before the CLI
+                        // rule lists replace their values.
                         crate::cli_config_override::apply_inline_overrides(&mut sourced, inline_overrides);
-                        let validation =
-                            rumdl_config::validate_config_sourced(&sourced, rumdl_config::default_registry());
+                        crate::cli_utils::apply_cli_flavor(&mut sourced, args);
+                        let validation = rumdl_config::validate_builtin_config(&sourced);
+                        if reports_problems {
+                            grouping
+                                .load_warnings
+                                .extend(sourced.discovery_warnings.iter().cloned());
+                        }
                         let messages = sourced
                             .discovery_warnings
                             .iter()
@@ -368,6 +374,7 @@ pub fn resolve_config_groups(
                                 eprintln!("{} {message}", rumdl_lib::utils::warning_label("config warning"));
                             }
                         }
+                        crate::apply_cli_overrides(&mut sourced, args);
                         let sourced = sourced.into_validated_unchecked();
                         let mut subdir_config: rumdl_config::Config = sourced.clone().into();
                         crate::apply_runtime_cli_overrides(&mut subdir_config, args);
@@ -412,6 +419,9 @@ pub struct ResolvedGroups {
     /// falls back to the root config for their files and warns; a caller that
     /// cannot tolerate a silently different config reads this instead.
     pub failed_configs: Vec<(PathBuf, String)>,
+    /// What loading left out of the subdirectory configs. `check` prints it as it
+    /// resolves; a caller that resolves under `--silent` reports it from here.
+    pub load_warnings: Vec<String>,
 }
 
 /// The groups being built, plus the state that spans them.
@@ -425,6 +435,7 @@ struct Grouping {
     /// `--deny-config-warnings` fails the run on.
     config_warning: bool,
     failed_configs: Vec<(PathBuf, String)>,
+    load_warnings: Vec<String>,
 }
 
 impl Grouping {
@@ -433,6 +444,7 @@ impl Grouping {
             groups: self.groups,
             config_warning: self.config_warning,
             failed_configs: self.failed_configs,
+            load_warnings: self.load_warnings,
         }
     }
 
@@ -481,8 +493,23 @@ impl Grouping {
             group.files.push(file);
         }
 
-        for ((settings, origin), group) in by_settings {
-            let config = config_with_editorconfig(base, &base_config, &settings, origin.as_deref(), args);
+        for ((settings, origin), mut group) in by_settings {
+            let mut config = config_with_editorconfig(base, &base_config, &settings, origin.as_deref(), args);
+            // A project can have MkDocs files and others, so an indent that suits one
+            // file of the group can be a problem for the next.
+            let [other, mkdocs] = [false, true].map(|mkdocs| indent_problems(&base_config, &config, mkdocs));
+            if !(other.is_empty() && mkdocs.is_empty()) {
+                for file in group.files.iter().filter(|file| is_lintable_target(file)) {
+                    let problems = if other != mkdocs && is_mkdocs(&mut config, Path::new(file)) {
+                        &mkdocs
+                    } else {
+                        &other
+                    };
+                    group
+                        .warnings
+                        .extend(problems.iter().map(|problem| (file.clone(), problem.clone())));
+                }
+            }
             let built = build_group(config, group.files, args, cache);
             self.config_warning |= report_editorconfig_warnings(
                 &group.warnings,
@@ -533,9 +560,45 @@ fn config_with_editorconfig(
 /// that file's config, and left on for its path by `per-file-ignores`.
 ///
 /// This is the decision `filter_rules_for_file` makes before linting, asked
-/// without cloning a rule set that is only being consulted.
-fn rule_runs_for(rule: &str, relevant_rules: &HashSet<String>, config: &rumdl_config::Config, path: &Path) -> bool {
-    relevant_rules.contains(rule) && !config.get_ignored_rules_for_file(path).contains(rule)
+/// without cloning a rule set that is only being consulted. `given` is how the
+/// command line names the file; patterns are matched against its resolved path.
+fn rule_runs_for(rule: &str, relevant_rules: &HashSet<String>, config: &rumdl_config::Config, given: &Path) -> bool {
+    relevant_rules.contains(rule)
+        && !config
+            .get_ignored_rules_for_file(&resolve_for_matching(given))
+            .contains(rule)
+}
+
+/// Whether the file that the command line names as `given` is linted as MkDocs, in a
+/// project that mentions it. Linting looks a file up by its resolved path and counts
+/// the name it was given too, so `config` is told both.
+fn is_mkdocs(config: &mut rumdl_config::Config, given: &Path) -> bool {
+    if !editorconfig::mentions_mkdocs(config) {
+        return false;
+    }
+    let path = resolve_for_matching(given);
+    config.name_file(&path, given);
+    editorconfig::is_mkdocs(config, &path)
+}
+
+/// Report the `--extend-enable` rules that no config of the run lets through, and
+/// answer whether there were any.
+///
+/// Asked of the resolved configs rather than the root one, because a subdirectory
+/// config can replace the `disable = ["ALL"]` that cancels the flag at the root.
+pub fn report_cancelled_extend_enable<'a>(
+    configs: impl IntoIterator<Item = &'a rumdl_config::Config>,
+    args: &crate::CheckArgs,
+) -> bool {
+    let flags = crate::file_processor::RuleSelectionFlags::from(&args.shared);
+    let configs = configs.into_iter().map(|config| &config.global);
+    let Some(message) = crate::file_processor::cancelled_extend_enable(&flags, configs) else {
+        return false;
+    };
+    if !args.silent {
+        eprintln!("{} {message}", rumdl_lib::utils::warning_label("cli warning"));
+    }
+    true
 }
 
 /// Report the MkDocs/Zensical site configs that could not decide the flavor of
@@ -635,6 +698,7 @@ pub struct StdinConfig {
 /// decision, unchanged by this.
 pub fn resolve_stdin_config(root: &RootConfig<'_>, args: &crate::CheckArgs) -> StdinConfig {
     let mut resolved = resolve_stdin_editorconfig(root, args);
+    resolved.config_warning |= report_cancelled_extend_enable([&resolved.config], args);
     // Per-file settings look the piped text up by its resolved path. The name
     // it was given counts too: through a symlink it can lie in an MkDocs docs
     // directory the resolved path is outside of, which makes it a page there.
@@ -664,7 +728,7 @@ fn resolve_stdin_editorconfig(root: &RootConfig<'_>, args: &crate::CheckArgs) ->
     };
 
     let resolution = editorconfig::resolve(Path::new(file));
-    let config = config_with_editorconfig(
+    let mut config = config_with_editorconfig(
         root.sourced,
         root.config,
         &resolution.settings,
@@ -673,9 +737,11 @@ fn resolve_stdin_editorconfig(root: &RootConfig<'_>, args: &crate::CheckArgs) ->
     );
     let rules = crate::file_processor::get_enabled_rules_from_checkargs(args, &config);
 
+    let mkdocs = is_mkdocs(&mut config, Path::new(file));
     let warnings: Vec<(String, EditorConfigWarning)> = resolution
         .warnings
         .into_iter()
+        .chain(indent_problems(root.config, &config, mkdocs))
         .map(|warning| (file.to_string(), warning))
         .collect();
     let relevant_rules: HashSet<String> = rules.iter().map(|rule| rule.name().to_string()).collect();

@@ -11,11 +11,15 @@
 //! patterns, file names) rather than by the config hash, and the same bytes can
 //! lint differently under two flavors.
 
-use rumdl_lib::config::MarkdownFlavor;
+use rumdl_lib::config::{ConfigSource, MarkdownFlavor, SourcedValue};
 use rumdl_lib::rule::{CacheDependency, LintWarning};
+use rumdl_lib::utils::atomic_write::create_unlinked;
+use rumdl_lib::workspace_index::{CACHE_FILE_NAME, CACHE_MAGIC};
 use serde::{Deserialize, Serialize};
+use std::cell::Cell;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::io::{BufReader, Read, Write};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -38,7 +42,8 @@ fn atomic_write(target: &Path, bytes: &[u8]) -> std::io::Result<()> {
     // pid not available on WASI
     #[cfg(target_arch = "wasm32")]
     let tmp_path = target.with_extension(format!("tmp.{counter}"));
-    match fs::write(&tmp_path, bytes).and_then(|()| fs::rename(&tmp_path, target)) {
+    let written = create_unlinked(&tmp_path).and_then(|mut file| file.write_all(bytes));
+    match written.and_then(|()| fs::rename(&tmp_path, target)) {
         Ok(()) => Ok(()),
         Err(e) => {
             let _ = fs::remove_file(&tmp_path);
@@ -161,6 +166,44 @@ impl FormatStabilityEntry {
 /// The cache directory used when nothing configures one.
 pub const DEFAULT_CACHE_DIR: &str = ".rumdl_cache";
 
+const GITIGNORE: (&str, &str) = (".gitignore", "# Automatically created by rumdl.\n*\n");
+const CACHEDIR_TAG: (&str, &str) = (
+    "CACHEDIR.TAG",
+    "Signature: 8a477f597d28d172789f06886806bc55\n# This file is a cache directory tag created by rumdl.\n",
+);
+
+/// Why a cache directory is not used.
+///
+/// The project's files are untrusted: linting a cloned repository must not
+/// write to or delete from a directory that only the repository chose.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CacheDirRefusal {
+    /// The project's configuration places the cache outside the project. The
+    /// value is left out: it may come from an `extends` target, whose contents
+    /// are not quoted back.
+    ConfiguredOutside,
+    /// A symlink stored in the project leads the cache directory out of it.
+    SymlinkedOutside(PathBuf),
+}
+
+impl std::fmt::Display for CacheDirRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ConfiguredOutside => write!(
+                f,
+                "the project's `cache-dir` is outside the project and is not used; \
+                 to cache there, set RUMDL_CACHE_DIR"
+            ),
+            Self::SymlinkedOutside(path) => write!(
+                f,
+                "the cache directory {} leads through a symlink to a location outside the project and is not used; \
+                 to cache there, set RUMDL_CACHE_DIR to that location",
+                path.display()
+            ),
+        }
+    }
+}
+
 /// Resolve the cache directory from its layered sources, in precedence order:
 /// an explicit CLI flag, `RUMDL_CACHE_DIR`, the config `cache-dir`, then
 /// [`DEFAULT_CACHE_DIR`].
@@ -171,12 +214,16 @@ pub const DEFAULT_CACHE_DIR: &str = ".rumdl_cache";
 /// current working directory rather than the external config's directory). Both
 /// `check` and `clean` resolve through here: a divergence between them would
 /// leave `rumdl clean` wiping a different directory than the one `check` filled.
+///
+/// The user (flag, environment, inline override, user configuration) may place
+/// the cache anywhere. The project's configuration may place it only inside the
+/// project, and no symlink stored in the project may carry it out.
 pub fn resolve_cache_dir(
     cli: Option<&str>,
-    config: Option<&str>,
+    config: Option<&SourcedValue<String>>,
     project_root: Option<&Path>,
     explicit_config: bool,
-) -> PathBuf {
+) -> Result<PathBuf, CacheDirRefusal> {
     let env = std::env::var("RUMDL_CACHE_DIR").ok();
     resolve_cache_dir_with_env(cli, env.as_deref(), config, project_root, explicit_config)
 }
@@ -184,24 +231,315 @@ pub fn resolve_cache_dir(
 fn resolve_cache_dir_with_env(
     cli: Option<&str>,
     env: Option<&str>,
-    config: Option<&str>,
+    config: Option<&SourcedValue<String>>,
     project_root: Option<&Path>,
     explicit_config: bool,
-) -> PathBuf {
-    let (configured, is_default) = match cli.or(env).or(config) {
-        Some(value) => (value, false),
-        None => (DEFAULT_CACHE_DIR, true),
+) -> Result<PathBuf, CacheDirRefusal> {
+    let (configured, user_chosen, is_default) = match (cli.or(env), config) {
+        (Some(value), _) => (value, true, false),
+        (None, Some(config)) => {
+            let user_chosen = matches!(config.source, ConfigSource::Cli | ConfigSource::UserConfig);
+            (config.value.as_str(), user_chosen, false)
+        }
+        (None, None) => (DEFAULT_CACHE_DIR, true, true),
     };
 
-    let cache_dir = PathBuf::from(rumdl_lib::discovery::expand_home_prefix(configured).as_ref());
-
-    if is_default && explicit_config {
-        return cache_dir;
+    let mut cache_dir = PathBuf::from(rumdl_lib::discovery::expand_home_prefix(configured).as_ref());
+    let base = project_root.filter(|_| !(is_default && explicit_config));
+    if let Some(root) = base
+        && cache_dir.is_relative()
+    {
+        cache_dir = root.join(cache_dir);
     }
 
-    match project_root {
-        Some(root) if cache_dir.is_relative() => root.join(cache_dir),
-        _ => cache_dir,
+    let boundary = match base {
+        Some(root) => root.to_path_buf(),
+        None => project_around_working_dir(project_root),
+    };
+
+    match locate(&cache_dir, &boundary) {
+        Location::Inside => Ok(cache_dir),
+        Location::Outside if user_chosen => Ok(cache_dir),
+        Location::LinkedOutside if user_chosen => Err(CacheDirRefusal::SymlinkedOutside(cache_dir)),
+        Location::Outside | Location::LinkedOutside => Err(CacheDirRefusal::ConfiguredOutside),
+    }
+}
+
+/// The project the working directory belongs to: `project_root` if that contains
+/// it, else the enclosing repository, else the working directory itself.
+fn project_around_working_dir(project_root: Option<&Path>) -> PathBuf {
+    let working_dir = follow(Path::new("."), None).path;
+    project_root
+        .map(|root| follow(root, None).path)
+        .filter(|root| working_dir.starts_with(root))
+        .or_else(|| {
+            let repository = working_dir.ancestors().find(|dir| dir.join(".git").exists());
+            repository.map(Path::to_path_buf)
+        })
+        .unwrap_or(working_dir)
+}
+
+/// Where a path ends up relative to a project directory, symlinks followed.
+#[derive(Debug, PartialEq, Eq)]
+enum Location {
+    Inside,
+    /// Outside, or passing through a directory outside that does not exist and
+    /// would be created, without a symlink stored in the project being involved.
+    Outside,
+    /// Taken outside, or nowhere, by a symlink stored in the project.
+    LinkedOutside,
+}
+
+/// Locate `path` relative to `project`. Neither has to exist.
+fn locate(path: &Path, project: &Path) -> Location {
+    let project = follow(project, None).path;
+    let followed = follow(path, Some(&project));
+    if followed.linked_outside {
+        Location::LinkedOutside
+    } else if followed.path.starts_with(&project) && !followed.missing_outside {
+        Location::Inside
+    } else {
+        Location::Outside
+    }
+}
+
+/// Where a path leads, and how it relates to a project on the way there.
+struct Followed {
+    path: PathBuf,
+    /// A symlink stored inside the project led out of it.
+    linked_outside: bool,
+    /// A `..` left a directory that is outside the project and does not exist.
+    missing_outside: bool,
+}
+
+/// Follow `path` one component at a time, the way the filesystem does, so `..`
+/// applies to a symlink's target and components that do not exist yet are kept.
+fn follow(path: &Path, project: Option<&Path>) -> Followed {
+    // An empty path names the working directory, but cannot be made absolute.
+    let path = Path::new(".").join(path);
+    let absolute = std::path::absolute(&path).unwrap_or(path);
+    let mut current = PathBuf::new();
+    let mut linked_outside = false;
+    let mut missing_outside = false;
+    for component in absolute.components() {
+        match component {
+            Component::CurDir => continue,
+            Component::ParentDir => {
+                missing_outside |= project.is_some_and(|project| !current.starts_with(project)) && !current.exists();
+                current.pop();
+                continue;
+            }
+            // `C:` alone names the drive's current directory, not its root.
+            Component::Prefix(_) => {
+                current.push(component);
+                continue;
+            }
+            Component::RootDir | Component::Normal(_) => {}
+        }
+        let stored_in_project = project.is_some_and(|project| current.starts_with(project));
+        current.push(component);
+        let is_link = fs::symlink_metadata(&current).is_ok_and(|metadata| metadata.is_symlink());
+        let target = fs::canonicalize(&current);
+        if is_link && stored_in_project {
+            // A dangling link has no target to judge, so it does not count as inside.
+            linked_outside |= !target
+                .as_ref()
+                .is_ok_and(|target| project.is_some_and(|project| target.starts_with(project)));
+        }
+        if let Ok(target) = target {
+            current = target;
+        }
+    }
+    Followed {
+        path: current,
+        linked_outside,
+        missing_outside,
+    }
+}
+
+/// Whether `name` is a directory name rumdl gives a version's entries.
+fn is_version_dir_name(name: &str) -> bool {
+    let is_number = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+    name == VERSION || (name.split('.').count() == 3 && name.split('.').all(is_number))
+}
+
+/// Whether `suffix` ends a temporary file name: `.tmp`, then up to two numbers.
+fn is_temp_suffix(suffix: &str) -> bool {
+    let mut parts = suffix.split('.');
+    parts.next() == Some("")
+        && parts.next() == Some("tmp")
+        && parts.clone().count() <= 2
+        && parts.all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Whether `name` is a cache entry of this or an earlier rumdl version, as
+/// `.json` or as the temporary file it is written through:
+/// - lint report: `<hash>`, `<hash>_<rules>` or `<hash>_<flavor>_<rules>`
+/// - formatter fixed point: `format-<hash>_<hash>[_<flavor>]_<rules>`
+fn is_entry_name(name: &str) -> bool {
+    let is_hex =
+        |part: &str, len: usize| part.len() == len && part.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    let is_flavor = |part: &str| {
+        part.parse::<MarkdownFlavor>()
+            .is_ok_and(|flavor| flavor.to_string() == part)
+    };
+    // `<rules>` or `<flavor>_<rules>`; a flavor name may contain an underscore.
+    let is_flavor_and_rules = |part: &str| match part.rsplit_once('_') {
+        Some((flavor, rules)) => is_flavor(flavor) && is_hex(rules, 16),
+        None => is_hex(part, 16),
+    };
+
+    let Some((stem, suffix)) = name.find('.').map(|dot| name.split_at(dot)) else {
+        return false;
+    };
+    if suffix != ".json" && !is_temp_suffix(suffix) {
+        return false;
+    }
+    if let Some(stem) = stem.strip_prefix("format-") {
+        let mut parts = stem.splitn(3, '_');
+        return parts.next().is_some_and(|hash| is_hex(hash, 64))
+            && parts.next().is_some_and(|hash| is_hex(hash, 64))
+            && parts.next().is_some_and(is_flavor_and_rules);
+    }
+    match stem.split_once('_') {
+        Some((hash, rest)) => is_hex(hash, 64) && (is_hex(rest, 8) || is_flavor_and_rules(rest)),
+        None => is_hex(stem, 64),
+    }
+}
+
+/// Whether `name` is the workspace index or a temporary file it is written through.
+fn is_index_name(name: &str) -> bool {
+    name.strip_prefix(CACHE_FILE_NAME)
+        .is_some_and(|suffix| suffix.is_empty() || is_temp_suffix(suffix))
+}
+
+/// The fields of a cache entry that say which entry it is. Every version has
+/// written them.
+#[derive(Deserialize)]
+struct EntryIdentity {
+    file_hash: String,
+    #[serde(rename = "config_hash")]
+    _config_hash: String,
+    version: String,
+}
+
+/// Whether the file `name` at `path` is a cache entry: it has the name of one,
+/// and records the hash in that name and the version its directory is named for.
+/// So is an empty temporary file, which an interrupted write leaves.
+fn is_entry(name: &str, path: &Path) -> std::io::Result<bool> {
+    if !is_entry_name(name) {
+        return Ok(false);
+    }
+    let file = fs::File::open(path)?;
+    if file.metadata()?.len() == 0 {
+        return Ok(!name.ends_with(".json"));
+    }
+    // Parsed as a stream: the file may be a large one that is not rumdl's.
+    let entry: EntryIdentity = match serde_json::from_reader(BufReader::new(file)) {
+        Ok(entry) => entry,
+        Err(e) if e.is_io() => return Err(e.into()),
+        Err(_) => return Ok(false),
+    };
+    // A formatter entry has the hash of the source path before the content's.
+    let from_file_hash = name
+        .strip_prefix("format-")
+        .and_then(|rest| rest.split_once('_'))
+        .map_or(name, |(_, rest)| rest);
+    let version = path.parent().and_then(Path::file_name).and_then(|dir| dir.to_str());
+    Ok(entry.file_hash.len() == 64
+        && from_file_hash.starts_with(&entry.file_hash)
+        && version == Some(entry.version.as_str()))
+}
+
+/// Whether the file `name` at `path` is a workspace index: it has the name of
+/// one and starts with its signature. So is an empty temporary file, which an
+/// interrupted write leaves.
+fn is_index(name: &str, path: &Path) -> std::io::Result<bool> {
+    if !is_index_name(name) {
+        return Ok(false);
+    }
+    let mut head = Vec::new();
+    fs::File::open(path)?
+        .take(CACHE_MAGIC.len() as u64)
+        .read_to_end(&mut head)?;
+    Ok(head == CACHE_MAGIC || (head.is_empty() && name != CACHE_FILE_NAME))
+}
+
+/// Whether `path` itself is a symlink. A trailing separator, which would make the
+/// filesystem look at the target instead, is ignored.
+fn is_symlink(path: &Path) -> bool {
+    let path: PathBuf = path.components().collect();
+    fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_symlink())
+}
+
+/// What a removal deleted.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Removed {
+    pub files: usize,
+    pub bytes: u64,
+}
+
+/// Remove the regular files directly in `dir` that `is_ours` accepts, then `dir`
+/// itself if that emptied it, or if it was empty and `is_own_dir`. Symlinks and
+/// subdirectories stay.
+fn remove_own_files(
+    dir: &Path,
+    is_own_dir: bool,
+    removed: &mut Removed,
+    is_ours: impl Fn(&str, &Path) -> std::io::Result<bool>,
+) -> std::io::Result<()> {
+    let mut kept_any = false;
+    let mut removed_any = false;
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let file_name = entry.file_name();
+        let is_own_file = match file_name.to_str() {
+            Some(name) if entry.file_type()?.is_file() => match is_ours(name, &path) {
+                // A concurrent run removed it.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    removed_any = true;
+                    continue;
+                }
+                is_ours => is_ours?,
+            },
+            _ => false,
+        };
+        if !is_own_file {
+            kept_any = true;
+            continue;
+        }
+        removed_any = true;
+        let bytes = entry.metadata().map_or(0, |metadata| metadata.len());
+        match fs::remove_file(&path) {
+            Ok(()) => {
+                removed.files += 1;
+                removed.bytes += bytes;
+            }
+            // A concurrent run removed it.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    if kept_any || !(removed_any || is_own_dir) {
+        return Ok(());
+    }
+    // A symlinked cache directory stays: removing its target leaves the link dangling.
+    if is_symlink(dir) {
+        return Ok(());
+    }
+    // Without a trailing `.`, which cannot be removed.
+    match fs::remove_dir(dir.components().collect::<PathBuf>()) {
+        // A concurrent run added a file or removed the directory.
+        Err(e)
+            if !matches!(
+                e.kind(),
+                std::io::ErrorKind::DirectoryNotEmpty | std::io::ErrorKind::NotFound
+            ) =>
+        {
+            Err(e)
+        }
+        _ => Ok(()),
     }
 }
 
@@ -654,12 +992,61 @@ impl LintCache {
         }
     }
 
-    /// Clear the entire cache
-    pub fn clear(&self) -> std::io::Result<()> {
-        if self.cache_dir.exists() {
-            fs::remove_dir_all(&self.cache_dir)?;
+    /// Remove what rumdl created in the cache directory, and the directory
+    /// itself if nothing else is in it.
+    ///
+    /// The ignore file stays with a file that has the name of a cache file but
+    /// cannot be identified as one: an interrupted write leaves such a file, and
+    /// it may name a source path that Git would then pick up.
+    pub fn clear(&self) -> std::io::Result<Removed> {
+        let mut removed = Removed::default();
+        if !self.cache_dir.exists() {
+            return Ok(removed);
         }
-        Ok(())
+        let unidentified = Cell::new(false);
+        let note = |has_name: bool, is_ours: bool| {
+            unidentified.set(unidentified.get() || (has_name && !is_ours));
+            Ok(is_ours)
+        };
+        for dir in self.version_dirs()? {
+            remove_own_files(&dir, self.owns_version_dir(&dir), &mut removed, |name, path| {
+                note(is_entry_name(name), is_entry(name, path)?)
+            })?;
+        }
+        let is_marker = |(marker, content): (&str, &str), name: &str, path: &Path| {
+            Ok(name == marker && fs::read(path)? == content.as_bytes())
+        };
+        // Emptied by the loop above, or rumdl's by name.
+        let is_own_dir = removed.files > 0 || self.is_default_dir();
+        remove_own_files(&self.cache_dir, is_own_dir, &mut removed, |name, path| {
+            Ok(is_marker(CACHEDIR_TAG, name, path)? || note(is_index_name(name), is_index(name, path)?)?)
+        })?;
+        if !unidentified.get() && self.cache_dir.exists() {
+            remove_own_files(&self.cache_dir, is_own_dir, &mut removed, |name, path| {
+                is_marker(GITIGNORE, name, path)
+            })?;
+        }
+        Ok(removed)
+    }
+
+    /// Whether the cache directory is the one rumdl creates by default. Another
+    /// directory, or one behind a symlink, may be shared with other data.
+    fn is_default_dir(&self) -> bool {
+        self.cache_dir.file_name().is_some_and(|name| name == DEFAULT_CACHE_DIR) && !is_symlink(&self.cache_dir)
+    }
+
+    /// Whether the version directory `dir` is rumdl's even when it is empty. In a
+    /// directory that may be shared, that takes this version's name and a marker
+    /// file, because [`Self::init`] creates both.
+    fn owns_version_dir(&self, dir: &Path) -> bool {
+        let has_marker = || {
+            [GITIGNORE, CACHEDIR_TAG].iter().any(|(name, content)| {
+                let path = self.cache_dir.join(name);
+                fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.is_file())
+                    && fs::read(&path).is_ok_and(|bytes| bytes == content.as_bytes())
+            })
+        };
+        self.is_default_dir() || (dir.file_name().is_some_and(|name| name == VERSION) && has_marker())
     }
 
     /// Initialize cache directory structure
@@ -674,64 +1061,54 @@ impl LintCache {
         // Create version-specific directory
         let version_dir = self.cache_dir.join(VERSION);
         fs::create_dir_all(&version_dir)?;
-
-        // Prune old version directories
-        self.prune_old_versions()?;
-
-        // Create .gitignore if it doesn't exist
-        let gitignore_path = self.cache_dir.join(".gitignore");
-        if !gitignore_path.exists() {
-            fs::write(gitignore_path, "# Automatically created by rumdl.\n*\n")?;
+        if fs::symlink_metadata(&version_dir)?.is_symlink() {
+            return Err(std::io::Error::other(format!("{} is a symlink", version_dir.display())));
         }
 
-        // Create CACHEDIR.TAG file (standard cache directory marker)
-        let cachedir_tag = self.cache_dir.join("CACHEDIR.TAG");
-        if !cachedir_tag.exists() {
-            fs::write(
-                cachedir_tag,
-                "Signature: 8a477f597d28d172789f06886806bc55\n# This file is a cache directory tag created by rumdl.\n",
-            )?;
+        self.prune_old_versions()?;
+
+        // Exclusive creation keeps an existing file, and does not write through
+        // a symlink that holds the name.
+        for (name, content) in [GITIGNORE, CACHEDIR_TAG] {
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(self.cache_dir.join(name))
+            {
+                Ok(mut file) => file.write_all(content.as_bytes())?,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e),
+            }
         }
 
         Ok(())
     }
 
-    /// Remove cache directories from old rumdl versions
-    ///
-    /// Scans the cache directory for version subdirectories and removes any
-    /// that don't match the current version. This handles version upgrades
-    /// gracefully without manual intervention.
+    /// The version directories in the cache directory. A symlink is not one:
+    /// rumdl never creates it, and following it leaves the cache.
+    fn version_dirs(&self) -> std::io::Result<Vec<PathBuf>> {
+        Ok(fs::read_dir(&self.cache_dir)?
+            .flatten()
+            .filter(|entry| entry.file_type().is_ok_and(|file_type| file_type.is_dir()))
+            .filter(|entry| entry.file_name().to_str().is_some_and(is_version_dir_name))
+            .map(|entry| entry.path())
+            .collect())
+    }
+
+    /// Remove the cache entries of other rumdl versions, so upgrades do not grow
+    /// the cache without bound. Only files rumdl created are removed, because the
+    /// cache directory may be one the user shares with other data.
     fn prune_old_versions(&self) -> std::io::Result<()> {
-        if !self.cache_dir.exists() {
-            return Ok(());
-        }
-
-        let entries = fs::read_dir(&self.cache_dir)?;
-        for entry in entries.flatten() {
-            let path = entry.path();
-
-            // Skip non-directories and special files
-            if !path.is_dir() {
+        let current = self.cache_dir.join(VERSION);
+        for dir in self.version_dirs()? {
+            if dir == current {
                 continue;
             }
-
-            // Check if this is a version directory (matches semver pattern)
-            if let Some(dir_name) = path.file_name().and_then(|n| n.to_str()) {
-                // Skip current version
-                if dir_name == VERSION {
-                    continue;
-                }
-
-                // Check if it looks like a version directory (starts with digit)
-                if dir_name.chars().next().is_some_and(|c| c.is_ascii_digit()) {
-                    log::info!("Pruning old cache version: {dir_name}");
-                    if let Err(e) = fs::remove_dir_all(&path) {
-                        log::warn!("Failed to prune old cache {dir_name}: {e}");
-                    }
-                }
+            log::info!("Pruning old cache version: {}", dir.display());
+            if let Err(e) = remove_own_files(&dir, self.owns_version_dir(&dir), &mut Removed::default(), is_entry) {
+                log::warn!("Failed to prune old cache {}: {e}", dir.display());
             }
         }
-
         Ok(())
     }
 
@@ -1117,8 +1494,10 @@ enabled = true
         // Add something to cache
         cache.set("# Test", "abc", rules_hash, vec![]);
 
+        cache.set_format_stable("a.md", &"0".repeat(64), MarkdownFlavor::Standard, "abc", rules_hash);
+
         // Clear cache
-        cache.clear().unwrap();
+        assert_eq!(cache.clear().unwrap().files, 4, "two entries and two markers");
 
         // Cache directory should be gone
         assert!(!cache.cache_dir.exists());
@@ -1127,14 +1506,20 @@ enabled = true
     #[test]
     fn test_prune_old_versions() {
         let temp_dir = TempDir::new().unwrap();
-        let cache_dir = temp_dir.path().to_path_buf();
+        let cache_dir = temp_dir.path().join(DEFAULT_CACHE_DIR);
 
         // Create some fake old version directories
         fs::create_dir_all(cache_dir.join("0.0.1")).unwrap();
         fs::create_dir_all(cache_dir.join("0.0.50")).unwrap();
         fs::create_dir_all(cache_dir.join("0.0.100")).unwrap();
-        fs::write(cache_dir.join("0.0.1").join("test.json"), "{}").unwrap();
-        fs::write(cache_dir.join("0.0.50").join("test.json"), "{}").unwrap();
+        let hash = LintCache::hash_content("# Title\n");
+        for (version, name) in [
+            ("0.0.1", format!("{hash}.json")),
+            ("0.0.50", format!("{hash}_{}.json", &hash[..16])),
+        ] {
+            let entry = serde_json::json!({"file_hash": hash, "config_hash": "", "version": version});
+            fs::write(cache_dir.join(version).join(name), entry.to_string()).unwrap();
+        }
 
         // Create a non-version directory (should not be pruned)
         fs::create_dir_all(cache_dir.join("some_other_dir")).unwrap();
@@ -1194,25 +1579,126 @@ enabled = true
     }
 
     #[test]
+    fn an_empty_project_root_is_the_working_directory() {
+        for (value, allowed) in [("../victim", false), ("cache", true)] {
+            let resolved =
+                resolve_cache_dir_with_env(None, None, Some(&project_value(value)), Some(Path::new("")), false);
+            assert_eq!(resolved.is_ok(), allowed, "{value}");
+        }
+    }
+
+    fn project_value(value: &str) -> SourcedValue<String> {
+        SourcedValue::new(value.to_string(), ConfigSource::ProjectConfig)
+    }
+
+    #[test]
+    fn entry_names_cover_what_the_cache_writes_and_nothing_looser() {
+        let cache = LintCache::new(PathBuf::from("cache"), true);
+        let hash = LintCache::hash_content("# Title\n");
+        let name = |path: PathBuf| path.file_name().unwrap().to_str().unwrap().to_string();
+        for flavor in [
+            MarkdownFlavor::Standard,
+            MarkdownFlavor::AzureDevOps,
+            MarkdownFlavor::GhAw,
+        ] {
+            for path in [
+                cache.cache_file_path(&hash, flavor, &hash),
+                cache.format_cache_path("a.md", &hash, flavor, &hash),
+            ] {
+                assert!(is_entry_name(&name(path.clone())), "{}", path.display());
+                assert!(is_entry_name(&name(path.with_extension("tmp.12.3"))));
+                assert!(is_entry_name(&name(path.with_extension("tmp.3"))));
+            }
+        }
+        assert!(is_entry_name(&format!("{hash}.json")));
+        assert!(is_entry_name(&format!("{hash}_{}.json", &hash[..8])));
+
+        for other in [
+            format!("{}.json", "A".repeat(64)),
+            "report.json".to_string(),
+            hash.clone(),
+            format!("{hash}.txt"),
+            format!("{hash}_notes.json"),
+            format!("{hash}_notes_20261222.json"),
+            format!("{hash}_notes_{}.json", &hash[..16]),
+            format!("{hash}_standard_{}.json", &hash[..8]),
+            format!("{hash}_{hash}_{}.json", &hash[..16]),
+            format!("format-{hash}.json"),
+            format!("format-{hash}_standard_{}.json", &hash[..16]),
+            format!("{hash}.json.bak"),
+            format!("{hash}.tmp.old"),
+            format!("{}.json", &hash[..63]),
+        ] {
+            assert!(!is_entry_name(&other), "{other}");
+        }
+    }
+
+    #[test]
+    fn version_and_index_names_are_exact() {
+        for name in [VERSION, "0.0.188", "10.20.30"] {
+            assert!(is_version_dir_name(name), "{name}");
+        }
+        for name in ["2026-important", "2026", "1.2", "1.2.3.4", "1.2.x", "1..3", "v1.2.3"] {
+            assert!(!is_version_dir_name(name), "{name}");
+        }
+        for name in [
+            "workspace_index.bin",
+            "workspace_index.bin.tmp",
+            "workspace_index.bin.tmp.1.2",
+        ] {
+            assert!(is_index_name(name), "{name}");
+        }
+        for name in [
+            "workspace_index.bin.bak",
+            "workspace_index.binary",
+            "workspace_index.bin.tmp.x",
+        ] {
+            assert!(!is_index_name(name), "{name}");
+        }
+    }
+
+    /// Temporary names are predictable, so a link planted under one must not be
+    /// written through. Other tests in this process advance the counter, hence
+    /// a range of names.
+    #[cfg(unix)]
+    #[test]
+    fn temporary_files_are_not_written_through_symlinks() {
+        let dir = TempDir::new().unwrap();
+        let outside = dir.path().join("outside");
+        fs::write(&outside, "keep").unwrap();
+        let target = dir.path().join("entry.json");
+        let next = TEMP_COUNTER.load(Ordering::Relaxed);
+        for counter in next..next + 1000 {
+            let temporary = target.with_extension(format!("tmp.{}.{counter}", std::process::id()));
+            std::os::unix::fs::symlink(&outside, temporary).unwrap();
+        }
+
+        atomic_write(&target, b"cache").unwrap();
+
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "keep");
+        assert_eq!(fs::read_to_string(&target).unwrap(), "cache");
+    }
+
+    #[test]
     fn test_resolve_cache_dir_default() {
         let root = Path::new("/project");
 
         // Auto-discovered config: default resolves against project_root
         assert_eq!(
             resolve_cache_dir_with_env(None, None, None, Some(root), false),
-            root.join(DEFAULT_CACHE_DIR)
+            Ok(root.join(DEFAULT_CACHE_DIR))
         );
 
         // Explicit --config: default stays relative to CWD
         assert_eq!(
             resolve_cache_dir_with_env(None, None, None, Some(root), true),
-            PathBuf::from(DEFAULT_CACHE_DIR)
+            Ok(PathBuf::from(DEFAULT_CACHE_DIR))
         );
 
         // No config / no project_root: default stays relative to CWD
         assert_eq!(
             resolve_cache_dir_with_env(None, None, None, None, false),
-            PathBuf::from(DEFAULT_CACHE_DIR)
+            Ok(PathBuf::from(DEFAULT_CACHE_DIR))
         );
     }
 
@@ -1222,24 +1708,31 @@ enabled = true
 
         // Relative config cache-dir resolves against project_root even with explicit --config
         assert_eq!(
-            resolve_cache_dir_with_env(None, None, Some(".custom_cache"), Some(root), false),
-            root.join(".custom_cache")
+            resolve_cache_dir_with_env(None, None, Some(&project_value(".custom_cache")), Some(root), false),
+            Ok(root.join(".custom_cache"))
         );
         assert_eq!(
-            resolve_cache_dir_with_env(None, None, Some(".custom_cache"), Some(root), true),
-            root.join(".custom_cache")
+            resolve_cache_dir_with_env(None, None, Some(&project_value(".custom_cache")), Some(root), true),
+            Ok(root.join(".custom_cache"))
         );
 
-        // Absolute config cache-dir is preserved
+        // An absolute path is the user's to choose, not the project's
         let abs = if cfg!(windows) {
             r"C:\tmp\rumdl-cache"
         } else {
             "/tmp/rumdl-cache"
         };
         assert_eq!(
-            resolve_cache_dir_with_env(None, None, Some(abs), Some(root), true),
-            PathBuf::from(abs)
+            resolve_cache_dir_with_env(None, None, Some(&project_value(abs)), Some(root), true),
+            Err(CacheDirRefusal::ConfiguredOutside)
         );
+        for source in [ConfigSource::UserConfig, ConfigSource::Cli] {
+            let value = SourcedValue::new(abs.to_string(), source);
+            assert_eq!(
+                resolve_cache_dir_with_env(None, None, Some(&value), Some(root), true),
+                Ok(PathBuf::from(abs))
+            );
+        }
     }
 
     #[test]
@@ -1248,16 +1741,28 @@ enabled = true
 
         // Relative RUMDL_CACHE_DIR resolves against project_root when present
         assert_eq!(
-            resolve_cache_dir_with_env(None, Some("env_cache"), Some("cfg_cache"), Some(root), false),
-            root.join("env_cache")
+            resolve_cache_dir_with_env(
+                None,
+                Some("env_cache"),
+                Some(&project_value("cfg_cache")),
+                Some(root),
+                false
+            ),
+            Ok(root.join("env_cache"))
         );
         assert_eq!(
-            resolve_cache_dir_with_env(None, Some("env_cache"), Some("cfg_cache"), Some(root), true),
-            root.join("env_cache")
+            resolve_cache_dir_with_env(
+                None,
+                Some("env_cache"),
+                Some(&project_value("cfg_cache")),
+                Some(root),
+                true
+            ),
+            Ok(root.join("env_cache"))
         );
         assert_eq!(
             resolve_cache_dir_with_env(None, Some("env_cache"), None, None, false),
-            PathBuf::from("env_cache")
+            Ok(PathBuf::from("env_cache"))
         );
 
         // Absolute RUMDL_CACHE_DIR is preserved
@@ -1267,8 +1772,8 @@ enabled = true
             "/tmp/env-cache"
         };
         assert_eq!(
-            resolve_cache_dir_with_env(None, Some(abs), Some("cfg_cache"), Some(root), true),
-            PathBuf::from(abs)
+            resolve_cache_dir_with_env(None, Some(abs), Some(&project_value("cfg_cache")), Some(root), true),
+            Ok(PathBuf::from(abs))
         );
     }
 
@@ -1281,25 +1786,31 @@ enabled = true
             resolve_cache_dir_with_env(
                 Some("cli_cache"),
                 Some("env_cache"),
-                Some("cfg_cache"),
+                Some(&project_value("cfg_cache")),
                 Some(root),
                 false
             ),
-            root.join("cli_cache")
+            Ok(root.join("cli_cache"))
         );
         assert_eq!(
             resolve_cache_dir_with_env(
                 Some("cli_cache"),
                 Some("env_cache"),
-                Some("cfg_cache"),
+                Some(&project_value("cfg_cache")),
                 Some(root),
                 true
             ),
-            root.join("cli_cache")
+            Ok(root.join("cli_cache"))
         );
         assert_eq!(
-            resolve_cache_dir_with_env(Some("cli_cache"), Some("env_cache"), Some("cfg_cache"), None, false),
-            PathBuf::from("cli_cache")
+            resolve_cache_dir_with_env(
+                Some("cli_cache"),
+                Some("env_cache"),
+                Some(&project_value("cfg_cache")),
+                None,
+                false
+            ),
+            Ok(PathBuf::from("cli_cache"))
         );
 
         // Absolute CLI flag is preserved
@@ -1309,8 +1820,14 @@ enabled = true
             "/tmp/cli-cache"
         };
         assert_eq!(
-            resolve_cache_dir_with_env(Some(abs), Some("env_cache"), Some("cfg_cache"), Some(root), true),
-            PathBuf::from(abs)
+            resolve_cache_dir_with_env(
+                Some(abs),
+                Some("env_cache"),
+                Some(&project_value("cfg_cache")),
+                Some(root),
+                true
+            ),
+            Ok(PathBuf::from(abs))
         );
     }
 }

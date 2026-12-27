@@ -15,6 +15,7 @@ pub struct MD077Config {
     /// it may only raise the 4-space minimum, never lower it. `None` keeps the
     /// default content-column behavior.
     #[serde(default, deserialize_with = "deserialize_indent")]
+    #[schemars(range(min = 1))]
     pub indent: Option<usize>,
 }
 

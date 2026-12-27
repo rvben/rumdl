@@ -9,7 +9,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
-use super::flavor::{MarkdownFlavor, normalize_key};
+use super::flavor::{DollarMath, MarkdownFlavor, normalize_key};
 
 /// Represents a rule-specific configuration
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, schemars::JsonSchema)]
@@ -28,7 +28,7 @@ impl RuleConfig {
     /// Set an option, replacing any equivalent spelling already configured.
     /// Unknown keys are stored verbatim; callers choose their normalization.
     pub(crate) fn set_option(&mut self, rule: &str, key: &str, value: toml::Value) {
-        let registry = super::registry::default_registry();
+        let registry = super::registry::validation_registry();
         let canonical = registry.canonical_config_key(rule, key);
         if let Some(canonical) = canonical {
             self.values
@@ -69,6 +69,7 @@ pub struct Config {
     pub cli2_ignores: Vec<super::Cli2Ignore>,
 
     /// Per-file rule ignores: maps file patterns to lists of rules to ignore.
+    /// The keyword "ALL" ignores every rule.
     /// Patterns are relative to the project root; a leading `~/` expands to the
     /// home directory and absolute paths are matched as written.
     ///
@@ -112,23 +113,17 @@ pub struct Config {
     #[serde(flatten)]
     pub rules: BTreeMap<String, RuleConfig>,
 
-    /// Rules holding at least one option value that came from a config file
-    /// whose contents may not be quoted back (an `extends` target, whose path
-    /// is arbitrary and whose text the extending project need not be able to
+    /// The options of each rule whose value came from a config file whose
+    /// contents may not be quoted back (an `extends` target, whose path is
+    /// arbitrary and whose text the extending project need not be able to
     /// read). The values apply as written; only a message about one has to
-    /// leave it out.
-    ///
-    /// Granularity is the rule section, because that is what a rule's options
-    /// are deserialized as: an error names one value but not which key it came
-    /// from, so a section mixing an extended value with a directly named one
-    /// withholds both. Erring that way keeps a message from carrying text the
-    /// project never wrote.
+    /// leave it out. See [`Self::withholds_rule_value`].
     ///
     /// Provenance rather than configuration, so it stays out of the serialized
     /// form and the JSON schema.
     #[serde(skip)]
     #[schemars(skip)]
-    pub withheld_rule_values: std::collections::BTreeSet<String>,
+    pub withheld_rule_values: BTreeMap<String, std::collections::BTreeSet<String>>,
 
     /// Project root directory, used for resolving relative paths in per-file-ignores
     #[serde(skip)]
@@ -398,7 +393,9 @@ impl Config {
     }
 
     /// Get the set of rules that should be ignored for a specific file based on per-file-ignores configuration
-    /// Returns a HashSet of rule names (uppercase, e.g., "MD033") that match the given file path
+    /// Returns a HashSet of rule names (uppercase, e.g., "MD033") that match the given file path.
+    /// The keyword "ALL" gives the name of every built-in rule and "ALL" itself. A set
+    /// that holds "ALL" covers every rule, including a caller's own.
     pub fn get_ignored_rules_for_file(&self, file_path: &Path) -> HashSet<String> {
         let mut ignored_rules = HashSet::new();
 
@@ -600,6 +597,21 @@ impl Config {
         }
     }
 
+    /// Whether a message about `option` of `rule` has to leave its value out.
+    ///
+    /// A section can set an option under another spelling. Such an option is not
+    /// found by its name, so anything withheld in the section withholds it too:
+    /// a message must not carry text that the project never wrote.
+    pub fn withholds_rule_value(&self, rule: &str, option: &str) -> bool {
+        self.withheld_rule_values.get(rule).is_some_and(|withheld| {
+            withheld.contains(option)
+                || !self
+                    .rules
+                    .get(rule)
+                    .is_some_and(|section| section.values.contains_key(option))
+        })
+    }
+
     /// Merge inline configuration overrides into a copy of this config
     ///
     /// This enables automatic inline config support - the engine can merge
@@ -616,30 +628,32 @@ impl Config {
         let mut merged = self.clone();
 
         for (rule_name, json_override) in overrides {
-            // Get or create the rule config entry
-            let rule_config = merged.rules.entry(rule_name.clone()).or_default();
-            // The values that the document writes, keyed as the rule's config keys them.
-            let mut written = RuleConfig::default();
-
-            // Merge JSON values into the rule's config
-            if let Some(obj) = json_override.as_object() {
-                for (key, value) in obj {
-                    if let Some(toml_value) = json_to_toml(value) {
-                        let key = key.replace('_', "-");
-                        written.set_option(rule_name, &key, toml_value.clone());
-                        rule_config.set_option(rule_name, &key, toml_value);
-                    }
-                }
-            }
-
-            // A section that holds only values the document writes holds no
-            // value from an `extends` target, so a message can quote it.
-            if rule_config.values.keys().all(|key| written.values.contains_key(key)) {
-                merged.withheld_rule_values.remove(rule_name);
-            }
+            let options = json_override.as_object().into_iter().flatten();
+            merged.set_own_options(
+                rule_name,
+                options.filter_map(|(key, value)| Some((key.replace('_', "-"), json_to_toml(value)?))),
+            );
         }
 
         merged
+    }
+
+    /// Set options of `rule` that the document or the editor's settings hold. A
+    /// message can quote them, whatever they replace.
+    pub(crate) fn set_own_options(&mut self, rule: &str, options: impl IntoIterator<Item = (String, toml::Value)>) {
+        let section = self.rules.entry(rule.to_string()).or_default();
+        // The same options on their own, under the keys that the section has them by.
+        let mut own = RuleConfig::default();
+        for (key, value) in options {
+            own.set_option(rule, &key, value.clone());
+            section.set_option(rule, &key, value);
+        }
+        if let Some(withheld) = self.withheld_rule_values.get_mut(rule) {
+            withheld.retain(|option| !own.values.contains_key(option));
+            if withheld.is_empty() {
+                self.withheld_rule_values.remove(rule);
+            }
+        }
     }
 }
 
@@ -782,6 +796,15 @@ pub(super) fn json_to_toml(json: &serde_json::Value) -> Option<toml::Value> {
     }
 }
 
+/// The keyword that stands for every rule in a list of rule names.
+const ALL_RULES: &str = "ALL";
+
+/// Whether `ignored`, the result of [`Config::get_ignored_rules_for_file`], covers the
+/// rule called `name`. "ALL" covers every rule, including one rumdl does not know.
+pub(crate) fn ignores_rule(ignored: &HashSet<String>, name: &str) -> bool {
+    ignored.contains(name) || ignored.contains(ALL_RULES)
+}
+
 impl PerFileIgnoreCache {
     fn new(per_file_ignores: &BTreeMap<String, Vec<String>>) -> Self {
         let mut builder = GlobSetBuilder::new();
@@ -798,12 +821,15 @@ impl PerFileIgnoreCache {
                 // has reached this cache directly from a few code paths
                 // historically, so we re-canonicalize here to keep the cache
                 // sound regardless of caller discipline.
-                rules.push(
-                    rules_list
-                        .iter()
-                        .map(|rule| super::registry::resolve_rule_name(rule))
-                        .collect(),
-                );
+                let mut names: Vec<String> = rules_list
+                    .iter()
+                    .map(|rule| super::registry::resolve_rule_name(rule))
+                    .collect();
+                if rules_list.iter().any(|rule| rule.eq_ignore_ascii_case(ALL_RULES)) {
+                    names.extend(super::registry::validation_registry().rule_names());
+                    names.push(ALL_RULES.to_string());
+                }
+                rules.push(names);
             } else {
                 log::warn!("Invalid glob pattern in per-file-ignores: {pattern}");
             }
@@ -882,8 +908,9 @@ pub struct GlobalConfig {
     #[serde(default, alias = "line_length")]
     pub line_length: LineLength,
 
-    /// Output format for linting results (e.g., "text", "json", "pylint", etc.)
+    /// Output format for linting results, in any case.
     #[serde(skip_serializing_if = "Option::is_none", alias = "output_format")]
+    #[schemars(extend("default" = "text"))]
     pub output_format: Option<String>,
 
     /// Rules allowed to apply automatic fixes. An empty list allows all otherwise eligible fixes.
@@ -901,6 +928,12 @@ pub struct GlobalConfig {
     #[serde(default)]
     pub flavor: MarkdownFlavor,
 
+    /// How `$...$` inline math is recognized where a rule must keep a math span unbroken
+    /// (for example MD013 reflow): `any-pair-of-dollar-signs`, `pandoc` or `arithmatex`.
+    /// When unset, every flavor uses `any-pair-of-dollar-signs`, the long-standing behavior.
+    #[serde(default, alias = "dollar_math", skip_serializing_if = "Option::is_none")]
+    pub dollar_math: Option<DollarMath>,
+
     /// \[DEPRECATED\] Whether to enforce exclude patterns for explicitly passed paths.
     /// This option is deprecated as of v0.0.156 and has no effect.
     /// Exclude patterns are now always respected, even for explicitly provided files.
@@ -911,7 +944,8 @@ pub struct GlobalConfig {
 
     /// Directory to store cache files (default: .rumdl_cache).
     /// A leading `~/` expands to the home directory; a relative path resolves
-    /// against the project root.
+    /// against the project root. A project's configuration can only name a
+    /// directory inside the project; user configuration can name any.
     /// Can also be set via --cache-dir CLI flag or RUMDL_CACHE_DIR environment variable
     #[serde(default, alias = "cache_dir", skip_serializing_if = "Option::is_none")]
     pub cache_dir: Option<String>,
@@ -921,11 +955,13 @@ pub struct GlobalConfig {
     #[serde(default = "default_true")]
     pub cache: bool,
 
-    /// Additional rules to enable on top of the base set (additive)
+    /// Additional rules to enable on top of the base set (additive).
+    /// The keyword "ALL" enables every rule, opt-in rules included.
     #[serde(default, alias = "extend_enable")]
     pub extend_enable: Vec<String>,
 
-    /// Additional rules to disable on top of the base set (additive)
+    /// Additional rules to disable on top of the base set (additive).
+    /// The keyword "ALL" disables every rule.
     #[serde(default, alias = "extend_disable")]
     pub extend_disable: Vec<String>,
 
@@ -974,6 +1010,7 @@ impl Default for GlobalConfig {
             fixable: Vec::new(),
             unfixable: Vec::new(),
             flavor: MarkdownFlavor::default(),
+            dollar_math: None,
             force_exclude: false,
             cache_dir: None,
             cache: true,
@@ -1470,7 +1507,7 @@ pub fn get_rule_config_value<T: serde::de::DeserializeOwned>(config: &Config, ru
 
     let rule_config = config.rules.get(&norm_rule_name)?;
 
-    if let Some(canonical) = super::registry::default_registry().canonical_config_key(&norm_rule_name, key)
+    if let Some(canonical) = super::registry::validation_registry().canonical_config_key(&norm_rule_name, key)
         && let Some(value) = rule_config.values.get(canonical)
         && let Ok(result) = T::deserialize(value.clone())
     {
