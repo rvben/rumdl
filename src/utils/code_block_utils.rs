@@ -93,7 +93,7 @@ impl StrippedLine {
         (col - self.col, None)
     }
 
-    fn take_whitespace(&mut self, line: &str, max: usize) -> usize {
+    pub(crate) fn take_whitespace(&mut self, line: &str, max: usize) -> usize {
         let mut taken = 0;
         while taken < max {
             if self.pending > 0 {
@@ -144,6 +144,114 @@ impl StrippedLine {
             Enclosure::Item { width, .. } => self.take_whitespace(line, width) >= width || self.rest_is_blank(line),
             Enclosure::Opaque { .. } => false,
         }
+    }
+}
+
+/// Open containers, outermost first, with the opening line's byte
+/// offset and the content position after each item marker.
+#[derive(Default)]
+pub(crate) struct OpenContainers(Vec<(Enclosure, usize, StrippedLine)>);
+
+impl OpenContainers {
+    pub(crate) fn update(&mut self, content: &str, event: &Event<'_>, range: &std::ops::Range<usize>) {
+        match event {
+            Event::Start(Tag::BlockQuote(_)) => {
+                let line_start = line_start_of(content, range.start);
+                self.0
+                    .push((Enclosure::Quote { end: range.end }, line_start, StrippedLine::default()));
+            }
+            Event::Start(Tag::Item) => {
+                let entry = item_content_start(content, range.start)
+                    .and_then(|(content_start, line_start)| {
+                        let prefix = &content[line_start..range.start];
+                        // A parent item that opened on this same line has
+                        // its marker in the prefix, so the prefix is read
+                        // from where that item's content starts.
+                        let same_line = self.0.iter().rposition(|&(parent, parent_line, _)| {
+                            matches!(parent, Enclosure::Item { .. }) && parent_line == line_start
+                        });
+                        let (mut at, rest) = match same_line {
+                            Some(i) => (self.0[i].2, &self.0[i + 1..]),
+                            None => (StrippedLine::default(), &self.0[..]),
+                        };
+                        if !rest.iter().all(|&(parent, _, _)| at.take_container(prefix, parent)) {
+                            return None;
+                        }
+                        let width = content_start.col.checked_sub(at.col)?;
+                        Some((Enclosure::Item { width, end: range.end }, line_start, content_start))
+                    })
+                    .unwrap_or((Enclosure::Opaque { end: range.end }, 0, StrippedLine::default()));
+                self.0.push(entry);
+            }
+            Event::Start(Tag::DefinitionListDefinition | Tag::FootnoteDefinition(_)) => {
+                self.0
+                    .push((Enclosure::Opaque { end: range.end }, 0, StrippedLine::default()));
+            }
+            Event::End(
+                TagEnd::BlockQuote(_) | TagEnd::Item | TagEnd::DefinitionListDefinition | TagEnd::FootnoteDefinition,
+            ) => {
+                self.0.pop();
+            }
+            _ => {}
+        }
+    }
+
+    /// CommonMark readers treat definition-list markers as text. With
+    /// GFM footnotes, a four-column prefix continues the definition.
+    /// Code block detection keeps its own conservative container rules.
+    pub(crate) fn update_for_breaks(&mut self, content: &str, event: &Event<'_>, range: &std::ops::Range<usize>) {
+        match event {
+            Event::Start(Tag::DefinitionListDefinition) | Event::End(TagEnd::DefinitionListDefinition) => {}
+            Event::Start(Tag::FootnoteDefinition(_)) => {
+                // A list can open right beside the label. Measure its
+                // indentation from the first byte of the body, even when
+                // the label and its gap occupy more than four columns.
+                let Some(line) = content
+                    .get(range.clone())
+                    .and_then(|block| block.lines().next())
+                    .filter(|line| line.starts_with("[^"))
+                else {
+                    return self.update(content, event, range);
+                };
+                let Some(label) = footnote_label_end(line) else {
+                    return self.update(content, event, range);
+                };
+                let start = line_start_of(content, range.start);
+                let body = range.start + line.len() - line[label..].trim_start_matches([' ', '\t']).len();
+                let at = StrippedLine {
+                    pos: body - start,
+                    col: container_column(content, body),
+                    pending: 0,
+                };
+                self.0.push((
+                    Enclosure::Item {
+                        width: 4,
+                        end: range.end,
+                    },
+                    start,
+                    at,
+                ));
+            }
+            _ => self.update(content, event, range),
+        }
+    }
+
+    fn enclosing(&self) -> Vec<Enclosure> {
+        self.0.iter().map(|entry| entry.0).collect()
+    }
+
+    /// On a lazy continuation, cmark consumes leading spaces after a
+    /// space break but can emit them verbatim after a backslash.
+    pub(crate) fn indented_lazy(&self, line: &str) -> bool {
+        let mut at = StrippedLine::default();
+        for &(enclosure, ..) in &self.0 {
+            let before = at;
+            if !at.take_container(line, enclosure) {
+                let (spaces, text) = before.indent(line);
+                return spaces > 0 && text.is_some();
+            }
+        }
+        false
     }
 }
 
@@ -225,7 +333,7 @@ fn item_content_start(content: &str, marker: usize) -> Option<(StrippedLine, usi
         _ => return None,
     };
     let marker_end = marker + marker_len;
-    let marker_col = visual_column(content, marker_end);
+    let marker_col = container_column(content, marker_end);
     let line_end = content[marker_end..]
         .find('\n')
         .map_or(content.len(), |i| marker_end + i);
@@ -297,6 +405,15 @@ fn fenced_block_is_closed(content: &str, start: usize, end: usize, literal_lines
 fn line_start_of(content: &str, pos: usize) -> usize {
     let before = &content.as_bytes()[..pos.min(content.len())];
     before.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1)
+}
+
+/// GFM advances a column per UTF-8 byte in the footnote label
+/// before measuring a tab in an item opened on the same line.
+fn container_column(content: &str, pos: usize) -> usize {
+    let line_start = line_start_of(content, pos);
+    content.as_bytes()[line_start..pos]
+        .iter()
+        .fold(0, |col, &byte| if byte == b'\t' { col + 4 - col % 4 } else { col + 1 })
 }
 
 /// Visual column of byte `pos`, counting from the start of its line, with a
@@ -416,7 +533,7 @@ pub enum CodeBlockContext {
 }
 
 /// Whether a tag opens inline content rather than a block
-fn is_inline_tag(tag: &Tag) -> bool {
+pub(crate) fn is_inline_tag(tag: &Tag) -> bool {
     matches!(
         tag,
         Tag::Emphasis
@@ -430,7 +547,7 @@ fn is_inline_tag(tag: &Tag) -> bool {
 }
 
 /// Whether a tag end closes inline content rather than a block
-fn is_inline_tag_end(tag_end: TagEnd) -> bool {
+pub(crate) fn is_inline_tag_end(tag_end: TagEnd) -> bool {
     matches!(
         tag_end,
         TagEnd::Emphasis
@@ -625,10 +742,7 @@ impl CodeBlockUtils {
         let mut rejected_definition_ranges: Vec<(usize, usize)> = Vec::new();
         let mut list_item_spans: Vec<(usize, usize, Option<usize>)> = Vec::new();
         let mut open_items: Vec<usize> = Vec::new();
-        // Containers open at the current event, outermost first, each with the
-        // start of the line it opened on and, for an item, where its content
-        // starts there.
-        let mut open_containers: Vec<(Enclosure, usize, StrippedLine)> = Vec::new();
+        let mut open_containers = OpenContainers::default();
         let mut code_block_enclosing: Vec<Enclosure> = Vec::new();
         let mut block_stack: Vec<Option<usize>> = Vec::new();
         let mut definition_paragraph: Option<(usize, usize)> = None;
@@ -665,47 +779,7 @@ impl CodeBlockUtils {
             } else if matches!(event, Event::End(TagEnd::Item)) {
                 open_items.pop();
             }
-            match &event {
-                Event::Start(Tag::BlockQuote(_)) => {
-                    let line_start = line_start_of(content, range.start);
-                    open_containers.push((Enclosure::Quote { end: range.end }, line_start, StrippedLine::default()));
-                }
-                Event::Start(Tag::Item) => {
-                    let entry = item_content_start(content, range.start)
-                        .and_then(|(content_start, line_start)| {
-                            let prefix = &content[line_start..range.start];
-                            // A parent item that opened on this same line has
-                            // its marker in the prefix, so the prefix is read
-                            // from where that item's content starts.
-                            let same_line = open_containers.iter().rposition(|&(parent, parent_line, _)| {
-                                matches!(parent, Enclosure::Item { .. }) && parent_line == line_start
-                            });
-                            let (mut at, rest) = match same_line {
-                                Some(i) => (open_containers[i].2, &open_containers[i + 1..]),
-                                None => (StrippedLine::default(), &open_containers[..]),
-                            };
-                            if !rest.iter().all(|&(parent, _, _)| at.take_container(prefix, parent)) {
-                                return None;
-                            }
-                            let width = content_start.col.checked_sub(at.col)?;
-                            Some((Enclosure::Item { width, end: range.end }, line_start, content_start))
-                        })
-                        .unwrap_or((Enclosure::Opaque { end: range.end }, 0, StrippedLine::default()));
-                    open_containers.push(entry);
-                }
-                Event::Start(Tag::DefinitionListDefinition | Tag::FootnoteDefinition(_)) => {
-                    open_containers.push((Enclosure::Opaque { end: range.end }, 0, StrippedLine::default()));
-                }
-                Event::End(
-                    TagEnd::BlockQuote(_)
-                    | TagEnd::Item
-                    | TagEnd::DefinitionListDefinition
-                    | TagEnd::FootnoteDefinition,
-                ) => {
-                    open_containers.pop();
-                }
-                _ => {}
-            }
+            open_containers.update(content, &event, &range);
             match &event {
                 Event::Start(tag) if !is_inline_tag(tag) => {
                     definition_texts.extend(tight_run.take());
@@ -822,7 +896,7 @@ impl CodeBlockUtils {
                     }
                     awaiting_first_code_event = !is_fenced;
                     code_block_enclosing = if is_fenced {
-                        open_containers.iter().map(|container| container.0).collect()
+                        open_containers.enclosing()
                     } else {
                         Vec::new()
                     };

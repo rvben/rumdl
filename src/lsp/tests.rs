@@ -1087,6 +1087,135 @@ async fn diagnostics_and_quick_fixes_follow_editor_lines_after_a_carriage_return
     }
 }
 
+async fn backslash_break_server() -> RumdlLanguageServer {
+    let server = create_test_server();
+    let mut config = crate::config::Config::default();
+    config.global.enable = vec!["MD009".into()];
+    config
+        .rules
+        .entry("MD009".into())
+        .or_default()
+        .values
+        .insert("hard-break-style".into(), toml::Value::String("backslash".into()));
+    *server.rumdl_config.write().await = config;
+    server
+}
+
+#[tokio::test]
+async fn md009_quick_fixes_stop_at_non_paragraph_blocks() {
+    let server = backslash_break_server().await;
+    let uri = Url::parse("untitled:blocks.md").unwrap();
+    for suffix in [
+        "\n| a | b | \n| --- | --- | \n| c | d | \n",
+        "*** \n",
+        "\n[a]: /url \n",
+        " \n \nc  \nd\n",
+    ] {
+        let text = format!("p  \nq\n{suffix}");
+        let at = Range::new(Position::new(0, 1), Position::new(0, 1));
+        let actions = server.get_code_actions(&uri, &text, at).await.unwrap();
+        assert_eq!(
+            apply_code_action(preferred_quick_fix(&actions), &uri, &text),
+            format!("p\\\nq\n{suffix}")
+        );
+    }
+    let text = "| a | b | \n| --- | --- | \n| c | d | \n";
+    for line in 0..3 {
+        let at = Range::new(Position::new(line, 1), Position::new(line, 1));
+        let actions = server.get_code_actions(&uri, text, at).await.unwrap();
+        let edits = &preferred_quick_fix(&actions)
+            .edit
+            .as_ref()
+            .unwrap()
+            .changes
+            .as_ref()
+            .unwrap()[&uri];
+        assert_eq!(edits.len(), 1);
+        assert_eq!(edits[0].range.start.line, line);
+    }
+}
+
+#[tokio::test]
+async fn md009_quick_fixes_do_not_cross_a_block_in_a_tight_item() {
+    let server = backslash_break_server().await;
+    let uri = Url::parse("untitled:item.md").unwrap();
+    for block in ["  ~~~\n  x\n  ~~~", "  <pre>foo</pre>", "  ==="] {
+        let text = format!("- a  \n  b\n{block}\n  c  \n  d\n");
+        let at = Range::new(Position::new(0, 3), Position::new(0, 3));
+        let actions = server.get_code_actions(&uri, &text, at).await.unwrap();
+        assert_eq!(
+            apply_code_action(preferred_quick_fix(&actions), &uri, &text),
+            text.replace("a  ", "a\\")
+        );
+    }
+}
+
+#[tokio::test]
+async fn md009_keeps_lone_carriage_returns_around_unsafe_emphasis() {
+    let server = backslash_break_server().await;
+    let uri = Url::parse("untitled:headings.md").unwrap();
+    for (text, line, replacement) in [
+        ("- a  \r  b\r  ===\r  p *  \r  q*\r", 0, "a\\"),
+        ("10. first\r\r    a  \r    ===\r\rp *  \rq*\r", 2, "a"),
+        ("a  \rb\r\rTerm\r: x *  \ry\r: z*\r", 0, "a\\"),
+        ("a  \rb\r\rTitle\r[^a]: x *  \ry\r[^b]: z*\r", 0, "a\\"),
+    ] {
+        let expected = text.replace("a  ", replacement);
+        let end = text.split('\r').nth(line).unwrap().len() as u32;
+        let at = Range::new(Position::new(line as u32, 0), Position::new(line as u32, end));
+        let actions = server.get_code_actions(&uri, text, at).await.unwrap();
+        assert_eq!(apply_code_action(preferred_quick_fix(&actions), &uri, text), expected);
+        assert_eq!(
+            fix_all_text(&server, &uri, text).await.as_deref(),
+            Some(expected.as_str())
+        );
+    }
+}
+
+#[tokio::test]
+async fn md009_each_diagnostic_offers_the_same_atomic_paragraph_edit() {
+    let server = backslash_break_server().await;
+    let uri = Url::parse("untitled:shared.md").unwrap();
+    for ending in ["\r\n", "\r", "\n"] {
+        let text = "\u{feff}😀 **  \ny.*  \nz\n\nc  \nd\n".replace('\n', ending);
+        let expected = text.replace("**  ", "**\\").replace(".*  ", ".*\\");
+        for (start, end) in [(1, 1), (0, 0), (0, 2)] {
+            let at = Range::new(Position::new(start, 0), Position::new(end, 0));
+            let actions = server.get_code_actions(&uri, &text, at).await.unwrap();
+            let fix = preferred_quick_fix(&actions);
+            let quick = actions
+                .iter()
+                .filter(|a| a.kind == Some(CodeActionKind::QUICKFIX) && a.is_preferred == Some(true));
+            assert_eq!(quick.count(), 1);
+            assert_eq!(fix.diagnostics.as_ref().unwrap()[0].range.start.line, start);
+            assert_eq!(apply_code_action(fix, &uri, &text), expected);
+        }
+        let all = expected.replace("c  ", "c\\");
+        assert_eq!(fix_all_text(&server, &uri, &text).await.as_deref(), Some(all.as_str()));
+    }
+}
+
+#[tokio::test]
+async fn md009_quick_fixes_apply_only_to_the_selected_paragraph() {
+    let server = backslash_break_server().await;
+    let uri = Url::parse("untitled:breaks.md").unwrap();
+    for ending in ["\r\n", "\r", "\n"] {
+        let text = "a  \nb\n\np *  \nq*\n\nc  \nd\n".replace('\n', ending);
+        for (line, marker) in [(0, 'a'), (6, 'c')] {
+            let at = Range::new(Position::new(line, 1), Position::new(line, 3));
+            let actions = server.get_code_actions(&uri, &text, at).await.unwrap();
+            let fix = preferred_quick_fix(&actions);
+            let expected = text.replace(&format!("{marker}  "), &format!("{marker}\\"));
+            assert_eq!(apply_code_action(fix, &uri, &text), expected);
+        }
+        let expected = text.replace("a  ", "a\\").replace("c  ", "c\\");
+        assert_eq!(
+            fix_all_text(&server, &uri, &text).await.as_deref(),
+            Some(expected.as_str())
+        );
+    }
+}
+
 #[tokio::test]
 async fn heading_conversion_keeps_unrelated_paragraph_endings() {
     let server = create_test_server();

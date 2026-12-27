@@ -5,6 +5,7 @@ use std::process::{Command, Output};
 use tempfile::tempdir;
 
 const BACKSLASH: &str = "MD009.hard-break-style=\"backslash\"";
+const CONSISTENT: &str = "MD009.hard-break-style=\"consistent\"";
 
 fn rumdl(command: &str, file: &Path, config: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_rumdl"))
@@ -166,4 +167,97 @@ fn md009_backslash_mode_keeps_hard_breaks_that_determine_reference_labels() {
         diagnostics.contains("would change the reference label"),
         "{formatted:?}"
     );
+}
+
+#[test]
+fn md009_consistent_keeps_breaks_at_the_selected_width() {
+    let dir = tempdir().unwrap();
+    let file = dir.path().join("breaks.md");
+    for width in [0usize, 1, 2, 3] {
+        let config = format!("MD009.br-spaces={width}");
+        let args = ["--config", CONSISTENT, "--config", &config];
+        for source in ["a  \nb\\\nc   \nd\n", "a   \nb\\\nc  \nd\n"] {
+            fs::write(&file, source).unwrap();
+            let formatted = rumdl("fmt", &file, &args);
+            assert!(formatted.status.success(), "{formatted:?}");
+            let output = fs::read_to_string(&file).unwrap();
+            let spaces = " ".repeat(width.max(2));
+            assert_eq!(output, format!("a{spaces}\nb{spaces}\nc{spaces}\nd\n"), "{config}");
+            assert_eq!(render(&output), render(source));
+            let checked = rumdl("check", &file, &args);
+            assert!(checked.status.success(), "{checked:?}");
+        }
+    }
+}
+
+#[test]
+fn md009_consistent_uses_the_effective_flavor_in_config_get() {
+    let dir = tempdir().unwrap();
+    for (flavor, expected) in [("standard", "consistent"), ("mkdocs", "preserve")] {
+        fs::write(
+            dir.path().join(".rumdl.toml"),
+            format!("[global]\nflavor = \"{flavor}\"\n[MD009]\nhard-break-style = \"consistent\"\n"),
+        )
+        .unwrap();
+        let result = Command::new(env!("CARGO_BIN_EXE_rumdl"))
+            .current_dir(dir.path())
+            .args(["config", "get", "MD009.hard-break-style"])
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+        let output = String::from_utf8(result.stdout).unwrap();
+        assert!(
+            output.starts_with(&format!("MD009.hard-break-style = \"{expected}\"")),
+            "{output}"
+        );
+    }
+}
+
+#[test]
+fn md009_consistent_mode_preserves_rendered_output_in_both_directions() {
+    let dir = tempdir().unwrap();
+    let config = ["--config", CONSISTENT];
+
+    // Backslash-first direction
+    let backslash_file = dir.path().join("backslash.md");
+    let backslash_source = "First\\\nSecond  \nThird\\  \nFourth\n";
+    let backslash_expected = "First\\\nSecond\\\nThird\\\\\\\nFourth\n";
+    fs::write(&backslash_file, backslash_source).unwrap();
+    let formatted = rumdl("fmt", &backslash_file, &config);
+    assert!(formatted.status.success(), "{formatted:?}");
+    let output = fs::read_to_string(&backslash_file).unwrap();
+    assert_eq!(output, backslash_expected);
+    assert_eq!(render(&output), render(backslash_source));
+    let recheck = rumdl("check", &backslash_file, &config);
+    assert!(recheck.status.success(), "{recheck:?}");
+
+    // The safe conversion and the literal space are in the same paragraph.
+    let spaces_file = dir.path().join("spaces.md");
+    let spaces_source = "First  \nSecond\\\nThird \\\nFourth\n";
+    let spaces_expected = "First  \nSecond  \nThird \\\nFourth\n";
+    fs::write(&spaces_file, spaces_source).unwrap();
+    let formatted = rumdl("fmt", &spaces_file, &config);
+    assert!(formatted.status.success(), "{formatted:?}");
+    let output = fs::read_to_string(&spaces_file).unwrap();
+    assert_eq!(output, spaces_expected);
+    assert_eq!(render(&output), render(spaces_source));
+    let recheck = rumdl("check", &spaces_file, &config);
+    assert_eq!(recheck.status.code(), Some(1), "{recheck:?}");
+    assert!(
+        String::from_utf8_lossy(&recheck.stdout).contains("literal whitespace"),
+        "{recheck:?}"
+    );
+    let again = rumdl("fmt", &spaces_file, &config);
+    assert!(again.status.success(), "{again:?}");
+    assert_eq!(fs::read_to_string(&spaces_file).unwrap(), output);
+
+    // Spaces-first direction withholds fixes that would change block structure
+    let block_file = dir.path().join("block.md");
+    let block_source = "a  \n---\\\nb\n\na  \n\\\nb\n";
+    fs::write(&block_file, block_source).unwrap();
+    let formatted = rumdl("fmt", &block_file, &config);
+    assert!(formatted.status.success(), "{formatted:?}");
+    let output = fs::read_to_string(&block_file).unwrap();
+    assert_eq!(output, block_source);
+    assert_eq!(render(&output), render(block_source));
 }

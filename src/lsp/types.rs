@@ -351,7 +351,15 @@ pub(super) fn quick_fix_actions(
                 })
                 .collect();
             if let Some(edits) = edits {
-                actions.push(action(format!("Fix: {}", warning.message), edits, true));
+                let title = if warning.rule_name.as_deref() == Some("MD009") && edits.len() > 1 {
+                    format!(
+                        "Apply {} hard break and trailing whitespace fixes together",
+                        edits.len()
+                    )
+                } else {
+                    format!("Fix: {}", warning.message)
+                };
+                actions.push(action(title, edits, true));
             }
             if warning.rule_name.as_deref() == Some("MD034")
                 && let Some(&range) = positions.get(&fix.range)
