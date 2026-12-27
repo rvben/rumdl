@@ -1800,26 +1800,6 @@ fn md055_styles() -> Vec<MD055TablePipeStyle> {
     .collect()
 }
 
-/// `fix` under `rule`, asserting that both oracles read the same document after
-/// it as before and that a second fix changes nothing.
-fn assert_md055_keeps_meaning(rule: &MD055TablePipeStyle, doc: &str, comrak_before: &str, pulldown_before: &str) {
-    let ctx = LintContext::new(doc, MarkdownFlavor::Standard, None);
-    let fixed = rule.fix(&ctx).unwrap();
-    if fixed == doc {
-        return;
-    }
-    assert_eq!(html(&fixed), comrak_before, "comrak: {doc:?} became {fixed:?}");
-    assert_eq!(
-        pulldown_html(&fixed),
-        pulldown_before,
-        "pulldown: {doc:?} became {fixed:?}"
-    );
-    let again = rule
-        .fix(&LintContext::new(&fixed, MarkdownFlavor::Standard, None))
-        .unwrap();
-    assert_eq!(again, fixed, "not idempotent: {doc:?}");
-}
-
 /// The four ways a row can carry its outer pipes, for cells `cells`.
 fn row_shapes(cells: &[&str]) -> Vec<String> {
     let inner = cells.join(" | ");
@@ -1849,11 +1829,27 @@ fn cell_rows<'a>(cols: usize, alphabet: &[&'a str]) -> Vec<Vec<&'a str>> {
     rows
 }
 
+/// Check every style on the same input. A rewrite gets a fresh context for
+/// the second fix, and both parsers must agree with their original rendering.
 fn assert_all_md055_styles_keep_meaning(doc: &str) {
-    let comrak_before = html(doc);
-    let pulldown_before = pulldown_html(doc);
+    let ctx = LintContext::new(doc, MarkdownFlavor::Standard, None);
+    let comrak_before = std::cell::LazyCell::new(|| html(doc));
+    let pulldown_before = std::cell::LazyCell::new(|| pulldown_html(doc));
     for rule in md055_styles() {
-        assert_md055_keeps_meaning(&rule, doc, &comrak_before, &pulldown_before);
+        let fixed = rule.fix(&ctx).unwrap();
+        if fixed == doc {
+            continue;
+        }
+        assert_eq!(html(&fixed), *comrak_before, "comrak: {doc:?} became {fixed:?}");
+        assert_eq!(
+            pulldown_html(&fixed),
+            *pulldown_before,
+            "pulldown: {doc:?} became {fixed:?}"
+        );
+        let again = rule
+            .fix(&LintContext::new(&fixed, MarkdownFlavor::Standard, None))
+            .unwrap();
+        assert_eq!(again, fixed, "not idempotent: {doc:?}");
     }
 }
 
