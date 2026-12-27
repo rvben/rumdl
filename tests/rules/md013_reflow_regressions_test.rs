@@ -1202,6 +1202,15 @@ const SPAN_CONTINUATIONS: [&str; 10] = [
 /// follows both lazily and after a blank line: a quoted item with a lazy line
 /// is left as written, so only the blank line lets its reflow run.
 fn assert_span_continuations_keep_rendering(containers: &[(&str, &str)]) {
+    let checks = REFLOW_MODES
+        .into_iter()
+        .flat_map(|mode| {
+            [10, 20, 40, 80].map(|n| {
+                let settings = ReflowSettings::with_mode(mode, n);
+                (settings, super::reflow_semantics::prepared_check(settings))
+            })
+        })
+        .collect::<Vec<_>>();
     let mut violations = Vec::new();
     for (first, continuation) in containers {
         for (next, end) in SPAN_CONTINUATIONS
@@ -1209,12 +1218,9 @@ fn assert_span_continuations_keep_rendering(containers: &[(&str, &str)]) {
             .flat_map(|next| ["\nz.\n", "\n\nz.\n"].map(|end| (next, end)))
         {
             let input = format!("{first}w w w w w w w w `x.  E  F  G  H  I  J  K  L\n{continuation}{next}{end}");
-            for mode in REFLOW_MODES {
-                for line_length in [10, 20, 40, 80] {
-                    let settings = ReflowSettings::with_mode(mode, line_length);
-                    if let Err(violation) = check(&input, &settings) {
-                        violations.push(format!("{settings:?} {input:?}: {}", violation.label()));
-                    }
+            for (settings, run) in &checks {
+                if let Err(violation) = run(&input) {
+                    violations.push(format!("{settings:?} {input:?}: {}", violation.label()));
                 }
             }
         }
@@ -1598,6 +1604,10 @@ fn an_indented_line_after_a_table_lookalike_is_still_reflowed() {
 /// math reads a code span from the first backtick to the last, which the
 /// reflow has to keep whole for the rendering to stay the same.
 fn assert_math_continuations_keep_rendering(delimiter: &str) {
+    let checks = REFLOW_MODES.map(|mode| {
+        let settings = ReflowSettings::with_mode(mode, 20);
+        (settings, super::reflow_semantics::prepared_check(settings))
+    });
     let containers: &[(&str, &str)] = &[
         ("", ""),
         ("- ", "  "),
@@ -1639,9 +1649,8 @@ fn assert_math_continuations_keep_rendering(delimiter: &str) {
                         let input = format!(
                             "{first}{head} {delimiter}y `x.  E  F  G  H  I  J  K  L\n{continuation}{lead}{code}{delimiter}`{rest}{end}"
                         );
-                        for mode in REFLOW_MODES {
-                            let settings = ReflowSettings::with_mode(mode, 20);
-                            if let Err(violation) = check(&input, &settings) {
+                        for (settings, run) in &checks {
+                            if let Err(violation) = run(&input) {
                                 violations.push(format!("{settings:?} {input:?}: {}", violation.label()));
                             }
                         }

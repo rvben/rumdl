@@ -3,7 +3,7 @@
 //! Reflow chooses where lines end. It must never change what a document
 //! renders to, and a second `fmt` pass must find nothing left to do. This
 //! module checks both properties for one input under one reflow configuration,
-//! through the same `DocumentRun::fix` entry point `rumdl fmt` uses.
+//! through `DocumentRun::fix`. The corpus sweep can also run the CLI itself.
 //!
 //! "Renders to" is judged by three independent CommonMark + GFM renderers:
 //! markdown-rs, which rumdl does not use for parsing Standard-flavor documents,
@@ -32,7 +32,7 @@ use rumdl_lib::document_run::DocumentRun;
 use rumdl_lib::rules::enabled_rules;
 use rumdl_lib::utils::unicode::joins_cjk_soft_break;
 
-/// The iteration cap `rumdl fmt` passes to `DocumentRun::fix`.
+/// Match the iteration cap used by `rumdl fmt`.
 const FMT_MAX_ITERATIONS: usize = 100;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -439,13 +439,26 @@ pub enum Outcome {
     Rewritten,
 }
 
-/// Run `rumdl fmt`'s fix path with MD013 alone under `settings`.
+/// Run the in-process fix engine with MD013 alone under `settings`.
 pub fn reflow(input: &str, settings: &ReflowSettings) -> Result<String, String> {
+    prepare_reflow(settings)(input)
+}
+
+pub(super) fn prepare_reflow(settings: &ReflowSettings) -> impl Fn(&str) -> Result<String, String> + use<> {
     let config = settings.config();
     let rules = enabled_rules(&config, &config.global);
-    DocumentRun::new(input, &rules, &config)
-        .fix(FMT_MAX_ITERATIONS)
-        .map(|(output, _)| output)
+    move |input| {
+        DocumentRun::new(input, &rules, &config)
+            .fix(FMT_MAX_ITERATIONS)
+            .map(|(output, _)| output)
+    }
+}
+
+/// Check multiple independent documents under one fixed MD013 configuration.
+#[cfg(test)]
+pub fn prepared_check(settings: ReflowSettings) -> impl Fn(&str) -> Result<Outcome, Violation> {
+    let run = prepare_reflow(&settings);
+    move |input| check_with(input, &settings, |text, _| run(text))
 }
 
 /// Check that reflowing `input` under `settings` preserves its rendering and
