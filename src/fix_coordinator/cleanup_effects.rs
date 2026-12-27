@@ -1057,6 +1057,8 @@ mod tests {
                 continue;
             }
             assert_eq!(batch.output.as_deref().unwrap(), writer.fix(&old).unwrap());
+            let mut after = batch.output.clone().unwrap();
+            let mut current = None;
             for (index, &reader) in ordered.iter().enumerate().skip(first + 1) {
                 if reader.fix_capability() == crate::rule::FixCapability::Unfixable
                     || reader
@@ -1073,15 +1075,16 @@ mod tests {
                     break;
                 }
                 readers.insert(reader.name());
-                let after = batch.output.as_ref().unwrap().clone();
-                let fresh = LintContext::new(&after, config.markdown_flavor(), None);
+                // An unchanged reader leaves the same intermediate revision
+                // for the next reader. Reparse only once an edit succeeds.
+                let fresh = current.get_or_insert_with(|| LintContext::new(&after, config.markdown_flavor(), None));
                 let warnings = reader.check(&old).unwrap();
                 if matches!(
                     super::super::FixPlan::capture(reader, &old, &warnings),
                     super::super::FixPlan::Unchanged
                 ) {
                     assert_eq!(
-                        reader.fix(&fresh).unwrap(),
+                        reader.fix(fresh).unwrap(),
                         after,
                         "stale negative {}, after {}, source {source:?}",
                         reader.name(),
@@ -1097,11 +1100,13 @@ mod tests {
                 }
                 assert_eq!(
                     batch.output.as_deref().unwrap(),
-                    reader.fix(&fresh).unwrap(),
+                    reader.fix(fresh).unwrap(),
                     "stale edits {}, after {}, source {source:?}",
                     reader.name(),
                     writer.name()
                 );
+                current = None;
+                after.clone_from(batch.output.as_ref().unwrap());
             }
         }
         readers
