@@ -145,6 +145,15 @@ pub(crate) fn strip_jsonc_comments(content: &str) -> String {
             }
         }
 
+        // Markdownlint allows a trailing comma after the final object
+        // member or array element, even when a comment follows it.
+        if matches!(ch, '}' | ']') {
+            let end = result.trim_end().len();
+            if result[..end].ends_with(',') {
+                result.remove(end - 1);
+            }
+        }
+
         result.push(ch);
     }
 
@@ -695,6 +704,15 @@ mod tests {
         assert_eq!(strip_jsonc_comments(input), input);
     }
 
+    #[test]
+    fn strip_jsonc_trailing_commas_removed() {
+        let input = "{ \"a\": [1, 2, ], \"b\": { \"c\": \",]\", // note\n }, /* end */ }";
+        let result = strip_jsonc_comments(input);
+        assert_eq!(result, "{ \"a\": [1, 2 ], \"b\": { \"c\": \",]\" \n }  }");
+        // Only one comma may follow the last element.
+        assert_eq!(strip_jsonc_comments("[1,,]"), "[1,]");
+    }
+
     // ---- markdownlint_to_rumdl_rule_key tests ----
 
     #[test]
@@ -797,6 +815,26 @@ mod tests {
         assert!(config.0.contains_key("MD025"));
         assert!(config.0.contains_key("MD026"));
         assert!(config.0.contains_key("heading-style"));
+    }
+
+    #[test]
+    fn test_load_markdownlint_config_with_trailing_commas() {
+        let dir = tempfile::tempdir().unwrap();
+        for filename in [".markdownlint.jsonc", ".markdownlint.json", ".markdownlint-cli2.jsonc"] {
+            let path = dir.path().join(filename);
+            fs::write(
+                &path,
+                "{\n  \"MD013\": false,\n  \"MD033\": { \"allowed_elements\": [\"br\", \"kbd\",], },\n}\n",
+            )
+            .unwrap();
+            let config = load_markdownlint_config(path.to_str().unwrap()).unwrap();
+            assert_eq!(config.0["MD013"], serde_json::json!(false), "{filename}");
+            assert_eq!(
+                config.0["MD033"],
+                serde_json::json!({ "allowed_elements": ["br", "kbd"] }),
+                "{filename}"
+            );
+        }
     }
 
     #[test]
