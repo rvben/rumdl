@@ -3900,10 +3900,6 @@ impl<'a> LintContext<'a> {
         self.pandoc_header_slugs.contains(slug)
     }
 
-    pub(crate) fn pandoc_slugs(&self) -> impl Iterator<Item = &str> {
-        self.pandoc_header_slugs.iter().map(String::as_str)
-    }
-
     /// Check if a byte position is within a Hugo/Quarto shortcode ({{< ... >}} or {{% ... %}}). O(log n).
     #[inline]
     pub fn is_in_shortcode(&self, byte_pos: usize) -> bool {

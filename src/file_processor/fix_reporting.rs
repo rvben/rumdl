@@ -63,14 +63,14 @@ impl<'a> WarningIdentity<'a> {
 /// Lines are paired by aligning the two documents the way a diff aligns them, so
 /// a line keeps its partner however many lines were inserted or removed above
 /// it. A line the pass rewrote has no partner.
-struct KeptLines {
+pub(super) struct KeptLines {
     /// Pre-fix line number to post-fix line number, both 1-based, or `None` when
     /// the pass changed nothing and every line is where it was.
     moved: Option<HashMap<usize, usize>>,
 }
 
 impl KeptLines {
-    fn between(original_content: &str, fixed_content: &str) -> Self {
+    pub(super) fn between(original_content: &str, fixed_content: &str) -> Self {
         if original_content == fixed_content {
             return Self { moved: None };
         }
@@ -147,6 +147,20 @@ pub fn reconcile_fixed_warnings(
     original_content: &str,
     fixed_content: &str,
 ) -> FixReconciliation {
+    reconcile_with_lines(
+        all_warnings,
+        remaining_warnings,
+        &KeptLines::between(original_content, fixed_content),
+    )
+}
+
+/// A deferred workspace check can keep the line mapping without retaining
+/// either full document until all file workers finish.
+pub(super) fn reconcile_with_lines(
+    all_warnings: &[LintWarning],
+    remaining_warnings: &[LintWarning],
+    kept_lines: &KeptLines,
+) -> FixReconciliation {
     // How many findings each rule lost. A rule that reported four and still
     // reports one resolved three of them, whichever three they were, and a rule
     // that gained findings resolved none.
@@ -171,7 +185,6 @@ pub fn reconcile_fixed_warnings(
     // survivor saying the same thing at the same column of that line's new
     // position: the text is the same, so the finding is too. Two warnings that
     // say the same thing are told apart here, when a fix resolved one of them.
-    let kept_lines = KeptLines::between(original_content, fixed_content);
     let mut paired = vec![false; all_warnings.len()];
     for (index, warning) in all_warnings.iter().enumerate() {
         let identity = WarningIdentity::of(warning);

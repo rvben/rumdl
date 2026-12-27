@@ -116,8 +116,17 @@ use this lookup, select the Quarto flavor for that file too. Checking
 partial that no document includes. A link with a file path, such as
 `other.qmd#results`, keeps its usual cross-file checks.
 
-MD051 uses each file's indexed anchors. It does not run Quarto filters or
-renumber duplicate heading IDs across files.
+Automatic heading IDs are numbered in the order Quarto assembles the
+document. If both partials contain `## Results` without an explicit ID, the
+first heading is `#results` and the second is `#results-1`. Including the
+same partial twice also introduces a second occurrence. An explicit heading
+ID keeps its name and reserves it for subsequent automatic IDs. For example,
+if `#results-1` is already taken, the next duplicate uses `#results-2`.
+
+MD051 uses the indexed source and does not run Quarto filters. An ID created
+or changed by a filter can differ from the ID seen by the linter. Give a
+heading that contains a shortcode an explicit ID if other files link to it.
+Quarto uses internal placeholders when generating IDs for such headings.
 
 ### Div Blocks and Callouts
 

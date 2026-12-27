@@ -440,8 +440,11 @@ pub const CACHE_MAGIC: &[u8; 4] = b"RWSI";
 ///
 /// Version 22 records Quarto include paths and same-document fragments.
 /// The assembled documents are derived from the current selection.
+///
+/// Version 23 records include positions and Pandoc heading names so IDs
+/// can be assigned in document order, including on a warm cache.
 #[cfg(feature = "postcard")]
-const CACHE_FORMAT_VERSION: u32 = 22;
+const CACHE_FORMAT_VERSION: u32 = 23;
 
 /// Cache file name within the version directory
 #[cfg(feature = "postcard")]
@@ -905,7 +908,7 @@ impl WorkspaceIndex {
             && self
                 .files
                 .get(&path)
-                .is_none_or(|old| old.quarto_includes() != index.quarto_includes())
+                .is_none_or(|old| old.quarto_inputs_changed(&index))
         {
             self.quarto_documents.take();
         }
@@ -2206,7 +2209,7 @@ mod tests {
         // Version 16 still contains the removed reference bookkeeping fields.
         // Use a valid payload so decoding alone cannot mask a reused version.
         let cache_file = temp_dir.join("workspace_index.bin");
-        for version in [16u32, 20, 21, 999] {
+        for version in [16u32, 20, 21, 22, 999] {
             WorkspaceIndex::new().save_to_cache(&temp_dir).unwrap();
             let mut data = fs::read(&cache_file).unwrap();
             data[4..8].copy_from_slice(&version.to_le_bytes());

@@ -175,3 +175,52 @@ fn quarto_credits_a_heading_fix_only_when_the_original_link_was_broken() {
     let report = check(dir, &fix, 0);
     assert!(!report.contains("[MD051]") && report.contains("Fixed: 1/1"), "{report}");
 }
+
+#[test]
+fn quarto_duplicate_headings_follow_the_assembled_document_and_the_cached_selection() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let main = dir.join("slides.qmd");
+    let a = dir.join("_a.qmd");
+    let b = dir.join("_b.qmd");
+    fs::write(&a, "## Results\n").unwrap();
+    fs::write(&b, "## Results\n\n[Second](#results-1)\n").unwrap();
+    fs::write(
+        &main,
+        "{{< include _a.qmd >}}\n\n{{< include _b.qmd >}}\n\n[Second](#results-1) [Missing](#results-2)\n",
+    )
+    .unwrap();
+
+    let args = ["--enable", "MD051", "."];
+    let report = check(dir, &args, 1);
+    assert_eq!(report.matches("[MD051]").count(), 1, "{report}");
+    assert!(report.contains("Link anchor '#results-2'"), "{report}");
+
+    // Only one cached file still contributes the heading. Both links to
+    // the second occurrence must become invalid, even on a warm cache.
+    fs::write(&a, "## Other\n").unwrap();
+    let report = check(dir, &args, 1);
+    assert_eq!(report.matches("Link anchor '#results-1'").count(), 2, "{report}");
+
+    // The same file contributes a new heading each time it is included.
+    fs::write(&main, "{{< include _b.qmd >}}\n\n{{< include _b.qmd >}}\n").unwrap();
+    check(dir, &args, 0);
+    let isolated = check(dir, &["--enable", "MD051", "_b.qmd"], 1);
+    assert!(isolated.contains("Link anchor '#results-1'"), "{isolated}");
+}
+
+#[test]
+fn quarto_duplicate_heading_created_by_a_fix_is_credited_in_the_assembled_document() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    fs::write(dir.join(".rumdl.toml"), "[MD036]\nfix = true\n").unwrap();
+    fs::write(dir.join("slides.qmd"), "# Results\n\n{{< include _part.qmd >}}\n").unwrap();
+    fs::write(dir.join("_part.qmd"), "# Part\n\n**Results**\n\n[Second](#results-1)\n").unwrap();
+    let preview = check(dir, &["--diff", "--enable", "MD036,MD051", "."], 1);
+    assert!(
+        preview.contains("+## Results") && !preview.contains("[MD051]"),
+        "{preview}"
+    );
+    let report = check(dir, &["--fix", "--enable", "MD036,MD051", "."], 0);
+    assert!(report.contains("[MD051]") && report.contains("Fixed: 2/2"), "{report}");
+}

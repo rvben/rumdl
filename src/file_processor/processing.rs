@@ -21,7 +21,7 @@ use super::embedded::{
     format_embedded_markdown_blocks, has_fenced_code_blocks, markdown_code_blocks_for_flavor,
     should_format_embedded_markdown, should_lint_embedded_markdown,
 };
-use super::fix_reporting::reconcile_fixed_warnings;
+use super::fix_reporting::{KeptLines, reconcile_fixed_warnings, reconcile_with_lines};
 use rumdl_lib::utils::bom::strip_bom;
 
 #[cfg(test)]
@@ -110,22 +110,57 @@ pub struct WorkspaceRun {
 pub struct QuartoReport {
     pub path: PathBuf,
     pub hash: String,
-    pub warnings: Vec<LintWarning>,
-    // A different rule can repair a fragment by creating a heading.
-    // Credit it only if the link was broken in the assembled document.
-    pub fixed: Option<Box<DocumentAnalysis>>,
+    warnings: Vec<LintWarning>,
+    other: Option<Box<(DocumentAnalysis, KeptLines)>>,
+}
+
+impl QuartoReport {
+    /// A heading fix can change the assembled IDs even if the local MD051
+    /// warning survives both parses. Resolve both sides before giving credit.
+    pub fn resolve(
+        mut self,
+        workspace: &WorkspaceIndex,
+        file: &FileIndex,
+        diff: bool,
+    ) -> (Vec<LintWarning>, Vec<LintWarning>) {
+        workspace.resolve_quarto_fragments(&self.path, file, &mut self.warnings);
+        let Some(other) = self.other else {
+            return (self.warnings, Vec::new());
+        };
+        let (mut analysis, lines) = *other;
+        workspace.resolve_quarto_fragments(&self.path, &analysis.file_index, &mut analysis.warnings);
+        let (before, after) = if diff {
+            (self.warnings, analysis.warnings)
+        } else {
+            (analysis.warnings, self.warnings)
+        };
+        let changes = reconcile_with_lines(&before, &after, &lines);
+        let remaining = if diff { changes.unfixed(&before) } else { after };
+        let fixed = before
+            .into_iter()
+            .zip(changes.per_warning())
+            .filter_map(|(warning, &repaired)| repaired.then_some(warning))
+            .collect();
+        (remaining, fixed)
+    }
 }
 
 impl WorkspaceRun {
-    fn defer(&self, path: &str, index: &FileIndex, warnings: Vec<LintWarning>, fixed: Option<Box<DocumentAnalysis>>) {
+    fn defer(
+        &self,
+        path: &str,
+        index: &FileIndex,
+        warnings: Vec<LintWarning>,
+        other: Option<Box<(DocumentAnalysis, KeptLines)>>,
+    ) {
         if let Some(pending) = &self.quarto_warnings
-            && (!warnings.is_empty() || fixed.is_some())
+            && (!warnings.is_empty() || other.is_some())
         {
             pending.lock().unwrap().push(QuartoReport {
                 path: PathBuf::from(path),
                 hash: index.content_hash.clone(),
                 warnings,
-                fixed,
+                other,
             });
         }
     }
@@ -629,30 +664,29 @@ fn process_file_with_formatter_inner(
             && analysis.file_index.flavor == rumdl_config::MarkdownFlavor::Quarto
             && (!diff || before_fix.is_some())
         {
-            let mut findings: Vec<_> = analysis
+            let findings: Vec<_> = analysis
                 .warnings
                 .extract_if(.., |w| analysis.file_index.is_quarto_fragment(w))
                 .collect();
-            let mut index = &analysis.file_index;
-            let mut fixed = None;
             if let Some((source, previous)) = before_fix {
-                let changes = reconcile_fixed_warnings(&previous, &findings, original, content);
-                if diff {
-                    index = source;
-                    findings = changes.unfixed(&previous);
-                }
-                if changes.fixed_count() > 0 {
-                    fixed = Some(Box::new(DocumentAnalysis {
-                        warnings: previous
-                            .into_iter()
-                            .zip(changes.per_warning())
-                            .filter_map(|(warning, &repaired)| repaired.then_some(warning))
-                            .collect(),
-                        file_index: source.clone(),
-                    }));
-                }
+                let (index, report, other, warnings) = if diff {
+                    (source, previous, &analysis.file_index, findings)
+                } else {
+                    (&analysis.file_index, findings, source, previous)
+                };
+                let other = DocumentAnalysis {
+                    file_index: other.clone(),
+                    warnings,
+                };
+                run.defer(
+                    file_path,
+                    index,
+                    report,
+                    Some(Box::new((other, KeptLines::between(original, content)))),
+                );
+            } else {
+                run.defer(file_path, &analysis.file_index, findings, None);
             }
-            run.defer(file_path, index, findings, fixed);
         }
         (analysis.warnings, Some(analysis.file_index))
     };

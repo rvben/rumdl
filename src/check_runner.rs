@@ -1114,7 +1114,7 @@ pub fn perform_check_run(ctx: &CheckRunContext<'_>) -> CheckRunOutcome {
                     .get_file(&report.path)
                     .is_some_and(|file| file.content_hash == report.hash)
             })
-            .map(|report| (report.path, (report.warnings, report.fixed)))
+            .map(|report| (report.path.clone(), report))
             .collect();
 
         // Run cross-file checks using per-file config group rules
@@ -1151,24 +1151,22 @@ pub fn perform_check_run(ctx: &CheckRunContext<'_>) -> CheckRunOutcome {
             for (file_path, file_index, result) in checked {
                 let mut cross_file_warnings = result.unwrap_or_default();
                 let mut stream_from = 0;
-                if let Some((mut local, fixed)) = quarto_warnings.remove(file_path) {
-                    workspace_index.resolve_quarto_fragments(file_path, file_index, &mut local);
-                    if let Some(mut fixed) = fixed {
-                        workspace_index.resolve_quarto_fragments(file_path, &fixed.file_index, &mut fixed.warnings);
-                        summary_issues_fixed += fixed.warnings.len();
+                if let Some(report) = quarto_warnings.remove(file_path) {
+                    let (mut local, mut fixed) = report.resolve(&workspace_index, file_index, args.diff);
+                    if !fixed.is_empty() {
+                        summary_issues_fixed += fixed.len();
                         if args.diff {
                             // Count all original findings, but list only those
                             // that the patch leaves unresolved.
                             if output_format.carries_diff() {
-                                stream_from = fixed.warnings.len();
+                                stream_from = fixed.len();
                             }
-                            fixed.warnings.append(&mut local);
-                            local = fixed.warnings;
+                            fixed.append(&mut local);
+                            local = fixed;
                         } else {
-                            total_issues += fixed.warnings.len();
+                            total_issues += fixed.len();
                             if !needs_collection
                                 && !args.silent
-                                && !fixed.warnings.is_empty()
                                 && matches!(output_format, OutputFormat::Text | OutputFormat::Full)
                             {
                                 let display = crate::file_processor::resolve_discovered_display_path(
@@ -1179,7 +1177,7 @@ pub fn perform_check_run(ctx: &CheckRunContext<'_>) -> CheckRunOutcome {
                                 crate::file_processor::write_fix_results(
                                     &output_writer,
                                     &display,
-                                    fixed.warnings.iter().map(|w| (w, true)),
+                                    fixed.iter().map(|w| (w, true)),
                                 );
                             }
                         }

@@ -517,6 +517,35 @@ async fn quarto_partial_is_relinted_when_a_sibling_or_the_main_document_changes(
 }
 
 #[tokio::test]
+async fn quarto_duplicate_ids_change_when_a_sibling_heading_is_renamed() {
+    let temp = tempfile::tempdir().unwrap();
+    let link = "# Results\n\n[Second](#results-1)\n";
+    let root = write_workspace(
+        &temp,
+        &[
+            (".rumdl.toml", ENABLE_MD051),
+            ("slides.qmd", "{{< include _a.qmd >}}\n\n{{< include _b.qmd >}}\n"),
+            ("_a.qmd", "# Results\n"),
+            ("_b.qmd", link),
+        ],
+    );
+    let (a, b) = (root.join("_a.qmd"), root.join("_b.qmd"));
+    let client = LspTestClient::start(&root.join(".rumdl.toml"));
+    client.initialize(&root, push_capabilities()).await;
+    client.notify("initialized", json!({})).await;
+    client.wait_for_index_ready().await;
+    client.did_open(&b, link).await;
+    assert!(client.wait_for_publishes(&b, 1).await[0].is_empty());
+
+    client.did_open(&a, "# Results\n").await;
+    client.did_change(&a, 2, "# Different\n").await;
+    client.wait_for_diagnostic(&b, "#results-1").await;
+    let count = client.publishes_for(&b).await.len();
+    client.did_change(&a, 3, "# Results\n").await;
+    assert!(client.wait_for_publishes(&b, count + 1).await[count].is_empty());
+}
+
+#[tokio::test]
 async fn quarto_nested_partial_is_relinted_when_its_parent_changes_directory_context() {
     let temp = tempfile::tempdir().unwrap();
     std::fs::create_dir(temp.path().join("sub")).unwrap();

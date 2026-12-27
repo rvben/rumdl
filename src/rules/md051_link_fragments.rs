@@ -757,7 +757,7 @@ impl Rule for MD051LinkFragments {
                 .and_then(|cfg| cfg.get("ignore-case").or_else(|| cfg.get("ignore_case")))
                 .and_then(serde_json::Value::as_bool)
                 .unwrap_or(self.config.ignore_case);
-            file_index.quarto = Some(Box::new(QuartoFile::new(ctx, file_index, ignore_case)));
+            file_index.quarto = Some(Box::new(QuartoFile::new(ctx, ignore_case)));
         }
 
         let mut links = crate::workspace_index::ExtractedCrossFileLinks::default();

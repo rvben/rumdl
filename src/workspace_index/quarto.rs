@@ -1,6 +1,8 @@
 //! Quarto expands every include in the context of the main document.
 //! A shared partial can therefore belong to several different documents.
 
+mod numbered;
+
 use super::{FileIndex, WorkspaceIndex};
 use crate::lint_context::LintContext;
 use crate::rule::LintWarning;
@@ -14,22 +16,66 @@ use std::sync::Arc;
 /// of files in this run, even when all of them came from the cache.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct QuartoFile {
-    pub(super) includes: Vec<String>,
+    // Store the number of preceding headings, so moving both down by
+    // a line does not invalidate the assembled documents.
+    includes: Vec<(usize, String)>,
     pub(crate) fragments: HashMap<(usize, usize), String>,
-    // Additional names recognized by the local Pandoc/Quarto check.
-    pandoc_slugs: HashSet<String>,
+    // The general index omits headings with no GitHub slug. Pandoc can
+    // still name those headings "section", "section-1", etc.
+    headings: Vec<numbered::HeadingId>,
+    attributes: HashSet<String>,
     ignore_case: bool,
 }
 
 impl QuartoFile {
-    pub(crate) fn new(ctx: &LintContext, file: &FileIndex, ignore_case: bool) -> Self {
+    pub(crate) fn new(ctx: &LintContext, ignore_case: bool) -> Self {
+        let mut includes = includes(ctx);
+        let mut titles = ctx
+            .headings()
+            .filter(|h| {
+                // Pandoc's blank_before_header prevents an ATX heading from
+                // interrupting prose. An adjacent heading is still valid.
+                if h.is_setext() {
+                    return h.heading.text_lines == 1;
+                }
+                if h.line_num == 1 {
+                    return true;
+                }
+                let prev = &ctx.lines[h.line_num - 2];
+                prev.is_blank
+                    || !prev.is_paragraph_context()
+                    || prev.in_table_block
+                    || ctx.is_in_reference_def(prev.byte_offset + prev.indent)
+                    || ctx
+                        .heading_on_line(h.line_num - 2)
+                        .is_some_and(|earlier| earlier.is_setext())
+                    || !crate::lint_context::is_paragraph_text_line(prev.content(ctx.content))
+            })
+            .peekable();
+        let mut headings = Vec::new();
+        for (position, _) in &mut includes {
+            while let Some(h) = titles.next_if(|h| h.line_num < *position) {
+                headings.push(numbered::HeadingId::from_source(&h.heading.raw_text));
+            }
+            *position = headings.len();
+        }
+        headings.extend(titles.map(|h| numbered::HeadingId::from_source(&h.heading.raw_text)));
+        // The generic index also accepts a kramdown attribute on a line
+        // of its own. Quarto leaves that line as text.
+        let attributes = ctx
+            .document_anchors()
+            .attributes
+            .iter()
+            .filter_map(|range| {
+                let line = &ctx.lines[ctx.line_number_at_offset(range.start) - 1];
+                (!crate::utils::header_id_utils::is_standalone_attr_list(line.content(ctx.content)))
+                    .then(|| ctx.content[range.clone()].to_owned())
+            })
+            .collect();
         Self {
-            includes: includes(ctx),
-            pandoc_slugs: ctx
-                .pandoc_slugs()
-                .filter(|slug| !file.lookup_anchor(slug, false))
-                .map(str::to_owned)
-                .collect(),
+            includes,
+            headings,
+            attributes,
             fragments: HashMap::new(),
             ignore_case,
         }
@@ -48,7 +94,7 @@ fn include_path(argument: &str) -> Option<&str> {
     (!path.is_empty() && !path.contains("{{")).then_some(path)
 }
 
-fn includes(ctx: &LintContext) -> Vec<String> {
+fn includes(ctx: &LintContext) -> Vec<(usize, String)> {
     if ctx.shortcode_ranges().is_empty() || !ctx.content.contains("include") {
         return Vec::new();
     }
@@ -100,10 +146,16 @@ fn includes(ctx: &LintContext) -> Vec<String> {
         let first = block[0].0;
         let after = block[block.len() - 1].0 + 1;
         if (first == 0 || ctx.lines[first - 1].is_blank) && ctx.lines.get(after).is_none_or(|line| line.is_blank) {
-            paths.extend(block.iter().map(|(_, path)| (*path).to_owned()));
+            paths.extend(block.iter().map(|&(line, path)| (line + 1, path.to_owned())));
         }
     }
     paths
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Document {
+    members: HashSet<PathBuf>,
+    ids: numbered::DocumentIds,
 }
 
 /// Store each document once, with a membership list for each source. Joining
@@ -113,15 +165,19 @@ pub(super) struct IncludeGraph {
     // A graph with unresolved includes is also empty, but adding a file
     // can give those includes a target.
     pub(super) has_includes: bool,
-    documents: HashMap<PathBuf, HashSet<PathBuf>>,
+    documents: HashMap<PathBuf, Document>,
     mains: HashMap<PathBuf, Vec<PathBuf>>,
 }
 
 impl IncludeGraph {
-    pub(super) fn build(index: &WorkspaceIndex) -> Self {
+    fn build<'a>(index: &'a WorkspaceIndex, replacement: Option<(&Path, &'a FileIndex)>) -> Self {
+        let file_at = |path: &Path| match replacement {
+            Some((changed, file)) if changed == path => file,
+            _ => &index.files[path],
+        };
         let mut sources: BTreeSet<_> = index
             .files()
-            .filter_map(|(path, file)| (!file.quarto_includes().is_empty()).then_some(path))
+            .filter_map(|(path, _)| (!file_at(path).quarto_includes().is_empty()).then_some(path))
             .collect();
         let mut roots = HashMap::new();
         let mut resolve = |base: &Path, raw: &str| {
@@ -146,7 +202,7 @@ impl IncludeGraph {
             let mut direct = HashSet::new();
             for &source in &sources {
                 let base = source.parent().unwrap_or(Path::new(""));
-                for raw in index.files[source].quarto_includes() {
+                for (_, raw) in file_at(source).quarto_includes() {
                     if let Some(target) = resolve(base, raw)
                         && target != source
                     {
@@ -165,54 +221,69 @@ impl IncludeGraph {
                     continue;
                 }
                 let base = main.parent().unwrap_or(Path::new(""));
-                let mut members = HashSet::from([main]);
+                let mut edges = HashMap::new();
                 let mut pending = vec![main];
                 while let Some(source) = pending.pop() {
-                    for raw in index.files[source].quarto_includes() {
+                    if edges.contains_key(source) {
+                        continue;
+                    }
+                    let mut children = Vec::new();
+                    for (position, raw) in file_at(source).quarto_includes() {
                         if let Some(target) = resolve(base, raw)
-                            && members.insert(target)
+                            && target != main
                         {
                             included.insert(target);
                             pending.push(target);
+                            children.push((*position, target));
                         }
                     }
+                    edges.insert(source, children);
                 }
-                documents.push((main, members));
+                documents.push((main, edges));
             }
 
             // Only confirmed mains claim their members. A file covered just
             // by a discarded walk is still eligible to be a main next pass.
             // At least the last walk survives, even for a rootless cycle.
-            for (main, members) in documents {
+            for (main, edges) in documents {
                 if included.contains(main) {
                     continue;
                 }
-                for member in &members {
+                for member in edges.keys() {
                     sources.remove(member);
                 }
-                if members.len() > 1 {
-                    for member in &members {
+                if edges.len() > 1 {
+                    for member in edges.keys() {
                         graph
                             .mains
                             .entry(member.to_path_buf())
                             .or_default()
                             .push(main.to_owned());
                     }
-                    graph
-                        .documents
-                        .insert(main.to_owned(), members.into_iter().map(Path::to_owned).collect());
+                    graph.documents.insert(
+                        main.to_owned(),
+                        Document {
+                            ids: numbered::assign(main, file_at, &edges),
+                            members: edges.into_keys().map(Path::to_owned).collect(),
+                        },
+                    );
                 }
             }
         }
         graph
     }
 
-    pub(super) fn peers<'a>(&'a self, path: &'a Path) -> impl Iterator<Item = &'a Path> {
+    fn documents_for(&self, path: &Path) -> impl Iterator<Item = &Document> {
         self.mains
             .get(path)
             .into_iter()
             .flatten()
-            .flat_map(|main| self.documents[main].iter().map(PathBuf::as_path))
+            .map(|main| &self.documents[main])
+    }
+
+    pub(super) fn peers<'a>(&'a self, path: &'a Path) -> impl Iterator<Item = &'a Path> {
+        self.documents_for(path)
+            .flat_map(|doc| doc.members.iter().map(PathBuf::as_path))
             .filter(move |&member| member != path)
     }
 
@@ -222,9 +293,9 @@ impl IncludeGraph {
     fn changed_members(&self, other: &Self) -> HashSet<PathBuf> {
         let mut affected = HashSet::new();
         for (before, after) in [(self, other), (other, self)] {
-            for (main, members) in &before.documents {
-                if after.documents.get(main) != Some(members) {
-                    affected.extend(members.iter().cloned());
+            for (main, document) in &before.documents {
+                if after.documents.get(main) != Some(document) {
+                    affected.extend(document.members.iter().cloned());
                 }
             }
         }
@@ -240,7 +311,25 @@ impl FileIndex {
         })
     }
 
-    pub(crate) fn quarto_includes(&self) -> &[String] {
+    fn quarto_attributes(&self) -> &HashSet<String> {
+        self.quarto
+            .as_ref()
+            .map_or(&self.attribute_anchors_exact, |q| &q.attributes)
+    }
+
+    pub(super) fn quarto_inputs_changed(&self, other: &Self) -> bool {
+        if self.html_anchors_exact != other.html_anchors_exact || self.quarto_attributes() != other.quarto_attributes()
+        {
+            return true;
+        }
+        match (&self.quarto, &other.quarto) {
+            (Some(a), Some(b)) => a.includes != b.includes || a.headings != b.headings,
+            (None, None) => self.headings != other.headings,
+            _ => true,
+        }
+    }
+
+    pub(super) fn quarto_includes(&self) -> &[(usize, String)] {
         self.quarto.as_ref().map_or(&[], |q| &q.includes)
     }
 }
@@ -248,7 +337,7 @@ impl FileIndex {
 impl WorkspaceIndex {
     fn quarto_graph(&self) -> &Arc<IncludeGraph> {
         self.quarto_documents
-            .get_or_init(|| Arc::new(IncludeGraph::build(self)))
+            .get_or_init(|| Arc::new(IncludeGraph::build(self, None)))
     }
 
     pub(super) fn quarto_peers<'a>(&'a self, path: &'a Path) -> impl Iterator<Item = &'a Path> {
@@ -287,6 +376,20 @@ impl WorkspaceIndex {
     /// positions rather than interpreting the diagnostic text.
     pub fn resolve_quarto_fragments(&self, path: &Path, source: &FileIndex, warnings: &mut Vec<LintWarning>) {
         let Some(quarto) = &source.quarto else { return };
+        // An unsaved edit or the other side of a fix can have different
+        // headings and includes. Resolve that snapshot without overwriting
+        // the shared index or cloning its files.
+        let graph = std::cell::LazyCell::new(|| {
+            if self
+                .files
+                .get(path)
+                .is_some_and(|file| !std::ptr::eq(file, source) && file.quarto_inputs_changed(source))
+            {
+                Arc::new(IncludeGraph::build(self, Some((path, source))))
+            } else {
+                Arc::clone(self.quarto_graph())
+            }
+        });
         warnings.retain(|warning| {
             if warning.rule_name.as_deref() != Some("MD051") {
                 return true;
@@ -295,11 +398,9 @@ impl WorkspaceIndex {
                 return true;
             };
             !super::fragment_matches(fragment, |candidate| {
-                self.quarto_peers(path).any(|peer| {
-                    let file = &self.files[peer];
-                    file.lookup_anchor(candidate, quarto.ignore_case)
-                        || file.quarto.as_ref().is_some_and(|q| q.pandoc_slugs.contains(candidate))
-                })
+                graph
+                    .documents_for(path)
+                    .any(|doc| doc.ids.matches(candidate, quarto.ignore_case))
             })
         });
     }
@@ -319,6 +420,13 @@ mod tests {
             MarkdownFlavor::Quarto,
             None,
         )
+    }
+
+    fn unresolved(index: &WorkspaceIndex, path: &Path, content: &str) -> Vec<LintWarning> {
+        let ctx = LintContext::new(content, MarkdownFlavor::Quarto, None);
+        let mut warnings = MD051LinkFragments::new().check(&ctx).unwrap();
+        index.resolve_quarto_fragments(path, index.get_file(path).unwrap(), &mut warnings);
+        warnings
     }
 
     #[test]
@@ -344,7 +452,10 @@ mod tests {
             assert!(entry(text).quarto_includes().is_empty(), "{text:?}");
         }
         let source = "{{< include \"one file.qmd\" >}}\r\n\r\n{{< include _b.qmd >}}\r\n{{< include _c.qmd >}}";
-        assert_eq!(entry(source).quarto_includes(), ["one file.qmd", "_b.qmd", "_c.qmd"]);
+        assert_eq!(
+            includes(&LintContext::new(source, MarkdownFlavor::Quarto, None)),
+            [(1, "one file.qmd".into()), (3, "_b.qmd".into()), (4, "_c.qmd".into())]
+        );
     }
 
     #[test]
@@ -403,6 +514,268 @@ mod tests {
         assert!(index.get_dependents(c).is_empty());
         index.remove_file(a);
         assert!(index.get_dependents(b).is_empty());
+    }
+
+    #[test]
+    fn duplicate_ids_respect_explicit_ids_in_document_order() {
+        let mut index = WorkspaceIndex::new();
+        let path = Path::new("main.qmd");
+        let main = r#"# Start {#alpha}
+
+## Reserved {#beta-1}
+
+{{< include _part.qmd >}}
+
+## Late {#gamma}
+
+## Title
+
+## API 1.0
+
+[A](#alpha-1) [B](#beta-2) [C](#gamma-1) [D](#title-1) [API](#api-1%2E0-1) [Bad](#beta-3)
+"#;
+        let part = "## Alpha\n\n## Beta\n\n## Beta\n\n## Gamma\n\n## Title {#custom}\n\n## API 1.0\n";
+        index.update_file(path, entry(main));
+        index.update_file(Path::new("_part.qmd"), entry(part));
+        let warnings = unresolved(&index, path, main);
+        let missing: Vec<_> = warnings.iter().map(|w| w.message.as_str()).collect();
+        assert_eq!(missing.len(), 3, "{missing:?}");
+        assert!(missing[0].contains("'#gamma-1'"));
+        assert!(missing[1].contains("'#title-1'"));
+        assert!(missing[2].contains("'#beta-3'"));
+    }
+
+    #[test]
+    fn duplicate_ids_include_formatted_headings_and_pandoc_fallbacks() {
+        let mut index = WorkspaceIndex::new();
+        let path = Path::new("main.qmd");
+        let main = "{{< include a.qmd >}}\n\n{{< include b.qmd >}}\n\n[Notes](#notes-1) [API](#api-1.0-1) [Text](#text-1) [Third](#section-2) [Fourth](#section-3) [Missing](#section-4)\n";
+        index.update_file(path, entry(main));
+        index.update_file(
+            Path::new("a.qmd"),
+            entry("## 2024 Notes\n\n## API 1.0\n\n## [Text](https://example.org)\n\n## !!!\n\n## 2026\n"),
+        );
+        index.update_file(
+            Path::new("b.qmd"),
+            entry("## **Notes**\n\nAPI 1.0\n-------\n\n## Text\n\n## ???\n\n## 2027\n"),
+        );
+        let warnings = unresolved(&index, path, main);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].message.contains("'#section-4'"));
+    }
+
+    #[test]
+    fn duplicate_ids_use_the_current_buffer_even_before_the_editor_reindexes_it() {
+        let mut index = WorkspaceIndex::new();
+        let part = Path::new("_part.qmd");
+        let main = Path::new("slides.qmd");
+        let saved = "# Results\n\n[See](#results-1)\n";
+        let edited = "# Changed\n\n[See](#results-1)\n";
+        index.update_file(main, entry("# Results\n\n{{< include _part.qmd >}}\n"));
+        index.update_file(part, entry(saved));
+        for (content, expected) in [(edited, 1), (saved, 0)] {
+            let ctx = LintContext::new(content, MarkdownFlavor::Quarto, None);
+            let mut warnings = MD051LinkFragments::new().check(&ctx).unwrap();
+            index.resolve_quarto_fragments(part, &entry(content), &mut warnings);
+            assert_eq!(warnings.len(), expected, "{warnings:?}");
+        }
+    }
+
+    #[test]
+    fn duplicate_ids_do_not_count_two_explicit_headings_in_a_peer() {
+        let mut index = WorkspaceIndex::new();
+        let path = Path::new("main.qmd");
+        let main = "{{< include _part.qmd >}}\n\n[A](#one) [B](#two) [Missing](#results-1) [HTML](#item-1)\n";
+        index.update_file(path, entry(main));
+        index.update_file(
+            Path::new("_part.qmd"),
+            entry("## Results {#one}\n\n## Results {#two}\n\n<a id=\"item-1\"></a>\n"),
+        );
+        let warnings = unresolved(&index, path, main);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].message.contains("'#results-1'"));
+    }
+
+    #[test]
+    fn duplicate_ids_use_quarto_heading_text_and_inline_ids() {
+        let mut index = WorkspaceIndex::new();
+        let path = Path::new("slides.qmd");
+        let main = r#"{{< include a.qmd >}}
+
+{{< include b.qmd >}}
+
+[Part](#results---part-2) [Dash](#before---after-1) [Smart](#a-b-1) [Dots](#wait-1)
+[Span](#new-api-1) [ID](#seção) [Dot](#sec.one) [Intro](#intro-1)
+[Wrong](#before--after-1) [Explicit](#named-1) [Prose](#prose-1)
+"#;
+        index.update_file(path, entry(main));
+        index.update_file(
+            Path::new("a.qmd"),
+            entry("## Results - Part 2\n\n## Before - After\n\n## A -- B\n\n## Wait...\n\n## [New]{.mark} API\n\n## Named {#seção}\n\n## Named {#sec.one}\n\n## Intro\n{#other}\n\nText\n## Prose\n"),
+        );
+        index.update_file(
+            Path::new("b.qmd"),
+            entry("## Before - After\n\n## A -- B\n\n## Wait...\n\n## New API\n\n## Intro\n\n## Prose\n"),
+        );
+        let warnings = unresolved(&index, path, main);
+        let missing: Vec<_> = warnings.iter().map(|w| w.message.as_str()).collect();
+        assert_eq!(missing.len(), 3, "{missing:?}");
+        assert!(missing[0].contains("'#before--after-1'"));
+        assert!(missing[1].contains("'#named-1'"));
+        assert!(missing[2].contains("'#prose-1'"));
+    }
+
+    #[test]
+    fn duplicate_ids_follow_quarto_paragraph_boundaries() {
+        let mut index = WorkspaceIndex::new();
+        let path = Path::new("slides.qmd");
+        let main = r#"{{< include _part.qmd >}}
+
+## After setext
+
+## After table
+
+## After definition
+
+## Earlier Words
+
+[Title](#after-setext-1) [Table](#after-table-1) [Ref](#after-definition-1) [Prose](#earlier-words-1)
+"#;
+        index.update_file(path, entry(main));
+        index.update_file(
+            Path::new("_part.qmd"),
+            entry(
+                r#"Setext
+======
+## After setext
+
+| A | B |
+|---|---|
+| 1 | 2 |
+## After table
+
+[ref]: https://example.org
+## After definition
+
+Earlier
+Words
+---
+"#,
+            ),
+        );
+        let warnings = unresolved(&index, path, main);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].message.contains("'#earlier-words-1'"));
+    }
+
+    #[test]
+    fn duplicate_ids_ignore_inline_attributes_and_notes_but_preserve_code() {
+        let mut index = WorkspaceIndex::new();
+        let path = Path::new("slides.qmd");
+        let main = r#"{{< include _part.qmd >}}
+
+## Results
+
+## x Usage
+
+## Click Here
+
+## A text.class Code
+
+[Image](#results-1) [Note](#results-2) [Code](#x-usage-1) [Link](#click-here-1)
+[Literal](#a-text.class-code-1) [Named](#sec-named) [No ID](#meta-title-format)
+"#;
+        index.update_file(path, entry(main));
+        index.update_file(
+            Path::new("_part.qmd"),
+            entry(
+                r#"## ![](logo.png){width=50px} Results
+
+## Results^[A note]
+
+## `x`{.r} Usage
+
+## [Click](https://example.org){.button} Here
+
+## A `[text]{.class}` Code
+
+## {{< meta title >}} Format
+
+## {{< meta title >}} Named {#sec-named}
+"#,
+            ),
+        );
+        let warnings = unresolved(&index, path, main);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].message.contains("'#meta-title-format'"));
+    }
+
+    #[test]
+    fn a_standalone_attribute_does_not_name_a_quarto_heading() {
+        let mut index = WorkspaceIndex::new();
+        let path = Path::new("slides.qmd");
+        let main =
+            "{{< include _part.qmd >}}\n\n[Intro](#intro-1) [Name](#seção.1) [Other](#other) [Missing](#specific)\n";
+        index.update_file(path, entry(main));
+        index.update_file(
+            Path::new("_part.qmd"),
+            entry("## Intro\n{#specific}\n\n## Intro\n\n## Named {#Seção.1}\n\n[Span]{#other}\n"),
+        );
+        let warnings = unresolved(&index, path, main);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].message.contains("'#specific'"));
+    }
+
+    #[test]
+    fn moving_headings_and_includes_together_does_not_rebuild_the_graph() {
+        let mut index = WorkspaceIndex::new();
+        let path = Path::new("slides.qmd");
+        let source = "# Results\n\n{{< include _part.qmd >}}\n";
+        index.update_file(path, entry(source));
+        index.update_file(Path::new("_part.qmd"), entry("## Results\n"));
+        let before = index.quarto_graph().clone();
+        index.update_file(path, entry(&format!("Some prose.\n\n{source}")));
+        assert!(Arc::ptr_eq(&before, index.quarto_graph()));
+    }
+
+    #[test]
+    fn duplicate_ids_count_repeated_subtrees_without_expanding_them() {
+        let mut index = WorkspaceIndex::new();
+        let main = Path::new("0.qmd");
+        for i in 0..70 {
+            let tag = format!("{{{{< include {}.qmd >}}}}", i + 1);
+            index.update_file(Path::new(&format!("{i}.qmd")), entry(&format!("{tag}\n\n{tag}\n")));
+        }
+        index.update_file(Path::new("70.qmd"), entry("# Echo\n"));
+        let graph = index.quarto_graph();
+        let doc = graph.documents_for(main).next().unwrap();
+        assert!(doc.ids.contains("echo-1000"));
+        assert!(!doc.ids.contains("echo-01"));
+        assert!(!doc.ids.contains("echo-0"));
+    }
+
+    #[test]
+    fn duplicate_ids_count_nested_occurrences_without_leaking_to_another_main() {
+        let mut index = WorkspaceIndex::new();
+        let left = Path::new("left.qmd");
+        let right = Path::new("right.qmd");
+        let shared = Path::new("_common.qmd");
+        let links = "[Second](#echo-1) [Third](#echo-2) [Missing](#echo-3)\n";
+        let twice = format!("{{{{< include _twice.qmd >}}}}\n\n{{{{< include _common.qmd >}}}}\n\n{links}");
+        let once = format!("{{{{< include _common.qmd >}}}}\n\n{links}");
+        let common = format!("# Echo\n\n{links}");
+        index.update_file(left, entry(&twice));
+        index.update_file(right, entry(&once));
+        index.update_file(shared, entry(&common));
+        index.update_file(
+            Path::new("_twice.qmd"),
+            entry("{{< include _common.qmd >}}\n\n{{< include _common.qmd >}}\n"),
+        );
+        for (path, text, count) in [(left, twice, 1), (right, once, 3), (shared, common, 1)] {
+            let warnings = unresolved(&index, path, &text);
+            assert_eq!(warnings.len(), count, "{path:?}: {warnings:?}");
+            assert!(warnings.last().unwrap().message.contains("'#echo-3'"));
+        }
     }
 
     #[test]
