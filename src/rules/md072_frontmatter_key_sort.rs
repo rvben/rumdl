@@ -86,9 +86,11 @@ impl MD072FrontmatterKeySort {
         for (idx, line) in frontmatter_lines.iter().enumerate() {
             // Top-level keys have no leading whitespace and contain a colon
             // (searched outside a leading quoted key, which may itself
-            // contain one, e.g. "og:title").
+            // contain one, e.g. "og:title"). A list item may start at column 0
+            // too (`- name: x`); it belongs to the key above it.
             if !line.starts_with(' ')
                 && !line.starts_with('\t')
+                && !line.starts_with("- ")
                 && let Some(colon_pos) = FrontMatterUtils::separator_pos_outside_quoted_key(line, ':')
             {
                 let raw = line[..colon_pos].trim();
@@ -1008,6 +1010,19 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn test_yaml_fix_keeps_list_items_at_column_zero() {
+        let rule = create_enabled_rule();
+        let content = "---\ntitle: x\nauthors:\n- name: Bob\n- name: Alice\n---\n";
+        let sorted = "---\nauthors:\n- name: Bob\n- name: Alice\ntitle: x\n---\n";
+
+        let ctx = LintContext::new(content, MarkdownFlavor::Standard, None);
+        assert_eq!(rule.fix(&ctx).unwrap(), sorted);
+
+        let ctx = LintContext::new(sorted, MarkdownFlavor::Standard, None);
+        assert!(rule.check(&ctx).unwrap().is_empty());
     }
 
     #[test]
