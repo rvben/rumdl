@@ -2256,7 +2256,8 @@
           "type": "string",
           "enum": [
             "preserve",
-            "backslash"
+            "backslash",
+            "consistent"
           ]
         },
         "hard_break_style": {
@@ -2265,7 +2266,8 @@
           "type": "string",
           "enum": [
             "preserve",
-            "backslash"
+            "backslash",
+            "consistent"
           ]
         },
         "list-item-empty-lines": {

@@ -26,6 +26,40 @@ fn last_selected_line(range: Range) -> u32 {
     }
 }
 
+/// MD009 stores a paragraph edit once, on its first warning. Only the
+/// group crossing the start of the selection can have its owner outside
+/// the selection. Offer its edit once on the first selected member.
+fn selected_break_fix(
+    warnings: &[crate::rule::LintWarning],
+    selected: &[&crate::rule::LintWarning],
+    text: &str,
+    first: usize,
+) -> Option<(usize, crate::rule::LintWarning)> {
+    let is_break = |warning: &crate::rule::LintWarning| warning.rule_name.as_deref() == Some("MD009");
+    if first == 0 || !selected.iter().any(|w| is_break(w) && w.fix.is_none()) {
+        return None;
+    }
+    let fix = warnings
+        .iter()
+        .filter(|w| {
+            is_break(w) && w.line <= first && w.fix.as_ref().is_some_and(|fix| !fix.additional_edits.is_empty())
+        })
+        .max_by_key(|w| w.line)?
+        .fix
+        .as_ref()?;
+    let ranges: Vec<_> = fix.additional_edits.iter().map(|edit| edit.range.clone()).collect();
+    let line = super::position::byte_ranges_to_lsp_ranges(text, &ranges)?
+        .iter()
+        .map(|range| range.start.line as usize + 1)
+        .find(|&line| line > first)?;
+    let index = selected
+        .iter()
+        .position(|w| w.line == line && is_break(w) && w.fix.is_none())?;
+    let mut warning = selected[index].clone();
+    warning.fix = Some(fix.clone());
+    Some((index, warning))
+}
+
 /// `config` with the document's own `rumdl-configure-file` overrides applied.
 ///
 /// The directives are found the way linting finds them, in the text after any
@@ -685,7 +719,7 @@ impl RumdlLanguageServer {
                     // A warning may span several lines. Include it even when
                     // the cursor is on a later line of the affected paragraph.
                     let last = last_selected_line(range);
-                    let selected: Vec<_> = warnings
+                    let mut selected: Vec<_> = warnings
                         .iter()
                         .filter(|warning| {
                             let lines = warning.covered_lines();
@@ -693,6 +727,13 @@ impl RumdlLanguageServer {
                                 && lines.end().saturating_sub(1) >= range.start.line as usize
                         })
                         .collect();
+                    let member;
+                    if let Some((index, warning)) =
+                        selected_break_fix(&warnings, &selected, text, range.start.line as usize)
+                    {
+                        member = warning;
+                        selected[index] = &member;
+                    }
                     let context = QuickFixContext {
                         config: &action_config,
                         flavor: run.flavor(),

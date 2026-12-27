@@ -178,7 +178,7 @@ fn effective_rule_option(
     let required = match (rule_name, field) {
         ("MD003", "style") => MD003HeadingStyle::required_style(flavor).map(|style| style.to_string()),
         ("MD009", "hard-break-style")
-            if written.and_then(toml::Value::as_str) == Some("backslash")
+            if matches!(written.and_then(toml::Value::as_str), Some("backslash" | "consistent"))
                 && !rules::MD009TrailingSpaces::supports_backslash(flavor) =>
         {
             Some("preserve".to_owned())
