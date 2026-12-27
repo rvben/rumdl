@@ -45,6 +45,33 @@ fn quarto_sibling_anchor_in_the_reported_presentation() {
 }
 
 #[test]
+fn quarto_reads_a_plain_markdown_partial_without_changing_its_own_links() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    fs::write(dir.join("_part.md"), "## Intro\n{#specific}\n\n[Back](#title)\n").unwrap();
+    fs::write(
+        dir.join("main.qmd"),
+        "# Title\n\n{{< include _part.md >}}\n\n{{< include _part.md >}}\n\n\
+         [Missing](#specific) [First](#intro) [Second](#intro-1) [File](_part.md#specific)\n",
+    )
+    .unwrap();
+
+    // The same attribute is text in the assembled document and an ID in Standard Markdown.
+    for _ in 0..2 {
+        let report = check(dir, &["--enable", "MD051", "."], 1);
+        assert_eq!(report.matches("[MD051]").count(), 2, "{report}");
+        assert!(
+            report.contains("main.qmd:7:1: [MD051] Link anchor '#specific'"),
+            "{report}"
+        );
+        assert!(
+            report.contains("_part.md:4:1: [MD051] Link anchor '#title'"),
+            "{report}"
+        );
+    }
+}
+
+#[test]
 fn quarto_cache_keeps_the_local_finding_when_the_document_changes() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();

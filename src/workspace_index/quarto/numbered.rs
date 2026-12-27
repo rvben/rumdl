@@ -221,15 +221,13 @@ pub(super) fn assign<'a>(
                         stack.push(Step::Heading(Cow::Borrowed(id)));
                     }
                 } else {
-                    // A plain Markdown partial supplies headings but cannot
-                    // itself introduce Quarto includes.
-                    stack.extend(file.headings.iter().rev().map(|h| {
-                        let id = h
-                            .custom_anchor
-                            .as_ref()
-                            .map_or_else(|| HeadingId::from_source(&h.text), |id| HeadingId::Explicit(id.clone()));
-                        Step::Heading(Cow::Owned(id))
-                    }));
+                    // Only an ID on the heading itself is explicit in Quarto.
+                    let heading = |text: &str| Step::Heading(Cow::Owned(HeadingId::from_source(text)));
+                    if let Some(titles) = file.quarto_partial.as_ref().and_then(|p| p.headings.as_ref()) {
+                        stack.extend(titles.iter().rev().map(|text| heading(text)));
+                    } else {
+                        stack.extend(file.headings.iter().rev().map(|h| heading(&h.text)));
+                    }
                 }
                 stack.extend(includes.map(|&(_, target)| Step::Enter(target)));
             }

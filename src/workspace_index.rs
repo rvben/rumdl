@@ -444,8 +444,11 @@ pub const CACHE_MAGIC: &[u8; 4] = b"RWSI";
 ///
 /// Version 23 records include positions and Pandoc heading names so IDs
 /// can be assigned in document order, including on a warm cache.
+///
+/// Version 24 preserves heading sources and attributes for plain Markdown
+/// files whose anchors change when included in a Quarto document.
 #[cfg(feature = "postcard")]
-const CACHE_FORMAT_VERSION: u32 = 23;
+const CACHE_FORMAT_VERSION: u32 = 24;
 
 /// Cache file name within the version directory
 #[cfg(feature = "postcard")]
@@ -489,6 +492,7 @@ pub struct FileIndex {
     pub headings: Vec<HeadingIndex>,
     /// Includes keep their original spelling until the main document is known.
     pub(crate) quarto: Option<Box<QuartoFile>>,
+    quarto_partial: Option<Box<quarto::PartialSource>>,
     /// Cross-file links in this file (for MD051 cross-file validation)
     pub cross_file_links: Vec<CrossFileLinkIndex>,
     /// Root-relative links (leading `/`) in this file. Resolved against the
@@ -1256,6 +1260,7 @@ impl FileIndex {
         let Self {
             headings,
             quarto,
+            quarto_partial,
             cross_file_links,
             root_relative_links,
             md057_link_targets,
@@ -1276,6 +1281,7 @@ impl FileIndex {
 
         headings != &other.headings
             || quarto != &other.quarto
+            || quarto_partial != &other.quarto_partial
             || cross_file_links != &other.cross_file_links
             || root_relative_links != &other.root_relative_links
             || md057_link_targets != &other.md057_link_targets

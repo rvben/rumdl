@@ -27,12 +27,21 @@ pub(crate) struct QuartoFile {
     ignore_case: bool,
 }
 
+/// A non-Quarto file can supply anchors, but cannot resolve its own links
+/// through includes. Keep only the data the ordinary index cannot recover.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct PartialSource {
+    headings: Option<Vec<String>>,
+    attributes: Option<HashSet<String>>,
+}
+
 impl QuartoFile {
-    pub(crate) fn new(ctx: &LintContext, ignore_case: bool) -> Self {
-        let mut includes = includes(ctx);
-        let mut titles = ctx
-            .headings()
-            .filter(|h| {
+    fn titles<'a>(ctx: &'a LintContext<'_>) -> impl Iterator<Item = (usize, &'a str)> {
+        ctx.document_anchors()
+            .heading_lines
+            .iter()
+            .map(|&line| ctx.heading_on_line(line).expect("recorded heading"))
+            .filter(move |h| {
                 // Pandoc's blank_before_header prevents an ATX heading from
                 // interrupting prose. An adjacent heading is still valid.
                 if h.is_setext() {
@@ -51,31 +60,43 @@ impl QuartoFile {
                         .is_some_and(|earlier| earlier.is_setext())
                     || !crate::lint_context::is_paragraph_text_line(prev.content(ctx.content))
             })
-            .peekable();
+            .map(|h| (h.line_num, h.heading.raw_text.as_str()))
+    }
+
+    // A standalone kramdown attribute list is text in Quarto.
+    fn standalone_attribute(ctx: &LintContext, offset: usize) -> bool {
+        let line = &ctx.lines[ctx.line_number_at_offset(offset) - 1];
+        let content = line
+            .blockquote
+            .as_ref()
+            .map_or(line.content(ctx.content), |quote| quote.content.as_str());
+        crate::utils::header_id_utils::is_standalone_attr_list(content)
+    }
+
+    fn attributes(ctx: &LintContext) -> HashSet<String> {
+        ctx.document_anchors()
+            .attributes
+            .iter()
+            .filter(|range| !Self::standalone_attribute(ctx, range.start))
+            .map(|range| ctx.content[range.clone()].to_owned())
+            .collect()
+    }
+
+    pub(crate) fn new(ctx: &LintContext, ignore_case: bool) -> Self {
+        let mut includes = includes(ctx);
+        let mut titles = Self::titles(ctx).peekable();
         let mut headings = Vec::new();
         for (position, _) in &mut includes {
-            while let Some(h) = titles.next_if(|h| h.line_num < *position) {
-                headings.push(numbered::HeadingId::from_source(&h.heading.raw_text));
+            while let Some((_, text)) = titles.next_if(|(line, _)| *line < *position) {
+                headings.push(numbered::HeadingId::from_source(text));
             }
             *position = headings.len();
         }
-        headings.extend(titles.map(|h| numbered::HeadingId::from_source(&h.heading.raw_text)));
-        // The generic index also accepts a kramdown attribute on a line
-        // of its own. Quarto leaves that line as text.
-        let attributes = ctx
-            .document_anchors()
-            .attributes
-            .iter()
-            .filter_map(|range| {
-                let line = &ctx.lines[ctx.line_number_at_offset(range.start) - 1];
-                (!crate::utils::header_id_utils::is_standalone_attr_list(line.content(ctx.content)))
-                    .then(|| ctx.content[range.clone()].to_owned())
-            })
-            .collect();
+        headings.extend(titles.map(|(_, text)| numbered::HeadingId::from_source(text)));
         Self {
             includes,
             headings,
-            attributes,
+            attributes: Self::attributes(ctx),
             fragments: HashMap::new(),
             ignore_case,
         }
@@ -319,6 +340,25 @@ impl QuartoDocuments {
 }
 
 impl FileIndex {
+    pub(crate) fn index_quarto_partial(&mut self, ctx: &LintContext) {
+        // The generic index can strip an inline ID, borrow one from the
+        // following line or omit a heading with an empty slug. Defer parsing
+        // the raw titles until a Quarto document actually includes this file.
+        let titles = || QuartoFile::titles(ctx).map(|(_, text)| text);
+        let different_titles = !titles().eq(self.headings.iter().map(|h| h.text.as_str()));
+        let has_standalone = ctx
+            .document_anchors()
+            .attributes
+            .iter()
+            .any(|range| QuartoFile::standalone_attribute(ctx, range.start));
+        if different_titles || has_standalone {
+            self.quarto_partial = Some(Box::new(PartialSource {
+                headings: different_titles.then(|| titles().map(str::to_owned).collect()),
+                attributes: has_standalone.then(|| QuartoFile::attributes(ctx)),
+            }));
+        }
+    }
+
     /// Only local links in the outer Quarto document can gain anchors.
     pub fn is_quarto_fragment(&self, warning: &LintWarning) -> bool {
         self.quarto.as_ref().is_some_and(|q| {
@@ -329,7 +369,9 @@ impl FileIndex {
     fn quarto_attributes(&self) -> &HashSet<String> {
         self.quarto
             .as_ref()
-            .map_or(&self.attribute_anchors_exact, |q| &q.attributes)
+            .map(|q| &q.attributes)
+            .or_else(|| self.quarto_partial.as_ref()?.attributes.as_ref())
+            .unwrap_or(&self.attribute_anchors_exact)
     }
 
     /// Whether another member of an assembled document could gain or lose an anchor.
@@ -340,7 +382,7 @@ impl FileIndex {
         }
         match (&self.quarto, &other.quarto) {
             (Some(a), Some(b)) => a.includes != b.includes || a.headings != b.headings,
-            (None, None) => self.headings != other.headings,
+            (None, None) => self.headings != other.headings || self.quarto_partial != other.quarto_partial,
             _ => true,
         }
     }
@@ -723,16 +765,50 @@ Words
     fn a_standalone_attribute_does_not_name_a_quarto_heading() {
         let mut index = WorkspaceIndex::new();
         let path = Path::new("slides.qmd");
-        let main =
-            "{{< include _part.qmd >}}\n\n[Intro](#intro-1) [Name](#seção.1) [Other](#other) [Missing](#specific)\n";
+        let main = "{{< include _part.qmd >}}\n\n[Intro](#intro-1) [Name](#seção.1) [Other](#other) \
+                    [Quote](#quote) [Missing](#specific) [Missing](#quoted-id)\n";
         index.update_file(path, entry(main));
         index.update_file(
             Path::new("_part.qmd"),
-            entry("## Intro\n{#specific}\n\n## Intro\n\n## Named {#Seção.1}\n\n[Span]{#other}\n"),
+            entry(
+                "## Intro\n{#specific}\n\n## Intro\n\n## Named {#Seção.1}\n\n\
+                 > > ## Quote\n> > {#quoted-id}\n\n> > [Span]{#other}\n",
+            ),
         );
         let warnings = unresolved(&index, path, main);
-        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
         assert!(warnings[0].message.contains("'#specific'"));
+        assert!(warnings[1].message.contains("'#quoted-id'"));
+    }
+
+    #[test]
+    fn moving_an_id_off_a_plain_heading_changes_only_the_assembled_anchors() {
+        let main = Path::new("main.qmd");
+        let part = Path::new("_part.md");
+        let source = "{{< include _part.md >}}\n\n[Intro](#intro) [Span](#specific)\n";
+        let plain = |text: &str| {
+            crate::build_file_index_only(
+                text,
+                &[Box::new(MD051LinkFragments::new())],
+                MarkdownFlavor::Standard,
+                None,
+            )
+        };
+        // The span keeps the same attribute in the generic index on both sides of the edit.
+        let inline = plain("## Intro {#specific}\n\n[Label]{#specific}\n");
+        let separate = plain("## Intro\n{#specific}\n\n[Label]{#specific}\n");
+        assert_eq!(inline.headings, separate.headings);
+        assert!(inline.extracted_data_differs(&separate));
+
+        let mut index = WorkspaceIndex::new();
+        index.update_file(main, entry(source));
+        index.update_file(part, inline);
+        let warnings = unresolved(&index, main, source);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].message.contains("'#intro'"));
+
+        index.update_file(part, separate);
+        assert!(unresolved(&index, main, source).is_empty());
     }
 
     #[test]

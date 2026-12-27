@@ -758,6 +758,8 @@ impl Rule for MD051LinkFragments {
                 .and_then(serde_json::Value::as_bool)
                 .unwrap_or(self.config.ignore_case);
             file_index.quarto = Some(Box::new(QuartoFile::new(ctx, ignore_case)));
+        } else {
+            file_index.index_quarto_partial(ctx);
         }
 
         let mut links = crate::workspace_index::ExtractedCrossFileLinks::default();
