@@ -118,6 +118,7 @@ mod escaped_path_globs_test;
 mod exclude_named_file_matches_walk_test;
 mod exclude_negation_test;
 mod exclude_with_explicit_paths_test;
+mod fix_batch;
 pub(crate) mod fixtures;
 mod home_path_expansion_test;
 mod import_command_test;

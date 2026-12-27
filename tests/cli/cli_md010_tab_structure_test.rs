@@ -12,10 +12,8 @@
 //! blockquote, heading, paragraph and code block in order, the heading text, the
 //! soft and hard breaks, and the code text where the rule leaves code alone.
 
+use super::fix_batch::fix_files;
 use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
-use std::fs;
-use std::process::Command;
-use tempfile::tempdir;
 
 /// What the fix is allowed to leave unchanged: the whole block tree.
 fn structure(content: &str, compare_code_text: bool) -> Vec<String> {
@@ -68,27 +66,8 @@ fn structure(content: &str, compare_code_text: bool) -> Vec<String> {
     tokens
 }
 
-/// Heading text is part of the structure the other rules may touch, so it is only
-/// compared through the token for the heading itself.
 fn run_fix(content: &str, extra: &[&str], config: Option<&str>) -> String {
-    let dir = tempdir().unwrap();
-    let path = dir.path().join("doc.md");
-    fs::write(&path, content).unwrap();
-    let mut command = Command::new(env!("CARGO_BIN_EXE_rumdl"));
-    command.args(["check", "--no-cache", "--fix"]);
-    match config {
-        Some(config) => {
-            let config_path = dir.path().join("rumdl.toml");
-            fs::write(&config_path, config).unwrap();
-            command.arg("--config").arg(config_path);
-        }
-        None => {
-            command.arg("--isolated");
-        }
-    }
-    // The exit status reports what is left unfixed, which is not under test.
-    command.args(extra).arg(&path).output().expect("run rumdl check --fix");
-    fs::read_to_string(&path).unwrap()
+    fix_files(&[content], extra, config).pop().unwrap()
 }
 
 /// A document and what is known about it.
@@ -213,23 +192,23 @@ const OTHER_RULE_ROWS: &[&str] = &[
 ];
 
 fn check_rows(label: &str, extra: &[&str], config: Option<&str>, compare_code_text: bool) {
+    let rows: Vec<_> = corpus()
+        .into_iter()
+        .filter(|row| !extra.is_empty() || !OTHER_RULE_ROWS.contains(&row.source))
+        .collect();
+    let inputs: Vec<_> = rows.iter().map(|row| row.source).collect();
+    let fixed = fix_files(&inputs, extra, config);
+    let again = fix_files(&fixed, extra, config);
     let mut failures = Vec::new();
-    for Row {
-        source,
-        code_text_converted,
-    } in corpus()
-    {
-        if extra.is_empty() && OTHER_RULE_ROWS.contains(&source) {
-            continue;
-        }
-        let compare = compare_code_text && !code_text_converted;
-        let fixed = run_fix(source, extra, config);
-        if structure(source, compare) != structure(&fixed, compare) {
+    for (i, row) in rows.iter().enumerate() {
+        let source = row.source;
+        let compare = compare_code_text && !row.code_text_converted;
+        let fixed = &fixed[i];
+        if structure(source, compare) != structure(fixed, compare) {
             failures.push(format!("{source:?} -> {fixed:?}"));
         }
-        let again = run_fix(&fixed, extra, config);
-        if again != fixed {
-            failures.push(format!("not idempotent: {source:?} -> {fixed:?} -> {again:?}"));
+        if &again[i] != fixed {
+            failures.push(format!("not idempotent: {source:?} -> {fixed:?} -> {:?}", again[i]));
         }
     }
     assert!(failures.is_empty(), "{label}:\n{}", failures.join("\n"));

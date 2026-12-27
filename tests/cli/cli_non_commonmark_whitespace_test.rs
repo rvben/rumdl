@@ -8,6 +8,7 @@
 //! pulldown-cmark and compares every event, link destinations and titles, code span
 //! literals and text included.
 
+use super::fix_batch::fix_files;
 use pulldown_cmark::{Options, Parser};
 use std::fs;
 use std::process::Command;
@@ -87,15 +88,20 @@ fn configurations() -> Vec<Vec<&'static str>> {
 
 /// The fix must leave the document's rendered structure and text as it was, and be
 /// stable on a second run.
-fn assert_structure_kept(doc: &str) {
+fn assert_structure_kept(docs: &[impl AsRef<str>]) {
     for extra in configurations() {
-        let fixed = run_fix(doc, &extra);
-        assert_eq!(
-            events(&fixed),
-            events(doc),
-            "{extra:?} changed the document\n  before: {doc:?}\n  after:  {fixed:?}"
-        );
-        assert_eq!(run_fix(&fixed, &extra), fixed, "{extra:?} is not idempotent on {doc:?}");
+        let fixed = fix_files(docs, &extra, None);
+        let again = fix_files(&fixed, &extra, None);
+        for (i, doc) in docs.iter().enumerate() {
+            let doc = doc.as_ref();
+            let fixed = &fixed[i];
+            assert_eq!(
+                events(fixed),
+                events(doc),
+                "{extra:?} changed the document\n  before: {doc:?}\n  after:  {fixed:?}"
+            );
+            assert_eq!(&again[i], fixed, "{extra:?} is not idempotent on {doc:?}");
+        }
     }
 }
 
@@ -130,7 +136,7 @@ fn oracle_sees_a_paragraph_split() {
 
 #[test]
 fn blockquote_marker_is_not_a_link_destination() {
-    for doc in [
+    assert_structure_kept(&[
         "> [k](\n> )\n",
         "> [k](\n> url)\n",
         "> [k](url\n> )\n",
@@ -148,9 +154,7 @@ fn blockquote_marker_is_not_a_link_destination() {
         "![a](\n    >url)\n",
         "- [a](\n      >url)\n",
         "> [a](\n>     >url)\n",
-    ] {
-        assert_structure_kept(doc);
-    }
+    ]);
 }
 
 #[test]
@@ -179,7 +183,7 @@ fn list_item_multiline_destination_is_still_fixed() {
     // destination is still empty afterwards.
     assert_eq!(run_fix("- [k](\n  )\n", &["--enable", "MD062"]), "- [k]()\n");
     assert_eq!(run_fix("- [k](\n  )\n", &[]), "- [k]()\n");
-    assert_structure_kept("- [k](\n  )\n");
+    assert_structure_kept(&["- [k](\n  )\n"]);
 }
 
 #[test]
@@ -193,7 +197,7 @@ fn single_line_blockquote_destination_is_still_fixed() {
 #[test]
 fn nbsp_in_a_destination_is_content() {
     for ws in [NBSP, EM_SPACE, '\u{3000}'] {
-        for doc in [
+        assert_structure_kept(&[
             format!("[a]({ws}x)\n"),
             format!("[a](x{ws})\n"),
             format!("[a]({ws}x{ws})\n"),
@@ -201,9 +205,7 @@ fn nbsp_in_a_destination_is_content() {
             format!("> [a]({ws}x)\n"),
             format!("- [a]({ws}x)\n"),
             format!("[a](x{ws}\"t\" )\n"),
-        ] {
-            assert_structure_kept(&doc);
-        }
+        ]);
     }
     // Positive control: the ASCII space beside it is still stripped.
     assert_eq!(
@@ -217,15 +219,13 @@ fn nbsp_in_a_destination_is_content() {
 #[test]
 fn code_span_edge_nbsp_is_content() {
     for ws in [NBSP, EM_SPACE, '\u{3000}', '\t'] {
-        for doc in [
+        assert_structure_kept(&[
             format!("`b{ws}`\n"),
             format!("`{ws}b`\n"),
             format!("text `{ws}b{ws}` tail\n"),
             format!("- `b{ws}`\n"),
             format!("> `b{ws}`\n"),
-        ] {
-            assert_structure_kept(&doc);
-        }
+        ]);
     }
     // Positive control: a real trailing space is still removed.
     assert_eq!(run_fix("`b `\n", &["--enable", "MD038"]), "`b`\n");
@@ -235,7 +235,7 @@ fn code_span_edge_nbsp_is_content() {
 #[test]
 fn trailing_unicode_space_is_text() {
     for ws in [NBSP, EM_SPACE, '\u{2000}', '\u{3000}'] {
-        for doc in [
+        assert_structure_kept(&[
             format!("# a{ws}\n"),
             format!("para{ws}\n"),
             format!("para{ws}\nnext\n"),
@@ -244,9 +244,7 @@ fn trailing_unicode_space_is_text() {
             format!("a\n{ws}\nb\n"),
             format!("a\n\n\n{ws}\n\nb\n"),
             format!("- a\n\n{ws}\n- b\n"),
-        ] {
-            assert_structure_kept(&doc);
-        }
+        ]);
     }
     // Positive control: ASCII trailing spaces are still removed.
     assert_eq!(run_fix("para   \n", &["--enable", "MD009"]), "para\n");
@@ -261,7 +259,7 @@ fn trailing_unicode_space_is_text() {
 #[test]
 fn other_rules_keep_unicode_spaces() {
     for ws in [NBSP, EM_SPACE] {
-        for doc in [
+        assert_structure_kept(&[
             // MD021: a closing sequence glued to the text by a Unicode space is text.
             format!("# a{ws}#\n"),
             format!("# a {ws}#\n"),
@@ -270,9 +268,7 @@ fn other_rules_keep_unicode_spaces() {
             format!("![{ws}a{ws}](u)\n"),
             // MD040: an info string that is only a Unicode space.
             format!("```{ws}\ncode\n```\n"),
-        ] {
-            assert_structure_kept(&doc);
-        }
+        ]);
     }
     // Positive controls.
     assert_eq!(run_fix("[ a ](u)\n", &["--enable", "MD039"]), "[a](u)\n");
