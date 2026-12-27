@@ -71,6 +71,8 @@ pub enum ReflowLengthMode {
 pub(crate) fn display_len(s: &str, mode: ReflowLengthMode) -> usize {
     match mode {
         ReflowLengthMode::Chars => s.chars().count(),
+        // Every ASCII byte occupies one column except the CR in a CRLF pair.
+        ReflowLengthMode::Visual if s.is_ascii() && !s.contains('\r') => s.len(),
         ReflowLengthMode::Visual => s.width(),
         ReflowLengthMode::Bytes => s.len(),
     }
@@ -2019,6 +2021,11 @@ fn split_into_sentence_ranges(
     paragraph: Option<ParagraphStructure<'_>>,
     syntax: SentenceSyntax,
 ) -> Vec<(usize, usize)> {
+    // A cut requires literal sentence punctuation, including in a link label.
+    // Keep the full scan for non-ASCII text, which can contain CJK enders.
+    if memchr::memchr3(b'.', b'!', b'?', text.as_bytes()).is_none() && text.is_ascii() {
+        return trim_range(text, 0, text.len()).into_iter().collect();
+    }
     let char_vec: Vec<char> = text.chars().collect();
     let char_offsets = char_byte_offsets(&char_vec);
 
@@ -2163,9 +2170,11 @@ fn sentence_structure(
     // opens with one of these. Emphasis needs the parse as well: its openers
     // identify step labels, and its closers determine CJK sentence boundaries.
     // Plain prose skips the parse entirely.
-    let holds_construct =
-        text.contains(['`', '[', '<', '$']) || text.contains("{{%") || (syntax.attr_lists && text.contains('{'));
-    let holds_emphasis = text.contains(['*', '_', '~']);
+    let holds_construct = memchr::memchr3(b'`', b'[', b'<', text.as_bytes()).is_some()
+        || text.contains('$')
+        || text.contains("{{%")
+        || (syntax.attr_lists && text.contains('{'));
+    let holds_emphasis = memchr::memchr3(b'*', b'_', b'~', text.as_bytes()).is_some();
     if !holds_construct && !holds_emphasis {
         return NestedStructure {
             parentheticals: Vec::new(),
@@ -8117,6 +8126,38 @@ fn decompose_code_span(raw: &str) -> Option<(&str, &str)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn visual_width_matches_unicode_width_across_ascii_and_line_endings() {
+        for first in 0..=127u8 {
+            for second in 0..=127u8 {
+                let bytes = [first, second];
+                let text = std::str::from_utf8(&bytes).unwrap();
+                assert_eq!(display_len(text, ReflowLengthMode::Visual), text.width(), "{text:?}");
+            }
+        }
+        for text in ["a\r\nb", "a\u{301}", "界", "👩‍💻"] {
+            assert_eq!(display_len(text, ReflowLengthMode::Visual), text.width(), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn sentence_ranges_trim_only_breakable_whitespace_and_keep_real_boundaries() {
+        let split = |text: &str| split_into_sentences(text, None, true, CjkSoftBreak::Space);
+        assert!(split(" \t\r\n").is_empty());
+        assert_eq!(
+            split("  A [link](path)\nwith `code`  "),
+            ["A [link](path)\nwith `code`"]
+        );
+        assert_eq!(split(" \u{a0}word\u{a0} "), ["\u{a0}word\u{a0}"]);
+        for end in [".", "!", "?", "。", "！", "？"] {
+            let first = format!("First sentence{end}");
+            assert_eq!(
+                split(&format!("{first} Second sentence")),
+                [first, "Second sentence".into()]
+            );
+        }
+    }
 
     #[test]
     fn source_sentence_breaks_respect_custom_abbreviations_and_atomic_constructs() {
