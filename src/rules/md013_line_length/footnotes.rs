@@ -79,6 +79,20 @@ fn mark_mkdocs_terms(lines: &[&str], keep: &mut [bool]) {
     }
 }
 
+/// The second parse collects list items, tables inside them, and literal
+/// blocks inside quotes. An ordered marker ends in a digit and a dot or
+/// closing parenthesis, even when the item itself is empty.
+fn needs_container_scan(ctx: &LintContext) -> bool {
+    if ctx.likely_has_blockquotes() {
+        return true;
+    }
+    if ctx.flavor != MarkdownFlavor::Standard && ctx.footnote_lines.is_empty() {
+        return false;
+    }
+    let bytes = ctx.parser_input().as_bytes();
+    ctx.likely_has_lists() || memchr::memchr2_iter(b'.', b')', bytes).any(|i| i > 0 && bytes[i - 1].is_ascii_digit())
+}
+
 impl Regions {
     /// Joining all the prose above a spaced rule into a single line
     /// would turn that line into a table header.
@@ -93,7 +107,7 @@ impl Regions {
         let mut parsed_items = Vec::new();
         let mut table_items = std::collections::HashMap::new();
         let mut literal = vec![false; ctx.lines.len()];
-        if ctx.flavor == MarkdownFlavor::Standard || !ctx.footnote_lines.is_empty() || ctx.likely_has_blockquotes() {
+        if needs_container_scan(ctx) {
             let mut items = Vec::new();
             let mut ordinal = 0;
             for (event, range) in crate::utils::parser_options::document_events(
@@ -2258,6 +2272,18 @@ fn mark_tables(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reflow_scans_both_ordered_markers_and_quoted_blocks() {
+        let context = |text| LintContext::new(text, MarkdownFlavor::Standard, None);
+        assert!(!needs_container_scan(&context("Prose. (More prose.)\n")));
+        for text in ["1. item\n", "42) item\n", "* item\n", "+ item\n", "- item\n"] {
+            let ctx = context(text);
+            assert_eq!(Regions::new(&ctx, None).parsed_items.len(), 1, "{text:?}");
+        }
+        let ctx = context("> # Heading\n");
+        assert!(Regions::new(&ctx, None).literal[0]);
+    }
 
     #[test]
     fn tex_group_index_matches_forward_scanning() {

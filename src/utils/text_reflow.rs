@@ -2600,6 +2600,9 @@ impl SoftBreakJoin {
 /// other, so no reflow keeps such a paragraph rendering the same everywhere,
 /// and it is left as written.
 pub(crate) fn code_span_runs_into_indentation<S: AsRef<str>>(lines: &[S]) -> bool {
+    if !lines.iter().skip(1).any(|line| line.as_ref().starts_with([' ', '\t'])) {
+        return false;
+    }
     let SoftBreakJoin {
         joined,
         joins,
@@ -8288,6 +8291,8 @@ mod tests {
                 "{text:?}"
             );
         }
+        assert!(!code_span_runs_into_indentation(&["    `cargo test", "--all`"]));
+        assert!(code_span_runs_into_indentation(&["`cargo", "test", "\t--all`"]));
         assert!(code_span_runs_into_indentation(&["    `cargo test", "  --all`"]));
     }
 
