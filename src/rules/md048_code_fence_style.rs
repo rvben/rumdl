@@ -102,6 +102,32 @@ fn parse_container_fence_marker(line: &str) -> Option<FenceMarker<'_>> {
     Some(marker)
 }
 
+/// Parse an opening fence that follows a list marker on the same line, as in `1. ~~~sh`.
+///
+/// Without it the closing fence of such a block is taken for an opening one. A block quote
+/// inside the list item is left alone, like the fences of any other block quote.
+fn parse_list_item_fence_marker<'a>(
+    ctx: &crate::lint_context::LintContext,
+    line_num: usize,
+    line: &'a str,
+) -> Option<FenceMarker<'a>> {
+    let info = ctx.lines.get(line_num)?;
+    if !info.in_list_block {
+        return None;
+    }
+    let index = ctx
+        .code_block_details
+        .partition_point(|block| block.start < info.byte_offset);
+    let block = ctx.code_block_details.get(index)?;
+    let start = block.start - info.byte_offset;
+    if !block.is_fenced || line.get(..start)?.contains('>') {
+        return None;
+    }
+    let mut marker = parse_fence_marker(line.get(start..)?)?;
+    marker.fence_start += start;
+    Some(marker)
+}
+
 /// Rule MD048: Code fence style
 ///
 /// See [docs/md048.md](../../docs/md048.md) for full documentation, configuration, and examples.
@@ -207,8 +233,10 @@ impl MD048CodeFenceStyle {
 
             let marker = if in_code_block && list_fence_end == Some(i) {
                 parse_container_fence_marker(line)
-            } else {
+            } else if in_code_block {
                 parse_fence_marker(line)
+            } else {
+                parse_fence_marker(line).or_else(|| parse_list_item_fence_marker(ctx, i, line))
             };
             let Some(marker) = marker else {
                 continue;
@@ -384,8 +412,10 @@ impl Rule for MD048CodeFenceStyle {
 
             let marker = if in_code_block && list_fence_end == Some(line_num) {
                 parse_container_fence_marker(line)
-            } else {
+            } else if in_code_block {
                 parse_fence_marker(line)
+            } else {
+                parse_fence_marker(line).or_else(|| parse_list_item_fence_marker(ctx, line_num, line))
             };
             let Some(marker) = marker else {
                 continue;
@@ -1650,6 +1680,38 @@ mod paired_fix_tests {
                 assert_eq!(rule.fix(&ctx).unwrap(), expected);
             }
         }
+    }
+
+    /// The opening fence can share its line with a list marker. Missing it made the closing
+    /// fence look like an opening one, which was then converted alone.
+    #[test]
+    fn md048_opening_fence_after_a_list_marker() {
+        let rule = MD048CodeFenceStyle::new(CodeFenceStyle::Backtick);
+        for (source, expected) in [
+            (
+                "1. ~~~sh\n   make\n   ~~~\n2. two\n",
+                "1. ```sh\n   make\n   ```\n2. two\n",
+            ),
+            ("- - ~~~\n    a\n    ~~~\n", "- - ```\n    a\n    ```\n"),
+            ("- ~~~\n  ```\n  ~~~\n", "- ````\n  ```\n  ````\n"),
+            // What looks like a fence is the content of the block.
+            (
+                "- ```md\n  ~~~\n  a\n  ~~~\n  ```\n",
+                "- ```md\n  ~~~\n  a\n  ~~~\n  ```\n",
+            ),
+            ("- > ~~~\n  > a\n  > ~~~\n", "- > ~~~\n  > a\n  > ~~~\n"),
+        ] {
+            let ctx = LintContext::new(source, MarkdownFlavor::Standard, None);
+            assert_eq!(rule.fix(&ctx).unwrap(), expected, "{source:?}");
+        }
+
+        let rule = MD048CodeFenceStyle::new(CodeFenceStyle::Consistent);
+        let source = "- ~~~\n  a\n  ~~~\n- ~~~\n  b\n  ~~~\n\n```\nc\n```\n";
+        let ctx = LintContext::new(source, MarkdownFlavor::Standard, None);
+        assert_eq!(
+            rule.check(&ctx).unwrap().iter().map(|w| w.line).collect::<Vec<_>>(),
+            [8, 10]
+        );
     }
 
     /// Each block pairs its own fences, and a fence with no partner to rewrite
