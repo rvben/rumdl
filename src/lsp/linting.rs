@@ -208,11 +208,9 @@ impl RumdlLanguageServer {
             None => document_run,
         };
         let flavor = document_run.flavor();
-        let lint_outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            document_run.analyze().map(|analysis| analysis.warnings)
-        }));
-        let mut all_warnings = match lint_outcome {
-            Ok(Ok(warnings)) => warnings,
+        let lint_outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| document_run.analyze()));
+        let analysis = match lint_outcome {
+            Ok(Ok(analysis)) => analysis,
             Ok(Err(e)) => {
                 log::error!("Failed to lint document {uri}: {e}");
                 return Ok(Vec::new());
@@ -225,12 +223,16 @@ impl RumdlLanguageServer {
             }
         };
 
+        let mut all_warnings = analysis.warnings;
         // Run cross-file checks if workspace index is ready
         if let Some(ref path) = file_path {
             let index_state = self.index_state.read().await.clone();
             if matches!(index_state, IndexState::Ready) {
                 let workspace_index = self.workspace_index.read().await;
                 if let Some(file_index) = workspace_index.get_file(path) {
+                    // Positions belong to this edit, even while the worker is
+                    // still debouncing its replacement of the indexed file.
+                    workspace_index.resolve_quarto_fragments(path, &analysis.file_index, &mut all_warnings);
                     match crate::run_cross_file_checks(
                         path,
                         file_index,
@@ -675,7 +677,18 @@ impl RumdlLanguageServer {
         match run.analyze_for_actions() {
             // Empty and conflicted documents have no parsed edit context.
             Ok((_, None)) => Ok(Vec::new()),
-            Ok((warnings, Some(code))) => {
+            Ok((analysis, Some(code))) => {
+                let mut warnings = analysis.warnings;
+                if analysis.file_index.quarto.is_some()
+                    && let Some(path) = file_path.as_deref()
+                    && matches!(*self.index_state.read().await, IndexState::Ready)
+                {
+                    self.workspace_index.read().await.resolve_quarto_fragments(
+                        path,
+                        &analysis.file_index,
+                        &mut warnings,
+                    );
+                }
                 let mut actions = Vec::new();
 
                 if quick_fixes {

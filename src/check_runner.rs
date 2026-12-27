@@ -7,6 +7,7 @@ use crate::formatter;
 use colored::*;
 use rayon::prelude::*;
 use rumdl_lib::config as rumdl_config;
+use rumdl_lib::output::OutputFormat;
 use rumdl_lib::rule::CrossFileScope;
 use rumdl_lib::workspace_index::WorkspaceIndex;
 use std::collections::HashMap;
@@ -575,9 +576,12 @@ pub fn perform_check_run(ctx: &CheckRunContext<'_>) -> CheckRunOutcome {
 
     // Load the workspace index before file processing so cache-hit files can reuse
     // their existing FileIndex when the content hash still matches.
-    let cached_workspace_index = needs_cross_file.then(|| {
+    let workspace = needs_cross_file.then(|| {
         let loaded = index_load.and_then(|load| load.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)));
-        Arc::new(loaded.unwrap_or_default())
+        crate::file_processor::WorkspaceRun {
+            cached: loaded.unwrap_or_default(),
+            quarto_warnings: (file_paths.len() > 1).then(Default::default),
+        }
     });
 
     // Batch output formats need to collect all warnings before formatting
@@ -714,7 +718,7 @@ pub fn perform_check_run(ctx: &CheckRunContext<'_>) -> CheckRunOutcome {
                         effective_output_writer,
                         &group.config,
                         cache.as_ref().map(Arc::clone),
-                        cached_workspace_index.as_ref().map(Arc::clone),
+                        workspace.as_ref(),
                         project_root,
                         args.show_full_path,
                         group.cache_hashes.as_deref(),
@@ -869,7 +873,7 @@ pub fn perform_check_run(ctx: &CheckRunContext<'_>) -> CheckRunOutcome {
                     effective_output_writer,
                     &group.config,
                     cache.as_ref().map(Arc::clone),
-                    cached_workspace_index.as_ref().map(Arc::clone),
+                    workspace.as_ref(),
                     project_root,
                     args.show_full_path,
                     group.cache_hashes.as_deref(),
@@ -1048,10 +1052,9 @@ pub fn perform_check_run(ctx: &CheckRunContext<'_>) -> CheckRunOutcome {
     if needs_cross_file && total_files_processed > 0 {
         let index_start = Instant::now();
 
-        // Reuse the workspace index snapshot loaded before file processing.
-        // The workers have released their handles by now, so this takes the
-        // snapshot over instead of copying it.
-        let mut workspace_index = cached_workspace_index.map(Arc::unwrap_or_clone).unwrap_or_default();
+        // The workers have released their borrows of the snapshot.
+        let run = workspace.unwrap_or_default();
+        let mut workspace_index = run.cached;
         let loaded_version = workspace_index.version();
 
         let loaded_from_cache = workspace_index.file_count() > 0;
@@ -1100,6 +1103,20 @@ pub fn perform_check_run(ctx: &CheckRunContext<'_>) -> CheckRunOutcome {
             );
         }
 
+        // A preflight may have committed only some of its writes. Keep the
+        // diagnostics for the version of each file that actually landed.
+        let mut quarto_warnings: HashMap<_, _> = run
+            .quarto_warnings
+            .into_iter()
+            .flat_map(|pending| pending.into_inner().unwrap())
+            .filter(|report| {
+                workspace_index
+                    .get_file(&report.path)
+                    .is_some_and(|file| file.content_hash == report.hash)
+            })
+            .map(|report| (report.path, (report.warnings, report.fixed)))
+            .collect();
+
         // Run cross-file checks using per-file config group rules
         let formatter = output_format.create_formatter();
         rumdl_lib::time_section!("workspace: run cross-file checks", {
@@ -1120,7 +1137,7 @@ pub fn perform_check_run(ctx: &CheckRunContext<'_>) -> CheckRunOutcome {
                         &workspace_index,
                         Some(&group.config),
                     );
-                    Some((file_path, result))
+                    Some((file_path, file_index, result))
                 })
                 .collect();
             // Batch entries by display path, so attaching cross-file warnings to
@@ -1131,10 +1148,51 @@ pub fn perform_check_run(ctx: &CheckRunContext<'_>) -> CheckRunOutcome {
                     batch_positions.entry(path.clone()).or_insert(position);
                 }
             }
-            for (file_path, result) in checked {
-                if let Ok(cross_file_warnings) = result
-                    && !cross_file_warnings.is_empty()
-                {
+            for (file_path, file_index, result) in checked {
+                let mut cross_file_warnings = result.unwrap_or_default();
+                let mut stream_from = 0;
+                if let Some((mut local, fixed)) = quarto_warnings.remove(file_path) {
+                    workspace_index.resolve_quarto_fragments(file_path, file_index, &mut local);
+                    if let Some(mut fixed) = fixed {
+                        workspace_index.resolve_quarto_fragments(file_path, &fixed.file_index, &mut fixed.warnings);
+                        summary_issues_fixed += fixed.warnings.len();
+                        if args.diff {
+                            // Count all original findings, but list only those
+                            // that the patch leaves unresolved.
+                            if output_format.carries_diff() {
+                                stream_from = fixed.warnings.len();
+                            }
+                            fixed.warnings.append(&mut local);
+                            local = fixed.warnings;
+                        } else {
+                            total_issues += fixed.warnings.len();
+                            if !needs_collection
+                                && !args.silent
+                                && !fixed.warnings.is_empty()
+                                && matches!(output_format, OutputFormat::Text | OutputFormat::Full)
+                            {
+                                let display = crate::file_processor::resolve_discovered_display_path(
+                                    &file_path.to_string_lossy(),
+                                    args.show_full_path,
+                                    project_root,
+                                );
+                                crate::file_processor::write_fix_results(
+                                    &output_writer,
+                                    &display,
+                                    fixed.warnings.iter().map(|w| (w, true)),
+                                );
+                            }
+                        }
+                    }
+                    // A format preview counts local findings but writes only
+                    // the patch to the stream, just like the single-file pass.
+                    if args.diff && args.fix_mode == crate::FixMode::Format && output_format.carries_diff() {
+                        stream_from = local.len();
+                    }
+                    local.append(&mut cross_file_warnings);
+                    cross_file_warnings = local;
+                }
+                if !cross_file_warnings.is_empty() {
                     has_issues = true;
                     if !files_already_with_issues.contains(file_path) {
                         files_with_issues += 1;
@@ -1168,13 +1226,13 @@ pub fn perform_check_run(ctx: &CheckRunContext<'_>) -> CheckRunOutcome {
                         }
                     } else {
                         // Stream cross-file warnings immediately
-                        if !args.silent {
+                        if !args.silent && stream_from < cross_file_warnings.len() {
                             let file_content = rumdl_lib::encoding::read_markdown_lossy(file_path)
                                 .ok()
                                 .flatten()
                                 .unwrap_or_default();
                             let formatted = formatter.format_warnings_with_content(
-                                &cross_file_warnings,
+                                &cross_file_warnings[stream_from..],
                                 &display_path,
                                 &file_content,
                             );

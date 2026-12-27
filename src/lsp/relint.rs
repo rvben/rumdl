@@ -52,7 +52,7 @@ impl RumdlLanguageServer {
     /// Only documents the editor has open: a file cached from disk to answer a
     /// navigation request has no diagnostics on screen, and publishing for it
     /// would put some there.
-    async fn republish_open_documents(&self, paths: &HashSet<PathBuf>, all_open: bool) {
+    pub(super) async fn republish_open_documents(&self, paths: &HashSet<PathBuf>, all_open: bool) {
         // Matched by resolved path rather than by URI, because the index keys
         // files the same way. A document opened through a symlinked ancestor is
         // stored under the editor's spelling and indexed under the resolved one.

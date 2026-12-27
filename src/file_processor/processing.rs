@@ -8,8 +8,10 @@ use rumdl_lib::doc_comment_lint::is_rust_source;
 use rumdl_lib::document_run::{DocumentAnalysis, DocumentFormatResult, DocumentRun};
 use rumdl_lib::rule::{CacheDependency, FixCapability, LintWarning, Rule};
 use rumdl_lib::rules::rules_reconfigured_by_document_at_path;
+use rumdl_lib::workspace_index::{FileIndex, WorkspaceIndex};
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use rumdl_lib::code_block_tools::executor::ExecutorError;
 use rumdl_lib::code_block_tools::processor::ProcessorError;
@@ -95,6 +97,38 @@ fn warnings_for_output(
         rumdl_lib::output::formatters::json::remap_fix_ranges_to_original(&mut warnings, line_endings);
     }
     warnings
+}
+
+/// The index snapshot available to the file workers. Local Quarto findings
+/// are cached unchanged, then resolved once all selected files are indexed.
+#[derive(Default)]
+pub struct WorkspaceRun {
+    pub cached: WorkspaceIndex,
+    pub quarto_warnings: Option<Mutex<Vec<QuartoReport>>>,
+}
+
+pub struct QuartoReport {
+    pub path: PathBuf,
+    pub hash: String,
+    pub warnings: Vec<LintWarning>,
+    // A different rule can repair a fragment by creating a heading.
+    // Credit it only if the link was broken in the assembled document.
+    pub fixed: Option<Box<DocumentAnalysis>>,
+}
+
+impl WorkspaceRun {
+    fn defer(&self, path: &str, index: &FileIndex, warnings: Vec<LintWarning>, fixed: Option<Box<DocumentAnalysis>>) {
+        if let Some(pending) = &self.quarto_warnings
+            && (!warnings.is_empty() || fixed.is_some())
+        {
+            pending.lock().unwrap().push(QuartoReport {
+                path: PathBuf::from(path),
+                hash: index.content_hash.clone(),
+                warnings,
+                fixed,
+            });
+        }
+    }
 }
 
 /// Result of processing a file through lint and optional fix passes.
@@ -184,7 +218,7 @@ pub fn process_file_with_formatter(
     output_writer: &rumdl_lib::output::OutputWriter,
     config: &rumdl_config::Config,
     cache: Option<std::sync::Arc<LintCache>>,
-    workspace_index: Option<std::sync::Arc<rumdl_lib::workspace_index::WorkspaceIndex>>,
+    workspace: Option<&WorkspaceRun>,
     project_root: Option<&Path>,
     show_full_path: bool,
     cache_hashes: Option<&CacheHashes>,
@@ -213,7 +247,7 @@ pub fn process_file_with_formatter(
             output_writer,
             config,
             cache,
-            workspace_index,
+            workspace,
             project_root,
             show_full_path,
             cache_hashes,
@@ -270,7 +304,7 @@ fn process_file_with_formatter_inner(
     output_writer: &rumdl_lib::output::OutputWriter,
     config: &rumdl_config::Config,
     cache: Option<std::sync::Arc<LintCache>>,
-    workspace_index: Option<std::sync::Arc<rumdl_lib::workspace_index::WorkspaceIndex>>,
+    workspace: Option<&WorkspaceRun>,
     project_root: Option<&Path>,
     show_full_path: bool,
     cache_hashes: Option<&CacheHashes>,
@@ -286,11 +320,11 @@ fn process_file_with_formatter_inner(
     let display_path =
         std::cell::LazyCell::new(|| resolve_discovered_display_path(file_path, show_full_path, project_root));
 
-    let needs_index = workspace_index.is_some() && !is_rust_source(Path::new(file_path));
+    let needs_index = workspace.is_some() && !is_rust_source(Path::new(file_path));
     let ProcessFileResult {
-        warnings: all_warnings,
+        warnings: mut all_warnings,
         mut content,
-        total_warnings,
+        total_warnings: initial_warnings,
         fixable_warnings,
         line_ending_map,
         mut file_index,
@@ -310,7 +344,7 @@ fn process_file_with_formatter_inner(
         silent,
         config,
         cache,
-        workspace_index,
+        workspace.map(|run| &run.cached),
         cache_hashes,
         (fix_mode != crate::FixMode::Check || diff) && write_plan.is_none(),
         format_only,
@@ -348,6 +382,55 @@ fn process_file_with_formatter_inner(
             config_warning: inline_config_warning,
         };
     }
+
+    // The rules this document configures itself, which is what decides whether its
+    // warnings carry a fix the CLI will apply.
+    let document_rules = rules_reconfigured_by_document_at_path(
+        &rule_sets.document,
+        config,
+        strip_bom(&content),
+        Some(Path::new(file_path)),
+    );
+
+    let strip_unavailable_fixes = |warnings: &mut [LintWarning]| {
+        for warning in warnings {
+            let name = warning.rule_name.as_deref().unwrap_or("");
+            if warning.fix.is_some() && !is_rule_cli_fixable_in(&rule_sets.document, &document_rules, config, name) {
+                warning.fix = None;
+            }
+        }
+    };
+
+    let pending = workspace.filter(|run| run.quarto_warnings.is_some());
+    let mut before_fix = None;
+    if let Some(run) = pending
+        && !all_warnings.is_empty()
+    {
+        let source = if file_index_reused {
+            run.cached.get_file(Path::new(file_path)).unwrap_or(&file_index)
+        } else {
+            &file_index
+        };
+        if source.flavor == rumdl_config::MarkdownFlavor::Quarto
+            && all_warnings.iter().any(|w| source.is_quarto_fragment(w))
+        {
+            // Keep the whole report in source order for a check. A fixing
+            // pass still needs the other warnings for its reconciliation.
+            let deferred = if fix_mode == crate::FixMode::Check && !diff && write_plan.is_none() {
+                let mut report = std::mem::take(&mut all_warnings);
+                if !output_format.is_batch() {
+                    strip_unavailable_fixes(&mut report);
+                }
+                warnings_for_output(report, output_format, &line_ending_map)
+            } else {
+                let findings: Vec<_> = all_warnings.extract_if(.., |w| source.is_quarto_fragment(w)).collect();
+                before_fix = Some((source, findings.clone()));
+                findings
+            };
+            run.defer(file_path, source, deferred, None);
+        }
+    }
+    let total_warnings = all_warnings.len();
 
     if let Some(plan) = write_plan {
         plan.record_diagnostics(
@@ -433,15 +516,6 @@ fn process_file_with_formatter_inner(
         };
     }
 
-    // The rules this document configures itself, which is what decides whether its
-    // warnings carry a fix the CLI will apply.
-    let document_rules = rules_reconfigured_by_document_at_path(
-        &rule_sets.document,
-        config,
-        strip_bom(&content),
-        Some(Path::new(file_path)),
-    );
-
     // Compute filtered rules based on per-file-ignores. The fix coordinator, embedded
     // markdown formatting, and Rust doc-comment formatting all run against this set so
     // `fmt` never applies a per-file-ignored rule - matching what linting already does.
@@ -450,14 +524,15 @@ fn process_file_with_formatter_inner(
     let ignored_rules_for_file = config.get_ignored_rules_for_file(Path::new(file_path));
     let filtered_rule_sets = rule_sets.for_file(&ignored_rules_for_file);
 
-    // In check mode with no warnings, return early
+    // A deferred report can still contain fixable warnings. MD051 itself
+    // has no fix, so resolving its fragments cannot change that count.
     if total_warnings == 0 && fix_mode == crate::FixMode::Check && !diff {
         return FileProcessResult {
             has_issues: false,
             issues_found: 0,
             content_changed: false,
             summary_issues_fixed: 0,
-            fixable_issues: 0,
+            fixable_issues: fixable_warnings,
             warnings: Vec::new(),
             file_index,
             file_index_reused,
@@ -468,7 +543,7 @@ fn process_file_with_formatter_inner(
 
     // A prepared formatting result can exist without a diagnostic report. With
     // neither a report nor a prepared result, only auxiliary work can change it.
-    if total_warnings == 0 && fix_mode != crate::FixMode::Check && prepared_fix.is_none() {
+    if initial_warnings == 0 && fix_mode != crate::FixMode::Check && prepared_fix.is_none() {
         // Check if there's any embedded markdown to format
         let has_embedded = rule_sets.auxiliary.format
             && !filtered_rule_sets.embedded_markdown.is_empty()
@@ -507,19 +582,8 @@ fn process_file_with_formatter_inner(
         fix_mode == crate::FixMode::Check
     };
     if !silent && lists_every_finding {
-        // In check mode, show all warnings with [*] for fixable issues
-        // Strip fix from warnings where the rule is not CLI-fixable (e.g., LSP-only fixes)
-        let display_warnings: Vec<_> = all_warnings
-            .iter()
-            .map(|w| {
-                let rule_name = w.rule_name.as_deref().unwrap_or("");
-                if !is_rule_cli_fixable_in(&rule_sets.document, &document_rules, config, rule_name) {
-                    LintWarning { fix: None, ..w.clone() }
-                } else {
-                    w.clone()
-                }
-            })
-            .collect();
+        let mut display_warnings = all_warnings.clone();
+        strip_unavailable_fixes(&mut display_warnings);
         let formatted = formatter.format_warnings_with_content(&display_warnings, &display_path, &content);
         if !formatted.is_empty() {
             output_writer.writeln(&formatted).unwrap_or_else(|e| {
@@ -529,7 +593,7 @@ fn process_file_with_formatter_inner(
     }
 
     // Unchanged files keep their findings without rerunning external tools.
-    let remaining_after_fixes = |content: &str, changed: bool, prepared| {
+    let remaining_after_fixes = |original: &str, content: &str, changed: bool, prepared| {
         if !changed {
             return (all_warnings.clone(), None);
         }
@@ -558,6 +622,37 @@ fn process_file_with_formatter_inner(
                     })
                     .cloned(),
             );
+        }
+        // A preview reports the original positions. A write needs the
+        // fragments at their positions after applying the fixes.
+        if let Some(run) = pending
+            && analysis.file_index.flavor == rumdl_config::MarkdownFlavor::Quarto
+            && (!diff || before_fix.is_some())
+        {
+            let mut findings: Vec<_> = analysis
+                .warnings
+                .extract_if(.., |w| analysis.file_index.is_quarto_fragment(w))
+                .collect();
+            let mut index = &analysis.file_index;
+            let mut fixed = None;
+            if let Some((source, previous)) = before_fix {
+                let changes = reconcile_fixed_warnings(&previous, &findings, original, content);
+                if diff {
+                    index = source;
+                    findings = changes.unfixed(&previous);
+                }
+                if changes.fixed_count() > 0 {
+                    fixed = Some(Box::new(DocumentAnalysis {
+                        warnings: previous
+                            .into_iter()
+                            .zip(changes.per_warning())
+                            .filter_map(|(warning, &repaired)| repaired.then_some(warning))
+                            .collect(),
+                        file_index: source.clone(),
+                    }));
+                }
+            }
+            run.defer(file_path, index, findings, fixed);
         }
         (analysis.warnings, Some(analysis.file_index))
     };
@@ -609,7 +704,8 @@ fn process_file_with_formatter_inner(
         // a rule can fix without attaching a fix to its finding, and one
         // configured as unfixable attaches a fix the run never applies.
         let reconciliation = (total_warnings > 0).then(|| {
-            let (remaining_warnings, _) = remaining_after_fixes(&content, content_changed, prepared_analysis.take());
+            let (remaining_warnings, _) =
+                remaining_after_fixes(&original_content, &content, content_changed, prepared_analysis.take());
             reconcile_fixed_warnings(&all_warnings, &remaining_warnings, &original_content, &content)
         });
 
@@ -756,8 +852,10 @@ fn process_file_with_formatter_inner(
             }
         }
 
-        let (remaining_warnings, fixed_index) = if total_warnings > 0 {
-            remaining_after_fixes(&content, content_changed, prepared_analysis.take())
+        // A block formatter may have moved the only warning, even when it
+        // was deferred. Its location must agree with the rewritten index.
+        let (remaining_warnings, fixed_index) = if initial_warnings > 0 {
+            remaining_after_fixes(&original_content, &content, content_changed, prepared_analysis.take())
         } else {
             // Auxiliary formatters can change a clean document. Index its new
             // positions without running any lint rules or external tools again.
@@ -786,7 +884,7 @@ fn process_file_with_formatter_inner(
         // A silent formatting request has no diagnostic report to reconcile.
         // An initially clean document can also reach here after embedded changes.
         // Both paths can return the formatting and tool status directly.
-        if total_warnings == 0 {
+        if initial_warnings == 0 {
             return FileProcessResult {
                 has_issues: false,
                 issues_found: 0,
@@ -836,36 +934,7 @@ fn process_file_with_formatter_inner(
                         .collect();
                     entries.sort_by_key(|(warning, _)| (warning.line, warning.column));
 
-                    let mut output = String::new();
-                    for (warning, was_fixed) in entries {
-                        let rule_name = warning.rule_name.as_deref().unwrap_or("unknown");
-
-                        let fix_indicator = if was_fixed {
-                            " [fixed]".green().to_string()
-                        } else {
-                            String::new()
-                        };
-
-                        let line = format!(
-                            "{}:{}:{}: {} {}{}",
-                            display_path.blue().underline(),
-                            warning.line.to_string().cyan(),
-                            warning.column.to_string().cyan(),
-                            format!("[{rule_name:5}]").yellow(),
-                            warning.message,
-                            fix_indicator
-                        );
-
-                        output.push_str(&line);
-                        output.push('\n');
-                    }
-
-                    if !output.is_empty() {
-                        output.pop(); // Remove trailing newline
-                        output_writer.writeln(&output).unwrap_or_else(|e| {
-                            eprintln!("Error writing output: {e}");
-                        });
-                    }
+                    write_fix_results(output_writer, &display_path, entries);
                 }
                 // Batch formats are handled by check_runner (silent=true suppresses this path)
                 OutputFormat::Json | OutputFormat::GitLab | OutputFormat::Sarif | OutputFormat::Junit => {}
@@ -922,6 +991,44 @@ fn process_file_with_formatter_inner(
         file_index_reused,
         errored: false,
         config_warning: inline_config_warning,
+    }
+}
+
+/// Text and full reports show each fix at its original position.
+pub fn write_fix_results<'a>(
+    output_writer: &rumdl_lib::output::OutputWriter,
+    display_path: &str,
+    entries: impl IntoIterator<Item = (&'a LintWarning, bool)>,
+) {
+    let mut output = String::new();
+    for (warning, was_fixed) in entries {
+        let rule_name = warning.rule_name.as_deref().unwrap_or("unknown");
+
+        let fix_indicator = if was_fixed {
+            " [fixed]".green().to_string()
+        } else {
+            String::new()
+        };
+
+        let line = format!(
+            "{}:{}:{}: {} {}{}",
+            display_path.blue().underline(),
+            warning.line.to_string().cyan(),
+            warning.column.to_string().cyan(),
+            format!("[{rule_name:5}]").yellow(),
+            warning.message,
+            fix_indicator
+        );
+
+        output.push_str(&line);
+        output.push('\n');
+    }
+
+    if !output.is_empty() {
+        output.pop(); // Remove trailing newline
+        output_writer.writeln(&output).unwrap_or_else(|e| {
+            eprintln!("Error writing output: {e}");
+        });
     }
 }
 
@@ -1379,7 +1486,7 @@ pub fn process_file_with_index(
     silent: bool,
     config: &rumdl_config::Config,
     cache: Option<std::sync::Arc<LintCache>>,
-    workspace_index: Option<std::sync::Arc<rumdl_lib::workspace_index::WorkspaceIndex>>,
+    workspace_index: Option<&WorkspaceIndex>,
     cache_hashes: Option<&CacheHashes>,
     prepare_fixes: bool,
     format_only: bool,
@@ -1749,7 +1856,6 @@ pub fn process_file_with_index(
         // Discovery already canonicalized file_path, matching the index keys.
         let canonical_path = PathBuf::from(file_path);
         let cached_file_index = workspace_index
-            .as_deref()
             .and_then(|index| index.get_file(&canonical_path))
             .filter(|cached| {
                 cached.indexes(&file_hash, flavor)

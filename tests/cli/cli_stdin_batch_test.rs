@@ -79,6 +79,14 @@ fn stdin_batch_cross_file_checks_use_supplied_content() {
 }
 
 #[test]
+fn stdin_batch_resolves_quarto_includes_in_the_supplied_documents() {
+    let temp = tempfile::tempdir().unwrap();
+    let input = b"docs/main.qmd\0# Intro\n\n{{< include _part.qmd >}}\n\0docs/_part.qmd\0[Intro](#intro)\n\0";
+    let output = run_batch(temp.path(), input, &["check", "--stdin-batch", "--enable", "MD051"]);
+    assert!(output.status.success(), "{output:?}");
+}
+
+#[test]
 fn stdin_batch_falls_back_to_disk_for_unsupplied_documents() {
     let temp = tempfile::tempdir().unwrap();
     fs::create_dir(temp.path().join("docs")).unwrap();

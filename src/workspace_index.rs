@@ -22,7 +22,10 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock, OnceLock};
+
+mod quarto;
+pub(crate) use quarto::QuartoFile;
 
 use crate::lint_context::{LintContext, SourcePositions};
 
@@ -73,6 +76,19 @@ pub(crate) fn url_decode(s: &str) -> String {
 
     // Convert to UTF-8, falling back to original if invalid
     String::from_utf8(result).unwrap_or_else(|_| s.to_string())
+}
+
+/// Try the fragment as written before decoding it exactly once. A literal
+/// percent sign can itself be part of an anchor.
+pub(crate) fn fragment_matches(fragment: &str, matches: impl Fn(&str) -> bool) -> bool {
+    if matches(fragment) {
+        return true;
+    }
+    if fragment.contains('%') {
+        let decoded = url_decode(fragment);
+        return decoded != fragment && matches(&decoded);
+    }
+    false
 }
 
 /// Spell a file path as a link destination, the inverse of [`link_path_part`].
@@ -421,8 +437,11 @@ pub const CACHE_MAGIC: &[u8; 4] = b"RWSI";
 /// inside HTML comments. The origin is encoded by position, and an older entry
 /// has none of these links, so it would answer a run with `html-comments` on
 /// as if the document had no commented links.
+///
+/// Version 22 records Quarto include paths and same-document fragments.
+/// The assembled documents are derived from the current selection.
 #[cfg(feature = "postcard")]
-const CACHE_FORMAT_VERSION: u32 = 21;
+const CACHE_FORMAT_VERSION: u32 = 22;
 
 /// Cache file name within the version directory
 #[cfg(feature = "postcard")]
@@ -442,6 +461,10 @@ static CACHE_TEMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::Ato
 pub struct WorkspaceIndex {
     /// Map from file path to its extracted data
     files: HashMap<PathBuf, FileIndex>,
+    /// Resolved only after all files are indexed. A new run may have a
+    /// different selection or Quarto project root despite identical sources.
+    #[serde(skip)]
+    quarto_documents: OnceLock<Arc<quarto::IncludeGraph>>,
     /// Reverse dependency graph: target file → files that link to it
     /// Used to efficiently re-lint dependent files when a target changes
     reverse_deps: HashMap<PathBuf, HashSet<PathBuf>>,
@@ -460,6 +483,8 @@ pub struct WorkspaceIndex {
 pub struct FileIndex {
     /// Headings in this file with their anchors
     pub headings: Vec<HeadingIndex>,
+    /// Includes keep their original spelling until the main document is known.
+    pub(crate) quarto: Option<Box<QuartoFile>>,
     /// Cross-file links in this file (for MD051 cross-file validation)
     pub cross_file_links: Vec<CrossFileLinkIndex>,
     /// Root-relative links (leading `/`) in this file. Resolved against the
@@ -841,21 +866,26 @@ impl WorkspaceIndex {
     /// target is looked up as given, then under its workspace key, then under
     /// its canonical path, so each of those runs finds the file it indexed.
     pub fn get_resolved_file(&self, target: &Path) -> Option<&FileIndex> {
+        self.resolved_entry(target).map(|(_, file)| file)
+    }
+
+    fn resolved_entry(&self, target: &Path) -> Option<(&PathBuf, &FileIndex)> {
         let normalized = normalize_relative_path(target);
-        if let Some(index) = self.files.get(&normalized) {
+        if let Some(index) = self.files.get_key_value(&normalized) {
             return Some(index);
         }
-        if let Some(index) = self.files.get(&workspace_key(&normalized)) {
+        if let Some(index) = self.files.get_key_value(&workspace_key(&normalized)) {
             return Some(index);
         }
         // The editor keys files by `canonicalize_for_matching`, which differs
         // from a bare canonical path on Windows (no `\\?\` prefix).
         let canonical = normalized.canonicalize().ok()?;
         let matching = crate::discovery::canonicalize_for_matching(&normalized);
-        [Some(canonical), matching]
-            .into_iter()
-            .flatten()
-            .find_map(|path| self.files.get(&path).or_else(|| self.files.get(&workspace_key(&path))))
+        [Some(canonical), matching].into_iter().flatten().find_map(|path| {
+            self.files
+                .get_key_value(&path)
+                .or_else(|| self.files.get_key_value(&workspace_key(&path)))
+        })
     }
 
     /// The run's supplied document set, if it has one.
@@ -870,6 +900,15 @@ impl WorkspaceIndex {
 
     /// Insert or update a file's index data
     pub fn insert_file(&mut self, path: PathBuf, index: FileIndex) {
+        if let Some(graph) = self.quarto_documents.get()
+            && (graph.has_includes || !index.quarto_includes().is_empty())
+            && self
+                .files
+                .get(&path)
+                .is_none_or(|old| old.quarto_includes() != index.quarto_includes())
+        {
+            self.quarto_documents.take();
+        }
         self.files.insert(path, index);
         self.version = self.version.wrapping_add(1);
     }
@@ -881,6 +920,9 @@ impl WorkspaceIndex {
 
         let result = self.files.remove(path);
         if result.is_some() {
+            if self.quarto_documents.get().is_some_and(|graph| graph.has_includes) {
+                self.quarto_documents.take();
+            }
             self.version = self.version.wrapping_add(1);
         }
         result
@@ -934,6 +976,7 @@ impl WorkspaceIndex {
     /// Clear the entire index
     pub fn clear(&mut self) {
         self.files.clear();
+        self.quarto_documents.take();
         self.reverse_deps.clear();
         self.version = self.version.wrapping_add(1);
     }
@@ -955,18 +998,15 @@ impl WorkspaceIndex {
             self.reverse_deps.entry(target).or_default().insert(path.to_path_buf());
         }
 
-        self.files.insert(path.to_path_buf(), index);
-        self.version = self.version.wrapping_add(1);
+        self.insert_file(path.to_path_buf(), index);
     }
 
-    /// Get files that depend on (link to) the given file
-    ///
-    /// Returns a list of file paths that contain links targeting this file.
-    /// Used to re-lint dependent files when a target file changes.
+    /// Files linking here, and other sources in each Quarto document this
+    /// file contributes to. An anchor change can affect any of those sources.
     pub fn get_dependents(&self, path: &Path) -> Vec<PathBuf> {
-        self.reverse_deps
-            .get(path)
-            .map_or_default(|set| set.iter().cloned().collect())
+        let mut dependents = self.reverse_deps.get(path).cloned().unwrap_or_default();
+        dependents.extend(self.quarto_peers(path).map(Path::to_owned));
+        dependents.into_iter().collect()
     }
 
     /// Check if a file needs re-indexing based on its content hash
@@ -1211,6 +1251,7 @@ impl FileIndex {
         // look like no change and leave a stale diagnostic on screen.
         let Self {
             headings,
+            quarto,
             cross_file_links,
             root_relative_links,
             md057_link_targets,
@@ -1230,6 +1271,7 @@ impl FileIndex {
         } = self;
 
         headings != &other.headings
+            || quarto != &other.quarto
             || cross_file_links != &other.cross_file_links
             || root_relative_links != &other.root_relative_links
             || md057_link_targets != &other.md057_link_targets
@@ -1298,19 +1340,7 @@ impl FileIndex {
     /// generated heading slugs, custom heading IDs, HTML anchors, and
     /// attribute anchors.
     pub fn has_anchor_with_case(&self, anchor: &str, ignore_case: bool) -> bool {
-        if self.lookup_anchor(anchor, ignore_case) {
-            return true;
-        }
-
-        // Slow path: if anchor contains percent-encoding, try decoded version
-        if anchor.contains('%') {
-            let decoded = url_decode(anchor);
-            if decoded != anchor {
-                return self.lookup_anchor(&decoded, ignore_case);
-            }
-        }
-
-        false
+        fragment_matches(anchor, |candidate| self.lookup_anchor(candidate, ignore_case))
     }
 
     /// Every anchor name [`Self::has_anchor_with_case`] can match: heading
@@ -2176,7 +2206,7 @@ mod tests {
         // Version 16 still contains the removed reference bookkeeping fields.
         // Use a valid payload so decoding alone cannot mask a reused version.
         let cache_file = temp_dir.join("workspace_index.bin");
-        for version in [16u32, 20, 999] {
+        for version in [16u32, 20, 21, 999] {
             WorkspaceIndex::new().save_to_cache(&temp_dir).unwrap();
             let mut data = fs::read(&cache_file).unwrap();
             data[4..8].copy_from_slice(&version.to_le_bytes());

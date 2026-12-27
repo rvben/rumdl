@@ -6,7 +6,7 @@ use crate::utils::anchor_styles::AnchorStyle;
 use crate::utils::anchor_suggestions::AnchorSuggester;
 use crate::utils::frontmatter_values;
 use crate::utils::range_utils::byte_to_char_count;
-use crate::workspace_index::{CrossFileLinkIndex, FileIndex, HeadingIndex, LinkOrigin};
+use crate::workspace_index::{CrossFileLinkIndex, FileIndex, HeadingIndex, LinkOrigin, QuartoFile};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::cell::OnceCell;
@@ -347,6 +347,16 @@ impl MD051LinkFragments {
         (!fragment.is_empty()).then_some(fragment)
     }
 
+    /// Associate a local finding with its fragment without encoding the
+    /// fragment in a file link or relying on the spelling of the message.
+    fn index_local_fragment(index: &mut FileIndex, url: &str, position: impl FnOnce() -> (usize, usize)) {
+        if let Some(quarto) = &mut index.quarto
+            && let Some(fragment) = Self::same_document_fragment(url)
+        {
+            quarto.fragments.insert(position(), fragment.to_owned());
+        }
+    }
+
     /// Whether this document has frontmatter the rule is configured to check.
     ///
     /// Gates the body-link early exits, which would otherwise skip a document
@@ -435,14 +445,7 @@ impl MD051LinkFragments {
             }
         };
 
-        if names_anchor(fragment) {
-            return true;
-        }
-        if fragment.contains('%') {
-            let decoded = crate::workspace_index::url_decode(fragment);
-            return decoded != fragment && names_anchor(&decoded);
-        }
-        false
+        crate::workspace_index::fragment_matches(fragment, names_anchor)
     }
 
     /// The suggestion text for a same-document fragment that resolved to nothing.
@@ -747,6 +750,16 @@ impl Rule for MD051LinkFragments {
             }
         }
 
+        if ctx.flavor == crate::config::MarkdownFlavor::Quarto {
+            let ignore_case = ctx
+                .inline_config()
+                .get_rule_config(self.name())
+                .and_then(|cfg| cfg.get("ignore-case").or_else(|| cfg.get("ignore_case")))
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(self.config.ignore_case);
+            file_index.quarto = Some(Box::new(QuartoFile::new(ctx, file_index, ignore_case)));
+        }
+
         let mut links = crate::workspace_index::ExtractedCrossFileLinks::default();
         // Extract cross-file links (for validation against other files). Only
         // links the document renders as hyperlinks are recorded: a link written
@@ -766,6 +779,8 @@ impl Rule for MD051LinkFragments {
                     column: link.start_col + 1,
                     origin: LinkOrigin::Body,
                 });
+            } else {
+                Self::index_local_fragment(file_index, &link.url, || (link.line, link.start_col + 1));
             }
         }
 
@@ -777,6 +792,10 @@ impl Rule for MD051LinkFragments {
         for link in ctx.html_comment_link_destinations() {
             let full_url = link.destination.full_url();
             let Some((path_part, fragment)) = Self::cross_file_parts(&full_url) else {
+                Self::index_local_fragment(file_index, &full_url, || {
+                    let (_, line, column) = positions.position(link.full_range.start);
+                    (line, column + 1)
+                });
                 continue;
             };
             if fragment.is_empty() || fragment.contains("{{") || fragment.contains("{%") {
@@ -794,16 +813,20 @@ impl Rule for MD051LinkFragments {
 
         // Reference definitions, used or not, positioned at their destination.
         for definition in ctx.body_reference_definitions() {
+            let at = definition
+                .destination
+                .as_ref()
+                .map_or(definition.start, |range| range.start);
             let Some((path_part, fragment)) = Self::cross_file_parts(definition.url) else {
+                Self::index_local_fragment(file_index, definition.url, || {
+                    let (_, line, column) = positions.position(at);
+                    (line, column + 1)
+                });
                 continue;
             };
             if fragment.is_empty() || fragment.contains("{{") || fragment.contains("{%") {
                 continue;
             }
-            let at = definition
-                .destination
-                .as_ref()
-                .map_or(definition.start, |range| range.start);
             let (_, line, column) = positions.position(at);
             let column = column + 1;
             links.relative.push(CrossFileLinkIndex {
@@ -826,6 +849,9 @@ impl Rule for MD051LinkFragments {
             let value = &line[link.range.clone()];
 
             let Some((path_part, fragment)) = Self::cross_file_parts(value) else {
+                Self::index_local_fragment(file_index, value, || {
+                    (link.line, byte_to_char_count(line, link.range.start))
+                });
                 continue;
             };
 

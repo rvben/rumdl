@@ -154,9 +154,17 @@ impl<'a> DocumentRun<'a> {
     #[cfg(feature = "native")]
     pub(crate) fn analyze_for_actions(
         &self,
-    ) -> Result<(Vec<LintWarning>, Option<crate::lint_context::CodeRanges>), LintError> {
+    ) -> Result<(DocumentAnalysis, Option<crate::lint_context::CodeRanges>), LintError> {
         let (result, _, code) = self.analyze_scanned(None);
-        result.warnings.map(|warnings| (warnings, code))
+        result.warnings.map(|warnings| {
+            (
+                DocumentAnalysis {
+                    warnings,
+                    file_index: result.file_index,
+                },
+                code,
+            )
+        })
     }
 
     /// Analyze and prepare a fix while the first context and rule checks are
