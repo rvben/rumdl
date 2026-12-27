@@ -63,6 +63,7 @@ impl<'a> WarningIdentity<'a> {
 /// Lines are paired by aligning the two documents the way a diff aligns them, so
 /// a line keeps its partner however many lines were inserted or removed above
 /// it. A line the pass rewrote has no partner.
+#[derive(Default)]
 pub(super) struct KeptLines {
     /// Pre-fix line number to post-fix line number, both 1-based, or `None` when
     /// the pass changed nothing and every line is where it was.
@@ -72,7 +73,7 @@ pub(super) struct KeptLines {
 impl KeptLines {
     pub(super) fn between(original_content: &str, fixed_content: &str) -> Self {
         if original_content == fixed_content {
-            return Self { moved: None };
+            return Self::default();
         }
         let old: Vec<&str> = original_content.split_inclusive('\n').collect();
         let new: Vec<&str> = fixed_content.split_inclusive('\n').collect();

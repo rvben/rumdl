@@ -8,7 +8,7 @@ use rumdl_lib::doc_comment_lint::is_rust_source;
 use rumdl_lib::document_run::{DocumentAnalysis, DocumentFormatResult, DocumentRun};
 use rumdl_lib::rule::{CacheDependency, FixCapability, LintWarning, Rule};
 use rumdl_lib::rules::rules_reconfigured_by_document_at_path;
-use rumdl_lib::workspace_index::{FileIndex, WorkspaceIndex};
+use rumdl_lib::workspace_index::{FileIndex, QuartoDocuments, WorkspaceIndex};
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -115,24 +115,45 @@ pub struct QuartoReport {
 }
 
 impl QuartoReport {
+    pub fn edit(&self) -> Option<(&Path, &FileIndex)> {
+        self.other
+            .as_deref()
+            .map(|(analysis, _)| (self.path.as_path(), &analysis.file_index))
+    }
+
     /// A heading fix can change the assembled IDs even if the local MD051
     /// warning survives both parses. Resolve both sides before giving credit.
     pub fn resolve(
         mut self,
         workspace: &WorkspaceIndex,
         file: &FileIndex,
+        edits: Option<&QuartoDocuments>,
         diff: bool,
     ) -> (Vec<LintWarning>, Vec<LintWarning>) {
-        workspace.resolve_quarto_fragments(&self.path, file, &mut self.warnings);
-        let Some(other) = self.other else {
+        // A sibling's edit can resolve a link in an unchanged partial.
+        // Compare the same local findings against both assembled documents.
+        let (source, mut other, lines) = if let Some((analysis, lines)) = self.other.as_deref_mut() {
+            (
+                &analysis.file_index,
+                std::mem::take(&mut analysis.warnings),
+                std::mem::take(lines),
+            )
+        } else if edits.is_some() {
+            (file, self.warnings.clone(), KeptLines::default())
+        } else {
+            workspace.resolve_quarto_fragments(&self.path, file, &mut self.warnings);
             return (self.warnings, Vec::new());
         };
-        let (mut analysis, lines) = *other;
-        workspace.resolve_quarto_fragments(&self.path, &analysis.file_index, &mut analysis.warnings);
-        let (before, after) = if diff {
-            (self.warnings, analysis.warnings)
+        workspace.resolve_quarto_fragments(&self.path, file, &mut self.warnings);
+        if let Some(documents) = edits {
+            documents.resolve_fragments(&self.path, source, &mut other);
         } else {
-            (analysis.warnings, self.warnings)
+            workspace.resolve_quarto_fragments(&self.path, source, &mut other);
+        }
+        let (before, after) = if diff {
+            (self.warnings, other)
+        } else {
+            (other, self.warnings)
         };
         let changes = reconcile_with_lines(&before, &after, &lines);
         let remaining = if diff { changes.unfixed(&before) } else { after };
@@ -436,34 +457,35 @@ fn process_file_with_formatter_inner(
         }
     };
 
-    let pending = workspace.filter(|run| run.quarto_warnings.is_some());
-    let mut before_fix = None;
-    if let Some(run) = pending
-        && !all_warnings.is_empty()
-    {
-        let source = if file_index_reused {
-            run.cached.get_file(Path::new(file_path)).unwrap_or(&file_index)
-        } else {
-            &file_index
-        };
-        if source.flavor == rumdl_config::MarkdownFlavor::Quarto
-            && all_warnings.iter().any(|w| source.is_quarto_fragment(w))
-        {
-            // Keep the whole report in source order for a check. A fixing
-            // pass still needs the other warnings for its reconciliation.
-            let deferred = if fix_mode == crate::FixMode::Check && !diff && write_plan.is_none() {
-                let mut report = std::mem::take(&mut all_warnings);
-                if !output_format.is_batch() {
-                    strip_unavailable_fixes(&mut report);
-                }
-                warnings_for_output(report, output_format, &line_ending_map)
+    let pending = workspace
+        .filter(|run| {
+            run.quarto_warnings.is_some() && (initial_warnings > 0 || diff || fix_mode != crate::FixMode::Check)
+        })
+        .map(|run| {
+            let source = if file_index_reused {
+                run.cached.get_file(Path::new(file_path)).unwrap_or(&file_index)
             } else {
-                let findings: Vec<_> = all_warnings.extract_if(.., |w| source.is_quarto_fragment(w)).collect();
-                before_fix = Some((source, findings.clone()));
-                findings
+                &file_index
             };
-            run.defer(file_path, source, deferred, None);
-        }
+            (run, source)
+        });
+    let mut before_fix = Vec::new();
+    if let Some((run, source)) = pending
+        && all_warnings.iter().any(|w| source.is_quarto_fragment(w))
+    {
+        // Keep the whole report in source order for a check. A fixing
+        // pass still needs the other warnings for its reconciliation.
+        let deferred = if fix_mode == crate::FixMode::Check && !diff && write_plan.is_none() {
+            let mut report = std::mem::take(&mut all_warnings);
+            if !output_format.is_batch() {
+                strip_unavailable_fixes(&mut report);
+            }
+            warnings_for_output(report, output_format, &line_ending_map)
+        } else {
+            before_fix = all_warnings.extract_if(.., |w| source.is_quarto_fragment(w)).collect();
+            before_fix.clone()
+        };
+        run.defer(file_path, source, deferred, None);
     }
     let total_warnings = all_warnings.len();
 
@@ -627,19 +649,41 @@ fn process_file_with_formatter_inner(
         }
     }
 
+    // Formats without a patch list all original findings in source order.
+    // Resolving the edits would split them into fixed and unfixed groups.
+    let quarto_edits = pending.filter(|_| !diff || output_format.carries_diff());
+
     // Unchanged files keep their findings without rerunning external tools.
     let remaining_after_fixes = |original: &str, content: &str, changed: bool, prepared| {
         if !changed {
             return (all_warnings.clone(), None);
         }
-        let mut analysis = relint_fixed_file_content(
-            content,
-            file_path,
-            &rule_sets.document,
-            &filtered_rule_sets,
-            config,
-            prepared,
-        );
+        let mut analysis = if initial_warnings == 0 {
+            // An auxiliary formatter can change a clean file. Only its new
+            // index is needed, without running lint rules or tools again.
+            if !needs_index {
+                return (Vec::new(), None);
+            }
+            DocumentAnalysis {
+                file_index: rumdl_lib::build_file_index_only_for_selection(
+                    content,
+                    &rule_sets.document,
+                    config.get_flavor_for_file(Path::new(file_path)),
+                    Some(PathBuf::from(file_path)),
+                    config,
+                ),
+                warnings: Vec::new(),
+            }
+        } else {
+            relint_fixed_file_content(
+                content,
+                file_path,
+                &rule_sets.document,
+                &filtered_rule_sets,
+                config,
+                prepared,
+            )
+        };
         // MD074 reports once per project. Rechecking a page cannot repair
         // its navigation. A newly exposed conflict excludes all other rules.
         if analysis.file_index.flavor == rumdl_config::MarkdownFlavor::MkDocs
@@ -658,34 +702,30 @@ fn process_file_with_formatter_inner(
                     .cloned(),
             );
         }
-        // A preview reports the original positions. A write needs the
-        // fragments at their positions after applying the fixes.
-        if let Some(run) = pending
-            && analysis.file_index.flavor == rumdl_config::MarkdownFlavor::Quarto
-            && (!diff || before_fix.is_some())
-        {
+        // Keep both sides of every edit that can change the assembled IDs,
+        // including files with no links of their own. Match the primary
+        // report to the version that will be on disk.
+        if let Some((run, source)) = quarto_edits {
             let findings: Vec<_> = analysis
                 .warnings
                 .extract_if(.., |w| analysis.file_index.is_quarto_fragment(w))
                 .collect();
-            if let Some((source, previous)) = before_fix {
-                let (index, report, other, warnings) = if diff {
-                    (source, previous, &analysis.file_index, findings)
+            if !before_fix.is_empty() || !findings.is_empty() || source.quarto_inputs_changed(&analysis.file_index) {
+                let lines = if before_fix.is_empty() || findings.is_empty() {
+                    KeptLines::default()
                 } else {
-                    (&analysis.file_index, findings, source, previous)
+                    KeptLines::between(original, content)
+                };
+                let (index, report, other, warnings) = if diff {
+                    (source, before_fix, &analysis.file_index, findings)
+                } else {
+                    (&analysis.file_index, findings, source, before_fix)
                 };
                 let other = DocumentAnalysis {
                     file_index: other.clone(),
                     warnings,
                 };
-                run.defer(
-                    file_path,
-                    index,
-                    report,
-                    Some(Box::new((other, KeptLines::between(original, content)))),
-                );
-            } else {
-                run.defer(file_path, &analysis.file_index, findings, None);
+                run.defer(file_path, index, report, Some(Box::new((other, lines))));
             }
         }
         (analysis.warnings, Some(analysis.file_index))
@@ -737,7 +777,7 @@ fn process_file_with_formatter_inner(
         // Which findings the diff resolves, read from the document it produces:
         // a rule can fix without attaching a fix to its finding, and one
         // configured as unfixable attaches a fix the run never applies.
-        let reconciliation = (total_warnings > 0).then(|| {
+        let reconciliation = (total_warnings > 0 || (content_changed && quarto_edits.is_some())).then(|| {
             let (remaining_warnings, _) =
                 remaining_after_fixes(&original_content, &content, content_changed, prepared_analysis.take());
             reconcile_fixed_warnings(&all_warnings, &remaining_warnings, &original_content, &content)
@@ -888,22 +928,8 @@ fn process_file_with_formatter_inner(
 
         // A block formatter may have moved the only warning, even when it
         // was deferred. Its location must agree with the rewritten index.
-        let (remaining_warnings, fixed_index) = if initial_warnings > 0 {
-            remaining_after_fixes(&original_content, &content, content_changed, prepared_analysis.take())
-        } else {
-            // Auxiliary formatters can change a clean document. Index its new
-            // positions without running any lint rules or external tools again.
-            let index = (content_changed && needs_index).then(|| {
-                rumdl_lib::build_file_index_only_for_selection(
-                    &content,
-                    &rule_sets.document,
-                    config.get_flavor_for_file(Path::new(file_path)),
-                    Some(PathBuf::from(file_path)),
-                    config,
-                )
-            });
-            (Vec::new(), index)
-        };
+        let (remaining_warnings, fixed_index) =
+            remaining_after_fixes(&original_content, &content, content_changed, prepared_analysis.take());
 
         // Until preflight commits a write, the original index (possibly in
         // the workspace cache) still describes the file on disk.

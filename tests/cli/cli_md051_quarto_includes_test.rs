@@ -141,9 +141,28 @@ fn quarto_format_preview_keeps_fragment_diagnostics_out_of_the_patch() {
 fn quarto_fix_reports_only_real_missing_fragments_at_their_final_positions() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();
-    fs::write(dir.join("main.qmd"), "# Title\n\n{{< include _part.qmd >}}\n").unwrap();
-    fs::write(dir.join("_part.qmd"), "# Part\n\n\n[Ok](#title) [Bad](#absent)\n").unwrap();
-    let report = check(dir, &["--fix", "--preflight", "--enable", "MD012,MD051", "."], 1);
+    fs::write(dir.join(".rumdl.toml"), "[MD036]\nfix = true\n").unwrap();
+    fs::write(
+        dir.join("main.qmd"),
+        "# Title\n\n{{< include _part.qmd >}}\n\n{{< include _headings.md >}}\n",
+    )
+    .unwrap();
+    fs::write(dir.join("_headings.md"), "# Heading\n\n**Results**\n").unwrap();
+    fs::write(
+        dir.join("_part.qmd"),
+        "# Part\n\n\n[Ok](#title) [Bad](#absent) [New](#results)\n",
+    )
+    .unwrap();
+
+    let rules = "MD012,MD036,MD051";
+    let preview = check(dir, &["--diff", "--enable", rules, "."], 1);
+    assert_eq!(preview.matches("[MD051]").count(), 1, "{preview}");
+    assert!(
+        preview.contains("_part.qmd:4:14: [MD051] Link anchor '#absent'"),
+        "{preview}"
+    );
+
+    let report = check(dir, &["--fix", "--preflight", "--enable", rules, "."], 1);
     assert_eq!(report.matches("[MD051]").count(), 1, "{report}");
     assert!(
         report.contains("_part.qmd:3:14: [MD051] Link anchor '#absent'"),
@@ -223,4 +242,47 @@ fn quarto_duplicate_heading_created_by_a_fix_is_credited_in_the_assembled_docume
     );
     let report = check(dir, &["--fix", "--enable", "MD036,MD051", "."], 0);
     assert!(report.contains("[MD051]") && report.contains("Fixed: 2/2"), "{report}");
+}
+
+#[test]
+fn quarto_preview_resolves_links_in_an_unchanged_partial_against_all_heading_fixes() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    fs::write(dir.join(".rumdl.toml"), "[MD036]\nfix = true\n").unwrap();
+    fs::write(
+        dir.join("slides.qmd"),
+        "# Slides\n\n{{< include _a.qmd >}}\n\n{{< include _b.qmd >}}\n\n{{< include _links.qmd >}}\n",
+    )
+    .unwrap();
+    let first = "# A\n\n**Results**\n";
+    fs::write(dir.join("_a.qmd"), first).unwrap();
+    fs::write(dir.join("_b.qmd"), "# B\n\n**Results**\n").unwrap();
+    fs::write(
+        dir.join("_links.qmd"),
+        "[Missing](#absent) [First](#results) [Second](#results-1)\n",
+    )
+    .unwrap();
+
+    let preview = check(dir, &["--diff", "--enable", "MD036,MD051", "."], 1);
+    assert_eq!(preview.matches("+## Results").count(), 2, "{preview}");
+    assert_eq!(preview.matches("[MD051]").count(), 1, "{preview}");
+    assert!(preview.contains("Link anchor '#absent'"), "{preview}");
+    for format in ["json", "json-lines"] {
+        let findings = check(
+            dir,
+            &["--diff", "--output-format", format, "--enable", "MD036,MD051", "."],
+            1,
+        );
+        assert!(
+            findings.find("'#absent'").unwrap() < findings.find("'#results'").unwrap(),
+            "{findings}"
+        );
+    }
+    assert_eq!(fs::read_to_string(dir.join("_a.qmd")).unwrap(), first);
+
+    let report = check(dir, &["--fix", "--enable", "MD036,MD051", "."], 1);
+    assert!(report.contains("Fixed: 4/5"), "{report}");
+    let remaining = check(dir, &["--enable", "MD036,MD051", "."], 1);
+    assert_eq!(remaining.matches("[MD051]").count(), 1, "{remaining}");
+    assert!(remaining.contains("Link anchor '#absent'"), "{remaining}");
 }

@@ -161,7 +161,7 @@ struct Document {
 /// Store each document once, with a membership list for each source. Joining
 /// connected components would leak anchors between two mains sharing a partial.
 #[derive(Debug, Default, Clone)]
-pub(super) struct IncludeGraph {
+pub struct QuartoDocuments {
     // A graph with unresolved includes is also empty, but adding a file
     // can give those includes a target.
     pub(super) has_includes: bool,
@@ -169,12 +169,9 @@ pub(super) struct IncludeGraph {
     mains: HashMap<PathBuf, Vec<PathBuf>>,
 }
 
-impl IncludeGraph {
-    fn build<'a>(index: &'a WorkspaceIndex, replacement: Option<(&Path, &'a FileIndex)>) -> Self {
-        let file_at = |path: &Path| match replacement {
-            Some((changed, file)) if changed == path => file,
-            _ => &index.files[path],
-        };
+impl QuartoDocuments {
+    fn build(index: &WorkspaceIndex, edits: &HashMap<&Path, &FileIndex>) -> Self {
+        let file_at = |path: &Path| edits.get(path).copied().unwrap_or_else(|| &index.files[path]);
         let mut sources: BTreeSet<_> = index
             .files()
             .filter_map(|(path, _)| (!file_at(path).quarto_includes().is_empty()).then_some(path))
@@ -281,6 +278,24 @@ impl IncludeGraph {
             .map(|main| &self.documents[main])
     }
 
+    /// The local check has already applied exemptions, inline directives and
+    /// severity. Use the indexed positions rather than the diagnostic text.
+    pub fn resolve_fragments(&self, path: &Path, source: &FileIndex, warnings: &mut Vec<LintWarning>) {
+        let Some(quarto) = &source.quarto else { return };
+        warnings.retain(|warning| {
+            if warning.rule_name.as_deref() != Some("MD051") {
+                return true;
+            }
+            let Some(fragment) = quarto.fragments.get(&(warning.line, warning.column)) else {
+                return true;
+            };
+            !super::fragment_matches(fragment, |candidate| {
+                self.documents_for(path)
+                    .any(|doc| doc.ids.matches(candidate, quarto.ignore_case))
+            })
+        });
+    }
+
     pub(super) fn peers<'a>(&'a self, path: &'a Path) -> impl Iterator<Item = &'a Path> {
         self.documents_for(path)
             .flat_map(|doc| doc.members.iter().map(PathBuf::as_path))
@@ -317,7 +332,8 @@ impl FileIndex {
             .map_or(&self.attribute_anchors_exact, |q| &q.attributes)
     }
 
-    pub(super) fn quarto_inputs_changed(&self, other: &Self) -> bool {
+    /// Whether another member of an assembled document could gain or lose an anchor.
+    pub fn quarto_inputs_changed(&self, other: &Self) -> bool {
         if self.html_anchors_exact != other.html_anchors_exact || self.quarto_attributes() != other.quarto_attributes()
         {
             return true;
@@ -335,9 +351,9 @@ impl FileIndex {
 }
 
 impl WorkspaceIndex {
-    fn quarto_graph(&self) -> &Arc<IncludeGraph> {
+    fn quarto_graph(&self) -> &Arc<QuartoDocuments> {
         self.quarto_documents
-            .get_or_init(|| Arc::new(IncludeGraph::build(self, None)))
+            .get_or_init(|| Arc::new(QuartoDocuments::build(self, &HashMap::new())))
     }
 
     pub(super) fn quarto_peers<'a>(&'a self, path: &'a Path) -> impl Iterator<Item = &'a Path> {
@@ -371,38 +387,31 @@ impl WorkspaceIndex {
         affected
     }
 
-    /// The local check has already applied exemptions, inline directives and
-    /// severity. Resolve only its fragment findings, using the indexed source
-    /// positions rather than interpreting the diagnostic text.
-    pub fn resolve_quarto_fragments(&self, path: &Path, source: &FileIndex, warnings: &mut Vec<LintWarning>) {
-        let Some(quarto) = &source.quarto else { return };
-        // An unsaved edit or the other side of a fix can have different
-        // headings and includes. Resolve that snapshot without overwriting
-        // the shared index or cloning its files.
-        let graph = std::cell::LazyCell::new(|| {
-            if self
-                .files
-                .get(path)
-                .is_some_and(|file| !std::ptr::eq(file, source) && file.quarto_inputs_changed(source))
-            {
-                Arc::new(IncludeGraph::build(self, Some((path, source))))
-            } else {
-                Arc::clone(self.quarto_graph())
-            }
-        });
-        warnings.retain(|warning| {
-            if warning.rule_name.as_deref() != Some("MD051") {
-                return true;
-            }
-            let Some(fragment) = quarto.fragments.get(&(warning.line, warning.column)) else {
-                return true;
-            };
-            !super::fragment_matches(fragment, |candidate| {
-                graph
-                    .documents_for(path)
-                    .any(|doc| doc.ids.matches(candidate, quarto.ignore_case))
+    /// Build the other side of a fix pass once for all its files. The on-disk
+    /// index stays intact. Edits to prose alone can reuse its graph.
+    pub fn quarto_documents_with_edits<'a>(
+        &self,
+        edits: impl IntoIterator<Item = (&'a Path, &'a FileIndex)>,
+    ) -> Option<QuartoDocuments> {
+        let edits: HashMap<_, _> = edits
+            .into_iter()
+            .filter(|&(path, source)| {
+                self.files
+                    .get(path)
+                    .is_some_and(|file| !std::ptr::eq(file, source) && file.quarto_inputs_changed(source))
             })
-        });
+            .collect();
+        (!edits.is_empty()).then(|| QuartoDocuments::build(self, &edits))
+    }
+
+    /// A single unsaved editor buffer can supply a different set of anchors.
+    pub fn resolve_quarto_fragments(&self, path: &Path, source: &FileIndex, warnings: &mut Vec<LintWarning>) {
+        if warnings.iter().any(|w| source.is_quarto_fragment(w)) {
+            self.quarto_documents_with_edits([(path, source)])
+                .as_ref()
+                .unwrap_or_else(|| self.quarto_graph())
+                .resolve_fragments(path, source, warnings);
+        }
     }
 }
 

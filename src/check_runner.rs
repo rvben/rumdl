@@ -578,9 +578,19 @@ pub fn perform_check_run(ctx: &CheckRunContext<'_>) -> CheckRunOutcome {
     // their existing FileIndex when the content hash still matches.
     let workspace = needs_cross_file.then(|| {
         let loaded = index_load.and_then(|load| load.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)));
+        // A plain Markdown file can supply headings to a Quarto document.
+        // Keep its edits only when the batch can contain such a document.
+        let fixing = args.diff || args.fix_mode != crate::FixMode::Check;
+        let track_quarto = file_paths.len() > 1
+            && (!fixing
+                || config_groups.iter().any(|group| {
+                    group.files.iter().any(|path| {
+                        group.config.get_flavor_for_file(Path::new(path)) == rumdl_config::MarkdownFlavor::Quarto
+                    })
+                }));
         crate::file_processor::WorkspaceRun {
             cached: loaded.unwrap_or_default(),
-            quarto_warnings: (file_paths.len() > 1).then(Default::default),
+            quarto_warnings: track_quarto.then(Default::default),
         }
     });
 
@@ -1117,6 +1127,11 @@ pub fn perform_check_run(ctx: &CheckRunContext<'_>) -> CheckRunOutcome {
             .map(|report| (report.path.clone(), report))
             .collect();
 
+        // A preview compares disk with the whole patch. A write compares
+        // the files that landed with their original versions.
+        let quarto_edits =
+            workspace_index.quarto_documents_with_edits(quarto_warnings.values().filter_map(|report| report.edit()));
+
         // Run cross-file checks using per-file config group rules
         let formatter = output_format.create_formatter();
         rumdl_lib::time_section!("workspace: run cross-file checks", {
@@ -1152,7 +1167,8 @@ pub fn perform_check_run(ctx: &CheckRunContext<'_>) -> CheckRunOutcome {
                 let mut cross_file_warnings = result.unwrap_or_default();
                 let mut stream_from = 0;
                 if let Some(report) = quarto_warnings.remove(file_path) {
-                    let (mut local, mut fixed) = report.resolve(&workspace_index, file_index, args.diff);
+                    let (mut local, mut fixed) =
+                        report.resolve(&workspace_index, file_index, quarto_edits.as_ref(), args.diff);
                     if !fixed.is_empty() {
                         summary_issues_fixed += fixed.len();
                         if args.diff {

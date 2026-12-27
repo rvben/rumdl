@@ -25,6 +25,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, OnceLock};
 
 mod quarto;
+pub use quarto::QuartoDocuments;
 pub(crate) use quarto::QuartoFile;
 
 use crate::lint_context::{LintContext, SourcePositions};
@@ -467,7 +468,7 @@ pub struct WorkspaceIndex {
     /// Resolved only after all files are indexed. A new run may have a
     /// different selection or Quarto project root despite identical sources.
     #[serde(skip)]
-    quarto_documents: OnceLock<Arc<quarto::IncludeGraph>>,
+    quarto_documents: OnceLock<Arc<QuartoDocuments>>,
     /// Reverse dependency graph: target file → files that link to it
     /// Used to efficiently re-lint dependent files when a target changes
     reverse_deps: HashMap<PathBuf, HashSet<PathBuf>>,
