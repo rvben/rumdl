@@ -64,6 +64,22 @@ pub struct MD072FrontmatterKeySort {
     config: MD072Config,
 }
 
+#[derive(Clone, Copy)]
+struct TomlKeySpan {
+    line: usize,
+    column: usize,
+    end_column: usize,
+}
+
+/// Root assignments in source order. The exclusive end leaves a separator
+/// before the first table with that table, even after sorting.
+struct TomlKeys {
+    assignments: Vec<(TomlKeySpan, String)>,
+    has_comments: bool,
+    end: usize,
+    present: Vec<String>,
+}
+
 impl MD072FrontmatterKeySort {
     pub fn new() -> Self {
         Self::default()
@@ -112,44 +128,70 @@ impl MD072FrontmatterKeySort {
         keys
     }
 
-    /// Extract top-level keys from TOML frontmatter
-    fn extract_toml_keys(frontmatter_lines: &[&str]) -> Vec<(usize, String)> {
-        let mut keys = Vec::new();
-
-        for (idx, line) in frontmatter_lines.iter().enumerate() {
-            let trimmed = line.trim();
-            // Skip comments and empty lines
-            if trimmed.is_empty() || trimmed.starts_with('#') {
-                continue;
-            }
-            // Stop at table headers like [section] - everything after is nested
-            if trimmed.starts_with('[') {
-                break;
-            }
-            // Top-level keys have no leading whitespace and contain =
-            // (searched outside a leading quoted key, which may itself
-            // contain one, e.g. "a=b").
-            if !line.starts_with(' ')
-                && !line.starts_with('\t')
-                && let Some(eq_pos) = FrontMatterUtils::separator_pos_outside_quoted_key(line, '=')
-            {
-                let raw = line[..eq_pos].trim();
-                if !raw.is_empty() {
-                    // Compare by the key's content, not the surrounding quote
-                    // characters: a TOML basic (`"key"`) or literal (`'key'`)
-                    // quoted key must sort and match like its bare form ('"'
-                    // is ASCII 34 and would sort before any unquoted key).
-                    let key = raw
-                        .strip_prefix('"')
-                        .and_then(|k| k.strip_suffix('"'))
-                        .or_else(|| raw.strip_prefix('\'').and_then(|k| k.strip_suffix('\'')))
-                        .unwrap_or(raw);
-                    keys.push((idx, key.to_string()));
+    /// A Markdown heading in a multiline TOML string can look like a
+    /// standalone comment, even inside a table or nested array.
+    fn toml_has_comments(lines: &[&str], root: &toml_edit::Table, newlines: &[usize]) -> bool {
+        use toml_edit::visit::Visit;
+        if !Self::has_comments(lines) {
+            return false;
+        }
+        struct Comments<'a> {
+            newlines: &'a [usize],
+            lines: Vec<bool>,
+        }
+        impl Visit<'_> for Comments<'_> {
+            fn visit_string(&mut self, value: &toml_edit::Formatted<String>) {
+                if let Some(span) = value.span() {
+                    let start = self.newlines.partition_point(|&offset| offset < span.start);
+                    let end = self.newlines.partition_point(|&offset| offset < span.end);
+                    self.lines[start..=end].fill(false);
                 }
             }
         }
+        let mut comments = Comments {
+            newlines,
+            lines: lines.iter().map(|line| line.trim_start().starts_with('#')).collect(),
+        };
+        comments.visit_table(root);
+        comments.lines.contains(&true)
+    }
 
-        keys
+    /// Only parsed assignment spans distinguish a table header from a line
+    /// starting with `[` inside an array or a multiline string.
+    fn extract_toml_keys(lines: &[&str]) -> Option<TomlKeys> {
+        let source = lines.join("\n");
+        let doc = toml_edit::Document::parse(&source).ok()?;
+        let root = doc.as_table();
+        let newlines: Vec<_> = memchr::memchr_iter(b'\n', source.as_bytes()).collect();
+        let line_of = |offset| newlines.partition_point(|&newline| newline < offset);
+        let mut assignments = Vec::new();
+        let mut end = 0;
+        // get_values flattens dotted assignments but groups them by their
+        // root. A value's span belongs to exactly one physical assignment.
+        for (path, value) in root.get_values() {
+            let span = value.span()?;
+            // Sort only the root component. Stable sorting keeps dotted
+            // members under one root in their original order.
+            let line = line_of(span.start);
+            let line_start = if line == 0 { 0 } else { newlines[line - 1] + 1 };
+            let raw = source.get(line_start..path.last()?.span()?.end)?;
+            let location = TomlKeySpan {
+                line,
+                column: raw.len() - raw.trim_start().len() + 1,
+                end_column: raw.chars().count() + 1,
+            };
+            assignments.push((location, path.first()?.get().to_owned()));
+            end = end.max(line_of(span.end) + 1);
+        }
+        assignments.sort_unstable_by_key(|(key, _)| key.line);
+        // Tables count for required keys even though sorting stops before them.
+        let present = root.iter().map(|(key, _)| key.to_owned()).collect();
+        Some(TomlKeys {
+            has_comments: Self::toml_has_comments(lines, root, &newlines),
+            assignments,
+            end,
+            present,
+        })
     }
 
     /// Extract top-level keys from JSON frontmatter in order of appearance
@@ -232,10 +274,10 @@ impl MD072FrontmatterKeySort {
 
     /// Find the first pair of indexed keys that are out of order
     /// Returns (out_of_place_key, should_come_after_key)
-    fn find_first_unsorted_indexed_pair<'a>(
-        keys: &'a [(usize, String)],
+    fn find_first_unsorted_indexed_pair<'a, Location: Copy>(
+        keys: &'a [(Location, String)],
         key_order: Option<&[String]>,
-    ) -> Option<(usize, &'a str, &'a str)> {
+    ) -> Option<(Location, &'a str, &'a str)> {
         for i in 1..keys.len() {
             let pos_curr = Self::key_sort_position(&keys[i].1, key_order);
             let pos_prev = Self::key_sort_position(&keys[i - 1].1, key_order);
@@ -257,63 +299,12 @@ impl MD072FrontmatterKeySort {
     }
 
     /// Sort keys according to key_order, with alphabetical fallback for unlisted keys
-    fn sort_keys_by_order(keys: &mut [(String, Vec<&str>)], key_order: Option<&[String]>) {
+    fn sort_keys_by_order<T>(keys: &mut [(String, T)], key_order: Option<&[String]>) {
         keys.sort_by(|a, b| {
             let pos_a = Self::key_sort_position(&a.0, key_order);
             let pos_b = Self::key_sort_position(&b.0, key_order);
             pos_a.cmp(&pos_b)
         });
-    }
-
-    /// Every top-level key the TOML frontmatter defines, for the presence
-    /// check. Broader than `extract_toml_keys` (which is scoped to what the
-    /// sort check orders): dotted assignments count by their root
-    /// (`params.seo = true` defines `params`), and table headers count too
-    /// (`[taxonomies]`, `[[authors]]`, `[params.seo] # comment`). Assignments
-    /// after the first table header are nested inside that table, not
-    /// top-level.
-    fn extract_toml_presence_keys(frontmatter_lines: &[&str]) -> Vec<String> {
-        let mut keys = Vec::new();
-        let mut in_tables = false;
-
-        for line in frontmatter_lines {
-            let trimmed = line.trim();
-            if trimmed.is_empty() || trimmed.starts_with('#') {
-                continue;
-            }
-            if trimmed.starts_with('[') {
-                in_tables = true;
-                // Take the bracketed expression only: a header may carry an
-                // inline comment after the closing bracket.
-                let inner = trimmed
-                    .strip_prefix("[[")
-                    .and_then(|s| s.split_once("]]").map(|(inner, _)| inner))
-                    .or_else(|| {
-                        trimmed
-                            .strip_prefix('[')
-                            .and_then(|s| s.split_once(']').map(|(inner, _)| inner))
-                    });
-                if let Some(inner) = inner {
-                    let key = FrontMatterUtils::toml_root_key(inner.trim());
-                    if !key.is_empty() {
-                        keys.push(key.to_string());
-                    }
-                }
-                continue;
-            }
-            if !in_tables
-                && !line.starts_with(' ')
-                && !line.starts_with('\t')
-                && let Some(eq_pos) = FrontMatterUtils::separator_pos_outside_quoted_key(line, '=')
-            {
-                let key = FrontMatterUtils::toml_root_key(line[..eq_pos].trim());
-                if !key.is_empty() {
-                    keys.push(key.to_string());
-                }
-            }
-        }
-
-        keys
     }
 
     /// Parse the JSON frontmatter and return its top-level keys, in no
@@ -453,33 +444,31 @@ impl Rule for MD072FrontmatterKeySort {
             }
             FrontMatterType::Toml => {
                 let frontmatter_lines = FrontMatterUtils::extract_front_matter(content);
-                let keys = Self::extract_toml_keys(&frontmatter_lines);
-
-                // Presence uses a broader extraction than the sort check:
-                // table headers and the roots of dotted assignments define
-                // top-level keys too.
-                let key_names = Self::extract_toml_presence_keys(&frontmatter_lines);
-                warnings.extend(self.missing_required_key_warnings(&key_names, "TOML", 3, ctx.front_matter_end_line()));
-
-                if frontmatter_lines.is_empty() {
+                let Some(keys) = Self::extract_toml_keys(&frontmatter_lines) else {
                     return Ok(warnings);
-                }
+                };
+                warnings.extend(self.missing_required_key_warnings(
+                    &keys.present,
+                    "TOML",
+                    3,
+                    ctx.front_matter_end_line(),
+                ));
 
                 let key_order = self.config.key_order.as_deref();
-                let Some((key_idx, out_of_place, should_come_after)) =
-                    Self::find_first_unsorted_indexed_pair(&keys, key_order)
+                let Some((location, out_of_place, should_come_after)) =
+                    Self::find_first_unsorted_indexed_pair(&keys.assignments, key_order)
                 else {
                     return Ok(warnings);
                 };
-                let key_line = key_idx + 2;
+                let key_line = location.line + 2;
 
-                let has_comments = Self::has_comments(&frontmatter_lines);
+                let has_comments = keys.has_comments;
 
                 let fix = if has_comments {
                     None
                 } else {
                     // Compute the actual fix: full content replacement
-                    let fixed_content = self.fix_toml(content, ctx.front_matter_end_line());
+                    let fixed_content = self.fix_toml(ctx, &keys);
                     if fixed_content != content {
                         Some(Fix::new(0..content.len(), fixed_content))
                     } else {
@@ -497,23 +486,13 @@ impl Rule for MD072FrontmatterKeySort {
                     )
                 };
 
-                // out_of_place has surrounding quotes stripped for sorting, so
-                // span the raw key (quotes included) as it appears on the line.
-                let end_column = frontmatter_lines
-                    .get(key_idx)
-                    .and_then(|line| {
-                        FrontMatterUtils::separator_pos_outside_quoted_key(line, '=')
-                            .map(|pos| line[..pos].trim().chars().count() + 1)
-                    })
-                    .unwrap_or(out_of_place.chars().count() + 1);
-
                 warnings.push(LintWarning {
                     rule_name: Some(self.name().to_string()),
                     message,
                     line: key_line,
-                    column: 1,
+                    column: location.column,
                     end_line: key_line,
-                    end_column,
+                    end_column: location.end_column,
                     severity: Severity::Warning,
                     fix,
                 });
@@ -682,61 +661,23 @@ impl MD072FrontmatterKeySort {
         Self::preserve_trailing_newline(content, result)
     }
 
-    fn fix_toml(&self, content: &str, fm_end: usize) -> String {
-        let frontmatter_lines = FrontMatterUtils::extract_front_matter(content);
-        if frontmatter_lines.is_empty() {
-            return content.to_string();
+    fn fix_toml(&self, ctx: &crate::lint_context::LintContext, keys: &TomlKeys) -> String {
+        // Source offsets include the opening fence. Move complete assignments
+        // and leave both fences, the preamble and nested tables untouched.
+        let offset = |line: usize| ctx.lines[line + 1].byte_offset;
+        let mut blocks = Vec::with_capacity(keys.assignments.len());
+        for (i, (location, key)) in keys.assignments.iter().enumerate() {
+            let end = keys.assignments.get(i + 1).map_or(keys.end, |next| next.0.line);
+            blocks.push((key.clone(), &ctx.content[offset(location.line)..offset(end)]));
         }
-
-        // Cannot fix if comments present
-        if Self::has_comments(&frontmatter_lines) {
-            return content.to_string();
+        Self::sort_keys_by_order(&mut blocks, self.config.key_order.as_deref());
+        let mut result = String::with_capacity(ctx.content.len());
+        result.push_str(&ctx.content[..offset(keys.assignments[0].0.line)]);
+        for (_, text) in blocks {
+            result.push_str(text);
         }
-
-        let keys = Self::extract_toml_keys(&frontmatter_lines);
-        let key_order = self.config.key_order.as_deref();
-        if Self::are_indexed_keys_sorted(&keys, key_order) {
-            return content.to_string();
-        }
-
-        // Line-based reordering to preserve original formatting
-        // Each key owns all lines until the next top-level key
-        let mut key_blocks: Vec<(String, Vec<&str>)> = Vec::new();
-
-        for (i, (line_idx, key)) in keys.iter().enumerate() {
-            let start = *line_idx;
-            let end = if i + 1 < keys.len() {
-                keys[i + 1].0
-            } else {
-                frontmatter_lines.len()
-            };
-
-            let block_lines: Vec<&str> = frontmatter_lines[start..end].to_vec();
-            key_blocks.push((key.clone(), block_lines));
-        }
-
-        // Sort by key_order, with alphabetical fallback for unlisted keys
-        Self::sort_keys_by_order(&mut key_blocks, key_order);
-
-        // Reassemble frontmatter
-        let content_lines: Vec<&str> = content.lines().collect();
-
-        let mut result = String::new();
-        result.push_str("+++\n");
-        for (_, lines) in &key_blocks {
-            for line in lines {
-                result.push_str(line);
-                result.push('\n');
-            }
-        }
-        result.push_str("+++");
-
-        if fm_end < content_lines.len() {
-            result.push('\n');
-            result.push_str(&content_lines[fm_end..].join("\n"));
-        }
-
-        Self::preserve_trailing_newline(content, result)
+        result.push_str(&ctx.content[offset(keys.end)..]);
+        result
     }
 
     fn fix_json(&self, content: &str, fm_end: usize) -> String {
@@ -1222,6 +1163,155 @@ mod tests {
         // Message shows first out-of-order pair: 'sort_by' should come before 'title'
         assert!(result[0].message.contains("'sort_by' should come before 'title'"));
         assert!(!result[0].message.contains("we_have_extra"));
+    }
+
+    #[test]
+    fn test_fix_preserves_lines_before_first_key() {
+        // Leading blank lines belong to the preamble, outside the sorted blocks.
+        let rule = create_enabled_rule();
+        let cases = [
+            ("yaml", "---\n\nb: 2\na: 1\n---\n", "---\n\na: 1\nb: 2\n---\n"),
+            ("toml", "+++\n\nb = 2\na = 1\n+++\n", "+++\n\na = 1\nb = 2\n+++\n"),
+        ];
+        for (label, content, expected) in cases {
+            let ctx = LintContext::new(content, MarkdownFlavor::Standard, None);
+            let warnings = rule.check(&ctx).unwrap();
+            assert_eq!(warnings.len(), 1, "{label} must report the unsorted keys");
+
+            let replacement = &warnings[0].fix.as_ref().unwrap().replacement;
+            let fence = &content[..3];
+            assert!(
+                replacement.starts_with(&format!("{fence}\n\n")),
+                "{label} replacement must keep the leading blank line, got {replacement:?}"
+            );
+
+            assert_eq!(rule.fix(&ctx).unwrap(), expected, "{label} fix");
+        }
+    }
+
+    #[test]
+    fn test_toml_fix_keeps_table_headers_in_place() {
+        // Fixing root keys must not place them below a table header, which
+        // would silently turn them into keys of that table.
+        let rule = create_enabled_rule();
+        let content = "+++\ntitle = \"Programming\"\nsort_by = \"weight\"\n\n[extra]\nwe_have_extra = \"variables\"\n+++\n\n# Heading";
+        let ctx = LintContext::new(content, MarkdownFlavor::Standard, None);
+
+        assert_eq!(rule.check(&ctx).unwrap().len(), 1);
+
+        let fixed = rule.fix(&ctx).unwrap();
+        assert_eq!(
+            fixed,
+            "+++\nsort_by = \"weight\"\ntitle = \"Programming\"\n\n[extra]\nwe_have_extra = \"variables\"\n+++\n\n# Heading"
+        );
+
+        let lines: Vec<&str> = fixed.lines().collect();
+        let fm_end = lines.iter().skip(1).position(|l| *l == "+++").unwrap() + 1;
+        let fm_content = lines[1..fm_end].join("\n");
+        let parsed: toml::Value = toml::from_str(&fm_content).unwrap();
+        assert!(parsed.get("title").is_some(), "root `title` was lost: {fm_content}");
+        assert!(
+            parsed.get("extra").and_then(|v| v.get("title")).is_none(),
+            "root `title` moved under [extra]: {fm_content}"
+        );
+    }
+
+    #[test]
+    fn toml_warning_covers_the_indented_source_key() {
+        let rule = create_enabled_rule();
+        for (first, key) in [("A", "a"), ("A", "\"a=b\""), ("a.first", "a . \"β=🦀\"")] {
+            let input = format!("+++\n{first} = 0\nz = 1\n  {key}  =  2\n+++\n");
+            let ctx = LintContext::new(&input, MarkdownFlavor::Standard, None);
+            let warnings = rule.check(&ctx).unwrap();
+            assert_eq!(warnings.len(), 1, "{input}");
+            let w = &warnings[0];
+            assert_eq!(
+                (w.line, w.column, w.end_line, w.end_column),
+                (4, 3, 4, 3 + key.chars().count()),
+                "{key}"
+            );
+        }
+    }
+
+    #[test]
+    fn toml_hash_in_a_multiline_string_is_content() {
+        let rule = create_enabled_rule();
+        let value = "[{ text = \"\"\"\n# Title\n\"\"\" }]";
+        let table = "[post]\nbody = \"\"\"\n  # Heading\n\"\"\"\n";
+        for comment in ["", "  # About a\n"] {
+            let input = format!("+++\nz = 1\n{comment}a = {value}\n{table}+++\n");
+            let ctx = LintContext::new(&input, MarkdownFlavor::Standard, None);
+            let warnings = rule.check(&ctx).unwrap();
+            assert_eq!(warnings.len(), 1);
+            assert_eq!(warnings[0].fix.is_some(), comment.is_empty());
+            let expected = if comment.is_empty() {
+                format!("+++\na = {value}\nz = 1\n{table}+++\n")
+            } else {
+                input.clone()
+            };
+            assert_eq!(rule.fix(&ctx).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn toml_sorts_only_root_keys_and_preserves_nested_order() {
+        let input = "+++\n\"a.b\" = 1\na.z = 2\na.b = 3\n+++\n";
+        let sorted = "+++\na.z = 2\na.b = 3\n\"a.b\" = 1\n+++\n";
+        let ctx = LintContext::new(input, MarkdownFlavor::Standard, None);
+        let rule = create_enabled_rule();
+        assert_eq!(rule.fix(&ctx).unwrap(), sorted);
+        let ctx = LintContext::new(sorted, MarkdownFlavor::Standard, None);
+        assert!(rule.check(&ctx).unwrap().is_empty());
+        assert_eq!(create_rule_with_key_order(vec!["a.b", "a"]).fix(&ctx).unwrap(), input);
+    }
+
+    #[test]
+    fn toml_root_keys_keep_complete_multiline_values() {
+        let rule = create_rule_with_required_keys(vec!["title", "description", "authors"]);
+        for value in [
+            "[\n  [1],\n  [2],\n]",
+            "\"\"\"\n[note](https://example.com)\nexcerpt = true\n\"\"\"",
+            "'''\ntext\norigin = here\n'''",
+        ] {
+            let tail = "\n\n[[authors]]\nrole = 'editor'\n";
+            let body = format!("title = 'Post'\ndescription = {value}{tail}");
+            let sorted = format!("description = {value}\ntitle = 'Post'{tail}");
+            for (input, expected) in [(&body, &sorted), (&sorted, &sorted)] {
+                let content = format!("+++\n{input}+++\n\n# Page\n");
+                let ctx = LintContext::new(&content, MarkdownFlavor::Standard, None);
+                let warnings = rule.check(&ctx).unwrap();
+                assert_eq!(warnings.len(), usize::from(input != expected), "{input}");
+                let fixed = rule.fix(&ctx).unwrap();
+                assert_eq!(fixed, format!("+++\n{expected}+++\n\n# Page\n"));
+                let parsed = |text: &str| toml::from_str::<toml::Value>(text).unwrap();
+                assert_eq!(parsed(input), parsed(fixed[4..].split("\n+++").next().unwrap()));
+            }
+        }
+    }
+
+    #[test]
+    fn toml_checks_root_assignments_after_a_multiline_array() {
+        let rule = create_rule_with_required_keys(vec!["z", "a", "extra"]);
+        let content = "+++\nz = [\n  [1],\n]\na = 2\n\n[extra]\nx = 3\n+++\n";
+        let ctx = LintContext::new(content, MarkdownFlavor::Standard, None);
+        let warnings = rule.check(&ctx).unwrap();
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0].line, 5);
+        assert_eq!(
+            rule.fix(&ctx).unwrap(),
+            "+++\na = 2\nz = [\n  [1],\n]\n\n[extra]\nx = 3\n+++\n"
+        );
+    }
+
+    #[test]
+    fn toml_dotted_assignments_keep_their_source_order_until_sorted() {
+        let rule = create_enabled_rule();
+        let content = "+++\nz.a = 1\nb = 2\nz.b = 3\n\n[z.n]\nq = 1\n+++\n";
+        let ctx = LintContext::new(content, MarkdownFlavor::Standard, None);
+        assert_eq!(
+            rule.fix(&ctx).unwrap(),
+            "+++\nb = 2\nz.a = 1\nz.b = 3\n\n[z.n]\nq = 1\n+++\n"
+        );
     }
 
     #[test]
