@@ -1309,6 +1309,7 @@ fn the_spaces_after_a_nested_marker_keep_the_code_below_it() {
     for source in [
         "# T\n\n- -  foo\n\n         code\n",
         "# T\n\n> - -  foo\n>\n>          code\n",
+        "# T\n\n- > 1.  foo\n  >\n  >         code\n",
     ] {
         assert_eq!(stable(source, &[]), source);
     }
