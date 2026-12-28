@@ -42,10 +42,17 @@ fn skeleton(content: &str) -> Vec<String> {
     blocks
 }
 
-fn fmt(content: &str, mode: &str) -> String {
+fn fmt_all(inputs: &[impl AsRef<str>], mode: &str) -> Vec<String> {
     let dir = tempdir().unwrap();
-    let path = dir.path().join("doc.md");
-    fs::write(&path, content).unwrap();
+    let paths: Vec<_> = inputs
+        .iter()
+        .enumerate()
+        .map(|(i, input)| {
+            let path = dir.path().join(format!("doc{i}.md"));
+            fs::write(&path, input.as_ref()).unwrap();
+            path
+        })
+        .collect();
     let output = Command::new(env!("CARGO_BIN_EXE_rumdl"))
         .args([
             "fmt",
@@ -60,11 +67,18 @@ fn fmt(content: &str, mode: &str) -> String {
             "-c",
         ])
         .arg(format!("MD013.reflow-mode=\"{mode}\""))
-        .arg(&path)
+        .args(&paths)
         .output()
         .expect("run rumdl fmt");
     assert!(output.status.success(), "{output:?}");
-    fs::read_to_string(&path).unwrap()
+    paths
+        .into_iter()
+        .map(|path| fs::read_to_string(path).unwrap())
+        .collect()
+}
+
+fn fmt(content: &str, mode: &str) -> String {
+    fmt_all(&[content], mode).pop().unwrap()
 }
 
 const MODES: &[&str] = &["semantic-line-breaks", "sentence-per-line", "sentence-pack", "default"];
@@ -94,31 +108,37 @@ const CONTAINERS: &[(&str, &str)] = &[("> ", "> "), ("> > ", "> > "), ("- > ", "
 
 #[test]
 fn marker_line_stays_apart_from_its_body() {
+    let mut cases = Vec::new();
+    for marker in MARKERS {
+        for (first, rest) in CONTAINERS {
+            // The list-in-quote shape has no marker line of its own.
+            if *first == "> - " {
+                continue;
+            }
+            let input = format!("# T\n\n{first}{marker}\n{rest}Body of the callout.\n{rest}Second line here.\n");
+            cases.push((first, marker, input));
+        }
+    }
+    let inputs: Vec<_> = cases.iter().map(|(_, _, input)| input).collect();
     let mut checked = 0;
     for mode in MODES {
-        for marker in MARKERS {
-            for (first, rest) in CONTAINERS {
-                // The list-in-quote shape has no marker line of its own.
-                if *first == "> - " {
-                    continue;
-                }
-                let input = format!("# T\n\n{first}{marker}\n{rest}Body of the callout.\n{rest}Second line here.\n");
-                let output = fmt(&input, mode);
-                assert!(
-                    output.lines().any(|l| l == format!("{first}{marker}")),
-                    "{mode} {first:?}{marker}: marker line changed\n{output}"
-                );
-                assert_eq!(
-                    skeleton(&input).len(),
-                    skeleton(&output).len(),
-                    "{mode} {marker}\n{output}"
-                );
-                let marker_blocks: Vec<_> = skeleton(&output).into_iter().filter(|b| b.contains("Body")).collect();
-                assert_eq!(marker_blocks.len(), 1, "{mode} {marker}\n{output}");
-                // Idempotent.
-                assert_eq!(fmt(&output, mode), output, "{mode} {marker}: not idempotent");
-                checked += 1;
-            }
+        let fixed = fmt_all(&inputs, mode);
+        let again = fmt_all(&fixed, mode);
+        for (i, (first, marker, input)) in cases.iter().enumerate() {
+            let output = &fixed[i];
+            assert!(
+                output.lines().any(|l| l == format!("{first}{marker}")),
+                "{mode} {first:?}{marker}: marker line changed\n{output}"
+            );
+            let blocks = skeleton(output);
+            assert_eq!(skeleton(input).len(), blocks.len(), "{mode} {marker}\n{output}");
+            assert_eq!(
+                blocks.iter().filter(|b| b.contains("Body")).count(),
+                1,
+                "{mode} {marker}\n{output}"
+            );
+            assert_eq!(&again[i], output, "{mode} {marker}: not idempotent");
+            checked += 1;
         }
     }
     // Positive control: the loop really ran over the full matrix.
@@ -140,6 +160,14 @@ fn the_alert_kind_survives() {
     let output = fmt(input, "semantic-line-breaks");
     assert_eq!(skeleton(input), skeleton(&output));
     assert_eq!(skeleton(&output), vec!["note > Body text.".to_string()]);
+}
+
+#[test]
+fn batch_reflows_plain_text_between_alerts() {
+    let note = "> [!note]\n> Body text.\n";
+    let tip = "> [!tip]\n> A tip.\n";
+    let fixed = fmt_all(&[note, "> note\n> body\n", tip], "semantic-line-breaks");
+    assert_eq!(fixed, [note, "> note body\n", tip]);
 }
 
 #[test]

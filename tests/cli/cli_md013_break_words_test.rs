@@ -92,14 +92,29 @@ impl ReflowCases {
     }
 }
 
-fn run_examples(config: &str, overrides: &[String], examples: &[(String, String)], commands: [&str; 2]) {
+fn write_inputs(dir: &Path, inputs: impl IntoIterator<Item = impl AsRef<str>>) -> Vec<String> {
+    inputs
+        .into_iter()
+        .enumerate()
+        .map(|(i, input)| {
+            let file = format!("doc{i}.md");
+            fs::write(dir.join(&file), input.as_ref()).unwrap();
+            file
+        })
+        .collect()
+}
+
+fn run_examples(
+    config: &str,
+    overrides: &[String],
+    examples: &[(String, String)],
+    commands: [&str; 2],
+) -> (tempfile::TempDir, Vec<String>) {
     assert!(!examples.is_empty());
     let dir = tempfile::tempdir().unwrap();
     fs::write(dir.path().join(".rumdl.toml"), config).unwrap();
-    let files: Vec<_> = (0..examples.len()).map(|i| format!("doc{i}.md")).collect();
-    for (file, (input, _)) in files.iter().zip(examples) {
-        fs::write(dir.path().join(file), input).unwrap();
-    }
+    let files = write_inputs(dir.path(), examples.iter().map(|(input, _)| input));
+    assert_eq!(files.len(), examples.len());
     for command in commands {
         let output = configured_command(command, dir.path(), overrides)
             .args(&files)
@@ -119,6 +134,7 @@ fn run_examples(config: &str, overrides: &[String], examples: &[(String, String)
             assert_eq!(&actual, expected, "{command} {config} {overrides:?} {file}: {input:?}");
         }
     }
+    (dir, files)
 }
 
 #[test]
@@ -431,11 +447,11 @@ fn semantic_reflow_preserves_pandoc_abbreviation_spacing() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("doc.md");
     for flavor in ["pandoc", "quarto"] {
-        fs::write(
-            dir.path().join(".rumdl.toml"),
-            format!("[global]\nflavor = \"{flavor}\"\n\n[MD013]\nreflow = true\nreflow-mode = \"semantic-line-breaks\"\nline-length = 20\n"),
-        )
-        .unwrap();
+        let config = format!(
+            "[global]\nflavor = \"{flavor}\"\n\n[MD013]\nreflow = true\nreflow-mode = \"semantic-line-breaks\"\nline-length = 20\n"
+        );
+        fs::write(dir.path().join(".rumdl.toml"), &config).unwrap();
+        let mut examples = Vec::new();
         for title in ["Dr.", "Prof.", "Mr.", "Jan.", "No."] {
             for gap in [" ", "\n", "\t"] {
                 let input = format!("After many attempts\ntoday, I talked to\n{title}{gap}Smith today.\n");
@@ -444,14 +460,10 @@ fn semantic_reflow_preserves_pandoc_abbreviation_spacing() {
                 } else {
                     format!("After many attempts\ntoday,\nI talked to\n{title} Smith today.\n")
                 };
-                fs::write(&path, input).unwrap();
-                let fmt = run("fmt", dir.path());
-                assert!(fmt.status.success(), "{flavor}: {fmt:?}");
-                assert_eq!(fs::read_to_string(&path).unwrap(), expected, "{flavor}: {gap:?}");
-                let check = run("check", dir.path());
-                assert!(check.status.success(), "{flavor}: {check:?}");
+                examples.push((input, expected));
             }
         }
+        run_examples(&config, &[], &examples, ["fmt", "check"]);
         fs::write(&path, "After many attempts today, I talked to Jan. Smith today.\n").unwrap();
         let setting = &["MD013.reflow-sentence-double-space=true"];
         let fmt = run_with("fmt", dir.path(), setting);
@@ -872,6 +884,10 @@ fn semantic_reflow_keeps_real_tab_breaks_in_containers_and_notes() {
 }
 
 fn length_warnings(dir: &Path) -> Vec<serde_json::Value> {
+    length_warnings_for(dir, &["doc.md"])
+}
+
+fn length_warnings_for(dir: &Path, files: &[impl AsRef<std::ffi::OsStr>]) -> Vec<serde_json::Value> {
     let output = Command::new(env!("CARGO_BIN_EXE_rumdl"))
         .current_dir(dir)
         .args([
@@ -883,8 +899,8 @@ fn length_warnings(dir: &Path) -> Vec<serde_json::Value> {
             "json",
             "--config",
             ".rumdl.toml",
-            "doc.md",
         ])
+        .args(files)
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(1), "{output:?}");
@@ -1425,14 +1441,10 @@ fn reflow_avoids_exposing_pandoc_list_markers_in_item_prose() {
 fn reflow_preserves_pandoc_markers_in_quotes_and_list_continuations() {
     let mut cases = ReflowCases::default();
     for flavor in ["pandoc", "quarto"] {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("doc.md");
         for mode in ["default", "normalize"] {
-            fs::write(
-                dir.path().join(".rumdl.toml"),
-                format!("[global]\nflavor='{flavor}'\n[MD013]\nreflow=true\nline-length=26\nreflow-mode='{mode}'\n"),
-            )
-            .unwrap();
+            let config =
+                format!("[global]\nflavor='{flavor}'\n[MD013]\nreflow=true\nline-length=26\nreflow-mode='{mode}'\n");
+            let mut examples = Vec::new();
             for (start, margin) in [
                 ("- Outer\n\n  - Nested\n\n  ", "  "),
                 ("> - ", ">   "),
@@ -1447,20 +1459,19 @@ fn reflow_preserves_pandoc_markers_in_quotes_and_list_continuations() {
                     let paragraph = format!("{start}{body}\n\n");
                     let input = format!("{paragraph}A separate line of prose that still wraps.\n");
                     let expected = format!("{paragraph}A separate line of prose\nthat still wraps.\n");
-                    fs::write(&path, &input).unwrap();
-                    for _ in 0..2 {
-                        let fmt = run("fmt", dir.path());
-                        assert!(fmt.status.success(), "{fmt:?}");
-                        assert_eq!(
-                            fs::read_to_string(&path).unwrap(),
-                            expected,
-                            "{flavor} {mode} {input:?}"
-                        );
-                    }
-                    let warnings = length_warnings(dir.path());
-                    assert_eq!(warnings.len(), 1, "{warnings:?}");
-                    assert_eq!(warnings[0]["fixable"], false, "{warnings:?}");
+                    examples.push((input, expected));
                 }
+            }
+            let (dir, files) = run_examples(&config, &[], &examples, ["fmt", "fmt"]);
+            let warnings = length_warnings_for(dir.path(), &files);
+            assert_eq!(warnings.len(), files.len(), "{warnings:?}");
+            for file in &files {
+                let warning = warnings
+                    .iter()
+                    .find(|w| w["file"] == *file)
+                    .unwrap_or_else(|| panic!("missing MD013 warning for {file}: {warnings:?}"));
+                assert_eq!(warning["rule"], "MD013", "{warning:?}");
+                assert_eq!(warning["fixable"], false, "{warning:?}");
             }
         }
         let nested = "> > - Intro\n> >   (a) before and after the long afternoon.\n";
@@ -4995,6 +5006,7 @@ fn reflow_keeps_pandoc_note_text_on_its_side_of_a_leading_reference() {
     for flavor in ["pandoc", "quarto"] {
         for mode in ["default", "normalize", "semantic-line-breaks"] {
             let mode = format!("MD013.reflow-mode=\"{mode}\"");
+            let mut examples = Vec::new();
             for body in [
                 "[^1]: omega phi lambda\n delta omicron kappa [^n] and more words follow here.\n",
                 "[^1]: omega phi lambda\ndelta omicron kappa [^n] and more words follow here.\n",
@@ -5008,24 +5020,32 @@ fn reflow_keeps_pandoc_note_text_on_its_side_of_a_leading_reference() {
             ] {
                 for ending in ["\n", "\r\n"] {
                     let input = format!("{body}{tail}").replace('\n', ending);
-                    let dir = tempfile::tempdir().unwrap();
-                    let path = dir.path().join("doc.md");
-                    fs::write(
-                        dir.path().join(".rumdl.toml"),
-                        format!("[global]\nflavor = \"{flavor}\"\n\n[MD013]\nreflow = true\nline-length = 24\n"),
-                    )
-                    .unwrap();
-                    fs::write(&path, &input).unwrap();
-                    run_with("fmt", dir.path(), &[&mode]);
-                    let output = fs::read_to_string(&path).unwrap().replace("\r\n", "\n");
-                    let text = output.split("\nText[^1]").next().unwrap();
-                    let exposed = |text: &str| {
-                        text.lines()
-                            .find_map(|line| line.trim_start_matches(['>', ' ']).strip_prefix("[^n]"))
-                            .is_some()
-                    };
-                    assert_eq!(exposed(text), exposed(body), "{flavor} {mode}: {input:?}\n{output}");
+                    examples.push((body, input));
                 }
+            }
+            let dir = tempfile::tempdir().unwrap();
+            fs::write(
+                dir.path().join(".rumdl.toml"),
+                format!("[global]\nflavor = \"{flavor}\"\n\n[MD013]\nreflow = true\nline-length = 24\n"),
+            )
+            .unwrap();
+            let files = write_inputs(dir.path(), examples.iter().map(|(_, input)| input));
+            let fmt = configured_command("fmt", dir.path(), &[&mode])
+                .args(&files)
+                .output()
+                .unwrap();
+            assert!(fmt.status.success(), "{flavor} {mode}: {fmt:?}");
+            for (i, (body, input)) in examples.iter().enumerate() {
+                let output = fs::read_to_string(dir.path().join(&files[i]))
+                    .unwrap()
+                    .replace("\r\n", "\n");
+                let text = output.split("\nText[^1]").next().unwrap();
+                let exposed = |text: &str| {
+                    text.lines()
+                        .find_map(|line| line.trim_start_matches(['>', ' ']).strip_prefix("[^n]"))
+                        .is_some()
+                };
+                assert_eq!(exposed(text), exposed(body), "{flavor} {mode}: {input:?}\n{output}");
             }
         }
         // Text indented four columns stays in the note wherever it wraps, and
