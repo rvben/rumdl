@@ -1314,6 +1314,7 @@ impl LanguageServer for RumdlLanguageServer {
             |name: &str| RUMDL_CONFIG_FILES.contains(&name) || MARKDOWNLINT_CONFIG_FILES.contains(&name);
 
         let mut config_changed = false;
+        let mut quarto_root_changed = false;
         // An `.editorconfig` supplies settings only while a config opts into
         // reading it, so it is a config file here only in a workspace that did.
         let reads_editorconfig = self.reads_editorconfig().await;
@@ -1328,6 +1329,12 @@ impl LanguageServer for RumdlLanguageServer {
             // scan produced. A deleted file still resolves: only its directory is.
             if let Some(path) = super::resolve_uri(&change.uri) {
                 let file_name = path.file_name().and_then(|f| f.to_str());
+
+                // Root-relative Quarto includes depend on where a project
+                // marker exists, independently of rumdl configuration.
+                if file_name == Some("_quarto.yml") && change.typ != FileChangeType::CHANGED {
+                    quarto_root_changed = true;
+                }
 
                 // Handle config file changes. A MkDocs/Zensical site config
                 // decides the flavor of its pages, so it counts as one too.
@@ -1394,6 +1401,13 @@ impl LanguageServer for RumdlLanguageServer {
                         _ => {}
                     }
                 }
+            }
+        }
+
+        if quarto_root_changed {
+            let affected = self.workspace_index.write().await.quarto_root_changed();
+            if !config_changed {
+                self.republish_open_documents(&affected, false).await;
             }
         }
 

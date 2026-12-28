@@ -567,6 +567,11 @@ pub fn process_stdin_batch(ctx: &CheckRunContext<'_>, output_format: OutputForma
         let group = &resolved.groups[document.group_index];
         let rules =
             rumdl_lib::rules::filter_rules_for_file(&group.rule_sets.document, &group.config, &document.config_path);
+        workspace_index.resolve_quarto_fragments(
+            &document.normalized_path,
+            &document.file_index,
+            &mut document.warnings,
+        );
         match rumdl_lib::run_cross_file_checks(
             &document.normalized_path,
             &document.file_index,
