@@ -815,6 +815,80 @@ fn structure(markdown: &str) -> Vec<String> {
         .collect()
 }
 
+/// Each document has its own file. Run each command on the original bytes,
+/// including when another command would have changed a file.
+fn run_mdx_files(args: &[&str], inputs: &[String]) -> (String, Vec<String>) {
+    use rumdl_lib::exit_codes::{SUCCESS, VIOLATIONS_FOUND};
+    assert!(!inputs.is_empty());
+    let dir = tempdir().unwrap();
+    let paths: Vec<_> = inputs
+        .iter()
+        .enumerate()
+        .map(|(i, input)| {
+            let path = dir.path().join(format!("test{i}.mdx"));
+            fs::write(&path, input).unwrap();
+            path
+        })
+        .collect();
+    let result = Command::new(env!("CARGO_BIN_EXE_rumdl"))
+        .args(args)
+        // Keep the command short even when the temporary directory has a long path.
+        .current_dir(dir.path())
+        .args(paths.iter().map(|path| path.file_name().unwrap()))
+        .output()
+        .unwrap();
+    if args[0] == "check" {
+        assert!(
+            matches!(result.status.code(), Some(SUCCESS | VIOLATIONS_FOUND)),
+            "{args:?}: {result:?}"
+        );
+    } else {
+        assert!(result.status.success(), "{args:?}: {result:?}");
+    }
+    let contents = paths.iter().map(|path| fs::read_to_string(path).unwrap()).collect();
+    (String::from_utf8_lossy(&result.stdout).into_owned(), contents)
+}
+
+fn assert_mdx_lists_unchanged(inputs: &[String], include_default_fmt: bool) {
+    let (check, _) = run_mdx_files(&["check", "--isolated", "--no-cache"], inputs);
+    assert!(!check.contains("MD005") && !check.contains("MD007"), "{check}");
+    let assert_unchanged = |args: &[&str]| {
+        let (_, fixed) = run_mdx_files(args, inputs);
+        assert_eq!(fixed.len(), inputs.len());
+        for (input, output) in inputs.iter().zip(fixed) {
+            assert_eq!(input, &output, "{args:?}: {input:?}");
+        }
+    };
+    for rule in ["MD005", "MD007"] {
+        assert_unchanged(&["fmt", "--no-config", "--no-cache", "--enable", rule]);
+    }
+    if include_default_fmt {
+        assert_unchanged(&["fmt", "--isolated", "--no-cache"]);
+    }
+}
+
+#[test]
+fn mdx_batch_checks_and_formats_a_list_between_components() {
+    let component = "<Note>\n\n  - item\n\n</Note>\n".to_owned();
+    let inputs = [
+        component.clone(),
+        "Text.\n\n  - one\n  - two\n".to_owned(),
+        component.clone(),
+    ];
+    let (check, _) = run_mdx_files(&["check", "--isolated", "--no-cache"], &inputs);
+    assert!(
+        check
+            .lines()
+            .any(|line| line.contains("test1.mdx") && line.contains("MD007")),
+        "{check}"
+    );
+    let (_, fixed) = run_mdx_files(&["fmt", "--no-config", "--no-cache", "--enable", "MD007"], &inputs);
+    assert_eq!(
+        fixed,
+        [component.as_str(), "Text.\n\n- one\n- two\n", component.as_str()]
+    );
+}
+
 #[test]
 fn mdx_jsx_list_indent_matches_the_component() {
     let reporter = "# Title\n\n<Steps>\n  <Step title=\"Install\">\n    Choose one:\n\n    - one\n    - two\n    - three\n  </Step>\n</Steps>\n";
@@ -824,6 +898,7 @@ fn mdx_jsx_list_indent_matches_the_component() {
 
     // Indent 2..8, zero to two paragraphs before the list, bullets and numbers,
     // with a nested list: every consistently indented list is left alone.
+    let mut inputs = Vec::new();
     for indent in [2, 3, 4, 6, 8] {
         let pad = " ".repeat(indent);
         for before in ["", "Choose one:\n\n", "First.\n\nSecond.\n\n"] {
@@ -847,19 +922,12 @@ fn mdx_jsx_list_indent_matches_the_component() {
                 let items: String = items.lines().map(|line| format!("{pad}{line}\n")).collect();
                 for (open, close) in [("<Note>", "</Note>"), ("<A>\n<B>", "</B>\n</A>")] {
                     let input = format!("{open}\n\n{before}{items}{close}\n");
-                    let (check, _) = run_default("check", &input);
-                    assert!(
-                        !check.contains("MD005") && !check.contains("MD007"),
-                        "{input:?}\n{check}"
-                    );
-                    for rule in ["MD005", "MD007"] {
-                        assert_eq!(format("mdx", rule, &[], &input), input, "{rule}: {input:?}");
-                    }
-                    assert_eq!(run_default("fmt", &input).1, input, "{input:?}");
+                    inputs.push(input);
                 }
             }
         }
     }
+    assert_mdx_lists_unchanged(&inputs, true);
 
     // Control: the same list outside a component is still measured from column 0.
     let outside = "Text.\n\n  - one\n  - two\n";
@@ -887,6 +955,7 @@ fn mdx_items_with_inline_jsx_on_consecutive_lines_keep_their_nested_lists() {
     // An element that opens and closes on its own line holds no other line, so
     // items below such lines are nested in the item above them as usual. The
     // unclosed expression in the last ending leaves the file without an MDX parse.
+    let mut inputs = Vec::new();
     for ending in ["", "\n{unclosed\n"] {
         for element in ["<Pic />", "<Pic>a</Pic>", "text <Pic /> text", "<i>a</i>", "<br />"] {
             for template in [
@@ -901,17 +970,11 @@ fn mdx_items_with_inline_jsx_on_consecutive_lines_keep_their_nested_lists() {
                 "<Pic>\n\n  - @\n  - @\n    - c\n  - d\n\n</Pic>\n",
             ] {
                 let input = format!("{}{ending}", template.replace('@', element));
-                let (check, _) = run_default("check", &input);
-                assert!(
-                    !check.contains("MD005") && !check.contains("MD007"),
-                    "{input:?}\n{check}"
-                );
-                for rule in ["MD005", "MD007"] {
-                    assert_eq!(format("mdx", rule, &[], &input), input, "{rule}: {input:?}");
-                }
+                inputs.push(input);
             }
         }
     }
+    assert_mdx_lists_unchanged(&inputs, false);
 
     // Controls: a wrong indentation between such items is still found and fixed.
     for (input, expected) in [
@@ -930,6 +993,7 @@ fn mdx_items_with_inline_jsx_on_consecutive_lines_keep_their_nested_lists() {
 #[test]
 fn mdx_items_after_a_component_keep_the_parents_around_it() {
     // The item that holds the component is still open after it.
+    let mut inputs = Vec::new();
     for ending in ["", "\n{unclosed\n"] {
         for body in [
             "- a\n\n  <Note>\n\n  - x\n\n  </Note>\n\n  - c\n",
@@ -1009,16 +1073,10 @@ fn mdx_items_after_a_component_keep_the_parents_around_it() {
             "<A>\n\n  - x\n\n    <B>\n\n       - y\n       - z\n\n    </B>\n\n</A>\n",
         ] {
             let input = format!("{body}{ending}");
-            let (check, _) = run_default("check", &input);
-            assert!(
-                !check.contains("MD005") && !check.contains("MD007"),
-                "{input:?}\n{check}"
-            );
-            for rule in ["MD005", "MD007"] {
-                assert_eq!(format("mdx", rule, &[], &input), input, "{rule}: {input:?}");
-            }
+            inputs.push(input);
         }
     }
+    assert_mdx_lists_unchanged(&inputs, false);
 
     // Control: a quote indented with the component measures its own list from
     // the quote, not from where the list starts.
