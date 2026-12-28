@@ -660,6 +660,12 @@ impl MD072FrontmatterKeySort {
 
         let mut result = String::new();
         result.push_str("---\n");
+        // Lines above the first key (a list at column 0) belong to no block
+        let preamble = keys.first().map_or(0, |(idx, _)| *idx);
+        for line in &frontmatter_lines[..preamble] {
+            result.push_str(line);
+            result.push('\n');
+        }
         for (_, lines) in &key_blocks {
             for line in lines {
                 result.push_str(line);
@@ -1023,6 +1029,16 @@ mod tests {
 
         let ctx = LintContext::new(sorted, MarkdownFlavor::Standard, None);
         assert!(rule.check(&ctx).unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_yaml_fix_keeps_lines_above_the_first_key() {
+        let rule = create_enabled_rule();
+        let content = "---\n- name: Bob\nzebra: 1\napple: 2\n---\n";
+        let sorted = "---\n- name: Bob\napple: 2\nzebra: 1\n---\n";
+
+        let ctx = LintContext::new(content, MarkdownFlavor::Standard, None);
+        assert_eq!(rule.fix(&ctx).unwrap(), sorted);
     }
 
     #[test]
