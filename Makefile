@@ -330,6 +330,8 @@ test-performance:
 	@echo "Tests run serially to reduce noise - be patient!"
 	$(HEAVY) cargo nextest run --profile performance
 
+# The performance profile keeps wall-clock measurements exclusive.
+test-complexity: export NEXTEST_TEST_THREADS ?= 2
 test-complexity:
 	@echo "Running O(n²) complexity regression tests..."
 	@echo "These tests verify all rules maintain linear O(n) complexity."

@@ -117,8 +117,10 @@ fail-fast = true
 # Explicitly ignored tests still require their documented manual invocation.
 default-filter = 'test(/^perf::/) or test(performance) or test(benchmark) or test(deeply_nested) or test(memory) or test(linear_complexity) or test(scaling)'
 
-# Run tests serially to reduce noise
+# The complete performance suite runs serially. Even with extra workers,
+# reserve the whole pool for elapsed-time and resource-sensitive tests.
 test-threads = 1
+threads-required = "num-test-threads"
 
 # Show detailed output
 failure-output = "immediate"
@@ -130,6 +132,13 @@ retries = { backoff = "exponential", count = 3, delay = "1s", max-delay = "10s" 
 
 # Don't fail fast - run all performance tests
 fail-fast = false
+
+# Limit concurrency to thread CPU measurements on Linux. Even CPU-time
+# ratios are noisy under load on macOS.
+[[profile.performance.overrides]]
+platform = 'cfg(target_os = "linux")'
+filter = 'test(/^perf::rule_complexity_regression_test::/) and test(linear_complexity)'
+threads-required = 1
 
 # Smoke testing profile - lighter, stable test runs suitable for package managers
 [profile.smoke]
