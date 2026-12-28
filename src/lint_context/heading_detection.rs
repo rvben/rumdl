@@ -70,7 +70,7 @@ const MAX_ORDERED_MARKER_DIGITS: usize = 9;
 /// Whether `text` holds nothing but spaces and tabs, the only whitespace
 /// CommonMark's block structure recognises. A no-break space is text.
 fn is_cm_blank(text: &str) -> bool {
-    text.trim_matches([' ', '\t']).is_empty()
+    text.bytes().all(|byte| matches!(byte, b' ' | b'\t'))
 }
 
 /// A list item a line opens.

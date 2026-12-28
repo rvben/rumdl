@@ -159,7 +159,7 @@ impl MD077ListContinuationIndent {
     /// Whether `text` holds nothing but spaces and tabs, the only whitespace
     /// CommonMark's block structure counts as blank.
     fn is_cm_blank(text: &str) -> bool {
-        text.trim_matches([' ', '\t']).is_empty()
+        text.bytes().all(|byte| matches!(byte, b' ' | b'\t'))
     }
 
     /// Check if a trimmed line is a block-level construct (not list continuation).
