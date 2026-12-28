@@ -1111,6 +1111,38 @@ fn test_server_with_config_flag_does_not_panic() {
 }
 
 #[test]
+fn test_server_exits_with_stdin_open() {
+    use std::io::Write;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    // #1131: some editors wait for the server to exit before closing stdin.
+    let mut child = Command::new(env!("CARGO_BIN_EXE_rumdl"))
+        .args(["server", "--no-config"])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let body = r#"{"jsonrpc":"2.0","method":"exit"}"#;
+    let stdin = child.stdin.as_mut().unwrap();
+    write!(stdin, "Content-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+
+    // Child::wait closes stdin, which would mask the hang.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            assert!(status.success(), "rumdl server exited with {status}");
+            return;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("rumdl server did not exit while stdin was open");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
 fn test_server_loads_config_passed_via_short_c_flag() {
     // Regression test for the v0.1.85 silent-drop variant of #607: even when the
     // Server subcommand declared its own `--config` alongside the global one

@@ -36,4 +36,10 @@ pub fn handle_server(port: Option<u16>, stdio: bool, verbose: bool, config: Opti
             }
         }
     });
+
+    // Tokio cannot cancel a blocking stdin read. Dropping the runtime would
+    // wait for that read even after the client sent `exit`.
+    if port.is_none() {
+        runtime.shutdown_background();
+    }
 }
