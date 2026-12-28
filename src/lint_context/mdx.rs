@@ -100,6 +100,35 @@ fn parse_without_crashing<T, E: ToString>(parse: impl FnOnce() -> Result<T, E>) 
     }
 }
 
+impl super::LintContext<'_> {
+    /// This tokenizer recognizes any case-insensitive Type-1 end tag.
+    /// The primary parser waits for the opening name in lowercase.
+    pub(crate) fn commonmark_html_ranges(&self, extended: bool) -> Option<markdown::CommonMarkSpans> {
+        let mut options = markdown::ParseOptions::default();
+        let source = self.parser_input();
+        let mut input = Cow::Borrowed(source);
+        if extended {
+            options.constructs.gfm_footnote_definition = true;
+            options.constructs.gfm_label_start_footnote = true;
+            options.constructs.math_flow = true;
+            options.constructs.math_text = true;
+            // Python-Markdown permits spaces in note labels. Preserve byte
+            // offsets while letting the GFM reader see those definitions.
+            if source.contains("[^") {
+                static LABEL: std::sync::LazyLock<regex::Regex> =
+                    std::sync::LazyLock::new(|| regex::Regex::new(r"\[\^[^\]\r\n]+\]:").unwrap());
+                input = LABEL.replace_all(source, |m: &regex::Captures<'_>| m[0].replace([' ', '\t'], "_"));
+            }
+        }
+        if self.flavor == crate::config::MarkdownFlavor::MkDocs && input.contains(r"\<") {
+            // Python-Markdown keeps the backslash as text and parses the
+            // tag. Keep the same byte offsets in the CommonMark probe.
+            input = Cow::Owned(input.replace(r"\<", "!<"));
+        }
+        parse_without_crashing(|| markdown::commonmark_html_ranges(&input, &options)).ok()
+    }
+}
+
 /// Compare parsed structure and literal values independently of source positions.
 /// Renumbering may also change the start value of an ordered list.
 pub(crate) fn structure_signature(content: &str, allow_list_start: bool) -> Option<String> {

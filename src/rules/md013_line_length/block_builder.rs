@@ -21,7 +21,7 @@
 //! a `Vec<Block>`. All HTML state-machine bookkeeping is encapsulated inside
 //! [`BlockBuilder::feed_content`].
 
-use crate::utils::html_block::TYPE_1_BLOCK_ELEMENTS;
+use crate::utils::html_block::{TYPE_1_BLOCK_ELEMENTS, has_end_tag, parse_html_block_start};
 
 /// A semantic block in a list item, ready for the reflow renderer.
 ///
@@ -161,7 +161,6 @@ const BLOCK_LEVEL_TAGS: &[&str] = &[
     "dl",
     "dt",
     "dd",
-    "pre",
     "blockquote",
     "figure",
     "figcaption",
@@ -176,8 +175,6 @@ const BLOCK_LEVEL_TAGS: &[&str] = &[
     "h4",
     "h5",
     "h6",
-    "style",
-    "script",
     "noscript",
 ];
 
@@ -190,16 +187,9 @@ fn block_html_opening_tag(line: &str) -> Option<String> {
         return Some("!--".to_string());
     }
 
-    if trimmed.starts_with('<') && !trimmed.starts_with("</") && !trimmed.starts_with("<!") {
-        let after_bracket = &trimmed[1..];
-        if let Some(end) = after_bracket.find(|c: char| c.is_whitespace() || c == '>' || c == '/') {
-            let tag_name = after_bracket[..end].to_lowercase();
-            if BLOCK_LEVEL_TAGS.contains(&tag_name.as_str()) {
-                return Some(tag_name);
-            }
-        }
-    }
-    None
+    let (tag_name, closing) = parse_html_block_start(trimmed)?;
+    (!closing && (BLOCK_LEVEL_TAGS.contains(&tag_name.as_str()) || TYPE_1_BLOCK_ELEMENTS.contains(&tag_name.as_str())))
+        .then_some(tag_name)
 }
 
 /// If `line` starts with a closing tag of a block-level element, return the
@@ -209,7 +199,8 @@ fn block_html_closing_tag(line: &str) -> Option<String> {
     let after_slash = line.trim().strip_prefix("</")?;
     let end = after_slash.find(|c: char| c.is_whitespace() || c == '>')?;
     let tag_name = after_slash[..end].to_lowercase();
-    BLOCK_LEVEL_TAGS.contains(&tag_name.as_str()).then_some(tag_name)
+    (BLOCK_LEVEL_TAGS.contains(&tag_name.as_str()) || TYPE_1_BLOCK_ELEMENTS.contains(&tag_name.as_str()))
+        .then_some(tag_name)
 }
 
 /// Whether the HTML block a line opening `tag_name` starts ends on the line
@@ -566,6 +557,17 @@ impl BlockBuilder {
     fn extend_html_block(&mut self, content: &str, indent: usize) {
         self.current_html_block.push((content.to_string(), indent));
 
+        // A different Type-1 end tag lets Markdown resume but can leave
+        // the browser inside the element, where wrapping changes its text.
+        if let Some(tag) = self.html_tag_stack.first()
+            && TYPE_1_BLOCK_ELEMENTS.contains(&tag.as_str())
+        {
+            if has_end_tag(content, tag) {
+                self.flush_html();
+            }
+            return;
+        }
+
         // Track HTML block boundaries via the tag stack: a closing tag for
         // the topmost element pops the stack; nested opening tags push.
         let last_tag = match self.html_tag_stack.last() {
@@ -598,6 +600,16 @@ impl BlockBuilder {
         self.html_block_has_preceding_blank = self.had_preceding_blank;
         self.current_html_block.push((content.to_string(), indent));
         match tag_name {
+            Some(tag_name) if TYPE_1_BLOCK_ELEMENTS.contains(&tag_name.as_str()) => {
+                let start = content.trim_start();
+                if crate::utils::html_elements::start_tag_end(start)
+                    .is_some_and(|end| has_end_tag(&start[end..], &tag_name))
+                {
+                    self.flush_html();
+                } else {
+                    self.html_tag_stack.push(tag_name);
+                }
+            }
             Some(tag_name) if is_self_closing_tag(content) => {
                 if ends_at_closing_tag(&tag_name) {
                     self.flush_html();
@@ -934,6 +946,37 @@ mod tests {
             finalize_test(b),
             vec![html(&["<pre>", "x", "</pre>"], false), paragraph(&["after"], false)]
         );
+    }
+
+    #[test]
+    fn raw_text_in_an_item_ends_at_its_own_complete_end_tag() {
+        for tag in ["pre", "SCRIPT", "style", "Textarea"] {
+            let open = format!("<{tag}>");
+            let same_line = format!("<{tag}>text</{}>tail", tag.to_ascii_uppercase());
+            let mut b = BlockBuilder::new();
+            b.feed_content(&same_line, 0);
+            b.feed_content("after", 0);
+            assert_eq!(
+                finalize_test(b),
+                vec![html(&[&same_line], false), paragraph(&["after"], false)]
+            );
+
+            let end = format!("abc</{}>tail", tag.to_ascii_uppercase());
+            let other = if tag == "pre" { "</STYLE>" } else { "</pre>" };
+            let raw = [&*open, "<div>", "</presto>", other, &*end];
+            let mut b = BlockBuilder::new();
+            for text in raw {
+                b.feed_content(text, 0);
+            }
+            b.feed_content("after", 0);
+            assert_eq!(finalize_test(b), vec![html(&raw, false), paragraph(&["after"], false)]);
+
+            let spaced = format!("<{tag} />");
+            let mut b = BlockBuilder::new();
+            b.feed_content(&spaced, 0);
+            b.feed_content("raw", 0);
+            assert_eq!(finalize_test(b), vec![html(&[&spaced, "raw"], false)]);
+        }
     }
 
     #[test]

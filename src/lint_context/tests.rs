@@ -3836,9 +3836,8 @@ fn test_html_tag_at_byte_zero() {
 // =========================================================================
 //
 // Per CommonMark §4.6, Type-1 HTML blocks open with <pre, <script, <style,
-// or <textarea and run until the matching end tag (or EOF). Blank lines do
-// not terminate these blocks. Type 6/7 blocks (e.g. <div>, <p>) terminate
-// at the first blank line.
+// or <textarea and run through the first end tag of any of these elements.
+// Blank lines end Type 6 and 7 blocks, such as <div> and <p>.
 
 #[test]
 fn test_html_block_pre_with_blank_line_marks_all_inner_lines() {
@@ -3994,6 +3993,61 @@ fn test_html_block_type_1_ends_at_uppercase_end_tag() {
         let content = format!("<{tag}>\ninner\n</{tag}>\ntext\n");
         let ctx = LintContext::new(&content, MarkdownFlavor::Standard, None);
         assert!(!ctx.is_in_html_block(4), "uppercase </{tag}> must end the Type-1 block");
+    }
+}
+
+#[test]
+fn a_slash_touching_the_tag_name_does_not_open_a_type_1_block() {
+    for opener in ["pre", "SCRIPT", "style", "Textarea"] {
+        let source = format!("<{opener}/>\n\n# Markdown\n");
+        let ctx = LintContext::new(&source, MarkdownFlavor::Standard, None);
+        assert!(ctx.heading_on_line(3).is_some(), "{source}");
+        let source = format!("<{opener} />\n\n# Raw text\n");
+        let ctx = LintContext::new(&source, MarkdownFlavor::Standard, None);
+        assert!(ctx.is_in_html_block(3), "{source}");
+    }
+}
+
+#[test]
+fn a_type_1_block_in_a_list_stops_at_the_end_of_the_item() {
+    for tag in ["pre", "SCRIPT", "style", "Textarea"] {
+        for prefix in ["- A\n\n    ", "- A\n  ", "10. A\n\n    "] {
+            let content = format!("{prefix}<{tag}>\n\n    # Inside\n\n# Outside\n");
+            let ctx = LintContext::new(&content, MarkdownFlavor::Standard, None);
+            let last = content.lines().count();
+            assert!(ctx.line_holds_html_block(last - 3), "{content}");
+            assert!(ctx.is_in_html_block(last - 2), "{content}");
+            assert!(!ctx.line_holds_html_block(last - 1), "{content}");
+            assert!(!ctx.is_in_html_block(last), "{content}");
+            assert!(ctx.heading_on_line(last).is_some(), "{content}");
+        }
+        let content = format!("  <{tag}>\n\n# Still HTML\n");
+        let ctx = LintContext::new(&content, MarkdownFlavor::Standard, None);
+        assert!(ctx.is_in_html_block(3), "{content}");
+        assert!(ctx.heading_on_line(3).is_none(), "{content}");
+    }
+}
+
+#[test]
+fn any_type_1_end_tag_resumes_markdown_on_the_following_line() {
+    for opener in ["pre", "SCRIPT", "style", "Textarea"] {
+        for end in ["pRE", "sCrIpT", "StyLe", "textAREA"] {
+            for body in ["", "\ninner\n\n"] {
+                let content = format!("<{opener}>{body}abc</{end}>tail\n# Heading\n");
+                let ctx = LintContext::new(&content, MarkdownFlavor::Standard, None);
+                let heading = content.lines().count();
+                assert!(ctx.is_in_html_block(heading - 1), "{content}");
+                assert!(!ctx.is_in_html_block(heading), "{content}");
+                assert!(ctx.heading_on_line(heading).is_some(), "{content}");
+            }
+        }
+        for other in ["</div>", "</presto>", "</pre >", "</style", "</ſtyle>"] {
+            let content = format!("<{opener}>{other}\n\n# Still HTML\n</PRE>\n# Markdown\n");
+            let ctx = LintContext::new(&content, MarkdownFlavor::Standard, None);
+            assert!(ctx.is_in_html_block(3), "{content}");
+            assert!(ctx.heading_on_line(3).is_none(), "{content}");
+            assert!(ctx.heading_on_line(5).is_some(), "{content}");
+        }
     }
 }
 

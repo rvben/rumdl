@@ -1902,6 +1902,13 @@ fn is_python_space(c: char) -> bool {
 /// it fails too. Without this, a run of unclosed `\(` takes quadratic time.
 /// `$` content holds no `$` opener, since each `$` in it follows a backslash.
 fn arithmatex_spans(text: &str) -> Option<Vec<Range<usize>>> {
+    let spans = inline_math_spans(text, |_| true);
+    (!spans.iter().any(|span| text[span.clone()].contains('\n'))).then_some(spans)
+}
+
+/// Scan one paragraph. Raw elements can contain multiline math, while
+/// attribute checks require a span to stay on one line.
+pub(super) fn inline_math_spans(text: &str, can_open: impl Fn(usize) -> bool) -> Vec<Range<usize>> {
     let bytes = text.as_bytes();
     // End of the content starting at `start`: escapes are skipped whole, and
     // `stops` ends it. For `\(` math, `\)` is no escape but the closer.
@@ -1928,7 +1935,8 @@ fn arithmatex_spans(text: &str) -> Option<Vec<Range<usize>>> {
     while i < bytes.len() {
         let span = match bytes[i] {
             b'$' if (i == pos || bytes[i - 1] != b'\\')
-                && text[i + 1..].chars().next().is_some_and(|c| !is_python_space(c)) =>
+                && text[i + 1..].chars().next().is_some_and(|c| !is_python_space(c))
+                && can_open(i) =>
             {
                 let stop = content_end(i + 1, b'$');
                 let closed = stop > i + 1
@@ -1938,7 +1946,8 @@ fn arithmatex_spans(text: &str) -> Option<Vec<Range<usize>>> {
             }
             b'\\'
                 if bytes.get(i + 1) == Some(&b'(')
-                    && bytes[pos..=i].iter().rev().take_while(|&&b| b == b'\\').count() % 2 == 1 =>
+                    && bytes[pos..=i].iter().rev().take_while(|&&b| b == b'\\').count() % 2 == 1
+                    && can_open(i) =>
             {
                 if unclosed.as_ref().is_some_and(|content| content.contains(&(i + 2))) {
                     Err(i + 2)
@@ -1955,16 +1964,13 @@ fn arithmatex_spans(text: &str) -> Option<Vec<Range<usize>>> {
         };
         match span {
             Ok(span) => {
-                if text[span.clone()].contains('\n') {
-                    return None;
-                }
                 (pos, i) = (span.end, span.end);
                 spans.push(span);
             }
             Err(next) => i = next,
         }
     }
-    Some(spans)
+    spans
 }
 
 /// Whether a line, container prefix removed, starts like plain prose and

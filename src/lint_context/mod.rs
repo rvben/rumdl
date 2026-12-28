@@ -1150,7 +1150,7 @@ impl<'a> LintContext<'a> {
         profile_section!(
             "HTML blocks",
             profile,
-            heading_detection::detect_html_blocks(scanned, &mut lines)
+            heading_detection::detect_html_blocks(scanned, &mut lines, &html_blocks)
         );
 
         // Detect ESM import/export blocks in MDX files BEFORE heading detection

@@ -5,8 +5,11 @@ use super::attr_guard::{AttrGuard, Dialect};
 use super::{footnotes, line_ends_in_code_span};
 use crate::config::MarkdownFlavor;
 use crate::lint_context::LintContext;
+use crate::mdx_parser::CommonMarkSpans;
 use crate::rule::Fix;
+use crate::rules::prose_guard::in_ranges;
 use crate::utils::python_markdown_lists::{self, BodyLine};
+use crate::utils::skip_context::SkipRegions;
 use crate::utils::text_reflow::{self, MkDocsPhrases};
 use std::collections::HashSet;
 use std::ops::Range;
@@ -43,6 +46,7 @@ impl ReflowPlan {
         let raw_html =
             (containers || (mkdocs && !ctx.footnote_lines.is_empty())).then(|| ctx.python_markdown_raw_html_lines());
         let mut blocks = footnotes::Regions::new(ctx, raw_html.as_deref());
+        mark_raw_elements(ctx, &mut blocks.literal, &blocks.tex);
         if mkdocs {
             mark_indented_examples(ctx, &mut blocks.literal);
         }
@@ -278,6 +282,225 @@ impl ReflowPlan {
             && (!ctx.flavor.is_pandoc_compatible()
                 || (text_reflow::preserves_pandoc_abbreviations(source, replacement)
                     && footnotes::preserves_note_ends(ctx, &self.note_columns, range, replacement)))
+    }
+}
+
+/// A tag or display formula can sit inside several list or quote markers.
+fn after_container_markers(mut text: &str) -> &str {
+    loop {
+        text = text.trim_start();
+        if let Some(after) = text.strip_prefix('>') {
+            text = after;
+        } else if let Some(marker) = super::helpers::source_list_marker(text) {
+            text = &text[marker.text.len()..];
+        } else {
+            return text;
+        }
+    }
+}
+
+/// Smart dollars can skip a prose dollar or an escaped delimiter that
+/// the CommonMark math extension pairs. Only scan within each paragraph.
+fn raw_math_regions(ctx: &LintContext, spans: &CommonMarkSpans) -> SkipRegions {
+    let source = ctx.parser_input();
+    let mut ranges = Vec::new();
+    if !source.contains(['$', '\\']) {
+        return SkipRegions::new(ranges);
+    }
+    let raw_html = std::cell::LazyCell::new(|| ctx.python_markdown_raw_html_lines());
+    let mut record = |start: usize, end: usize, display_only: bool| {
+        let text = &source[start..end];
+        let can_open = |i| {
+            let byte = start + i;
+            !in_ranges(&spans.code, byte) && !in_ranges(&spans.html, byte) && !ctx.is_code_span_text_byte(byte)
+        };
+        let content = after_container_markers(text);
+        let trimmed = content.trim_end();
+        let environment = trimmed
+            .strip_prefix(r"\begin{")
+            .and_then(|s| s.split_once('}'))
+            .is_some_and(|(name, rest)| {
+                rest.strip_suffix('}')
+                    .and_then(|s| s.strip_suffix(name))
+                    .is_some_and(|s| s.ends_with(r"\end{"))
+            });
+        // A display must occupy the paragraph. An earlier unescaped
+        // closer separates two formulas with ordinary text between them.
+        let brackets = trimmed.strip_prefix(r"\[").is_some_and(|body| {
+            body.match_indices(r"\]")
+                .find(|(at, _)| !crate::utils::header_id_utils::is_backslash_escaped(body, *at))
+                .is_some_and(|(at, _)| at > 0 && at + 2 == body.len())
+        });
+        if (brackets || environment)
+            && can_open(text.len() - content.len())
+            && !raw_html[ctx.line_number_at_offset(start) - 1]
+        {
+            ranges.push((start, end));
+        } else if !display_only && (text.contains('$') || text.contains(r"\(")) {
+            for span in super::attr_guard::inline_math_spans(text, can_open) {
+                ranges.push((start + span.start, start + span.end));
+            }
+        }
+    };
+    for block in ctx.lines.split(|line| {
+        let body = crate::utils::blockquote::strip_blockquote_prefix(line.content(ctx.content));
+        line.in_code_block
+            || line.heading.is_some()
+            || body.trim_matches([' ', '\t']).is_empty()
+            || super::helpers::is_horizontal_rule(body)
+    }) {
+        let (Some(first), Some(last)) = (block.first(), block.last()) else {
+            continue;
+        };
+        let mut start = first.byte_offset;
+        let end = last.byte_offset + last.content(ctx.content).len();
+        let depth =
+            |line: &crate::lint_context::LineInfo| line.blockquote.as_ref().map_or(0, |quote| quote.nesting_level);
+        let mut quote = depth(first);
+        let mut list = first.list_item.is_some();
+        for line in &block[1..] {
+            // Increasing quote depth interrupts prose. A missing
+            // marker on the next line can be a lazy continuation.
+            let level = depth(line);
+            let new_quote = level > quote && !ctx.flavor.is_pandoc_compatible();
+            if new_quote || list && line.list_item.is_some() {
+                // Arithmatex sees a whole display before considering a
+                // deeper quote. A marker in the formula is just text.
+                if new_quote
+                    && ctx.flavor == MarkdownFlavor::MkDocs
+                    && after_container_markers(&source[start..line.byte_offset]).starts_with('\\')
+                {
+                    record(start, end, true);
+                }
+                record(start, line.byte_offset, false);
+                start = line.byte_offset;
+                // Entering a quote does not end the surrounding list.
+                list |= line.list_item.is_some();
+            }
+            quote = level;
+        }
+        record(start, end, false);
+    }
+    SkipRegions::new(ranges)
+}
+
+/// Markdown can resume while the rendered text still belongs to a raw
+/// element. Protect it through its own end tag. Only `pre` admits nested
+/// markup. The other elements read apparent openers as text.
+fn mark_raw_elements(ctx: &LintContext, literal: &mut [bool], tex: &SkipRegions) {
+    use crate::utils::html_block::TYPE_1_BLOCK_ELEMENTS;
+
+    if !ctx.content.contains('<') {
+        return;
+    }
+    let tags = ctx.html_tags();
+    let html = std::cell::LazyCell::new(|| ctx.commonmark_html_ranges(false));
+    let extended = std::cell::LazyCell::new(|| ctx.commonmark_html_ranges(true));
+    let math = std::cell::LazyCell::new(|| html.as_ref().map(|spans| raw_math_regions(ctx, spans)));
+    let has_notes = ctx.content.contains("[^");
+    let has_extensions = has_notes || ctx.content.contains('$');
+    let mut stack: Vec<&crate::lint_context::HtmlTag> = Vec::new();
+    let mut first = 0;
+    let mut end = 0;
+    let mut limit = ctx.content.len();
+    for tag in tags.iter() {
+        if tag.byte_offset >= limit {
+            // A textarea, style or script reads the closing container
+            // tag as text. It cannot release an enclosing pre.
+            if stack.last().is_some_and(|open| open.tag_name == "pre") {
+                end = ctx.line_number_at_offset(limit - 1);
+                literal[first..end].fill(true);
+                stack.clear();
+            }
+            limit = ctx.content.len();
+        }
+        let name = tag.tag_name.as_str();
+        if !TYPE_1_BLOCK_ELEMENTS.contains(&name)
+            || tag.is_self_closing && ctx.flavor.supports_jsx()
+            || tex.contains(tag.byte_offset)
+        {
+            continue;
+        }
+        let parent = stack.last().map(|open| open.tag_name.as_str());
+        if !matches!(parent, None | Some("pre")) {
+            if !tag.is_closing || parent != Some(name) {
+                continue;
+            }
+        } else if ctx.is_in_html_comment(tag.byte_offset)
+            || ctx.is_in_code_span_byte_with_or_without_math(tag.byte_offset)
+            || ctx.lines[tag.line - 1].in_front_matter
+        {
+            continue;
+        }
+        // After Markdown resumes, a tag in a code example or a link
+        // destination is escaped. Only HTML reaching the renderer counts.
+        let rendered = |spans: &CommonMarkSpans| in_ranges(&spans.html, tag.byte_offset);
+        // A math reader which hides both tags cannot extend the raw
+        // element. Footnotes can also be enabled without math.
+        let hides_end = |spans: &CommonMarkSpans| {
+            !rendered(spans)
+                && (has_notes
+                    && !stack
+                        .last()
+                        .is_some_and(|open| ctx.lines[open.line - 1].in_footnote_definition)
+                    || stack
+                        .last()
+                        .is_some_and(|open| in_ranges(&spans.html, open.byte_offset)))
+        };
+        // A closing tag in a footnote or math may move or disappear.
+        // On a parse failure keep the text through end of document.
+        if html.as_ref().is_some_and(|ranges| !rendered(ranges))
+            || tag.is_closing
+                && (html.is_none()
+                    || (has_extensions && extended.as_ref().is_none_or(hides_end))
+                    || math.as_ref().is_some_and(|ranges| ranges.contains(tag.byte_offset)))
+        {
+            continue;
+        }
+        if tag.is_closing {
+            if parent == Some(name) {
+                stack.pop();
+                if stack.is_empty() {
+                    end = ctx.line_number_at_offset(tag.byte_end - 1);
+                    literal[first..end].fill(true);
+                    limit = ctx.content.len();
+                }
+            }
+        } else {
+            if stack.is_empty() {
+                // Even an inline opening tag affects the rest of the page
+                // until the browser sees its close. A slash in the start
+                // tag cannot close these elements in HTML.
+                let line = tag.line - 1;
+                let info = &ctx.lines[line];
+                // A plain reader renders an opening tag in source
+                // order even when a note-aware reader moves it.
+                if tag.line != end
+                    && (ctx.flavor.is_pandoc_compatible() && info.in_footnote_definition || info.in_code_block)
+                {
+                    continue;
+                }
+                first = line;
+                if name == "pre"
+                    && (ctx.flavor == MarkdownFlavor::Standard
+                        || ctx.flavor == MarkdownFlavor::MkDocs && info.heading.is_some())
+                    && let Some(boundary) = html
+                        .as_ref()
+                        .and_then(|spans| spans.html_container_end(tag.byte_offset))
+                {
+                    limit = boundary;
+                }
+            }
+            stack.push(tag);
+        }
+    }
+    if let Some(open) = stack.last() {
+        let last = if open.tag_name == "pre" && limit < ctx.content.len() {
+            ctx.line_number_at_offset(limit - 1)
+        } else {
+            literal.len()
+        };
+        literal[first..last].fill(true);
     }
 }
 
