@@ -39,11 +39,14 @@ pub(crate) fn is_external_url(url: &str) -> bool {
         return true;
     }
 
-    // Simple check: a URL containing @ is almost certainly an email address
-    // (user@example.com). Require the absence of a path separator so that
-    // filesystem paths with @ in a filename, e.g. ../../assets/logo@2x.png,
-    // are still validated. @-prefixed aliases are handled below.
-    if !url.contains('/') && url.contains('@') {
+    let path = MD057ExistingRelativeLinks::strip_query_and_fragment(url);
+    let has_separator = |part: &str| {
+        part.contains(['/', '\\']) || (part.contains('%') && super::url_decode(part).contains(['/', '\\']))
+    };
+    // A repository address can include a remote path after the host,
+    // as in `git@example.org:org/project.git`.
+    let address = path.split_once(':').map_or(path, |(prefix, _)| prefix);
+    if address.contains('@') && !has_separator(address) {
         return true;
     }
 
@@ -56,7 +59,7 @@ pub(crate) fn is_external_url(url: &str) -> bool {
     // Require the absence of a path separator so a relative file reference
     // that merely ends in ".com" (e.g. "../../vendor.com") is still
     // validated rather than assumed to be a bare domain.
-    if !url.contains('/') && url.ends_with(".com") {
+    if path.ends_with(".com") && !has_separator(path) {
         return true;
     }
 
@@ -304,6 +307,16 @@ mod tests {
         assert!(!is_external_url("../../assets/logo@2x.png"));
         assert!(!is_external_url("./assets/logo@2x.png"));
         assert!(!is_external_url("/img/logo@2x.png"));
+    }
+
+    #[test]
+    fn only_the_path_determines_whether_a_link_is_a_bare_address() {
+        assert!(is_external_url("example.com?next=images/"));
+        assert!(is_external_url("user@example.org#part/1"));
+        assert!(!is_external_url("file.md?to=user@example.com"));
+        assert!(!is_external_url("file.md#user@example.com"));
+        assert!(!is_external_url("vendor%2Ftool.com"));
+        assert!(!is_external_url(r"vendor\tool.com"));
     }
 
     #[test]

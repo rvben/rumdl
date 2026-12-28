@@ -3219,8 +3219,6 @@ Some more text with `inline code [Link](yet-another-missing.md) embedded`.
 
     #[test]
     fn test_email_addresses_skipped() {
-        // Test that email addresses without mailto: are skipped
-        // These are clearly not file links (the @ symbol is definitive)
         let temp_dir = tempdir().unwrap();
         let base_path = temp_dir.path();
 
@@ -3246,28 +3244,28 @@ Some more text with `inline code [Link](yet-another-missing.md) embedded`.
 
     #[test]
     fn test_email_addresses_vs_file_paths() {
-        // Test that email addresses (anything with @) are skipped
-        // Note: File paths with @ are extremely rare, so we treat anything with @ as an email
         let temp_dir = tempdir().unwrap();
         let base_path = temp_dir.path();
-
-        let content = r#"
-# Test Document
-
-[Email](user@example.com)  <!-- Should be skipped (email) -->
-[Email2](steering@kubernetes.io)  <!-- Should be skipped (email) -->
-[Email3](user@file.md)  <!-- Should be skipped (has @, treated as email) -->
+        std::fs::create_dir(base_path.join("images")).unwrap();
+        std::fs::write(base_path.join("images/icon@2x.png"), b"icon").unwrap();
+        let content = r#"[Email](user@example.com)
+[Email with a query](user@example.com?ref=foo/bar)
+[Ambiguous](user@file.md)
+[Repository](git@example.com:org/repo.git)
+[Alias](@assets/images/icon.png)
+![Existing](images/icon@2x.png)
+![Missing](images/missing@2x.png)
+[Guide](./guide@v2.md)
+[Query](file.md?to=user@example.com)
+[Encoded](images%2Fmissing@2x.png)
+[Store](store\icon@2x.png)
 "#;
-
         let rule = MD057ExistingRelativeLinks::new().with_path(base_path);
         let ctx = crate::lint_context::LintContext::new(content, crate::config::MarkdownFlavor::Standard, None);
-        let result = rule.check(&ctx).unwrap();
-
-        // All should be skipped - anything with @ is treated as an email
-        assert!(
-            result.is_empty(),
-            "All email addresses should be skipped. Got: {result:?}"
-        );
+        let warnings = rule.check(&ctx).unwrap();
+        let mut lines = warnings.iter().map(|w| w.line).collect::<Vec<_>>();
+        lines.sort_unstable();
+        assert_eq!(lines, [7, 8, 9, 10, 11], "{warnings:?}");
     }
 
     #[test]
