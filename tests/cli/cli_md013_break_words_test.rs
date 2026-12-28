@@ -104,12 +104,13 @@ fn write_inputs(dir: &Path, inputs: impl IntoIterator<Item = impl AsRef<str>>) -
         .collect()
 }
 
-fn run_examples(
+fn run_examples<const N: usize>(
     config: &str,
     overrides: &[String],
     examples: &[(String, String)],
-    commands: [&str; 2],
+    commands: [&str; N],
 ) -> (tempfile::TempDir, Vec<String>) {
+    assert!(!commands.is_empty());
     assert!(!examples.is_empty());
     let dir = tempfile::tempdir().unwrap();
     fs::write(dir.path().join(".rumdl.toml"), config).unwrap();
@@ -4846,23 +4847,15 @@ fn reflow_keeps_code_below_a_pandoc_note_that_a_reference_ended() {
     for flavor in ["pandoc", "quarto"] {
         for mode in ["default", "normalize", "semantic-line-breaks"] {
             let options = [&format!("MD013.reflow-mode=\"{mode}\""), "MD013.line-length=30"];
-            for input in [
+            let config = format!("[global]\nflavor = \"{flavor}\"\n\n[MD013]\nreflow = true\n");
+            let examples = [
                 format!("[^1]: alpha gamma\n[^2] eta xi\n\n    {code}\n\n    {code}\n"),
                 format!("> [^1]: alpha gamma\n> [^2] eta xi\n>\n>     {code}\n"),
                 format!("- a\n\n  [^1]: alpha gamma\n  [^2] eta xi\n\n      {code}\n"),
                 format!("[^1]: alpha gamma\n [^2] eta xi\n[^3]: nu iota\n\n    {code}\n"),
-            ] {
-                let dir = tempfile::tempdir().unwrap();
-                let path = dir.path().join("doc.md");
-                fs::write(
-                    dir.path().join(".rumdl.toml"),
-                    format!("[global]\nflavor = \"{flavor}\"\n\n[MD013]\nreflow = true\n"),
-                )
-                .unwrap();
-                fs::write(&path, &input).unwrap();
-                run_with("fmt", dir.path(), &options);
-                assert_eq!(fs::read_to_string(&path).unwrap(), input, "{flavor} {mode}");
-            }
+            ]
+            .map(|input| (input.clone(), input));
+            run_examples(&config, &options.map(str::to_owned), &examples, ["fmt"]);
             for first in ["[^2] eta xi nu", "alpha [^2] eta"] {
                 let input = format!("[^1]: {first}\n\n    iota eta iota gamma nu gamma alpha beta beta\n");
                 let output = format!("[^1]: {first}\n\n    iota eta iota gamma nu\n    gamma alpha beta beta\n");
@@ -4880,19 +4873,12 @@ fn reflow_keeps_item_paragraphs_in_a_note_whose_list_has_no_blank_line_above() {
     let text = "eta omicron iota kappa iota omicron beta kappa";
     for flavor in ["standard", "gfm", "pandoc", "quarto"] {
         for mode in ["default", "normalize"] {
-            let options = [&format!("MD013.reflow-mode=\"{mode}\""), "MD013.line-length=30"];
-            let run = |input: &str| {
-                let dir = tempfile::tempdir().unwrap();
-                let path = dir.path().join("doc.md");
-                fs::write(
-                    dir.path().join(".rumdl.toml"),
-                    format!("[global]\nflavor = \"{flavor}\"\n\n[MD013]\nreflow = true\n"),
-                )
-                .unwrap();
-                fs::write(&path, input).unwrap();
-                run_with("fmt", dir.path(), &options);
-                fs::read_to_string(&path).unwrap()
-            };
+            let options = [
+                format!("MD013.reflow-mode=\"{mode}\""),
+                "MD013.line-length=30".to_owned(),
+            ];
+            let config = format!("[global]\nflavor = \"{flavor}\"\n\n[MD013]\nreflow = true\n");
+            let mut examples = Vec::new();
             for input in [
                 format!("[^1]: - alpha gamma\n    - beta\n\n      {text}\n"),
                 format!("[^1]: 10. alpha gamma\n    - beta\n\n      {text}\n"),
@@ -4902,24 +4888,28 @@ fn reflow_keeps_item_paragraphs_in_a_note_whose_list_has_no_blank_line_above() {
                 format!("[^1]: - alpha gamma\n\n       - theta\n\n       {text}\n"),
                 format!("[^1]: alpha\n\n    - gamma\n\n      - theta\n\n      {text}\n"),
             ] {
-                assert_eq!(run(&input), input, "{flavor} {mode}");
+                examples.push((input.clone(), input));
             }
+            // In Pandoc and Quarto a list cannot start immediately below the note text.
             let below_text = format!("[^1]: alpha\n    - beta\n\n      {text}\n");
-            let pandoc = matches!(flavor, "pandoc" | "quarto");
-            assert_eq!(run(&below_text) != below_text, pandoc, "{flavor} {mode}");
+            let expected = if matches!(flavor, "pandoc" | "quarto") {
+                "[^1]: alpha\n    - beta\n\n    eta omicron iota kappa\n    iota omicron beta kappa\n".to_owned()
+            } else {
+                below_text.clone()
+            };
+            examples.push((below_text, expected));
             // An item on the marker line owns text from its own column on, so
             // this paragraph belongs to the note and wraps.
-            assert_eq!(
-                run(&format!("[^1]: - alpha\n\n      {text}\n")),
-                "[^1]: - alpha\n\n    eta omicron iota kappa\n    iota omicron beta kappa\n",
-                "{flavor} {mode}"
-            );
+            examples.push((
+                format!("[^1]: - alpha\n\n      {text}\n"),
+                "[^1]: - alpha\n\n    eta omicron iota kappa\n    iota omicron beta kappa\n".to_owned(),
+            ));
             // The first item still wraps, whatever follows it.
-            assert_eq!(
-                run("[^1]: - alpha gamma beta omicron iota\n    - beta\n\n      eta `a\n      b` nu\n"),
-                "[^1]: - alpha gamma beta\n    omicron iota\n    - beta\n\n      eta `a\n      b` nu\n",
-                "{flavor} {mode}"
-            );
+            examples.push((
+                "[^1]: - alpha gamma beta omicron iota\n    - beta\n\n      eta `a\n      b` nu\n".to_owned(),
+                "[^1]: - alpha gamma beta\n    omicron iota\n    - beta\n\n      eta `a\n      b` nu\n".to_owned(),
+            ));
+            run_examples(&config, &options, &examples, ["fmt"]);
         }
     }
 }
