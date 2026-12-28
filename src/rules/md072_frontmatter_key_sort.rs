@@ -86,9 +86,11 @@ impl MD072FrontmatterKeySort {
         for (idx, line) in frontmatter_lines.iter().enumerate() {
             // Top-level keys have no leading whitespace and contain a colon
             // (searched outside a leading quoted key, which may itself
-            // contain one, e.g. "og:title").
+            // contain one, e.g. "og:title"). A list item may start at column 0
+            // too (`- name: x`); it belongs to the key above it.
             if !line.starts_with(' ')
                 && !line.starts_with('\t')
+                && !line.starts_with("- ")
                 && let Some(colon_pos) = FrontMatterUtils::separator_pos_outside_quoted_key(line, ':')
             {
                 let raw = line[..colon_pos].trim();
@@ -658,6 +660,12 @@ impl MD072FrontmatterKeySort {
 
         let mut result = String::new();
         result.push_str("---\n");
+        // Lines above the first key (a list at column 0) belong to no block
+        let preamble = keys.first().map_or(0, |(idx, _)| *idx);
+        for line in &frontmatter_lines[..preamble] {
+            result.push_str(line);
+            result.push('\n');
+        }
         for (_, lines) in &key_blocks {
             for line in lines {
                 result.push_str(line);
@@ -1008,6 +1016,29 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn test_yaml_fix_keeps_list_items_at_column_zero() {
+        let rule = create_enabled_rule();
+        let content = "---\ntitle: x\nauthors:\n- name: Bob\n- name: Alice\n---\n";
+        let sorted = "---\nauthors:\n- name: Bob\n- name: Alice\ntitle: x\n---\n";
+
+        let ctx = LintContext::new(content, MarkdownFlavor::Standard, None);
+        assert_eq!(rule.fix(&ctx).unwrap(), sorted);
+
+        let ctx = LintContext::new(sorted, MarkdownFlavor::Standard, None);
+        assert!(rule.check(&ctx).unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_yaml_fix_keeps_lines_above_the_first_key() {
+        let rule = create_enabled_rule();
+        let content = "---\n- name: Bob\nzebra: 1\napple: 2\n---\n";
+        let sorted = "---\n- name: Bob\napple: 2\nzebra: 1\n---\n";
+
+        let ctx = LintContext::new(content, MarkdownFlavor::Standard, None);
+        assert_eq!(rule.fix(&ctx).unwrap(), sorted);
     }
 
     #[test]
