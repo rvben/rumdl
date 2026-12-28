@@ -39,9 +39,11 @@ pub(crate) fn is_external_url(url: &str) -> bool {
         return true;
     }
 
-    // Simple check: if URL contains @, it's almost certainly an email address
-    // File paths with @ are extremely rare, so this is a safe heuristic
-    if url.contains('@') {
+    // Simple check: a URL containing @ is almost certainly an email address
+    // (user@example.com). Require the absence of a path separator so that
+    // filesystem paths with @ in a filename, e.g. ../../assets/logo@2x.png,
+    // are still validated. @-prefixed aliases are handled below.
+    if !url.contains('/') && url.contains('@') {
         return true;
     }
 
@@ -294,6 +296,31 @@ mod tests {
         assert_eq!(
             relative_to_roots(&root).resolve(&source, "/specs/batchonly.md", Some(&policy)),
             LinkResolution::Target(batch_only, TargetOrigin::Supplied)
+        );
+    }
+
+    #[test]
+    fn is_external_url_leaves_path_shaped_destinations_with_at_for_validation() {
+        assert!(!is_external_url("../../assets/logo@2x.png"));
+        assert!(!is_external_url("./assets/logo@2x.png"));
+        assert!(!is_external_url("/img/logo@2x.png"));
+    }
+
+    #[test]
+    fn is_external_url_keeps_emails_aliases_and_protocols_external() {
+        assert!(is_external_url("user@example.com"));
+        assert!(is_external_url("@/components/Button.vue"));
+        assert!(is_external_url("~/assets/logo@2x.png"));
+        assert!(is_external_url("https://example.com"));
+    }
+
+    #[test]
+    fn a_missing_relative_destination_with_at_is_not_unchecked() {
+        assert_eq!(
+            LinkResolver::default()
+                .for_document(Path::new("docs/readme.md"))
+                .resolve("./assets/logo@2x.png", None),
+            LinkResolution::Missing
         );
     }
 }

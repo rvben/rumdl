@@ -270,6 +270,13 @@ pub struct MD013Config {
     #[serde(default)]
     pub reflow_length_exemptions: bool,
 
+    /// Inline `$...$` math rule, taken from `[global] dollar-math`. Not an MD013
+    /// option: `from_document_config` copies it in so the rule has one place to
+    /// read it. `None` means unset, and the flavor default applies.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub dollar_math: Option<crate::config::flavor::DollarMath>,
+
     /// How reflow joins a soft line break between CJK characters (default:
     /// "space").
     ///
@@ -360,12 +367,43 @@ impl Default for MD013Config {
             reflow_sentence_double_space: false,
             reflow_break_code_spans: default_reflow_break_code_spans(),
             reflow_length_exemptions: false,
+            dollar_math: None,
             cjk_soft_break: CjkSoftBreak::default(),
         }
     }
 }
 
 impl MD013Config {
+    pub(super) fn sentence_syntax(
+        &self,
+        flavor: crate::config::MarkdownFlavor,
+    ) -> crate::utils::text_reflow::SentenceSyntax {
+        let dollar_math = self.dollar_math.unwrap_or_else(|| flavor.default_dollar_math());
+        crate::utils::text_reflow::SentenceSyntax::new(
+            self.link_text_punctuation,
+            dollar_math,
+            flavor.supports_attr_lists(),
+        )
+    }
+
+    /// The attribute dialect sentence reflow must guard, if any. Under a
+    /// strict dollar rule a sentence may end beside an attribute list, so a
+    /// reflow can move the line an attribute list relies on.
+    pub(super) fn sentence_attr_guard(
+        &self,
+        flavor: crate::config::MarkdownFlavor,
+    ) -> Option<super::attr_guard::Dialect> {
+        let sentences = matches!(
+            self.reflow_mode,
+            ReflowMode::SentencePerLine | ReflowMode::SemanticLineBreaks | ReflowMode::SentencePack
+        );
+        let dollar_math = self.sentence_syntax(flavor).dollar_math;
+        let strict = dollar_math != crate::config::flavor::DollarMath::AnyPairOfDollarSigns;
+        (sentences && strict)
+            .then(|| super::attr_guard::Dialect::of(flavor, dollar_math))
+            .flatten()
+    }
+
     /// MD013's configuration for a document, with `[global] line-length` applied.
     ///
     /// `line-length` is spelled twice - once in `[global]`, once as an MD013
@@ -385,6 +423,7 @@ impl MD013Config {
         if loaded.line_length_is_default() {
             loaded.line_length = config.global.line_length;
         }
+        loaded.dollar_math = config.global.dollar_math;
         loaded
     }
 
@@ -491,6 +530,7 @@ impl MD013Config {
             sentence_double_space: self.reflow_sentence_double_space,
             length_exemptions: self.length_exemptions_for_reflow(),
             cjk_soft_break: self.cjk_soft_break,
+            dollar_math: self.dollar_math.unwrap_or_default(),
         }
     }
 }

@@ -229,6 +229,27 @@ rumdl check --config path/to/rumdl.toml .
 rumdl check --no-config .
 ```
 
+### JSON files
+
+`--config` also takes a JSON file. With a `global` table it is a rumdl config, with
+the same settings as `.rumdl.toml`:
+
+```json
+{
+  "global": { "disable": ["MD013"] },
+  "MD007": { "indent": 4 }
+}
+```
+
+A setting that is `null` counts as not set. Without a `global` table, or under one of
+the names that markdownlint uses, the file is read as a markdownlint config. If you
+have no global settings, add an empty table: `"global": {}`.
+
+`rumdl import --format json` and `rumdl config --output json` write this layout.
+Adding `--no-defaults` to the latter leaves out an empty `global` table.
+
+rumdl does not find such a file on its own, and `extends` cannot name one.
+
 ## See also
 
 - [Global Settings](../global-settings.md) - every setting you can put in `[global]`

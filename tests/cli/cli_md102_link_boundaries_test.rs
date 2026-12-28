@@ -49,11 +49,17 @@ fn check(cwd: &Path, args: &[&str]) -> Run {
     rumdl(cwd, &[&["check", "--no-cache"], args].concat())
 }
 
+fn workspace_command(cwd: &Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_rumdl"));
+    command
+        .current_dir(cwd)
+        .env("RUMDL_CACHE_DIR", cwd.join(".rumdl_cache"));
+    command
+}
+
 /// Runs `rumdl <args>` in `cwd`, with the cache in `cwd`.
 fn rumdl(cwd: &Path, args: &[&str]) -> Run {
-    Command::new(env!("CARGO_BIN_EXE_rumdl"))
-        .current_dir(cwd)
-        .env("RUMDL_CACHE_DIR", cwd.join(".rumdl_cache"))
+    workspace_command(cwd)
         .args(args)
         .output()
         .expect("failed to execute rumdl")
@@ -526,12 +532,67 @@ fn cache_results(run: &Run, ws: &Path) -> Vec<String> {
     results
 }
 
+/// A cold run has no workspace index. One file can write the shared entry
+/// before the other looks it up, in which case the second must decline it.
+/// Warm runs have both fingerprints, whichever file wrote the entry last.
+fn assert_shared_cache_results(ws: &Path, expected: &[&str], check: impl Fn(&Path) -> Run) {
+    for run in 1..=3 {
+        let result = check(ws);
+        assert_eq!(result.code, Some(1), "run {run}: {}", result.stderr);
+        assert_eq!(result.md102(""), expected, "run {run}");
+        let cache = cache_results(&result, ws);
+        assert_eq!(cache.len(), 2, "run {run}: {cache:?}");
+        for file in ["docs/dev/a.md", "docs/user/a.md"] {
+            let valid = if run == 1 {
+                cache
+                    .iter()
+                    .any(|line| line.starts_with(&format!("miss {file}: no cache entry at ")))
+                    || cache.contains(&format!("miss {file}: cross-file dependency state is unavailable"))
+            } else {
+                cache.contains(&format!("hit {file}"))
+                    || cache.contains(&format!("miss {file}: cross-file dependency state changed"))
+            };
+            assert!(valid, "run {run}: {cache:?}");
+        }
+        if run == 1 {
+            assert!(
+                cache.iter().any(|line| line.contains(": no cache entry at ")),
+                "{cache:?}"
+            );
+        } else {
+            // The one shared entry cannot match both source paths.
+            assert!(
+                cache
+                    .iter()
+                    .any(|line| line.ends_with(": cross-file dependency state changed")),
+                "run {run}: {cache:?}"
+            );
+        }
+    }
+}
+
 /// Files with the same bytes and the same flavor share one cache entry. MD102
 /// hashes the source path into the dependency fingerprint, so a warm run never
 /// gives one file the result of the other. Both files are under `docs/`, so
 /// they have the same flavor and only the source path tells them apart.
 #[test]
 fn the_same_bytes_inside_and_outside_source_give_different_results_cold_and_warm() {
+    check_inside_and_outside_source(cached_check);
+}
+
+#[test]
+fn identical_files_validate_the_shared_cache_with_one_worker() {
+    check_inside_and_outside_source(|ws| {
+        workspace_command(ws)
+            .env("RAYON_NUM_THREADS", "1")
+            .args(["check", "--verbose", "docs"])
+            .output()
+            .unwrap()
+            .into()
+    });
+}
+
+fn check_inside_and_outside_source(check: impl Fn(&Path) -> Run) {
     let content = "# A\n\n[s](../../specs/s.md)\n";
     let (_temp, ws) = workspace(
         &format!("{MD102_ONLY}{BOUNDARY}"),
@@ -545,15 +606,7 @@ fn the_same_bytes_inside_and_outside_source_give_different_results_cold_and_warm
         "docs/user/a.md:3:5: [MD102] Link to 'specs/s.md' crosses boundary 'specs/**': user docs must not reference specs",
     ];
 
-    for run in 1..=3 {
-        let result = cached_check(&ws);
-        assert_eq!(result.md102(""), expected, "run {run}");
-        assert!(
-            !result.stdout.contains("cross-file dependency state is unavailable"),
-            "run {run} must validate the cache by the fingerprint:\n{}",
-            result.stdout
-        );
-    }
+    assert_shared_cache_results(&ws, &expected, check);
 }
 
 /// Both files are in the `source` of a boundary, and their link selects the
@@ -580,15 +633,7 @@ fn the_same_bytes_in_the_source_of_two_boundaries_give_different_results_cold_an
         "docs/user/a.md:3:5: [MD102] Link to 'specs/s.md' crosses boundary 'specs/**': user docs",
     ];
 
-    for run in 1..=3 {
-        let result = cached_check(&ws);
-        assert_eq!(result.md102(""), expected, "run {run}");
-        assert!(
-            !result.stdout.contains("cross-file dependency state is unavailable"),
-            "run {run} must validate the cache by the fingerprint:\n{}",
-            result.stdout
-        );
-    }
+    assert_shared_cache_results(&ws, &expected, cached_check);
 }
 
 #[test]

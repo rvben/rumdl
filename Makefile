@@ -56,6 +56,14 @@ build-wasm:
 	rustup target add wasm32-unknown-unknown 2>/dev/null || true
 	wasm-pack build --target web --no-default-features --features wasm
 
+# Exercise the npm/browser API against the generated JavaScript and WebAssembly.
+.PHONY: test-wasm-package test-wasm-performance
+test-wasm-package: build-wasm
+	node --test scripts/wasm_package_test.mjs
+
+test-wasm-performance: build-wasm
+	RUMDL_WASM_PERF=1 node --test scripts/wasm_package_test.mjs
+
 # Run the wasm binding host tests (native target, `wasm` feature). These exercise
 # the JS-facing column/offset conversion and config parsing in src/wasm.rs, which
 # the default test suite skips because wasm.rs is feature-gated. Run in CI so a
@@ -626,19 +634,22 @@ benchmark-chart:
 	@echo "Generating benchmark chart..."
 	@uv run --with matplotlib python3 scripts/generate_benchmark_chart.py
 
-# The real lychee binary, not mise's shim: the link check runs lychee inside an
-# untrusted snapshot of the repository, where the shim refuses to read the
-# snapshot's .mise.toml.
-LYCHEE := $(shell mise which lychee 2>/dev/null || command -v lychee 2>/dev/null || echo "mise exec -- lychee")
-
-.PHONY: setup-link-check check-links-external test-link-check
+.PHONY: setup-link-check resolve-lychee check-links-external test-link-check
 setup-link-check:
 	./scripts/mise-install.sh rust python cargo:lychee
 
-check-links:
+# Share one lookup across link checks without probing mise on every Make run.
+# The shim refuses to read .mise.toml inside an untrusted Git snapshot,
+# so resolve the real binary before running the checker there.
+resolve-lychee:
+ifneq ($(origin LYCHEE),command line)
+	$(eval LYCHEE := $$(shell mise which lychee 2>/dev/null || command -v lychee 2>/dev/null || echo "mise exec -- lychee"))
+endif
+
+check-links: resolve-lychee
 	python3 scripts/check_links.py push $(LYCHEE)
 
-check-links-external:
+check-links-external: resolve-lychee
 	python3 scripts/check_links.py external $(LYCHEE)
 
 test-link-check:
@@ -666,10 +677,17 @@ docs-check:
 # wasm package (build-wasm) and the editor bundle compiled against its JS glue,
 # which must come from the same build as the wasm. The playground therefore
 # runs the same rumdl as the docs around it. Run after `zensical build`.
-docs-playground: build-wasm
+docs-playground: build-wasm playground-deps
 	@test -d site || { echo "site/ not found; run 'zensical build' first"; exit 1; }
-	cd web/playground && npm ci && npm run build
+	cd web/playground && npm run build
 	cp pkg/rumdl_lib_bg.wasm site/javascripts/rumdl_lib_bg.wasm
+
+.PHONY: playground-deps test-playground
+playground-deps:
+	cd web/playground && npm ci
+
+test-playground: playground-deps
+	cd web/playground && ./node_modules/.bin/playwright-core install --only-shell --no-remove chromium && npm test
 
 docs-smoke:
 	@test -d site || { echo "site/ not found; run 'zensical build' first"; exit 1; }
@@ -735,7 +753,7 @@ docs-site:
 	zensical build --clean
 	$(MAKE) docs-sanitize
 	$(MAKE) docs-sitemap
-	$(MAKE) docs-playground
+	$(MAKE) docs-playground test-playground
 	$(MAKE) docs-smoke
 	$(MAKE) docs-descriptions
 	$(MAKE) docs-discoverability

@@ -190,22 +190,25 @@ fn fixes_keep_the_block_structure() {
     let rules = rewriting_rules();
     let mut corrupted = Vec::new();
     for (_, doc) in documents() {
-        let before = html(&doc);
+        let before = std::cell::LazyCell::new(|| html(&doc));
         let ctx = LintContext::new(&doc, MarkdownFlavor::Standard, None);
         if ambiguous(&doc, &ctx) {
             continue;
         }
         for (name, rule) in &rules {
             let fixed = rule.fix(&ctx).unwrap();
+            if fixed == doc {
+                continue;
+            }
             // A blank line added inside a list item makes the list loose, which
             // wraps item text in paragraphs; that is the requested spacing, so
             // MD058 is compared without paragraph tags.
             let same = if name == "MD058" {
                 strip_paragraphs(&html(&fixed)) == strip_paragraphs(&before)
             } else {
-                html(&fixed) == before
+                html(&fixed) == *before
             };
-            if fixed != doc && !same {
+            if !same {
                 corrupted.push(format!("{name} {doc:?} -> {fixed:?}"));
             }
         }

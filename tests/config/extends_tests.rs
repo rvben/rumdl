@@ -1124,9 +1124,7 @@ fn test_direct_config_unknown_key_is_still_named() {
     );
 }
 
-/// The warnings that repeat a config *value* go through `log`, so they need
-/// `RUST_LOG` to be visible and this test drives the binary rather than the
-/// library. An invalid value in a file reached through `extends` is reported
+/// An invalid value in a file reached through `extends` is reported on every run,
 /// without echoing what the file said.
 #[test]
 fn test_extends_invalid_value_warning_does_not_echo_the_value() {
@@ -1150,7 +1148,7 @@ fn test_extends_invalid_value_warning_does_not_echo_the_value() {
             .args(["check", "--no-cache", "--config"])
             .arg(config)
             .arg(&doc)
-            .env("RUST_LOG", "warn")
+            .env_remove("RUST_LOG")
             .env("RUMDL_TEST_EXTENDS_FLAVOR_DIR", &target_dir)
             .output()
             .expect("failed to run the rumdl binary");
@@ -1248,7 +1246,7 @@ fn test_extends_invalid_glob_pattern_is_withheld() {
             .args(["check", "--no-cache", "--config"])
             .arg(config)
             .arg(&doc)
-            .env("RUST_LOG", "warn")
+            .env_remove("RUST_LOG")
             .env("RUMDL_TEST_EXTENDS_GLOB_DIR", &target_dir)
             .output()
             .expect("failed to run the rumdl binary");
@@ -1705,8 +1703,7 @@ fn test_extends_invalid_rule_option_value_is_withheld() {
     let doc = dir.path().join("doc.md");
     fs::write(&doc, "# Title\n").unwrap();
 
-    // No RUST_LOG: the rule prints straight to stderr, so the message standing
-    // in for it has to be as visible as the one it replaces.
+    // No RUST_LOG: only what every user sees counts.
     let run = |config: &std::path::Path| -> String {
         let output = std::process::Command::new(env!("CARGO_BIN_EXE_rumdl"))
             .args(["check", "--no-cache", "--config"])
@@ -1735,6 +1732,65 @@ fn test_extends_invalid_rule_option_value_is_withheld() {
         directly.contains(SECRET),
         "a directly named config should still name the invalid value, got: {directly}"
     );
+}
+
+/// A rule can also name a value it did read, or report its options one by one.
+/// Neither message repeats text out of the extends target, and one that is about the
+/// project's own text does.
+#[test]
+fn test_extends_values_stay_out_of_the_messages_rules_write_themselves() {
+    let dir = tempdir().unwrap();
+    let target_dir = dir.path().join("secrets");
+    fs::create_dir(&target_dir).unwrap();
+
+    let base = target_dir.join("base.rumdl.toml");
+    fs::write(
+        &base,
+        format!(
+            "[global]\nflavor = \"mkdocs\"\n[MD007]\nindent = 3\nstyle = \"text-aligned\"\n\
+             [MD036]\nheading-level = \"{SECRET}\"\n"
+        ),
+    )
+    .unwrap();
+    let child = dir.path().join("child.rumdl.toml");
+    fs::write(
+        &child,
+        "extends = '$RUMDL_TEST_EXTENDS_VALUE4_DIR/base.rumdl.toml'\n[MD036]\nheading-style = \"own-typo\"\n",
+    )
+    .unwrap();
+    let doc = dir.path().join("doc.md");
+    fs::write(&doc, "# Title\n").unwrap();
+
+    let run = |config: &std::path::Path| -> String {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_rumdl"))
+            .args(["check", "--no-cache", "--config"])
+            .arg(config)
+            .arg(&doc)
+            .env("RUMDL_TEST_EXTENDS_VALUE4_DIR", &target_dir)
+            .output()
+            .expect("failed to run the rumdl binary");
+        String::from_utf8_lossy(&output.stderr).into_owned()
+    };
+
+    let through_extends = run(&child);
+    for expected in [
+        "To use fixed increments, either remove 'style'",
+        "MkDocs files use indent=4.",
+        "Invalid configuration for rule MD036: <withheld>. Using the default value of 'heading-level'.",
+        "Invalid configuration for rule MD036: unknown variant `own-typo`",
+    ] {
+        assert!(through_extends.contains(expected), "{expected}\n{through_extends}");
+    }
+    assert!(!through_extends.contains(SECRET), "{through_extends}");
+
+    let directly = run(&base);
+    for expected in [
+        "To use fixed 3 space increments, either remove 'style'",
+        "MkDocs files use indent=4 instead of indent=3.",
+        SECRET,
+    ] {
+        assert!(directly.contains(expected), "{expected}\n{directly}");
+    }
 }
 
 /// Marking a rule option's value is not dropping it: the rule still reads what
@@ -1804,17 +1860,15 @@ fn test_rule_option_value_named_by_the_extending_config_is_shown() {
     );
 }
 
-/// Some option values deserialize cleanly and only fail when the rule tries to
-/// use them. Those are reported by the rule itself, long past the point where the
-/// section was read, so the rule has to be told what it may quote.
+/// Some option values deserialize cleanly and are only found unusable when they
+/// are compiled. A report of one must not quote it either.
 #[test]
 fn test_extends_uncompilable_rule_pattern_is_withheld() {
     let dir = tempdir().unwrap();
     let target_dir = dir.path().join("secrets");
     fs::create_dir(&target_dir).unwrap();
 
-    // A well-formed string, and not a regex: MD051 accepts the value and only
-    // finds out it cannot compile when it builds its filter.
+    // A well-formed string, and not a regex.
     let base = target_dir.join("base.rumdl.toml");
     fs::write(&base, format!("[MD051]\nignored-pattern = \"[{SECRET}\"\n")).unwrap();
 
@@ -1829,7 +1883,7 @@ fn test_extends_uncompilable_rule_pattern_is_withheld() {
             .args(["check", "--no-cache", "--config"])
             .arg(config)
             .arg(&doc)
-            .env("RUST_LOG", "warn")
+            .env_remove("RUST_LOG")
             .env("RUMDL_TEST_EXTENDS_REGEX_DIR", &target_dir)
             .output()
             .expect("failed to run the rumdl binary");

@@ -324,13 +324,13 @@ mod tests {
     use std::process::{Command, Stdio};
 
     fn spawn(script: &str) -> Child {
-        Command::new("sh")
+        let mut command = Command::new("sh");
+        command
             .args(["-c", script])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("sh should spawn")
+            .stderr(Stdio::null());
+        crate::code_block_tools::spawn::spawn(&mut command).expect("sh should spawn")
     }
 
     #[test]

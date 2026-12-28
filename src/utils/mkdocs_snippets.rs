@@ -249,6 +249,9 @@ pub fn is_within_snippet_section(content: &str, position: usize) -> bool {
 
 /// Check if a line is a bare snippet block delimiter (for multi-line blocks)
 pub fn is_snippet_block_delimiter(line: &str) -> bool {
+    if !line.contains("8<") {
+        return false;
+    }
     let trimmed = line.trim();
     // Check for trailing whitespace (space or tab) BEFORE full trim
     let trimmed_start = line.trim_start();

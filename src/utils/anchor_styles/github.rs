@@ -41,9 +41,9 @@ static EMPHASIS_ASTERISK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\*{1,3
 // Match emphasis underscores - only when they wrap text, not in snake_case
 // This pattern matches _text_ or __text__ but not test_with_underscores
 static EMPHASIS_UNDERSCORE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b_{1,2}([^_\s][^_]*?)_{1,2}\b").unwrap());
-// Match both single-backtick and double-backtick code spans.
-// Double-backtick spans (``code``) are tried first so they aren't consumed as two single spans.
-static CODE_PATTERN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"``([^`]{0,500})``|`([^`]{0,500})`").unwrap());
+// A distinct marker keeps code and escaped literals separate. Both markers
+// are removed from the original heading by sanitize_unicode.
+const CODE_MARKER: char = '\x01';
 // Match image and link patterns
 // Using simple approach: match the brackets and parentheses, extract only the bracket content
 static IMAGE_PATTERN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"!\[([^\]]*)\]\([^)]*\)").unwrap());
@@ -167,40 +167,37 @@ fn heading_to_fragment_internal(heading: &str) -> String {
         // Code spans take precedence over emphasis in Markdown parsing, so
         // `__init__` should preserve underscores (literal code content),
         // while __init__ without backticks should strip them (emphasis).
-        let mut code_extracts: Vec<String> = Vec::new();
-        text = CODE_PATTERN
-            .replace_all(&text, |caps: &regex::Captures| {
-                let idx = code_extracts.len();
-                // Group 1 is the double-backtick match, group 2 is the single-backtick match
-                let content = caps.get(1).or_else(|| caps.get(2)).map_or("", |m| m.as_str());
-                code_extracts.push(content.to_string());
-                format!("\x00CODE{idx}\x00")
-            })
-            .to_string();
+        let (held, code_extracts) = hold_code_spans(text);
+        text = held;
 
         // Process emphasis iteratively to handle nesting (e.g., **_text_**)
         // Bounded to 3 iterations to prevent infinite loops on malformed input
         for _ in 0..3 {
             let prev = text.clone();
-            text = EMPHASIS_ASTERISK.replace_all(&text, "$1").to_string();
-            text = EMPHASIS_UNDERSCORE.replace_all(&text, "$1").to_string();
+            if text.contains('*') {
+                text = EMPHASIS_ASTERISK.replace_all(&text, "$1").into_owned();
+            }
+            if text.contains('_') {
+                text = EMPHASIS_UNDERSCORE.replace_all(&text, "$1").into_owned();
+            }
             if text == prev {
                 break;
             }
         }
 
-        // Strip HTML/JSX tags BEFORE restoring code spans
-        // Code spans are still protected as placeholders, so their angle brackets are safe
-        text = HTML_TAG_PATTERN.replace_all(&text, "").to_string();
-
-        // Restore code span content after HTML tag stripping
-        // Angle brackets from code spans (e.g., `import <FILE>`) are preserved as plain text
-        for (idx, content) in code_extracts.into_iter().enumerate() {
-            text = text.replace(&format!("\x00CODE{idx}\x00"), &content);
+        // Code is protected through tag removal, but restored before links.
+        if text.contains('<') {
+            text = HTML_TAG_PATTERN.replace_all(&text, "").into_owned();
         }
-
-        text = IMAGE_PATTERN.replace_all(&text, "$1").to_string();
-        text = LINK_PATTERN.replace_all(&text, "$1").to_string();
+        if !code_extracts.is_empty() {
+            text = restore_literals(&text, &code_extracts, CODE_MARKER);
+        }
+        if text.contains('[') {
+            if text.contains("![") {
+                text = IMAGE_PATTERN.replace_all(&text, "$1").into_owned();
+            }
+            text = LINK_PATTERN.replace_all(&text, "$1").into_owned();
+        }
     } else if text.contains('<') {
         // Strip HTML/JSX tags even when no markdown formatting is present
         text = HTML_TAG_PATTERN.replace_all(&text, "").to_string();
@@ -208,7 +205,7 @@ fn heading_to_fragment_internal(heading: &str) -> String {
 
     // Step 5c: Put the text of each held escape and reference back
     if !literals.is_empty() {
-        text = restore_literals(&text, &literals);
+        text = restore_literals(&text, &literals, '\x00');
     }
 
     // Step 6: Multi-character arrow patterns (order matters!)
@@ -405,12 +402,44 @@ fn code_span_end(bytes: &[u8], start: usize) -> usize {
     start + open
 }
 
-/// Replace each placeholder from [`hold_escapes_and_references`] with the text
-/// it stands for. A placeholder is removed whole or kept whole by the Markdown
-/// and HTML removal, so the NUL characters still come in pairs.
-fn restore_literals(text: &str, literals: &[String]) -> String {
+/// Protect the first matching single or double backtick pair at each opener.
+/// The first interior backtick must begin the closer. If a double pair fails,
+/// its opening ticks can still form an empty single pair.
+fn hold_code_spans(text: String) -> (String, Vec<String>) {
+    fn span<'a>(input: &'a str, delimiter: &str) -> Option<(&'a str, &'a str)> {
+        let after = input.strip_prefix(delimiter)?;
+        let (body, close) = after.split_at(after.find('`')?);
+        let rest = close.strip_prefix(delimiter)?;
+        (body.chars().count() <= 500).then_some((body, rest))
+    }
+
+    if !text.contains('`') {
+        return (text, Vec::new());
+    }
+    let mut held = String::with_capacity(text.len());
+    let mut code = Vec::new();
+    let mut rest = text.as_str();
+    while let Some(start) = rest.find('`') {
+        held.push_str(&rest[..start]);
+        let input = &rest[start..];
+        if let Some((body, tail)) = span(input, "``").or_else(|| span(input, "`")) {
+            held.push_str(&format!("{CODE_MARKER}{}{CODE_MARKER}", code.len()));
+            code.push(body.to_owned());
+            rest = tail;
+        } else {
+            held.push('`');
+            rest = &input[1..];
+        }
+    }
+    held.push_str(rest);
+    (held, code)
+}
+
+/// Restore one class of placeholders in a single pass. Markdown and HTML
+/// removal keeps or drops each placeholder whole, so markers come in pairs.
+fn restore_literals(text: &str, literals: &[String], marker: char) -> String {
     let mut restored = String::with_capacity(text.len());
-    for (n, part) in text.split('\x00').enumerate() {
+    for (n, part) in text.split(marker).enumerate() {
         if n % 2 == 0 {
             restored.push_str(part);
         } else if let Some(literal) = part.parse::<usize>().ok().and_then(|index| literals.get(index)) {
@@ -1037,6 +1066,17 @@ mod tests {
         // Adjacent code spans with no space between them
         assert_eq!(heading_to_fragment("`__a__``__b__`"), "__a____b__");
         assert_eq!(heading_to_fragment("`_x_``_y_`"), "_x__y_");
+    }
+
+    #[test]
+    fn code_span_limit_counts_unicode_characters_and_leaves_later_spans_available() {
+        for delimiter in ["`", "``"] {
+            let body = "é".repeat(496);
+            let heading = format!("{delimiter}__{body}__{delimiter} `_later_`");
+            assert_eq!(heading_to_fragment(&heading), format!("__{body}__-_later_"));
+            let heading = format!("{delimiter}__{body}x__{delimiter} end");
+            assert_eq!(heading_to_fragment(&heading), format!("{body}x-end"));
+        }
     }
 
     #[test]

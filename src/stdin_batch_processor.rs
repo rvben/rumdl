@@ -338,6 +338,7 @@ pub fn process_stdin_batch(ctx: &CheckRunContext<'_>, output_format: OutputForma
         let inline_warnings = rumdl_lib::inline_config::validate_inline_configuration(
             rumdl_lib::utils::bom::strip_bom(&document.content),
             flavor,
+            &group.config,
             &active_rules,
             &ignored_for_file,
         );

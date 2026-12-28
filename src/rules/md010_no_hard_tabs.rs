@@ -123,7 +123,7 @@ impl MD010NoHardTabs {
     /// structure.
     fn code_quote_markers(ctx: &crate::lint_context::LintContext) -> std::collections::HashMap<usize, CodeLine> {
         let mut lines = std::collections::HashMap::new();
-        for detail in &ctx.code_block_details {
+        for detail in ctx.code_block_details.iter().chain(ctx.colon_fence_body_details()) {
             let line_of = |byte: usize| ctx.line_offsets.partition_point(|&off| off <= byte).saturating_sub(1);
             let first = line_of(detail.start);
             let last = line_of(detail.end.saturating_sub(1)).max(first);
@@ -161,11 +161,11 @@ impl MD010NoHardTabs {
     /// it ends first.
     fn offset_at_column(line: &str, column: usize) -> usize {
         let mut col = 0;
-        for (i, b) in line.bytes().enumerate() {
+        for (i, c) in line.char_indices() {
             if col >= column {
                 return i;
             }
-            col += if b == b'\t' { 4 - col % 4 } else { 1 };
+            col += if c == '\t' { 4 - col % 4 } else { 1 };
         }
         line.len()
     }
@@ -291,7 +291,12 @@ impl MD010NoHardTabs {
             .map(|listed| Self::language_key(listed))
             .collect();
 
-        for detail in ctx.code_block_details.iter().chain(ctx.colon_fence_details()) {
+        for detail in ctx
+            .code_block_details
+            .iter()
+            .chain(ctx.colon_fence_body_details())
+            .chain(ctx.colon_fence_details())
+        {
             let word = Self::fence_language(&detail.info_string, ctx.flavor);
             let label = Self::named_language(&detail.info_string, ctx.flavor);
             // A name the message gives can always be listed.
@@ -1566,6 +1571,17 @@ mod tests {
     }
 
     #[test]
+    fn a_marker_in_code_inside_a_colon_fence_is_text() {
+        let content = "::: m\n```yaml\n-\tx\n>\ty\n```\n\n    -\tz\n:::\n";
+        let ctx = LintContext::new(content, crate::config::MarkdownFlavor::AzureDevOps, None);
+        let rule = MD010NoHardTabs::from_config_struct(MD010Config {
+            code_blocks: true,
+            ..Default::default()
+        });
+        assert_eq!(rule.fix(&ctx).unwrap(), content.replace('\t', "    "));
+    }
+
+    #[test]
     fn test_ignore_code_languages_skips_a_listed_fence() {
         // code-blocks = true opts into checking tabs inside fences, but a tab in a
         // Makefile recipe is required syntax rather than a formatting mistake.
@@ -2288,5 +2304,12 @@ mod tests {
         assert_eq!(MD010NoHardTabs::structural_prefix("[^1]:\tx", None), (6, 0));
         assert_eq!(MD010NoHardTabs::structural_prefix("[^1]:x", None), (0, 0));
         assert_eq!(MD010NoHardTabs::structural_prefix("[^1]:", None), (5, 0));
+    }
+
+    #[test]
+    fn offset_at_column_counts_characters_not_bytes() {
+        assert_eq!(MD010NoHardTabs::offset_at_column("éx", 1), 2);
+        assert_eq!(MD010NoHardTabs::offset_at_column("éx", 2), 3);
+        assert_eq!(MD010NoHardTabs::offset_at_column("[^€]:x", 4), 6);
     }
 }

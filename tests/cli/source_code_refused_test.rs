@@ -695,33 +695,36 @@ fn an_include_naming_a_file_with_a_stray_closing_bracket_is_refused() {
 
 #[test]
 fn editorconfig_settings_for_a_skipped_file_are_not_a_config_warning() {
-    let temp = project(&[
-        (".rumdl.toml", "[global]\neditorconfig = true\n"),
-        (".editorconfig", "root = true\n\n[*.py]\nindent_style = tab\n"),
-        ("a.md", CLEAN),
-        ("x.py", "x = 1\n"),
-    ]);
-    let output = run(
-        temp.path(),
-        &[
-            "check",
-            "--no-cache",
-            "--deny-config-warnings",
-            "--include",
-            "**",
-            "--exclude",
-            ".editorconfig",
-            ".",
-        ],
-        b"",
-    );
-    assert_eq!(output.status.code(), Some(0), "{}", describe(&output));
-    assert_skipped_once(&output, &["x.py"]);
-    assert!(
-        !text(&output.stderr).contains("config warning"),
-        "{}",
-        describe(&output)
-    );
+    // MkDocs files cannot use an indent of 2, and this one is no such file.
+    for (config, property) in [("", "indent_style = tab"), ("flavor = \"mkdocs\"\n", "indent_size = 2")] {
+        let temp = project(&[
+            (".rumdl.toml", &format!("[global]\neditorconfig = true\n{config}")),
+            (".editorconfig", &format!("root = true\n\n[*.py]\n{property}\n")),
+            ("a.md", CLEAN),
+            ("x.py", "x = 1\n"),
+        ]);
+        let output = run(
+            temp.path(),
+            &[
+                "check",
+                "--no-cache",
+                "--deny-config-warnings",
+                "--include",
+                "**",
+                "--exclude",
+                ".editorconfig",
+                ".",
+            ],
+            b"",
+        );
+        assert_eq!(output.status.code(), Some(0), "{}", describe(&output));
+        assert_skipped_once(&output, &["x.py"]);
+        assert!(
+            !text(&output.stderr).contains("config warning"),
+            "{}",
+            describe(&output)
+        );
+    }
 }
 
 #[test]

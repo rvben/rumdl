@@ -3973,6 +3973,31 @@ fn test_html_block_pre_ends_at_the_line_holding_its_end_tag() {
 }
 
 #[test]
+fn test_html_block_type_1_ends_at_uppercase_end_tag() {
+    // CommonMark's Type-1 end condition is case-insensitive, so an uppercase
+    // tag name must still close its block.
+    let content = "<PRE>\ninner\n</PRE>\ntext\n";
+    let ctx = LintContext::new(content, MarkdownFlavor::Standard, None);
+    for line in 1..=3 {
+        assert!(ctx.is_in_html_block(line), "line {line} should be in the html block");
+    }
+    assert!(!ctx.is_in_html_block(4), "uppercase </PRE> must end the Type-1 block");
+
+    let ctx = LintContext::new("<PRE>a</PRE>\ntext\n", MarkdownFlavor::Standard, None);
+    assert!(ctx.is_in_html_block(1));
+    assert!(
+        !ctx.is_in_html_block(2),
+        "uppercase </PRE> on the opening line must end the block"
+    );
+
+    for tag in ["SCRIPT", "STYLE", "TEXTAREA"] {
+        let content = format!("<{tag}>\ninner\n</{tag}>\ntext\n");
+        let ctx = LintContext::new(&content, MarkdownFlavor::Standard, None);
+        assert!(!ctx.is_in_html_block(4), "uppercase </{tag}> must end the Type-1 block");
+    }
+}
+
+#[test]
 fn test_html_block_opened_by_a_closing_tag_runs_to_a_blank_line() {
     // A closing tag starts a block like an opening one, which ends at a blank line.
     let content = "Intro\n</div>\n# text\n\nAfter\n";
@@ -4008,10 +4033,22 @@ fn test_html_block_complete_tag_alone_on_a_line_opens_a_block() {
     assert!(!ctx.is_in_html_block(4));
     assert!(!ctx.is_in_html_block(6));
 
-    // A block opened after a list marker leaves the item's line to the list.
+    // A block opened after a list marker leaves the item's line to the list,
+    // and the lines below it are raw HTML.
     let ctx = LintContext::new("- <span>\n  text\n", MarkdownFlavor::Standard, None);
     assert!(!ctx.is_in_html_block(1));
     assert!(ctx.line_info(1).unwrap().list_item.is_some());
+    assert!(ctx.is_in_html_block(2));
+    for content in ["1. <div>\n   # gamma\n   </div>\n", "- <div>\n  - x\n  </div>\n"] {
+        let ctx = LintContext::new(content, MarkdownFlavor::Standard, None);
+        assert!(!ctx.is_in_html_block(1), "{content:?}");
+        assert!(ctx.line_info(1).unwrap().list_item.is_some(), "{content:?}");
+        assert!(ctx.is_in_html_block(2) && ctx.is_in_html_block(3), "{content:?}");
+        assert!(
+            ctx.lines[1].heading.is_none() && ctx.lines[1].list_item.is_none(),
+            "{content:?}"
+        );
+    }
 
     // MDX reads the same line as JSX.
     let ctx = LintContext::new("<Card>\ntext\n", MarkdownFlavor::MDX, None);
@@ -8432,6 +8469,41 @@ fn test_mdx_list_in_jsx_reads_every_item_including_the_first() {
 }
 
 #[test]
+fn test_jsx_list_root_reads_elements_open_at_the_line_start() {
+    // `{unclosed` leaves no MDX parse, so the tag scan answers instead.
+    for ending in ["", "\n{unclosed\n"] {
+        for (content, expected) in [
+            ("- <Pic />\n- <Pic />\n  - c\n", [None, None, None]),
+            ("- <Pic>a</Pic>\n- <Pic>b</Pic>\n  - c\n", [None, None, None]),
+            (
+                "<A>\n\n  - <Pic />\n  - <Pic />\n  - c\n\n</A>\n",
+                [Some(3), Some(3), Some(3)],
+            ),
+        ] {
+            let content = format!("{content}{ending}");
+            let ctx = LintContext::new(&content, MarkdownFlavor::MDX, None);
+            let first = if expected[0].is_some() { 3 } else { 1 };
+            let roots: Vec<_> = (first..first + 3).map(|line| ctx.jsx_list_root(line)).collect();
+            assert_eq!(roots, expected, "{content:?}");
+        }
+
+        // The line that opens an element starts outside it, the closing line inside.
+        let content = format!("- <A>\n  text\n  </A>\n- <Pic />\n{ending}");
+        let ctx = LintContext::new(&content, MarkdownFlavor::MDX, None);
+        let starts: Vec<_> = ctx.lines[..4].iter().map(|line| line.jsx_element.is_some()).collect();
+        assert_eq!(starts, [false, true, true, false], "{content:?}");
+
+        // Each line has the innermost element, and the outer one again after it.
+        let content = format!("<A>\n\n<B>\n\n- x\n\n</B>\n<B>\n\n- y\n\n</B>\n\n- z\n\n</A>\n{ending}");
+        let ctx = LintContext::new(&content, MarkdownFlavor::MDX, None);
+        let [outer, first, second, after] = [3, 5, 10, 14].map(|line| ctx.lines[line - 1].jsx_element);
+        assert!(outer.is_some() && first.is_some() && second.is_some(), "{content:?}");
+        assert!(first != outer && second != outer && first != second, "{content:?}");
+        assert_eq!(after, outer, "{content:?}");
+    }
+}
+
+#[test]
 fn test_mdx_list_in_jsx_controls() {
     let item_lines = |content: &str, flavor| list_and_break_lines(content, flavor).0;
     // The same text outside a component keeps its CommonMark reading: four
@@ -8649,13 +8721,8 @@ mod highlight_bodies {
         let edited = edited.into_inner();
         assert!(differ.is_empty(), "{}\nedited: {edited:#?}", differ.join("\n"));
         assert!(edited.is_empty(), "{edited:#?}");
-        // MDX has no indented code for MD046 to report, and under Azure DevOps
-        // MD048 skips the lines of every code block.
-        let exempt = match flavor {
-            MarkdownFlavor::MDX => Some("MD046"),
-            MarkdownFlavor::AzureDevOps => Some("MD048"),
-            _ => None,
-        };
+        // MDX has no indented code for MD046 to report.
+        let exempt = (flavor == MarkdownFlavor::MDX).then_some("MD046");
         for rule in reporting.iter().filter(|rule| Some(**rule) != exempt) {
             assert!(seen.contains(rule), "{rule} reported nothing: {seen:?}");
         }
@@ -9179,6 +9246,16 @@ mod highlight_bodies {
         let expected = [false, false, false, false, false, false, false, true, true, true];
         assert_eq!(ctx.python_markdown_raw_html_lines(), expected);
         assert_eq!(ctx.kramdown_raw_html_lines(), expected);
+    }
+
+    #[test]
+    fn a_tag_in_a_colon_fence_opens_no_html() {
+        for body in ["<div>", "```\n<div>\n```"] {
+            let source = format!("::: m\n{body}\n:::\n\nText.\n");
+            let ctx = LintContext::new(&source, MarkdownFlavor::AzureDevOps, None);
+            assert!(!ctx.python_markdown_raw_html_lines().contains(&true), "{source:?}");
+            assert!(!ctx.kramdown_raw_html_lines().contains(&true), "{source:?}");
+        }
     }
 
     #[test]

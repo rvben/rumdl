@@ -472,11 +472,17 @@ impl MD038NoSpaceInCode {
     /// line. It positions the line within the document - inside a blockquote, inside
     /// an indented block - rather than separating anything from a backtick, so it is
     /// not this rule's to remove.
+    ///
+    /// The scan walks back from `offset` and stops at the first byte that is not
+    /// layout, so a long line holding many code spans is not read again from its
+    /// start for each of them. Layout and line endings are ASCII, so a byte scan
+    /// cannot stop inside a multi-byte character and misread it.
     fn only_layout_before(content: &str, offset: usize) -> bool {
-        let line_start = content[..offset].rfind(LINE_ENDINGS).map_or(0, |i| i + 1);
-        content[line_start..offset]
-            .chars()
-            .all(|c| c == ' ' || c == '\t' || c == '>')
+        content.as_bytes()[..offset]
+            .iter()
+            .rev()
+            .find(|&&byte| !matches!(byte, b' ' | b'\t' | b'>'))
+            .is_none_or(|&byte| LINE_ENDINGS.contains(&char::from(byte)))
     }
 }
 

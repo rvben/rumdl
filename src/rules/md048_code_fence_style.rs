@@ -195,7 +195,7 @@ impl MD048CodeFenceStyle {
             }
             // Skip lines inside Azure DevOps colon code fences — they are
             // opaque content and must not influence backtick/tilde style detection.
-            if ctx.flavor.supports_colon_code_fences() && ctx.lines.get(i).is_some_and(|li| li.in_code_block) {
+            if ctx.is_in_colon_fence(ctx.lines[i].byte_offset) {
                 continue;
             }
 
@@ -373,7 +373,7 @@ impl Rule for MD048CodeFenceStyle {
                 list_fence_end = None;
             }
             // Skip lines inside Azure DevOps colon code fences.
-            if ctx.flavor.supports_colon_code_fences() && ctx.lines.get(line_num).is_some_and(|li| li.in_code_block) {
+            if ctx.is_in_colon_fence(ctx.lines[line_num].byte_offset) {
                 continue;
             }
 

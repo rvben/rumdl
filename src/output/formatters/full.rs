@@ -3,6 +3,28 @@
 use crate::output::OutputFormatter;
 use crate::rule::LintWarning;
 use colored::*;
+use unicode_width::UnicodeWidthStr;
+
+/// Split at a diagnostic character offset, clamped to the quoted line.
+fn split_at_chars(text: &str, count: usize) -> (&str, &str) {
+    let byte = text.char_indices().nth(count).map_or(text.len(), |(byte, _)| byte);
+    text.split_at(byte)
+}
+
+/// Write part of the quoted line and return the next display column. Expand tabs
+/// relative to the source, independent of the gutter and terminal tab settings.
+fn write_fragment(output: &mut String, mut text: &str, mut column: usize) -> usize {
+    while let Some((before, rest)) = text.split_once('\t') {
+        output.push_str(before);
+        column += before.width();
+        let spaces = 4 - column % 4;
+        output.push_str(&"    "[..spaces]);
+        column += spaces;
+        text = rest;
+    }
+    output.push_str(text);
+    column + text.width()
+}
 
 /// Full formatter that shows source lines with carets (ruff-style)
 pub struct FullFormatter {
@@ -46,26 +68,29 @@ impl FullFormatter {
         // Source line with line number
         if self.use_colors {
             output.push_str(&format!(
-                "{:>width$} {} {}\n",
+                "{:>width$} {} ",
                 line_num.to_string().blue().bold(),
                 "|".blue().bold(),
-                source_line,
                 width = gutter_width,
             ));
         } else {
-            output.push_str(&format!("{line_num:>gutter_width$} | {source_line}\n"));
+            output.push_str(&format!("{line_num:>gutter_width$} | "));
         }
 
-        // Caret underline
-        let col = warning.column.saturating_sub(1);
-        let end_col = if warning.end_column > warning.column {
-            warning.end_column.saturating_sub(1)
+        // A multiline finding continues to the end of the displayed line.
+        let (prefix, rest) = split_at_chars(source_line, warning.column.saturating_sub(1));
+        let (span, suffix) = if warning.end_line > line_num {
+            (rest, "")
         } else {
-            col + 1
+            split_at_chars(rest, warning.end_column.saturating_sub(warning.column))
         };
-        let caret_len = end_col.saturating_sub(col).max(1);
-        let padding = " ".repeat(col);
-        let carets = "^".repeat(caret_len);
+        let start = write_fragment(output, prefix, 0);
+        let end = write_fragment(output, span, start);
+        write_fragment(output, suffix, end);
+        output.push('\n');
+
+        let padding = " ".repeat(start);
+        let carets = "^".repeat((end - start).max(1));
 
         if self.use_colors {
             output.push_str(&format!(

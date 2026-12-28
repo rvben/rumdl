@@ -29,6 +29,11 @@ class HeavyJob(unittest.TestCase):
         self.dir = Path(directory.name)
         self.env = {k: v for k, v in os.environ.items() if k not in MANAGED}
         self.env["RUMDL_HEAVY_LOCK"] = str(self.dir / "lock")
+        # A held job runs while this file exists. Removing the directory removes
+        # it too, so no job can outlive the test.
+        self.running = self.dir / "running"
+        self.running.touch()
+        self.until_released = f"while [ -e '{self.running}' ]; do sleep 0.02; done"
 
     def start(self, *arguments, **env):
         process = subprocess.Popen(
@@ -41,9 +46,12 @@ class HeavyJob(unittest.TestCase):
         self.addCleanup(self.stop, process)
         return process
 
+    def release(self):
+        self.running.unlink(missing_ok=True)
+
     def stop(self, process):
         # Jobs that outlive a killed wrapper hold its pipes open; let them end.
-        (self.dir / "release").touch()
+        self.release()
         if process.poll() is None:
             process.kill()
         process.communicate()
@@ -60,38 +68,36 @@ class HeavyJob(unittest.TestCase):
             time.sleep(0.01)
 
     def hold(self):
-        """Start a job that runs until the `release` file exists."""
-        started, release = self.dir / "started", self.dir / "release"
-        script = f"touch '{started}'; while [ ! -e '{release}' ]; do sleep 0.02; done"
-        process = self.start("sh", "-c", script)
+        """Start a job that runs until it is released."""
+        started = self.dir / "started"
+        process = self.start("sh", "-c", f"touch '{started}'; {self.until_released}")
         self.wait_for(started)
-        return process, release
+        return process
 
     def test_second_job_starts_only_after_the_first_ends(self):
-        first, release = self.hold()
+        first = self.hold()
         ran = self.dir / "ran"
         second = self.start("touch", str(ran))
         # The message is printed once the lock is known to be taken.
         self.assertIn(f"waiting for pid {first.pid} in ", second.stderr.readline())
         time.sleep(0.3)
         self.assertFalse(ran.exists())
-        release.touch()
+        self.release()
         self.assertEqual(second.wait(timeout=30), 0)
         self.assertTrue(ran.exists())
 
     def test_killed_holder_releases_the_lock(self):
-        first, release = self.hold()
+        first = self.hold()
         first.kill()
         first.wait()
         self.assertEqual(self.run_job("true"), (0, "", ""))
-        release.touch()
+        self.release()
 
     def test_process_left_behind_does_not_keep_the_lock(self):
-        release = self.dir / "release"
-        script = f"(while [ ! -e '{release}' ]; do sleep 0.02; done) >/dev/null 2>&1 &"
+        script = f"({self.until_released}) >/dev/null 2>&1 &"
         self.assertEqual(self.run_job("sh", "-c", script)[0], 0)
         self.assertEqual(self.run_job("true"), (0, "", ""))
-        release.touch()
+        self.release()
 
     def test_nested_job_does_not_wait_for_its_parent(self):
         self.assertEqual(

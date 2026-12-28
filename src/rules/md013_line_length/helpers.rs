@@ -575,6 +575,7 @@ pub(crate) fn is_unwrappable_standalone_link_or_image(
         mode,
         None,
         ctx.flavor.supports_attr_lists(),
+        config.dollar_math.unwrap_or_else(|| ctx.flavor.default_dollar_math()),
     )
     .is_none()
 }

@@ -1,4 +1,5 @@
 use super::*;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use tempfile::tempdir;
 
@@ -1584,15 +1585,16 @@ flavor = "mkdocs"
 }
 
 #[test]
-fn test_per_file_flavor_standard_alias_none() {
+fn test_per_file_flavor_accepts_the_global_flavor_spellings() {
     use std::path::PathBuf;
 
     let temp_dir = tempdir().unwrap();
     let config_path = temp_dir.path().join(".rumdl.toml");
-    // Test that "none" works as alias for "standard"
     let config_content = r#"
 [per-file-flavor]
 "plain/**/*.md" = "none"
+"empty/**/*.md" = ""
+"cased/**/*.md" = "MkDocs"
 "#;
     fs::write(&config_path, config_content).unwrap();
 
@@ -1602,6 +1604,16 @@ fn test_per_file_flavor_standard_alias_none() {
     // "none" should resolve to Standard
     let flavor = config.get_flavor_for_file(&PathBuf::from("plain/test.md"));
     assert_eq!(flavor, MarkdownFlavor::Standard);
+    let named: Vec<_> = config.per_file_flavor.values().copied().collect();
+    assert_eq!(
+        named,
+        [
+            MarkdownFlavor::Standard,
+            MarkdownFlavor::Standard,
+            MarkdownFlavor::MkDocs
+        ],
+        "per-file flavors load the spellings that the global flavor does"
+    );
 }
 
 #[test]
@@ -2546,9 +2558,10 @@ fn test_schema_and_loader_agree_on_global_values() {
     let schema = super::schema_gen::config_schema_json();
     let validator = jsonschema::validator_for(&schema).expect("generated schema is itself valid");
 
-    let check = |key: &str, loads: &dyn Fn(&str) -> bool| {
+    let output_format = &schema["$defs"]["GlobalConfig"]["properties"]["output-format"];
+    let check = |key: &str, definition: &serde_json::Value, loads: &dyn Fn(&str) -> bool| {
         let mut listed = Vec::new();
-        listed_strings(&schema["$defs"]["GlobalConfig"]["properties"][key], &mut listed);
+        listed_strings(definition, &mut listed);
         assert!(listed.len() >= 13, "{key} lists {listed:?}");
         for value in listed.iter().flat_map(|spelling| spelling_attempts(spelling)) {
             for document in [
@@ -2559,8 +2572,10 @@ fn test_schema_and_loader_agree_on_global_values() {
             }
         }
     };
-    check("flavor", &|value| value.parse::<MarkdownFlavor>().is_ok());
-    check("output-format", &|value| {
+    check("flavor", &schema["$defs"]["MarkdownFlavor"], &|value| {
+        value.parse::<MarkdownFlavor>().is_ok()
+    });
+    check("output-format", output_format, &|value| {
         value.parse::<crate::output::OutputFormat>().is_ok()
     });
 
@@ -2716,7 +2731,7 @@ fn test_schema_rejects_a_rule_section_written_as_a_value() {
 
     // The one deliberate exception to "never stricter than the loader", and the
     // only one pinned here. rumdl warns and then ignores a rule section written
-    // as a value (`parsers.rs`, "Expected table for rule …; ignoring"), which
+    // as a value (`parsers.rs`, "Expected table for rule …"), which
     // leaves the rule running with its defaults while the file reads as if it
     // were switched off. The schema says so instead: the name is one it models,
     // and the shape it accepts is not open to interpretation.
@@ -5565,8 +5580,13 @@ fn an_inline_override_of_every_value_of_a_rule_stops_the_withholding() {
         toml::Value::Array(vec![toml::Value::String("Extended".to_string())]),
     );
     config.rules.insert("MD044".to_string(), md044);
-    config.withheld_rule_values.insert("MD013".to_string());
-    config.withheld_rule_values.insert("MD044".to_string());
+    config.withheld_rule_values = BTreeMap::from([
+        (
+            "MD013".to_string(),
+            BTreeSet::from(["line-length".to_string(), "code-blocks".to_string()]),
+        ),
+        ("MD044".to_string(), BTreeSet::from(["names".to_string()])),
+    ]);
     let inline = crate::inline_config::InlineConfig::from_content(
         "<!-- rumdl-configure-file { \"MD013\": { \"line_length\": 80 }, \"MD044\": { \"names\": [\"Inline\"] } } -->\n",
     );
@@ -5575,6 +5595,28 @@ fn an_inline_override_of_every_value_of_a_rule_stops_the_withholding() {
 
     assert_eq!(
         merged.withheld_rule_values,
-        std::collections::BTreeSet::from(["MD013".to_string()])
+        BTreeMap::from([("MD013".to_string(), BTreeSet::from(["code-blocks".to_string()]))])
     );
+}
+
+/// A message about an option that the section sets under a name the option is not
+/// known by cannot tell whose text it holds, so it leaves the text out.
+#[test]
+fn a_value_that_is_not_found_by_its_name_is_withheld() {
+    let section = |option: &str| {
+        let mut config = Config::default();
+        let mut md025 = RuleConfig::default();
+        md025.values.insert(option.to_string(), "[a".into());
+        md025.values.insert("level".to_string(), toml::Value::Integer(2));
+        config.rules.insert("MD025".to_string(), md025);
+        config
+            .withheld_rule_values
+            .insert("MD025".to_string(), BTreeSet::from(["level".to_string()]));
+        config
+    };
+
+    assert!(section("title").withholds_rule_value("MD025", "front-matter-title"));
+    // The project itself wrote this one.
+    assert!(!section("front-matter-title").withholds_rule_value("MD025", "front-matter-title"));
+    assert!(!Config::default().withholds_rule_value("MD025", "front-matter-title"));
 }

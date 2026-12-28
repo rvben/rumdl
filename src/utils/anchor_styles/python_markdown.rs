@@ -3,6 +3,9 @@
 //! This module implements the exact slugify algorithm from Python-Markdown's
 //! `toc` extension, which is the default used by MkDocs.
 //!
+//! The ID is made from the rendered text of the heading, so link destinations,
+//! images and emphasis markers are removed first.
+//!
 //! Algorithm (from markdown/extensions/toc.py):
 //! 1. NFKD Unicode normalization, then encode to ASCII (ignore errors)
 //! 2. Remove all characters except `\w`, `\s`, and `-`
@@ -17,7 +20,9 @@
 //! "
 //! ```
 
+use fancy_regex::Regex as FancyRegex;
 use regex::Regex;
+use std::borrow::Cow;
 use std::sync::LazyLock;
 use unicode_normalization::UnicodeNormalization;
 
@@ -35,6 +40,22 @@ static HTML_COMMENT_PATTERN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<!-
 
 // Code span pattern for extracting content from backtick-delimited spans
 static CODE_PATTERN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"`+([^`]*?)`+").unwrap());
+
+// Backslash escapes of the characters that `strip_inline_markup` reads as markup
+static ESCAPE_PATTERN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\\([\\\[\]()!_])").unwrap());
+
+// Links and images: inline `[text](dest)`, reference `[text][id]` and collapsed `[text][]`
+static LINK_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?P<image>!)?\[(?P<text>(?:[^\[\]]|\[[^\[\]]*\])*)\](?:\((?:[^()]|\([^()]*\))*\)|\s?\[(?P<id>[^\[\]]*)\])",
+    )
+    .unwrap()
+});
+
+// Emphasis written with underscores. Python-Markdown ignores underscores inside
+// a word, so `snake_case_name` and `_private` keep theirs.
+static UNDERSCORE_EMPHASIS: LazyLock<FancyRegex> =
+    LazyLock::new(|| FancyRegex::new(r"(?<!\w)(_{1,3})(?![_\s])(.+?)(?<![_\s])\1(?!\w)").unwrap());
 
 static STRIP_NON_WORD: LazyLock<Regex> = LazyLock::new(|| {
     // Matches anything that is NOT a word character, whitespace, or hyphen.
@@ -64,7 +85,16 @@ static COLLAPSE_SEPARATORS: LazyLock<Regex> = LazyLock::new(|| {
 /// );
 /// assert_eq!(python_markdown::heading_to_fragment("test_with_underscores"), "test_with_underscores");
 /// ```
+///
+/// Without the document, `[text][id]` counts as an undefined reference, which
+/// Python-Markdown renders as plain text.
 pub fn heading_to_fragment(heading: &str) -> String {
+    heading_to_fragment_with_references(heading, |_| false)
+}
+
+/// Like [`heading_to_fragment`], for a heading in a document. `is_defined` tells
+/// whether the document defines a link reference.
+pub(crate) fn heading_to_fragment_with_references(heading: &str, is_defined: impl Fn(&str) -> bool) -> String {
     if heading.is_empty() {
         return String::new();
     }
@@ -81,14 +111,9 @@ pub fn heading_to_fragment(heading: &str) -> String {
     };
 
     // Extract code span content to protect from HTML tag stripping
-    let mut code_extracts: Vec<String> = Vec::new();
+    let mut held: Vec<String> = Vec::new();
     let input = CODE_PATTERN
-        .replace_all(input, |caps: &regex::Captures| {
-            let idx = code_extracts.len();
-            let content = caps.get(1).map_or("", |m| m.as_str());
-            code_extracts.push(content.to_string());
-            format!("\x00CODE{idx}\x00")
-        })
+        .replace_all(input, |caps: &regex::Captures| hold(&mut held, caps[1].to_string()))
         .to_string();
     // Strip HTML comments before tag stripping. The later separator-collapse
     // step folds the surrounding whitespace, matching Python-Markdown's TOC
@@ -99,9 +124,11 @@ pub fn heading_to_fragment(heading: &str) -> String {
         input
     };
     let input = HTML_TAG_PATTERN.replace_all(&input, "");
-    let mut input = input.to_string();
-    for (idx, content) in code_extracts.into_iter().enumerate() {
-        input = input.replace(&format!("\x00CODE{idx}\x00"), &content);
+    let input = ESCAPE_PATTERN.replace_all(&input, |caps: &regex::Captures| hold(&mut held, caps[1].to_string()));
+    let mut input = strip_inline_markup(&input, &is_defined, &mut held);
+    // Held text can contain earlier placeholders, so restore the latest first
+    for (idx, content) in held.iter().enumerate().rev() {
+        input = input.replace(&placeholder(idx), content);
     }
 
     // Step 1: NFKD normalization, then ASCII-only
@@ -122,6 +149,60 @@ pub fn heading_to_fragment(heading: &str) -> String {
     let result = COLLAPSE_SEPARATORS.replace_all(stripped, "-");
 
     result.into_owned()
+}
+
+fn placeholder(idx: usize) -> String {
+    format!("\x00HELD{idx}\x00")
+}
+
+/// Set finished text aside, so that no later step reads it as markup.
+fn hold(held: &mut Vec<String>, text: String) -> String {
+    held.push(text);
+    placeholder(held.len() - 1)
+}
+
+/// Reduce links to their text, and remove images and underscore emphasis markers.
+/// Asterisks need no handling: the slug drops them as non-word characters.
+fn strip_inline_markup(text: &str, is_defined: &impl Fn(&str) -> bool, held: &mut Vec<String>) -> String {
+    let mut output = String::with_capacity(text.len());
+    let mut copied = 0;
+    let mut search_from = 0;
+    while let Some(caps) = LINK_PATTERN.captures_at(text, search_from) {
+        let whole = caps.get(0).expect("group 0 is the whole match");
+        let link_text = &caps["text"];
+        if let Some(id) = caps.name("id") {
+            let id = if id.is_empty() { link_text } else { id.as_str() };
+            if !is_defined(id) {
+                // Plain text, but a link can still start inside it
+                search_from = whole.start() + 1;
+                continue;
+            }
+        }
+        output.push_str(&text[copied..whole.start()]);
+        // An image has no text: its alt text is an attribute
+        let rendered = if caps.name("image").is_some() {
+            String::new()
+        } else {
+            strip_inline_markup(link_text, is_defined, held)
+        };
+        output.push_str(&hold(held, rendered));
+        copied = whole.end();
+        search_from = whole.end();
+    }
+    output.push_str(&text[copied..]);
+    strip_underscore_emphasis(&output).into_owned()
+}
+
+fn strip_underscore_emphasis(text: &str) -> Cow<'_, str> {
+    if !text.contains('_') {
+        return Cow::Borrowed(text);
+    }
+    UNDERSCORE_EMPHASIS
+        .try_replacen(text, 0, |caps: &fancy_regex::Captures<'_, str>| {
+            strip_underscore_emphasis(&caps[2]).into_owned()
+        })
+        // Only a pathological heading reaches the backtracking limit
+        .unwrap_or(Cow::Borrowed(text))
 }
 
 #[cfg(test)]
@@ -245,5 +326,52 @@ mod tests {
         // Spaces, hyphens all collapsed into single `-`
         assert_eq!(heading_to_fragment("a - b - c"), "a-b-c");
         assert_eq!(heading_to_fragment("a  -  b"), "a-b");
+    }
+
+    #[test]
+    fn test_links_and_underscore_emphasis_use_rendered_text() {
+        // IDs from Python-Markdown 3.10.3 with the `toc` extension, in a
+        // document that defines `ref` but not `nope`
+        let cases = [
+            ("The [parser](https://example.com) module", "the-parser-module"),
+            ("The _core_ module", "the-core-module"),
+            ("The __core__ module", "the-core-module"),
+            ("___a___ b", "a-b"),
+            ("_a_,_b_ (_c_)", "ab-c"),
+            ("Foo __bar_baz__ q", "foo-bar_baz-q"),
+            ("**_a_** b", "a-b"),
+            // Underscores that are not emphasis
+            ("snake_case_name x", "snake_case_name-x"),
+            ("a _b_c d", "a-_b_c-d"),
+            ("_private and trailing_ x", "private-and-trailing-x"),
+            ("_a", "_a"),
+            ("`a_b` and `_c_`", "a_b-and-_c_"),
+            (r"\_a\_ b", "_a_-b"),
+            // Links
+            (r#"[a](u "t") b"#, "a-b"),
+            ("[a](u_(b)) c", "a-c"),
+            ("[a [b] c](u) d", "a-b-c-d"),
+            ("[_a_](u) b", "a-b"),
+            ("[`a_b`](u) c", "a_b-c"),
+            ("_[a](u_v)_ b", "a-b"),
+            (r"\[a](b) c", "ab-c"),
+            ("`[x](y)` z", "xy-z"),
+            // Images have no text
+            ("![alt](x.png) Logo", "logo"),
+            ("[![alt](x.png)](u) Logo", "logo"),
+            // References
+            ("[Core][ref] x", "core-x"),
+            ("[ref][] x", "ref-x"),
+            ("[Core][nope] x", "corenope-x"),
+            ("matrix[i][j] x", "matrixij-x"),
+            ("[[a](u)][nope] x", "anope-x"),
+        ];
+        for (heading, expected) in cases {
+            assert_eq!(
+                heading_to_fragment_with_references(heading, |id| id == "ref"),
+                expected,
+                "{heading:?}"
+            );
+        }
     }
 }

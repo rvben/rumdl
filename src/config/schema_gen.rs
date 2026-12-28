@@ -120,7 +120,7 @@ pub fn config_schema_json() -> Value {
             .expect("`RULE_LIST_KEYS` and `GlobalConfig` agree on the rule lists")["items"] =
             json!({ "$ref": "#/$defs/RuleSelector" });
     }
-    publish_global_values(global_properties);
+    publish_output_format(global_properties);
     let global_properties = global_properties.clone();
 
     let defs = root
@@ -129,6 +129,7 @@ pub fn config_schema_json() -> Value {
         .expect("schemars emits $defs");
     add_rule_config_keys(defs);
     publish_severity(defs);
+    publish_flavor(defs);
     defs.extend(rule_section_definitions());
     defs.insert("RuleSelector".to_string(), rule_selector_definition());
 
@@ -413,11 +414,18 @@ fn drop_null(schema: &mut Value) {
 /// the description, and into a list that an editor completes from. Every other spelling
 /// the parser takes stays valid: the aliases of a derived enum join the list, and what a
 /// hand-written parser normalizes (case, `-` for `_`, surrounding space) becomes a
-/// pattern beside it.
+/// pattern beside it. A schema that already has that shape is left as its rule wrote it.
 fn publish_spellings(schema: &mut Value, probe: &dyn Fn(&str) -> SpellingProbe) {
     let Some(map) = schema.as_object_mut() else {
         return;
     };
+    if let Some(Value::Array(alternatives)) = map.get("anyOf")
+        && alternatives
+            .iter()
+            .any(|alternative| alternative.get("pattern").is_some())
+    {
+        return;
+    }
     let Some(spellings) = enumerated_spellings(map) else {
         for_each_subschema(map, &mut |nested| publish_spellings(nested, probe));
         return;
@@ -545,11 +553,8 @@ fn parses_with(accepts: impl Fn(&str) -> bool) -> impl Fn(&str) -> SpellingProbe
     }
 }
 
-/// `flavor` and `output-format` load through `FromStr`, which matches in any case.
-///
-/// `$defs/MarkdownFlavor` stays exact, because `[per-file-flavor]` reads its values with
-/// the derived `Deserialize`.
-fn publish_global_values(properties: &mut Map<String, Value>) {
+/// `output-format` loads through `FromStr`, which matches in any case.
+fn publish_output_format(properties: &mut Map<String, Value>) {
     let output_format = properties
         .get_mut("output-format")
         .expect("schemars emits `output-format`");
@@ -559,31 +564,21 @@ fn publish_global_values(properties: &mut Map<String, Value>) {
         output_format,
         &parses_with(|value| value.parse::<OutputFormat>().is_ok()),
     );
+}
 
-    let flavor = properties
-        .get_mut("flavor")
-        .and_then(Value::as_object_mut)
-        .expect("schemars emits `flavor`");
-    flavor.remove("$ref");
-    let mut spellings = serde_json::to_value(schemars::schema_for!(MarkdownFlavor))
-        .expect("the flavor schema serializes")["enum"]
-        .take();
-    spellings
-        .as_array_mut()
-        .expect("the flavor schema lists its values")
-        .push(json!("none"));
-    flavor.insert("enum".to_string(), spellings);
-    let mut schema = Value::Object(std::mem::take(flavor));
-    publish_spellings(
-        &mut schema,
-        &parses_with(|value| value.parse::<MarkdownFlavor>().is_ok()),
-    );
-    // An empty flavor loads as the default one. It is valid, but not worth completing.
-    schema["anyOf"]
+/// `flavor` and `[per-file-flavor]` share `$defs/MarkdownFlavor`, because both load
+/// through `FromStr`, which matches in any case.
+fn publish_flavor(defs: &mut Map<String, Value>) {
+    let flavor = defs
+        .get_mut("MarkdownFlavor")
+        .expect("schemars emits $defs/MarkdownFlavor");
+    publish_spellings(flavor, &parses_with(|value| value.parse::<MarkdownFlavor>().is_ok()));
+    // An empty flavor and `none` load as the default one. Both are valid, but
+    // `standard` is the name to suggest.
+    flavor["anyOf"]
         .as_array_mut()
         .expect("the flavor is matched in any case")
-        .push(json!({ "maxLength": 0 }));
-    properties.insert("flavor".to_string(), schema);
+        .push(json!({ "pattern": "^(?:[Nn][Oo][Nn][Ee])?$" }));
 }
 
 /// `[rules.MD013]` is accepted as an alias for `[MD013]` (`parsers.rs`), which is

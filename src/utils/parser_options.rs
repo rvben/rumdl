@@ -232,13 +232,16 @@ fn has_setext_attribute_line(content: &str) -> bool {
         line.trim_start_matches([' ', '\t', '\x0b', '\x0c', '>'])
             .trim_end_matches([' ', '\t', '\x0b', '\x0c'])
     }
+    let bytes = content.as_bytes();
+    let line_end =
+        |from: usize| memchr::memchr2(b'\n', b'\r', &bytes[from..]).map_or(bytes.len(), |offset| from + offset);
     let mut seek = 0;
-    while let Some(relative) = content[seek..].find('{') {
+    while let Some(relative) = memchr::memchr(b'{', &bytes[seek..]) {
         let brace = seek + relative;
-        let start = content[..brace].rfind(['\n', '\r']).map_or(0, |i| i + 1);
-        let end = brace + content[brace..].find(['\n', '\r']).unwrap_or(content.len() - brace);
+        let start = memchr::memrchr2(b'\n', b'\r', &bytes[..brace]).map_or(0, |i| i + 1);
+        let end = line_end(brace);
         let text = trimmed(&content[start..end]);
-        let next = if content.as_bytes().get(end) == Some(&b'\r') && content.as_bytes().get(end + 1) == Some(&b'\n') {
+        let next = if bytes.get(end) == Some(&b'\r') && bytes.get(end + 1) == Some(&b'\n') {
             end + 2
         } else {
             (end + 1).min(content.len())
@@ -247,7 +250,7 @@ fn has_setext_attribute_line(content: &str) -> bool {
         if !text.starts_with('{') || !text.ends_with('}') || next == content.len() {
             continue;
         }
-        let stop = next + content[next..].find(['\n', '\r']).unwrap_or(content.len() - next);
+        let stop = line_end(next);
         let underline = trimmed(&content[next..stop]);
         if !underline.is_empty() && (underline.bytes().all(|b| b == b'=') || underline.bytes().all(|b| b == b'-')) {
             return true;
@@ -506,6 +509,18 @@ mod tests {
             }
         }
         assert!(parsed > 100_000, "corpus too small: {parsed}");
+    }
+
+    #[test]
+    fn setext_attributes_after_a_dense_line_of_shortcodes() {
+        let shortcodes = "{{< highlight c >}}例{{< /highlight >}} ".repeat(512);
+        for ending in ["\r", "\n", "\r\n"] {
+            let source = format!("{shortcodes}{ending}> {{#例}}{ending}> ---");
+            assert!(has_setext_attribute_line(&source));
+            // A whole line enclosed in braces can itself be an attribute block.
+            assert!(has_setext_attribute_line(&format!("{shortcodes}{ending}> ---")));
+            assert!(!has_setext_attribute_line(&format!("text {shortcodes}{ending}> ---")));
+        }
     }
 
     #[test]

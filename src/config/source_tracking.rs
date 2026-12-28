@@ -3,7 +3,7 @@ use indexmap::IndexMap;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::marker::PhantomData;
 
-use super::flavor::{ConfigLoaded, MarkdownFlavor};
+use super::flavor::{ConfigLoaded, DollarMath, MarkdownFlavor};
 
 /// Configuration source with clear precedence hierarchy.
 ///
@@ -149,6 +149,7 @@ pub struct SourcedGlobalConfig {
     pub fixable: SourcedValue<Vec<String>>,
     pub unfixable: SourcedValue<Vec<String>>,
     pub flavor: SourcedValue<MarkdownFlavor>,
+    pub dollar_math: SourcedValue<Option<DollarMath>>,
     pub force_exclude: SourcedValue<bool>,
     pub cache_dir: Option<SourcedValue<String>>,
     pub cache: SourcedValue<bool>,
@@ -174,6 +175,7 @@ impl Default for SourcedGlobalConfig {
             fixable: SourcedValue::new(Vec::new(), ConfigSource::Default),
             unfixable: SourcedValue::new(Vec::new(), ConfigSource::Default),
             flavor: SourcedValue::new(MarkdownFlavor::default(), ConfigSource::Default),
+            dollar_math: SourcedValue::new(None, ConfigSource::Default),
             force_exclude: SourcedValue::new(false, ConfigSource::Default),
             cache_dir: None,
             cache: SourcedValue::new(true, ConfigSource::Default),
@@ -218,10 +220,10 @@ pub struct SourcedConfigFragment {
     /// `extends` the reference as written rather than the path it resolved to.
     /// `None` for keys that came from the command line and belong to no file.
     pub unknown_keys: Vec<(String, String, Option<String>)>,
-    /// Problems found while parsing this file that the code acting on the value
-    /// can no longer report itself, because the value was withheld before it got
-    /// there. Merged into [`SourcedConfig::discovery_warnings`], which is the
-    /// channel the withheld consumer's own message went to.
+    /// Problems found while parsing this file that nothing after the parser can
+    /// report: a value it dropped because the setting cannot hold it, or one it
+    /// withheld before the code acting on it could see it. Merged into
+    /// [`SourcedConfig::discovery_warnings`], which is always shown.
     pub load_warnings: Vec<String>,
     // Note: loaded_files is tracked globally in SourcedConfig.
 }
@@ -267,6 +269,7 @@ impl SourcedGlobalConfig {
             fixable,
             unfixable,
             flavor,
+            dollar_math,
             force_exclude,
             cache_dir,
             cache,
@@ -294,6 +297,7 @@ impl SourcedGlobalConfig {
             && respect_gitignore.source == ConfigSource::Default
             && line_length.source == ConfigSource::Default
             && flavor.source == ConfigSource::Default
+            && dollar_math.source == ConfigSource::Default
             && force_exclude.source == ConfigSource::Default
             && cache.source == ConfigSource::Default
             && editorconfig.source == ConfigSource::Default

@@ -17,6 +17,49 @@ use super::line_endings::EditorText;
 use super::server::RumdlLanguageServer;
 use super::types::{IndexState, QuickFixContext, quick_fix_actions, warnings_to_diagnostics};
 
+/// Selections end exclusively. A cursor at column zero still touches its line.
+fn last_selected_line(range: Range) -> u32 {
+    if range.end.character == 0 && range.end.line > range.start.line {
+        range.end.line - 1
+    } else {
+        range.end.line
+    }
+}
+
+/// MD009 stores a paragraph edit once, on its first warning. Only the
+/// group crossing the start of the selection can have its owner outside
+/// the selection. Offer its edit once on the first selected member.
+fn selected_break_fix(
+    warnings: &[crate::rule::LintWarning],
+    selected: &[&crate::rule::LintWarning],
+    text: &str,
+    first: usize,
+) -> Option<(usize, crate::rule::LintWarning)> {
+    let is_break = |warning: &crate::rule::LintWarning| warning.rule_name.as_deref() == Some("MD009");
+    if first == 0 || !selected.iter().any(|w| is_break(w) && w.fix.is_none()) {
+        return None;
+    }
+    let fix = warnings
+        .iter()
+        .filter(|w| {
+            is_break(w) && w.line <= first && w.fix.as_ref().is_some_and(|fix| !fix.additional_edits.is_empty())
+        })
+        .max_by_key(|w| w.line)?
+        .fix
+        .as_ref()?;
+    let ranges: Vec<_> = fix.additional_edits.iter().map(|edit| edit.range.clone()).collect();
+    let line = super::position::byte_ranges_to_lsp_ranges(text, &ranges)?
+        .iter()
+        .map(|range| range.start.line as usize + 1)
+        .find(|&line| line > first)?;
+    let index = selected
+        .iter()
+        .position(|w| w.line == line && is_break(w) && w.fix.is_none())?;
+    let mut warning = selected[index].clone();
+    warning.fix = Some(fix.clone());
+    Some((index, warning))
+}
+
 /// `config` with the document's own `rumdl-configure-file` overrides applied.
 ///
 /// The directives are found the way linting finds them, in the text after any
@@ -132,31 +175,21 @@ impl RumdlLanguageServer {
         }
 
         // Resolve configuration for this specific file
-        let (file_path, file_config) = self.document_config(uri).await;
+        let document_config = self.document_config_with_warnings(uri).await;
+        let file_path = document_config.path.clone();
 
         // Merge LSP settings with file config based on configuration_preference
-        let rumdl_config = self.merge_lsp_settings(file_config, &lsp_config);
+        let rumdl_config = self.merge_lsp_settings(document_config.config.clone(), &lsp_config);
         if let Some(path) = &file_path {
-            self.report_site_config_problem(&rumdl_config, path).await;
+            self.note_site_config_problem(&rumdl_config, path);
         }
 
         let document = EditorText::new(text);
         let text = document.text.as_ref();
-        let all_rules = rules::all_rules(&rumdl_config);
-        // Use the standard filter_rules function which respects config's disabled rules
-        let mut filtered_rules = rules::filter_rules(&all_rules, &rumdl_config.global);
+        let mut filtered_rules = rules::enabled_rules(&rumdl_config, &rumdl_config.global);
 
         // Apply LSP config overrides (select_rules, ignore_rules from VSCode settings)
         filtered_rules = self.apply_lsp_config_overrides(filtered_rules, &lsp_config);
-
-        if let Some(conflict) = crate::merge_conflict::detect_for_rules(
-            text,
-            &filtered_rules,
-            &rumdl_config,
-            super::match_path(uri).as_deref(),
-        ) {
-            return Ok(warnings_to_diagnostics(&[conflict], text));
-        }
 
         // The rule set configuration left enabled, which together with
         // per-file-ignores below decides whether an inline enable can take
@@ -170,6 +203,21 @@ impl RumdlLanguageServer {
             Some(path) => rumdl_config.get_ignored_rules_for_file(&path),
             None => std::collections::HashSet::new(),
         };
+
+        self.note_document_problems(document_config, &rumdl_config, &lsp_config, |rule| {
+            active_rules.contains(rule) && !crate::config::ignores_rule(&ignored_for_file, rule)
+        });
+        self.send_config_problems();
+
+        if let Some(conflict) = crate::merge_conflict::detect_for_rules(
+            text,
+            &filtered_rules,
+            &rumdl_config,
+            super::match_path(uri).as_deref(),
+        ) {
+            return Ok(warnings_to_diagnostics(&[conflict], text));
+        }
+
         if !ignored_for_file.is_empty() {
             filtered_rules.retain(|rule| !crate::config::ignores_rule(&ignored_for_file, rule.name()));
         }
@@ -238,7 +286,13 @@ impl RumdlLanguageServer {
         // Report inline config comments that name something rumdl does not know,
         // the same set the CLI prints, so an editor shows a directive that silently
         // does nothing instead of leaving the user to wonder why it had no effect.
-        all_warnings.extend(inline_config_warnings(text, flavor, &active_rules, &ignored_for_file));
+        all_warnings.extend(inline_config_warnings(
+            text,
+            flavor,
+            &rumdl_config,
+            &active_rules,
+            &ignored_for_file,
+        ));
 
         // Run external code-block-tools only when requested (skip on keystroke events)
         if run_external_tools && rumdl_config.code_block_tools.enabled {
@@ -313,32 +367,18 @@ impl RumdlLanguageServer {
         let lsp_config = self.config.read().await.clone();
         let (_, file_config) = self.document_config(uri).await;
         let config = self.merge_lsp_settings(file_config, &lsp_config);
-        let all_rules = rules::all_rules(&config);
-        let selected = rules::filter_rules(&all_rules, &config.global);
+        let selected = rules::enabled_rules(&config, &config.global);
         let selected = self.apply_lsp_config_overrides(selected, &lsp_config);
         crate::merge_conflict::detect_for_rules(text, &selected, &config, super::match_path(uri).as_deref()).is_some()
     }
 
-    /// Tell the client, once per configuration load, that the MkDocs or
-    /// Zensical config of the document's site could not be read, so the page
-    /// is linted as standard Markdown. The CLI reports the same problem as a
-    /// config warning; an editor has no exit code, so it goes to the log.
-    pub(super) async fn report_site_config_problem(&self, config: &crate::config::Config, path: &std::path::Path) {
-        if !config.detects_docs_projects() {
-            return;
-        }
-        let Some(problem) = config.resolve_flavor(path).site_problem else {
-            return;
-        };
-        let message = format!("rumdl: {problem}");
-        let newly_seen = self
-            .reported_site_problems
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(message.clone());
-        if newly_seen {
-            log::warn!("{message}");
-            self.client.log_message(MessageType::WARNING, message).await;
+    /// Record that the MkDocs or Zensical config of the document's site could
+    /// not be read, so the page is linted as standard Markdown.
+    fn note_site_config_problem(&self, config: &crate::config::Config, path: &std::path::Path) {
+        if config.detects_docs_projects()
+            && let Some(problem) = config.resolve_flavor(path).site_problem
+        {
+            self.config_resolver.problems.add(format!("rumdl: {problem}"));
         }
     }
 
@@ -367,10 +407,7 @@ impl RumdlLanguageServer {
         // Merge LSP settings with file config based on configuration_preference
         let rumdl_config = self.merge_lsp_settings(file_config, &lsp_config);
 
-        let all_rules = rules::all_rules(&rumdl_config);
-
-        // Use the standard filter_rules function which respects config's disabled rules
-        let mut filtered_rules = rules::filter_rules(&all_rules, &rumdl_config.global);
+        let mut filtered_rules = rules::enabled_rules(&rumdl_config, &rumdl_config.global);
 
         // Apply LSP config overrides (select_rules, ignore_rules from VSCode settings)
         filtered_rules = self.apply_lsp_config_overrides(filtered_rules, &lsp_config);
@@ -470,11 +507,7 @@ impl RumdlLanguageServer {
         let old: Vec<&str> = super::position::lines_inclusive(original).collect();
         let new: Vec<&str> = super::position::lines_inclusive(formatted).collect();
         let first = range.start.line as usize;
-        let last = if range.end.character == 0 && range.end.line > range.start.line {
-            range.end.line as usize - 1
-        } else {
-            range.end.line as usize
-        };
+        let last = last_selected_line(range) as usize;
         let position = |line: usize| {
             if line < old.len() {
                 Position {
@@ -644,9 +677,7 @@ impl RumdlLanguageServer {
         // Merge LSP settings with file config based on configuration_preference
         let rumdl_config = self.merge_lsp_settings(file_config, &lsp_config);
 
-        let all_rules = rules::all_rules(&rumdl_config);
-        // Use the standard filter_rules function which respects config's disabled rules
-        let mut filtered_rules = rules::filter_rules(&all_rules, &rumdl_config.global);
+        let mut filtered_rules = rules::enabled_rules(&rumdl_config, &rumdl_config.global);
 
         // Apply LSP config overrides (select_rules, ignore_rules from VSCode settings)
         filtered_rules = self.apply_lsp_config_overrides(filtered_rules, &lsp_config);
@@ -687,14 +718,22 @@ impl RumdlLanguageServer {
 
                     // A warning may span several lines. Include it even when
                     // the cursor is on a later line of the affected paragraph.
-                    let selected: Vec<_> = warnings
+                    let last = last_selected_line(range);
+                    let mut selected: Vec<_> = warnings
                         .iter()
                         .filter(|warning| {
-                            let start = warning.line.saturating_sub(1) as u32;
-                            let end = warning.end_line.saturating_sub(1).max(warning.line.saturating_sub(1)) as u32;
-                            start <= range.end.line && end >= range.start.line
+                            let lines = warning.covered_lines();
+                            lines.start().saturating_sub(1) <= last as usize
+                                && lines.end().saturating_sub(1) >= range.start.line as usize
                         })
                         .collect();
+                    let member;
+                    if let Some((index, warning)) =
+                        selected_break_fix(&warnings, &selected, text, range.start.line as usize)
+                    {
+                        member = warning;
+                        selected[index] = &member;
+                    }
                     let context = QuickFixContext {
                         config: &action_config,
                         flavor: run.flavor(),
@@ -788,17 +827,19 @@ impl RumdlLanguageServer {
 /// unknown rule or option, and an inline enable that rule selection leaves with
 /// nothing to do. `active_rules` is the set configuration left enabled and
 /// `ignored_for_file` the set per-file-ignores then takes away, which together
-/// decide the second one.
+/// decide the second one. `config` is the one the document is linted with.
 fn inline_config_warnings(
     text: &str,
     flavor: crate::config::MarkdownFlavor,
+    config: &crate::config::Config,
     active_rules: &std::collections::HashSet<String>,
     ignored_for_file: &std::collections::HashSet<String>,
 ) -> Vec<crate::rule::LintWarning> {
     // Directives are validated in the text after the byte order mark, so the
     // warnings' lines and columns agree with every other finding.
     let text = crate::utils::bom::strip_bom(text);
-    let warnings = crate::inline_config::validate_inline_configuration(text, flavor, active_rules, ignored_for_file);
+    let warnings =
+        crate::inline_config::validate_inline_configuration(text, flavor, config, active_rules, ignored_for_file);
     warnings.iter().map(|w| w.to_lint_warning(text)).collect()
 }
 

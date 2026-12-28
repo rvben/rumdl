@@ -774,11 +774,13 @@ fn per_file_flavor_section_override_applies() {
         "control: under standard Markdown the indented block is a code block:\n{control}"
     );
 
-    let stdout = run(&["--config", "per-file-flavor.\"doc.md\" = \"mkdocs\""]);
-    assert!(
-        !stdout.contains("MD046"),
-        "the flavor override should apply to the matching file:\n{stdout}"
-    );
+    for flavor in ["mkdocs", "MkDocs"] {
+        let stdout = run(&["--config", &format!("per-file-flavor.\"doc.md\" = \"{flavor}\"")]);
+        assert!(
+            !stdout.contains("MD046"),
+            "the flavor override should apply to the matching file:\n{stdout}"
+        );
+    }
 }
 
 /// Run `check` on a trivial document with the given extra arguments, with no

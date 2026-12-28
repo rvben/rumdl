@@ -73,35 +73,45 @@ function clamp(value, minimum, maximum) {
   return Math.min(Math.max(value, minimum), maximum);
 }
 
-function offsetAt(doc, lineNumber, columnNumber) {
-  const safeLineNumber = clamp(Number(lineNumber) || 1, 1, doc.lines);
-  const line = doc.line(safeLineNumber);
-  const characterIndex = Math.max(0, (Number(columnNumber) || 1) - 1);
-  const prefix = Array.from(line.text).slice(0, characterIndex).join('');
-  return Math.min(line.to, line.from + prefix.length);
-}
+// rumdl counts code points, CodeMirror counts UTF-16 units. Most lines use
+// identical offsets. On a line with surrogate pairs, remember each boundary
+// as we reach it so multiple diagnostics share one scan of the line.
+function warningRanges(doc) {
+  let line;
+  let boundaries;
 
-function nextCharacterOffset(text, offset) {
-  if (offset >= text.length) return offset;
-  const codePoint = text.codePointAt(offset);
-  return Math.min(text.length, offset + (codePoint > 0xffff ? 2 : 1));
-}
-
-function rangeForWarning(state, warning) {
-  const from = offsetAt(state.doc, warning.line, warning.column);
-  const endLine = Number(warning.end_line) || Number(warning.line) || 1;
-  const endColumn = Number(warning.end_column) || (Number(warning.column) || 1) + 1;
-  let to = offsetAt(state.doc, endLine, endColumn);
-
-  if (to <= from) {
-    to = nextCharacterOffset(state.doc.toString(), from);
+  function offsetAt(lineNumber, columnNumber) {
+    const number = clamp(Number(lineNumber) || 1, 1, doc.lines);
+    if (line?.number !== number) {
+      line = doc.line(number);
+      boundaries = /[\uD800-\uDBFF]/.test(line.text) ? [0] : null;
+    }
+    // Diagnostic columns omit the document BOM. Fix ranges already include it.
+    const bom = number === 1 && line.text.startsWith('\uFEFF') ? 1 : 0;
+    const index = clamp((Number(columnNumber) || 1) - 1 + bom, bom, line.length);
+    if (!boundaries) return line.from + index;
+    while (boundaries.length <= index) {
+      const offset = boundaries.at(-1);
+      if (offset >= line.length) return line.to;
+      boundaries.push(offset + (line.text.codePointAt(offset) > 0xffff ? 2 : 1));
+    }
+    return line.from + boundaries[index];
   }
 
-  return { from, to: Math.max(from, to) };
+  return (warning) => {
+    const from = offsetAt(warning.line, warning.column);
+    const endLine = Number(warning.end_line) || Number(warning.line) || 1;
+    const endColumn = Number(warning.end_column) || (Number(warning.column) || 1) + 1;
+    let to = offsetAt(endLine, endColumn);
+    if (to <= from) {
+      const next = doc.sliceString(from, Math.min(doc.length, from + 2));
+      to = Math.min(doc.length, from + (next.codePointAt(0) > 0xffff ? 2 : 1));
+    }
+    return { from, to };
+  };
 }
 
-function diagnosticForWarning(state, warning, index, documentSnapshot, onFix) {
-  const range = rangeForWarning(state, warning);
+function diagnosticForWarning(range, warning, index, documentSnapshot, onFix) {
   const severity = ['error', 'warning', 'info'].includes(warning.severity)
     ? warning.severity
     : 'warning';
@@ -282,14 +292,15 @@ export function createRumdlEditor({
     },
 
     setWarnings(warnings, documentSnapshot = view.state.doc.toString()) {
+      const rangeFor = warningRanges(view.state.doc);
       const diagnostics = warnings.map((warning, index) => (
-        diagnosticForWarning(view.state, warning, index, documentSnapshot, onFix)
+        diagnosticForWarning(rangeFor(warning), warning, index, documentSnapshot, onFix)
       ));
       view.dispatch(setDiagnostics(view.state, diagnostics));
     },
 
     revealWarning(warning) {
-      const range = rangeForWarning(view.state, warning);
+      const range = warningRanges(view.state.doc)(warning);
       view.dispatch({
         selection: { anchor: range.from, head: range.to },
         effects: EditorView.scrollIntoView(range.from, { y: 'center' }),

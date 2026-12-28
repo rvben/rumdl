@@ -5,21 +5,6 @@ use rumdl_lib::config::{Config, MarkdownFlavor};
 use rumdl_lib::rules::all_rules;
 use std::process::{Command, Stdio};
 
-const FLAVORS: [MarkdownFlavor; 12] = [
-    MarkdownFlavor::Standard,
-    MarkdownFlavor::MkDocs,
-    MarkdownFlavor::MDX,
-    MarkdownFlavor::Pandoc,
-    MarkdownFlavor::Quarto,
-    MarkdownFlavor::Obsidian,
-    MarkdownFlavor::Kramdown,
-    MarkdownFlavor::AzureDevOps,
-    MarkdownFlavor::MyST,
-    MarkdownFlavor::Hugo,
-    MarkdownFlavor::MDG,
-    MarkdownFlavor::GhAw,
-];
-
 /// Problems for many rules, outside code and in it.
 const PROSE: &str = "\
 # Second title
@@ -231,8 +216,38 @@ fn findings(content: &str, flavor: MarkdownFlavor, options: &str) -> Vec<String>
     found
 }
 
-#[test]
-fn every_rule_reads_a_tab_after_a_closing_fence_as_a_space() {
+macro_rules! tab_reading_per_flavor {
+    ($($name:ident: $flavor:ident,)*) => {
+        const _: fn(MarkdownFlavor) = |flavor| match flavor {
+            $(MarkdownFlavor::$flavor => (),)*
+        };
+
+        mod every_rule_reads_a_tab_after_a_closing_fence_as_a_space {
+            use super::*;
+            $(#[test]
+            fn $name() {
+                check_every_rule_reads_a_tab_as_a_space(MarkdownFlavor::$flavor);
+            })*
+        }
+    };
+}
+
+tab_reading_per_flavor! {
+    standard: Standard,
+    hugo: Hugo,
+    kramdown: Kramdown,
+    obsidian: Obsidian,
+    mkdocs: MkDocs,
+    pandoc: Pandoc,
+    quarto: Quarto,
+    myst: MyST,
+    azure_devops: AzureDevOps,
+    mdx: MDX,
+    mdg: MDG,
+    gh_aw: GhAw,
+}
+
+fn check_every_rule_reads_a_tab_as_a_space(flavor: MarkdownFlavor) {
     let compare = |document: &dyn Fn(&str) -> String, spaced: &str, tabbed: &str, flavor, options| {
         let expected = findings(&document(spaced), flavor, options);
         assert_eq!(
@@ -243,25 +258,22 @@ fn every_rule_reads_a_tab_after_a_closing_fence_as_a_space() {
         );
         expected
     };
-    for flavor in FLAVORS {
-        for template in FENCED {
-            for (tabbed, spaced) in [("\t", " "), (" \t", "  "), ("\t \t", "   ")] {
-                for newline in ["\n", "\r\n"] {
-                    let document =
-                        |blank: &str| format!("{template}{PROSE}").replace('@', blank).replace('\n', newline);
-                    let expected = compare(&document, spaced, tabbed, flavor, "");
-                    assert!(
-                        expected.iter().any(|finding| finding.contains("MD034")),
-                        "the prose is read in {flavor:?}: {template:?}"
-                    );
-                }
+    for template in FENCED {
+        for (tabbed, spaced) in [("\t", " "), (" \t", "  "), ("\t \t", "   ")] {
+            for newline in ["\n", "\r\n"] {
+                let document = |blank: &str| format!("{template}{PROSE}").replace('@', blank).replace('\n', newline);
+                let expected = compare(&document, spaced, tabbed, flavor, "");
+                assert!(
+                    expected.iter().any(|finding| finding.contains("MD034")),
+                    "the prose is read in {flavor:?}: {template:?}"
+                );
             }
         }
-        for special in SPECIAL {
-            for options in CONFIGS {
-                let document = |blank: &str| format!("# One\n\n```go\na\n```{blank}\n\n{special}");
-                compare(&document, " ", "\t", flavor, options);
-            }
+    }
+    for special in SPECIAL {
+        for options in CONFIGS {
+            let document = |blank: &str| format!("# One\n\n```go\na\n```{blank}\n\n{special}");
+            compare(&document, " ", "\t", flavor, options);
         }
     }
 }

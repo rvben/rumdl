@@ -145,7 +145,7 @@ impl RumdlLanguageServer {
         current_text: &str,
         start_col: u32,
         position: Position,
-    ) -> Vec<CompletionItem> {
+    ) -> CompletionList {
         // MD040 settings from the configuration diagnostics use, editor
         // settings, `configurationPreference` and the document's own
         // `rumdl-configure-file` overrides included, so completion offers what
@@ -160,7 +160,7 @@ impl RumdlLanguageServer {
         // Load MD040 config
         let md040_config: MD040Config = load_rule_config(&config);
 
-        let mut items = Vec::new();
+        let mut list = CompletionList::default();
         let current_lower = current_text.to_lowercase();
 
         // Collect all canonical languages and their aliases
@@ -214,6 +214,11 @@ impl RumdlLanguageServer {
                 continue;
             }
 
+            if list.items.len() == 100 {
+                list.is_incomplete = true;
+                break;
+            }
+
             let sort_priority = if is_default { "0" } else { "1" };
 
             let item = CompletionItem {
@@ -236,12 +241,10 @@ impl RumdlLanguageServer {
                 })),
                 ..Default::default()
             };
-            items.push(item);
+            list.items.push(item);
         }
 
-        // Limit results to prevent overwhelming the editor
-        items.truncate(100);
-        items
+        list
     }
 
     /// Detect if the cursor is inside a markdown link target `[text](…)`
@@ -611,15 +614,15 @@ impl RumdlLanguageServer {
         partial_anchor: &str,
         start_col: u32,
         position: Position,
-    ) -> Vec<CompletionItem> {
+    ) -> CompletionList {
         let Some(current_file) = super::resolve_uri(uri) else {
-            return Vec::new();
+            return CompletionList::default();
         };
 
         // Resolve the target the same way navigation does, so anchors are offered
         // for exactly the files an accepted completion would later navigate to.
         let Some(target) = self.resolve_link_path(&current_file, file_path).await else {
-            return Vec::new();
+            return CompletionList::default();
         };
         // Absolute targets may live outside the indexed workspace, so allow their
         // headings to be parsed from disk; in-workspace targets must be indexed.
@@ -644,19 +647,24 @@ impl RumdlLanguageServer {
                     crate::build_file_index_only_with_config(&content, &rules, flavor, Some(target.clone()), &config)
                         .headings
                 }
-                Err(_) => return Vec::new(),
+                Err(_) => return CompletionList::default(),
             },
-            None => return Vec::new(),
+            None => return CompletionList::default(),
         };
 
         let partial_lower = partial_anchor.to_lowercase();
-        let mut items = Vec::new();
+        let mut list = CompletionList::default();
 
         for heading in &headings {
             let anchor = heading.custom_anchor.as_deref().unwrap_or(&heading.auto_anchor);
 
             if !partial_anchor.is_empty() && !anchor.to_lowercase().starts_with(&partial_lower) {
                 continue;
+            }
+
+            if list.items.len() == 50 {
+                list.is_incomplete = true;
+                break;
             }
 
             let item = CompletionItem {
@@ -679,11 +687,10 @@ impl RumdlLanguageServer {
                 })),
                 ..Default::default()
             };
-            items.push(item);
+            list.items.push(item);
         }
 
-        items.truncate(50);
-        items
+        list
     }
 }
 

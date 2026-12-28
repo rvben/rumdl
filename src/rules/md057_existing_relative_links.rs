@@ -540,19 +540,10 @@ impl MD057ExistingRelativeLinks {
     }
 
     pub fn from_config_struct(config: MD057Config) -> Self {
-        Self::build(config, false)
-    }
-
-    /// The shared constructor. `values_withheld` says whether a message about
-    /// `ignore-patterns` may quote a pattern. See
-    /// [`crate::rule_config_serde::compile_config_regex`].
-    fn build(config: MD057Config, values_withheld: bool) -> Self {
         let ignore_patterns = config
             .ignore_patterns
             .iter()
-            .filter_map(|pattern| {
-                crate::rule_config_serde::compile_config_regex(pattern, "MD057", "ignore-patterns", values_withheld)
-            })
+            .filter_map(|pattern| Regex::new(pattern).ok())
             .collect();
         Self {
             base_path: Arc::new(Mutex::new(None)),
@@ -1992,7 +1983,7 @@ impl Rule for MD057ExistingRelativeLinks {
         // The flavor is deliberately not captured here: Obsidian attachment-folder
         // detection reads `ctx.flavor`, which resolves per file, so a rule built
         // once for a workspace still honors a per-file flavor override.
-        Box::new(Self::build(rule_config, config.withheld_rule_values.contains("MD057")))
+        Box::new(Self::from_config_struct(rule_config))
     }
 
     #[cfg(feature = "blake3")]
@@ -2017,17 +2008,8 @@ impl Rule for MD057ExistingRelativeLinks {
     fn contribute_to_index(&self, ctx: &crate::lint_context::LintContext, index: &mut FileIndex) {
         contribute_link_targets(ctx, index);
 
-        // Use the shared utility for cross-file link extraction
-        // This ensures consistent position tracking between CLI and LSP
-        let links = extract_cross_file_links(ctx);
-        for link in links.relative {
-            index.add_cross_file_link(link);
-        }
-        // Root-relative links are not linted, but indexing them keeps the cached
-        // index complete so the LSP can resolve them for find-references.
-        for link in links.root_relative {
-            index.add_root_relative_link(link);
-        }
+        // Include root-relative links for LSP navigation through the cached index.
+        index.add_links(extract_cross_file_links(ctx));
     }
 
     fn cross_file_check(

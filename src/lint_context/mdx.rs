@@ -5,7 +5,9 @@
 //! source positions, including for expressions and attributes on mixed lines.
 
 use super::line_computation::spanned_lines;
-use super::{FootnoteRef, HtmlTag, LineInfo, ParsedImage, ParsedLink, ReferenceDef, SourcePositions};
+use super::{
+    FootnoteRef, HtmlTag, JsxElement, JsxListItem, LineInfo, ParsedImage, ParsedLink, ReferenceDef, SourcePositions,
+};
 use crate::mdx_parser as markdown;
 use crate::utils::code_block_utils::{CodeBlockDetail, Enclosure};
 use markdown::mdast::{AttributeContent, AttributeValue, Node, ReferenceKind};
@@ -27,6 +29,8 @@ pub(super) struct MdxContext {
     pub comments: Vec<(usize, usize)>,
     text: Vec<(usize, usize)>,
     jsx: Vec<(usize, usize)>,
+    /// Every JSX flow element, nested ones included, in source order.
+    jsx_flow: Vec<(usize, usize)>,
     lists: Vec<(usize, usize)>,
     list_items: Vec<(usize, usize)>,
     thematic_break_starts: Vec<usize>,
@@ -343,6 +347,7 @@ impl MdxContext {
             comments: Vec::new(),
             text: Vec::new(),
             jsx: Vec::new(),
+            jsx_flow: Vec::new(),
             lists: Vec::new(),
             list_items: Vec::new(),
             thematic_break_starts: Vec::new(),
@@ -399,6 +404,7 @@ impl MdxContext {
                 Node::MdxjsEsm(_) => ctx.esm.push(range),
                 Node::Table(_) => ctx.tables.push(range),
                 Node::MdxJsxFlowElement(_) => {
+                    ctx.jsx_flow.push(range);
                     if ctx.jsx.last().is_none_or(|&(_, end)| range.0 >= end) {
                         ctx.jsx.push(range);
                     }
@@ -473,6 +479,51 @@ impl MdxContext {
                     })
                     .collect();
                 (!items.is_empty()).then_some(super::CommonMarkOrderedListInfo { start_value, items })
+            })
+            .collect()
+    }
+
+    /// Every list item in the content of a JSX element, in source order.
+    pub(super) fn jsx_list_items(&self, content: &str, lines: &[LineInfo]) -> Vec<JsxListItem> {
+        if self.jsx_flow.is_empty() || self.lists.is_empty() {
+            return Vec::new();
+        }
+        let mut items = HashMap::new();
+        // Each open list or element: where it ends, the line where the outermost list
+        // in the innermost element starts, and whether it is a list nested in that one.
+        let mut open: Vec<(usize, Option<(usize, bool)>)> = Vec::new();
+        for node in nodes(&self.root) {
+            if !matches!(node, Node::MdxJsxFlowElement(_) | Node::List(_) | Node::ListItem(_)) {
+                continue;
+            }
+            let Some(position) = node.position() else { continue };
+            let start = Self::marker_offset(content, position.start.offset);
+            let line = lines.partition_point(|line| line.byte_offset <= start);
+            while open.pop_if(|(end, _)| *end <= start).is_some() {}
+            let list = open.last().and_then(|&(_, list)| list);
+            match node {
+                Node::List(_) => {
+                    let list = list.map_or((line, false), |(root, _)| (root, true));
+                    open.push((position.end.offset, Some(list)));
+                }
+                Node::ListItem(_) => {
+                    items.entry(line).or_insert(list);
+                }
+                _ => open.push((position.end.offset, None)),
+            }
+        }
+        (1..)
+            .zip(lines)
+            .filter(|(_, info)| info.list_item.is_some() && info.list_element().is_some())
+            .map(|(line, _)| {
+                // An item that only the line scan reads is measured from itself.
+                let (root, nested) = items
+                    .get(&line)
+                    .copied()
+                    .flatten()
+                    .filter(|(root, _)| lines[root - 1].list_item.is_some())
+                    .unwrap_or((line, false));
+                JsxListItem { line, root, nested }
             })
             .collect()
     }
@@ -574,6 +625,7 @@ impl MdxContext {
             // JSX is not literal HTML, including lowercase intrinsic elements.
             line.in_html_block = false;
             line.in_jsx_block = false;
+            line.jsx_element = None;
             line.in_code_block = false;
             line.in_jsx_expression = false;
             line.in_mdx_comment = false;
@@ -623,6 +675,17 @@ impl MdxContext {
         }
         for &(start, end) in &self.jsx {
             mark_lines(lines, start, end, |line| line.in_jsx_block = true);
+        }
+        // An element comes before the ones it holds, so the last open one is innermost.
+        let mut elements = self.jsx_flow.iter().peekable();
+        let mut open = Vec::new();
+        for line in lines.iter_mut() {
+            while let Some(&(start, end)) = elements.next_if(|&&(start, _)| start < line.byte_offset) {
+                while open.pop_if(|&mut (_, open_end)| open_end <= start).is_some() {}
+                open.push((start, end));
+            }
+            while open.pop_if(|&mut (_, open_end)| open_end <= line.byte_offset).is_some() {}
+            line.jsx_element = open.last().map(|&(id, _)| JsxElement { id, depth: open.len() });
         }
         for &(start, end) in &self.code_blocks {
             mark_lines(lines, start, end, |line| line.in_code_block = true);

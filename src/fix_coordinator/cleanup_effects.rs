@@ -900,66 +900,93 @@ mod tests {
         }
     }
 
-    #[test]
-    fn heading_spacing_effects_match_each_native_intermediate_revision() {
-        for prefix in ["", "- ", "  - ", "> ", "1. ", "# "] {
-            for body in [
-                "word  word",
-                "word   word",
-                "word.  Word",
-                "_word_  word",
-                "é  word",
-                "(word  word)[https://example.com]",
-                "(https://example.com)[word  word]",
-                "$ echo word  word",
-                "# word  word #",
-            ] {
-                for heading in ["# Heading", "## Heading", "Title\n---", "#Heading", "<!-- comment -->"] {
-                    for gap in ["\n", "\n\n", "\n \n"] {
-                        let source = format!("# Title\n{prefix}{body}{gap}{heading}\nAfter  text\n");
-                        audit_native_readers(&source);
-                        compare(&source, 100);
-                    }
+    // Every revision of every document runs through all rules, so each prefix is a
+    // test of its own: they run side by side and stay far from the time limit.
+    macro_rules! one_test_per_prefix {
+        ($module:ident: $check:ident, $($name:ident: $prefix:literal,)*) => {
+            mod $module {
+                $(#[test]
+                fn $name() {
+                    super::$check($prefix);
+                })*
+            }
+        };
+    }
+
+    one_test_per_prefix! {
+        heading_spacing_effects_match_each_native_intermediate_revision: check_heading_spacing_effects,
+        no_prefix: "",
+        bullet: "- ",
+        nested_bullet: "  - ",
+        quote: "> ",
+        ordered: "1. ",
+        heading: "# ",
+    }
+
+    fn check_heading_spacing_effects(prefix: &str) {
+        for body in [
+            "word  word",
+            "word   word",
+            "word.  Word",
+            "_word_  word",
+            "é  word",
+            "(word  word)[https://example.com]",
+            "(https://example.com)[word  word]",
+            "$ echo word  word",
+            "# word  word #",
+        ] {
+            for heading in ["# Heading", "## Heading", "Title\n---", "#Heading", "<!-- comment -->"] {
+                for gap in ["\n", "\n\n", "\n \n"] {
+                    let source = format!("# Title\n{prefix}{body}{gap}{heading}\nAfter  text\n");
+                    audit_native_readers(&source);
+                    compare(&source, 100);
                 }
             }
         }
     }
 
-    #[test]
-    fn inline_cleanup_preserves_native_table_readers_at_each_revision() {
+    one_test_per_prefix! {
+        inline_cleanup_preserves_native_table_readers_at_each_revision: check_inline_cleanup_before_table_readers,
+        no_prefix: "",
+        quote: "> ",
+        two_spaces: "  ",
+        four_spaces: "    ",
+        bullet: "- ",
+        nested_bullet: "  - ",
+    }
+
+    fn check_inline_cleanup_before_table_readers(prefix: &str) {
         let mut readers = std::collections::BTreeSet::new();
-        for prefix in ["", "> ", "  ", "    ", "- ", "  - "] {
-            for value in [
-                "https://example.com",
-                "_word_ with *one* and *two*",
-                "https://example.com and _word_ with *one* and *two*",
-                "https://example.com/a_b and _word_",
-                "`x | y` and _word_ with *one* and *two*",
-                "a \\| b and _word_ with *one* and *two*",
+        for value in [
+            "https://example.com",
+            "_word_ with *one* and *two*",
+            "https://example.com and _word_ with *one* and *two*",
+            "https://example.com/a_b and _word_",
+            "`x | y` and _word_ with *one* and *two*",
+            "a \\| b and _word_ with *one* and *two*",
+        ] {
+            for table in [
+                format!("| Header | Other |\n| --- | --- |\n| {value} | Cell |\n"),
+                format!("Header | Other\n--- | ---\n{value} | Cell\n"),
+                format!("| Header | Other |\n| --- | --- |\n{value} | Cell\n"),
+                format!("| Header | Other |\n| --- | --- |\n| {value} | Cell | Extra |\n"),
+                format!("| Header | Other |\n| --- | --- |\n| Cell | Cell |\n\n| {value} | Cell |\n"),
+                format!("| {value} | Cell |\n| Other | Cell |\n"),
+                format!("`not | a table` {value}\n"),
+                format!("| --- | --- |\n| {value} |\n"),
             ] {
-                for table in [
-                    format!("| Header | Other |\n| --- | --- |\n| {value} | Cell |\n"),
-                    format!("Header | Other\n--- | ---\n{value} | Cell\n"),
-                    format!("| Header | Other |\n| --- | --- |\n{value} | Cell\n"),
-                    format!("| Header | Other |\n| --- | --- |\n| {value} | Cell | Extra |\n"),
-                    format!("| Header | Other |\n| --- | --- |\n| Cell | Cell |\n\n| {value} | Cell |\n"),
-                    format!("| {value} | Cell |\n| Other | Cell |\n"),
-                    format!("`not | a table` {value}\n"),
-                    format!("| --- | --- |\n| {value} |\n"),
-                ] {
-                    let table = table.lines().fold(String::new(), |mut text, line| {
-                        text.push_str(prefix);
-                        text.push_str(line);
-                        text.push('\n');
-                        text
-                    });
-                    for gap in ["\n", "\n\n", "\n \n"] {
-                        let source = format!(
-                            "# Title\n\nText https://example.com and _word_ with *one* and *two*.{gap}{table}\n\nEnd. \n"
-                        );
-                        readers.extend(audit_native_readers(&source));
-                        compare(&source, 100);
-                    }
+                let table = table.lines().fold(String::new(), |mut text, line| {
+                    text.push_str(prefix);
+                    text.push_str(line);
+                    text.push('\n');
+                    text
+                });
+                for gap in ["\n", "\n\n", "\n \n"] {
+                    let source = format!(
+                        "# Title\n\nText https://example.com and _word_ with *one* and *two*.{gap}{table}\n\nEnd. \n"
+                    );
+                    readers.extend(audit_native_readers(&source));
+                    compare(&source, 100);
                 }
             }
         }
@@ -1030,6 +1057,8 @@ mod tests {
                 continue;
             }
             assert_eq!(batch.output.as_deref().unwrap(), writer.fix(&old).unwrap());
+            let mut after = batch.output.clone().unwrap();
+            let mut current = None;
             for (index, &reader) in ordered.iter().enumerate().skip(first + 1) {
                 if reader.fix_capability() == crate::rule::FixCapability::Unfixable
                     || reader
@@ -1046,15 +1075,16 @@ mod tests {
                     break;
                 }
                 readers.insert(reader.name());
-                let after = batch.output.as_ref().unwrap().clone();
-                let fresh = LintContext::new(&after, config.markdown_flavor(), None);
+                // An unchanged reader leaves the same intermediate revision
+                // for the next reader. Reparse only once an edit succeeds.
+                let fresh = current.get_or_insert_with(|| LintContext::new(&after, config.markdown_flavor(), None));
                 let warnings = reader.check(&old).unwrap();
                 if matches!(
                     super::super::FixPlan::capture(reader, &old, &warnings),
                     super::super::FixPlan::Unchanged
                 ) {
                     assert_eq!(
-                        reader.fix(&fresh).unwrap(),
+                        reader.fix(fresh).unwrap(),
                         after,
                         "stale negative {}, after {}, source {source:?}",
                         reader.name(),
@@ -1070,19 +1100,29 @@ mod tests {
                 }
                 assert_eq!(
                     batch.output.as_deref().unwrap(),
-                    reader.fix(&fresh).unwrap(),
+                    reader.fix(fresh).unwrap(),
                     "stale edits {}, after {}, source {source:?}",
                     reader.name(),
                     writer.name()
                 );
+                current = None;
+                after.clone_from(batch.output.as_ref().unwrap());
             }
         }
         readers
     }
 
-    #[test]
-    fn cleanup_effect_crossproduct_matches_native() {
-        let prefixes = ["Text ", "- Text ", "> Text ", "# Text ", "", "    Text "];
+    one_test_per_prefix! {
+        cleanup_effect_crossproduct_matches_native: check_cleanup_effect_crossproduct,
+        text: "Text ",
+        bullet: "- Text ",
+        quote: "> Text ",
+        heading: "# Text ",
+        no_prefix: "",
+        indented: "    Text ",
+    }
+
+    fn check_cleanup_effect_crossproduct(prefix: &str) {
         let urls = [
             "https://example.com",
             "https://example.com/a_b",
@@ -1097,15 +1137,13 @@ mod tests {
             " and _a\n b_ and *c* and *d*.",
             " and `x _a_` and *b*.",
         ];
-        for prefix in prefixes {
-            for url in urls {
-                for e in emph {
-                    for spaces in ["", " ", "  ", "   "] {
-                        for blanks in ["\n", "\n\n", "\n \n  \n", ""] {
-                            let source = format!("# Title\n\n{prefix}{url}{e}{spaces}{blanks}End.\n");
-                            compare(&source, 100);
-                            audit_native_readers(&source);
-                        }
+        for url in urls {
+            for e in emph {
+                for spaces in ["", " ", "  ", "   "] {
+                    for blanks in ["\n", "\n\n", "\n \n  \n", ""] {
+                        let source = format!("# Title\n\n{prefix}{url}{e}{spaces}{blanks}End.\n");
+                        compare(&source, 100);
+                        audit_native_readers(&source);
                     }
                 }
             }

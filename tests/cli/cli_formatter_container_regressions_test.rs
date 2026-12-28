@@ -883,6 +883,232 @@ fn mdx_jsx_list_indent_matches_the_component() {
 }
 
 #[test]
+fn mdx_items_with_inline_jsx_on_consecutive_lines_keep_their_nested_lists() {
+    // An element that opens and closes on its own line holds no other line, so
+    // items below such lines are nested in the item above them as usual. The
+    // unclosed expression in the last ending leaves the file without an MDX parse.
+    for ending in ["", "\n{unclosed\n"] {
+        for element in ["<Pic />", "<Pic>a</Pic>", "text <Pic /> text", "<i>a</i>", "<br />"] {
+            for template in [
+                "- @\n- @\n  - c\n",
+                "- @\n- @\n- @\n  - c\n    - d\n  - e\n- f\n",
+                "- p\n  - @\n  - @\n  - c\n",
+                "- p\n  - @\n  - @\n    - c\n  - d\n",
+                "1. @\n2. @\n   - c\n",
+                "> - @\n> - @\n>   - c\n",
+                "<Note>\n\n  - @\n  - @\n    - c\n  - d\n\n</Note>\n",
+                // The outer element has the name of one of the inline ones.
+                "<Pic>\n\n  - @\n  - @\n    - c\n  - d\n\n</Pic>\n",
+            ] {
+                let input = format!("{}{ending}", template.replace('@', element));
+                let (check, _) = run_default("check", &input);
+                assert!(
+                    !check.contains("MD005") && !check.contains("MD007"),
+                    "{input:?}\n{check}"
+                );
+                for rule in ["MD005", "MD007"] {
+                    assert_eq!(format("mdx", rule, &[], &input), input, "{rule}: {input:?}");
+                }
+            }
+        }
+    }
+
+    // Controls: a wrong indentation between such items is still found and fixed.
+    for (input, expected) in [
+        ("- <i>a</i>\n- <i>b</i>\n    - c\n", "- <i>a</i>\n- <i>b</i>\n  - c\n"),
+        (
+            "- p\n   - <i>a</i>\n   - <i>b</i>\n",
+            "- p\n  - <i>a</i>\n  - <i>b</i>\n",
+        ),
+        ("  - <i>a</i>\n  - <i>b</i>\n", "- <i>a</i>\n- <i>b</i>\n"),
+    ] {
+        assert_eq!(format("mdx", "MD007", &[], input), expected, "{input:?}");
+        assert_eq!(format("mdx", "MD007", &[], expected), expected, "{expected:?}");
+    }
+}
+
+#[test]
+fn mdx_items_after_a_component_keep_the_parents_around_it() {
+    // The item that holds the component is still open after it.
+    for ending in ["", "\n{unclosed\n"] {
+        for body in [
+            "- a\n\n  <Note>\n\n  - x\n\n  </Note>\n\n  - c\n",
+            "- a\n\n  <Note>\n\n  - x\n    - y\n\n  </Note>\n\n  - c\n    - d\n- e\n  - f\n",
+            "- a\n  - b\n\n    <Note>\n\n    - x\n\n    </Note>\n\n    - c\n  - d\n",
+            "- a\n\n  <Note>\n\n  - x\n\n  </Note>\n\n  <Note>\n\n  - y\n\n  </Note>\n\n  - c\n",
+            "- a\n\n  <Note>\n\n  1. x\n     - y\n\n  </Note>\n\n  - c\n",
+            "1. a\n\n   <Note>\n\n   - x\n\n   </Note>\n\n   - c\n",
+            "> - a\n>\n>   <Note>\n>\n>   - x\n>\n>   </Note>\n>\n>   - c\n",
+            // Lines around a component in another component are in one list.
+            "<A>\n\n- a\n\n  <B>\n  text\n  </B>\n\n  - b\n    - c\n\n- d\n  - e\n\n</A>\n",
+            "<A>\n\n- a\n\n  <B>\n\n  - x\n\n  </B>\n\n  - b\n\n- d\n  - e\n\n</A>\n",
+            "<A>\n\n1. a\n\n   <B>\n\n   - x\n\n   </B>\n\n   1. b\n     - c\n\n</A>\n",
+            "<A>\n\n1. a\n\n   {value}\n\n   1. b\n     - c\n\n</A>\n",
+            "<A>\n\n- a\n\n  {value}\n\n  - b\n\n- d\n\n</A>\n",
+            "<A>\n\n<B>\n\n  - x\n\n</B>\n<B>\n\n    - y\n\n</B>\n\n- z\n\n</A>\n",
+            // A component or expression that ends the list starts the next one anew.
+            "<A>\n\n- a\n\n<B>\ntext\n</B>\n\n - b\n - c\n\n</A>\n",
+            "<A>\n\n- a\n\n{value}\n\n - b\n\n</A>\n",
+            "<A>\n\n-   a\n<B>\ntext\n</B>\n\n - b\n - c\n\n</A>\n",
+            // `<B>` starts left of the content of the item above it, not of the first item.
+            "<A>\n\n- a\n-   b\n\n  <B>\n  x\n  </B>\n\n - c\n\n</A>\n",
+            "<A>\n\n-   a\n- b\n  - c\n\n  <B>\n  x\n  </B>\n\n- d\n  - e\n\n</A>\n",
+            "<A>\n\n- a\n  - n\n\n  <B>\n  x\n  </B>\n\n  - m\n    - k\n\n- c\n\n</A>\n",
+            // Another marker or a thematic break starts a list with a column of its own.
+            "<A>\n\n  - a\n\n   + b\n     - c\n\n</A>\n",
+            "<A>\n\n-   a\n\n  ---\n - b\n - c\n\n</A>\n",
+            "<A>\n\n-   a\n\n  text\n\n - b\n - c\n\n</A>\n",
+            // A tag in a code span opens no component.
+            "<Tab>\n\n  text `<Tab>`\n\n  - x\n    - y\n\n</Tab>\n",
+            "<Tab>\n  text ``<Tab> ` ``\n\n  - x\n    - y\n\n</Tab>\n",
+            "<Tab>\n\n  text `a\n  <Tab>`\n\n  - x\n    - y\n\n</Tab>\n",
+            // The `>` of an arrow function or of a string does not end the tag.
+            "<Note filter={x => x}>\n\n  - x\n    - y\n\n</Note>\n",
+            "<Note a={\"\\\"}>\"} b='>' c={() => ({})}>\n\n  - x\n    - y\n\n</Note>\n",
+            // Neither do tags in the comments and strings of an expression count.
+            "<Note>\n\n  {/* don't <Note> */}\n\n  - x\n    - y\n\n</Note>\n",
+            "<Note>\n\n  {\"\\\"<Note>\"}\n\n  - x\n    - y\n\n</Note>\n",
+            "<Note>\n\n  {1 // <Note>\n  }\n\n  - x\n    - y\n\n</Note>\n",
+            "<Note a={/* it's } > */ 1}>\n\n  - x\n    - y\n\n</Note>\n",
+            "<Note a={<B>it's http://a.b</B>}>\n\n  - x\n    - y\n\n</Note>\n",
+            "<Note>\n\n  {\n    // <Note>\n    /*\n    <Note> */\n    `\n    <Note>`\n  }\n\n  - x\n    - y\n\n</Note>\n",
+            "<Note a={{\n  b: 1 > 0,\n}}>\n\n  - x\n    - y\n\n</Note>\n",
+            "<Note a={/}>/.test(b)}>\n\n  - x\n    - y\n\n</Note>\n",
+            "<Note>\n\n  {a.map(b => /\\/}<Note>/.test(b))}\n\n  - x\n    - y\n\n</Note>\n",
+            "<Note a={b / 2 > 1} c=\"/\">\n\n  - x\n    - y\n\n</Note>\n",
+            "<Note>\n\n  {\n    // } </Note>\n    1\n  }\n\n  - x\n    - y\n\n</Note>\n",
+            "<Note>\n\n  {1 /* } </Note> */}\n\n  - x\n    - y\n\n</Note>\n",
+            "<Note>\n\n  {`\n\n    } </Note>\n\n  `}\n\n  - x\n    - y\n\n</Note>\n",
+            "<Note>\n\n  {<b>it's</b> /* <Note> */}\n\n  it's\n\n  - x\n    - y\n\n</Note>\n",
+            "<Note>\n\n  it's {\"<Note>\"} it's\n\n  - x\n    - y\n\n</Note>\n",
+            "<Note>\n\n  a \\<Note>\n\n  - x\n    - y\n\n</Note>\n",
+            "<Note>\n\n  a \\{ it's {\"<Note>\"} isn't\n\n  - x\n    - y\n\n</Note>\n",
+            "<Note>\n\n  {\n\n      f({b: 1})\n\n  /* <Note> */\n  }\n\n  - x\n    - y\n\n</Note>\n",
+            "<Note>\n\n  - x\n    - y\n\n{\"<B\"}</Note>\n",
+            "<div><Note>\n\n  - x\n    - y\n\n</Note></div>\n",
+            "<Note a={\n  \"<Note>\"\n}>\n\n  - x\n    - y\n\n</Note>\n",
+            "```js\nif (a < b) {\n```\n\n<Note>\n\n  - x <Note>it's</Note> isn't\n    - y\n\n</Note>\n\n```js\n}\n```\n",
+            // The tags in an expression pair up with each other only.
+            "<Note>\n\n  {a ? <Note>b : c}\n\n  - x\n    - y\n\n</Note>\n",
+            "<Note>\n\n  {a ? </Note> : c}\n\n  - x\n    - y\n\n</Note>\n",
+            // A quote in an item leaves the items after it nested in that item.
+            "> <A>\n>\n> - a\n>\n>   > quote\n>\n>   - x\n>     - y\n>\n> - b\n>\n> </A>\n",
+            // Expressions between tags are no text.
+            "<A>{value}<B>\n\n  - x\n\n</B>\n\n  - y\n    - z\n\n</A>\n",
+            // One component closes on the line where the next one opens.
+            "<A>\n\n<B>\n\n  - x\n\n</B><B>\n\n    - y\n\n</B>\n\n- z\n  - w\n\n</A>\n",
+            // Both elements that open on a line hold the lists below it.
+            "<A><B>\n\n  - x\n\n</B>\n\n  - y\n    - z\n\n</A>\n",
+            // An element in a line of text ends without ending the paragraph.
+            "- a <B>x\n  y</B>\nlazy\n\n  - b\n",
+            "- <B>x\n  y</B>\nlazy\n\n  - b\n",
+            "- <Pic /> a <B>\n  x</B>\nlazy\n\n  - b\n",
+            "- <i>a</i> <B>\n  x</B>\nlazy\n\n  - b\n",
+            "- <B><C>x\n  y</C></B>\nlazy\n\n  - b\n",
+            // A component in an item of another component starts its own list too.
+            "<A>\n\n  - x\n\n    <B>\n\n       - y\n       - z\n\n    </B>\n\n</A>\n",
+        ] {
+            let input = format!("{body}{ending}");
+            let (check, _) = run_default("check", &input);
+            assert!(
+                !check.contains("MD005") && !check.contains("MD007"),
+                "{input:?}\n{check}"
+            );
+            for rule in ["MD005", "MD007"] {
+                assert_eq!(format("mdx", rule, &[], &input), input, "{rule}: {input:?}");
+            }
+        }
+    }
+
+    // Control: a quote indented with the component measures its own list from
+    // the quote, not from where the list starts.
+    let (check, _) = run_default("check", "<Note>\n\n  >   - a\n  >   - b\n\n</Note>\n");
+    assert_eq!(
+        check.matches("Expected 0 spaces for indent depth 0, found 2").count(),
+        2,
+        "{check}"
+    );
+
+    // Controls: a wrong indentation after the component is measured from the item
+    // around it, and an item that a component, a paragraph or a fence closed is no parent.
+    for (input, expected) in [
+        (
+            "- a\n\n  <Note>\n\n  - x\n\n  </Note>\n\n    - c\n",
+            "- a\n\n  <Note>\n\n  - x\n\n  </Note>\n\n  - c\n",
+        ),
+        (
+            "- a\n\n<Note>\n\n  - x\n\n</Note>\n\n  - c\n",
+            "- a\n\n<Note>\n\n  - x\n\n</Note>\n\n- c\n",
+        ),
+        (
+            "- a\n\n  <Note>\n\n  - x\n\n  </Note>\n\ntext\n\n  - c\n",
+            "- a\n\n  <Note>\n\n  - x\n\n  </Note>\n\ntext\n\n- c\n",
+        ),
+        (
+            "- a\n\n  <Note>\n\n  - x\n\n  </Note>\nText\n\n  - c\n",
+            "- a\n\n  <Note>\n\n  - x\n\n  </Note>\nText\n\n- c\n",
+        ),
+        (
+            "- a\n<Note>\n\n- x\n\n</Note>\n\n  - c\n",
+            "- a\n<Note>\n\n- x\n\n</Note>\n\n- c\n",
+        ),
+        (
+            "- a\n<Note>\n\n- x\n\n</Note>\n\n  - c\n\n{unclosed\n",
+            "- a\n<Note>\n\n- x\n\n</Note>\n\n- c\n\n{unclosed\n",
+        ),
+        (
+            // An item without text is left of that content too.
+            "-   a\n\n    <Note>\n    text\n    </Note>\n\n  -\n",
+            "-   a\n\n    <Note>\n    text\n    </Note>\n\n-\n",
+        ),
+        (
+            // Four spaces around the component, but the item starts at three.
+            "-   a\n\n    <Note>\n\n    - x\n\n    </Note>\n\n   - c\n",
+            "-   a\n\n    <Note>\n\n    - x\n\n    </Note>\n\n- c\n",
+        ),
+        (
+            "- a\n\n  <Note>\n\n  - x\n\n  </Note>\nText\n\n  - c\n\n{unclosed\n",
+            "- a\n\n  <Note>\n\n  - x\n\n  </Note>\nText\n\n- c\n\n{unclosed\n",
+        ),
+        (
+            "- a\nlazy\n\n  <Note />\nText\n\n  - c\n",
+            "- a\nlazy\n\n  <Note />\nText\n\n- c\n",
+        ),
+        (
+            "- a\n\n  <Note>\n\n  - x\n\n  </Note>\n\n```text\ncode\n```\n\n  - c\n",
+            "- a\n\n  <Note>\n\n  - x\n\n  </Note>\n\n```text\ncode\n```\n\n- c\n",
+        ),
+    ] {
+        assert_eq!(format("mdx", "MD007", &[], input), expected, "{input:?}");
+        assert_eq!(format("mdx", "MD007", &[], expected), expected, "{expected:?}");
+    }
+}
+
+#[test]
+fn mdx_flow_lines_close_items_by_the_columns_as_written() {
+    // The nested item moves from column 2 to 4, but its content starts at 4 where
+    // the tag or expression stands, so that and the last item are in it.
+    for element in ["<Note />", "{value}"] {
+        for blank in ["", "\n"] {
+            let input = format!("- p\n  - a\n{blank}    {element}\n\n    - c\n");
+            let expected = format!("- p\n    - a\n{blank}      {element}\n\n        - c\n");
+            let indent = ["MD007.indent = 4"];
+            assert_eq!(format("mdx", "MD007", &indent, &input), expected, "{input:?}");
+            assert_eq!(format("mdx", "MD007", &indent, &expected), expected, "{expected:?}");
+        }
+    }
+}
+
+#[test]
+fn mdx_items_with_another_marker_start_a_list_of_their_own() {
+    // Each of the two lists is measured from its own first item.
+    let input = "<Note>\n\n      * x\n    - y\n\n</Note>\n";
+    for rule in ["MD005", "MD007"] {
+        assert_eq!(format("mdx", rule, &[], input), input, "{rule}");
+    }
+}
+
+#[test]
 fn mdx_jsx_list_fixes_stay_inside_the_component() {
     // A nested item off the grid is moved relative to the list's own column,
     // and no tag line moves with it.

@@ -685,25 +685,9 @@ impl Rule for MD023HeadingStartLeft {
                 continue;
             }
 
+            // `#tag` and `#123` never reach here: with no space after the `#`
+            // they are paragraph text, not headings.
             let heading = parsed.heading;
-            // Skip hashtag-like patterns (e.g., #tag, #123, #29039) for ATX level 1
-            // These are likely issue refs or social hashtags, not intended headings
-            if heading.level == 1 && matches!(heading.style, crate::lint_context::HeadingStyle::ATX) {
-                // Get first "word" of heading text (up to space, comma, or closing paren)
-                let first_word: String = heading
-                    .text
-                    .trim()
-                    .chars()
-                    .take_while(|c| !c.is_whitespace() && *c != ',' && *c != ')')
-                    .collect();
-                if let Some(first_char) = first_word.chars().next() {
-                    // Skip if first word starts with lowercase or number
-                    if first_char.is_lowercase() || first_char.is_numeric() {
-                        continue;
-                    }
-                }
-            }
-
             let is_setext = matches!(
                 heading.style,
                 crate::lint_context::HeadingStyle::Setext1 | crate::lint_context::HeadingStyle::Setext2
@@ -851,7 +835,7 @@ mod tests {
     fn test_issue_refs_skipped_but_real_headings_caught() {
         let rule = MD023HeadingStartLeft;
 
-        // Issue refs should NOT be flagged (starts with number)
+        // An issue ref has no space after the `#`, so it is not a heading
         let content = "- fix: issue\n  #29039)";
         let ctx = LintContext::new(content, crate::config::MarkdownFlavor::Standard, None);
         let result = rule.check(&ctx).unwrap();
@@ -860,7 +844,7 @@ mod tests {
             "#29039) should not be flagged as indented heading. Got: {result:?}"
         );
 
-        // Hashtags should NOT be flagged (starts with lowercase)
+        // A hashtag has no space after the `#` either
         let content = "Some text\n  #hashtag";
         let ctx = LintContext::new(content, crate::config::MarkdownFlavor::Standard, None);
         let result = rule.check(&ctx).unwrap();

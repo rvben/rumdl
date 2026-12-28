@@ -5,7 +5,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use pulldown_cmark::{Event, Tag};
-use rumdl_lib::config::{Config, MarkdownFlavor, default_registry};
+use rumdl_lib::config::{Config, MarkdownFlavor, canonical_config_key};
 use rumdl_lib::inline_config::InlineConfig;
 use rumdl_lib::output::{OutputFormat, OutputWriter};
 use rumdl_lib::rule::{LintWarning, Rule};
@@ -66,7 +66,7 @@ impl ReflowHint {
         if settings.rules.get("MD013").is_some_and(|rule| {
             rule.values
                 .keys()
-                .any(|key| default_registry().canonical_config_key("MD013", key) == Some("reflow"))
+                .any(|key| canonical_config_key("MD013", key) == Some("reflow"))
         }) {
             return;
         }

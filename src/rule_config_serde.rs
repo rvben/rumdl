@@ -15,78 +15,125 @@ pub trait RuleConfig: Serialize + DeserializeOwned + Default + Clone {
     fn for_query(config: &crate::config::Config, _field: Option<&str>) -> Option<Self> {
         try_load_rule_config(config)
     }
+
+    /// What this rule's section gets wrong, or cannot have as written, one
+    /// message per problem. Each message names the rule.
+    fn config_problems(config: &crate::config::Config) -> Vec<String> {
+        match read_rule_config::<Self>(config) {
+            Ok(settings) => pattern_problems(config, &settings),
+            Err(problem) => vec![problem],
+        }
+    }
+
+    /// The settings that the rule compiles as regular expressions, as
+    /// (option, pattern). The rule runs without one that does not compile, which
+    /// [`Self::config_problems`] reports.
+    fn patterns(&self) -> Vec<(&'static str, &str)> {
+        Vec::new()
+    }
 }
 
-/// Helper to load rule configuration from the global config
+/// Reports what is wrong with one rule's section of a config.
+/// See [`RuleConfig::config_problems`].
+pub type ConfigCheck = fn(&crate::config::Config) -> Vec<String>;
+
+/// Load a rule's section, or its defaults when the section is unusable.
 ///
-/// This function will emit warnings to stderr if the configuration is invalid,
-/// helping users identify and fix configuration errors.
+/// Loading is silent: a rule is built once per config group and again for every
+/// file with inline configuration. Whoever takes in the settings reports them,
+/// through [`RuleRegistry::section_problems`](crate::config::RuleRegistry::section_problems).
 pub fn load_rule_config<T: RuleConfig>(config: &crate::config::Config) -> T {
-    try_load_rule_config(config).unwrap_or_default()
+    read_rule_config(config).unwrap_or_default()
 }
 
 /// Return None when linting has to discard a malformed rule section.
 pub fn try_load_rule_config<T: RuleConfig>(config: &crate::config::Config) -> Option<T> {
-    let Some(rule_config) = config.rules.get(T::RULE_NAME) else {
-        return Some(T::default());
-    };
-    // Build the TOML table with backwards compatibility mappings
-    let mut table = toml::map::Map::new();
-
-    for (k, v) in &rule_config.values {
-        // No manual mapping needed - serde aliases handle this
-        table.insert(k.clone(), v.clone());
-    }
-
-    let toml_table = toml::Value::Table(table);
-
-    // Deserialize directly from TOML, which preserves serde attributes
-    match toml_table.try_into::<T>() {
-        Ok(config) => Some(config),
-        Err(e) => {
-            // Emit a warning about the invalid configuration. The error quotes
-            // the value it could not read, which is text out of whichever file
-            // supplied it; a file reached through `extends` is one this project
-            // only pointed at, so its text is left out. The rule name and the
-            // advice are rumdl's own.
-            let detail: &dyn std::fmt::Display = if config.withheld_rule_values.contains(T::RULE_NAME) {
-                &crate::config::WITHHELD
-            } else {
-                &e
-            };
-            eprintln!("Warning: Invalid configuration for rule {}: {detail}", T::RULE_NAME);
-            eprintln!("Using default values for rule {}.", T::RULE_NAME);
-            eprintln!("Hint: Check the documentation for valid configuration values.");
-
-            None
-        }
-    }
+    read_rule_config(config).ok()
 }
 
-/// Compile a regex a rule read out of its own configuration, reporting a failure
-/// without quoting more of the config file than a message about it may.
+/// Read a rule's section, or explain why it is unusable.
+pub(crate) fn read_rule_config<T: RuleConfig>(config: &crate::config::Config) -> Result<T, String> {
+    let Some(rule_config) = config.rules.get(T::RULE_NAME) else {
+        return Ok(T::default());
+    };
+    let options = rule_config
+        .values
+        .iter()
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
+    read_options(config, options).map_err(|detail| {
+        format!(
+            "Invalid configuration for rule {rule}: {detail}. Using default values for rule {rule}.",
+            rule = T::RULE_NAME
+        )
+    })
+}
+
+/// Explain which options in a rule's section are unusable, one message for each.
 ///
-/// The regex error prints the pattern it could not parse, which is text out of
-/// whichever file supplied it. A file reached through `extends` is one the project
-/// only pointed at, so its text is left out; `values_withheld` says which case this
-/// is and comes from [`crate::config::Config::withheld_rule_values`]. The rule name,
-/// the option name and the consequence are rumdl's own.
-///
-/// The option is ignored when it does not compile, which is what every caller wants:
-/// a pattern that matches nothing at all would silently change what the rule reports.
-pub fn compile_config_regex(pattern: &str, rule: &str, option: &str, values_withheld: bool) -> Option<regex::Regex> {
-    match regex::Regex::new(pattern) {
-        Ok(regex) => Some(regex),
-        Err(err) => {
-            let detail: &dyn std::fmt::Display = if values_withheld {
-                &crate::config::WITHHELD
+/// For a rule that reads its options one by one, so that an option it cannot read
+/// leaves the others in effect.
+pub(crate) fn option_problems<T: RuleConfig>(config: &crate::config::Config) -> Vec<String> {
+    let Some(rule_config) = config.rules.get(T::RULE_NAME) else {
+        return Vec::new();
+    };
+    rule_config
+        .values
+        .iter()
+        .filter_map(|(option, value)| {
+            let detail = read_options::<T>(config, toml::Table::from_iter([(option.clone(), value.clone())])).err()?;
+            Some(format!(
+                "Invalid configuration for rule {}: {detail}. Using the default value of '{option}'.",
+                T::RULE_NAME
+            ))
+        })
+        .collect()
+}
+
+/// Explain which patterns in a rule's settings do not compile, one message for each.
+fn pattern_problems<T: RuleConfig>(config: &crate::config::Config, settings: &T) -> Vec<String> {
+    settings
+        .patterns()
+        .into_iter()
+        .filter_map(|(option, pattern)| {
+            let error = regex::Regex::new(pattern).err()?;
+            // The error prints the pattern, which a message may not always quote.
+            let detail = if config.withholds_rule_value(T::RULE_NAME, option) {
+                crate::config::WITHHELD.to_string()
             } else {
-                &err
+                error.to_string()
             };
-            log::warn!("Invalid {option} for {rule}: {detail}. The option is ignored.");
-            None
+            Some(format!(
+                "Invalid {option} for {}: {detail}. The pattern is ignored.",
+                T::RULE_NAME
+            ))
+        })
+        .collect()
+}
+
+/// Read options of `T`'s rule out of `config`, or return what is wrong with them.
+fn read_options<T: RuleConfig>(config: &crate::config::Config, options: toml::Table) -> Result<T, String> {
+    let withheld = options
+        .keys()
+        .any(|option| config.withholds_rule_value(T::RULE_NAME, option));
+    // Deserializing from TOML honors the serde aliases of the struct.
+    toml::Value::Table(options).try_into::<T>().map_err(|error| {
+        // The error quotes the value it could not read, which is text out of
+        // whichever file supplied it; a file reached through `extends` is one this
+        // project only pointed at, so its text is left out. The error does not say
+        // which option it is about, so one such option withholds them all.
+        if withheld {
+            crate::config::WITHHELD.to_string()
+        } else {
+            error
+                .to_string()
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ")
         }
-    }
+    })
 }
 
 /// Whether `option` was set in the configuration for `rule` rather than defaulted.
@@ -115,10 +162,8 @@ pub fn option_is_explicit(config: &crate::config::Config, rule: &str, option: &s
 /// are incompatible and supplies the reason, and calls [`report`](Self::report) only
 /// for those. Reaching `report` is what marks the notice as spent.
 ///
-/// MD007 warns in the same voice but does not fit here: it reports `indent >= 4`
-/// rather than an `option="value"` the flavor enforces, and it emits a second warning
-/// about a contradictory `indent` plus `style` combination that has nothing to do with
-/// a flavor. Leave it as it is.
+/// MD007 warns in the same voice but does not fit here: its overrides follow from
+/// the configured flavors alone, so its [`RuleConfig::config_problems`] reports them.
 pub struct FlavorOverrideNotice(AtomicBool);
 
 impl FlavorOverrideNotice {
@@ -450,6 +495,10 @@ macro_rules! impl_rule_config_schema {
         fn parsed_config(&self, config: &$crate::config::Config, field: Option<&str>) -> Option<toml::Table> {
             let parsed = <$config_ty as $crate::rule_config_serde::RuleConfig>::for_query(config, field)?;
             toml::Table::try_from(parsed).ok()
+        }
+
+        fn config_check(&self) -> Option<$crate::rule_config_serde::ConfigCheck> {
+            Some(<$config_ty as $crate::rule_config_serde::RuleConfig>::config_problems)
         }
 
         fn config_schema(&self) -> Option<(String, toml::Value)> {

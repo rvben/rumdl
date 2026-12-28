@@ -346,6 +346,13 @@ pub trait Rule: DynClone + Send + Sync {
         Some(toml::Table::new())
     }
 
+    /// The check that reports what is wrong with this rule's section of a config.
+    /// `None` for a rule without a typed section.
+    #[doc(hidden)]
+    fn config_check(&self) -> Option<crate::rule_config_serde::ConfigCheck> {
+        None
+    }
+
     /// Returns the rule name and a JSON Schema for its config section.
     ///
     /// This is what `rumdl.schema.json` publishes for `[MD###]`, so an editor can

@@ -930,78 +930,52 @@ fn canonical_rule_set(list: &[String]) -> HashSet<String> {
 /// keeps `filter_rules` correct for programmatic callers that build a
 /// `GlobalConfig` without going through those boundaries.
 pub fn filter_rules(rules: &[Box<dyn Rule>], global_config: &GlobalConfig) -> Vec<Box<dyn Rule>> {
-    let mut enabled_rules: Vec<Box<dyn Rule>> = Vec::new();
-    let disabled_rules: HashSet<String> = canonical_rule_set(&global_config.disable);
-    let opt_in_set = opt_in_rules();
-    let extend_enable_set: HashSet<String> = canonical_rule_set(&global_config.extend_enable);
-    let extend_disable_set: HashSet<String> = canonical_rule_set(&global_config.extend_disable);
-
-    let extend_enable_all = contains_all_keyword(&global_config.extend_enable);
-    let extend_disable_all = contains_all_keyword(&global_config.extend_disable);
-
-    // Helper: should this rule be removed by any disable source?
-    let is_disabled = |name: &str| -> bool {
-        disabled_rules.contains(name) || extend_disable_all || extend_disable_set.contains(name)
-    };
-
-    // Handle 'disable: ["all"]': nothing survives except the rules `enable`
-    // lists (enable: ["ALL"] cancels the keyword outright). extend-enable adds
-    // to a base set that the keyword has emptied, so it adds nothing, while
-    // extend-disable still removes from the surviving list because disabling
-    // always wins over enabling.
-    if disabled_rules.contains("all") {
-        let enable_all = contains_all_keyword(&global_config.enable);
-        let enabled_set: HashSet<String> = canonical_rule_set(&global_config.enable);
-        for rule in rules {
+    let include = rule_selection(global_config);
+    let opt_in = opt_in_rules();
+    rules
+        .iter()
+        .filter(|rule| {
             let name = rule.name();
-            let enabled = enable_all || enabled_set.contains(name);
-            if enabled && !extend_disable_all && !extend_disable_set.contains(name) {
-                enabled_rules.push(dyn_clone::clone_box(&**rule));
-            }
-        }
-        return enabled_rules;
-    }
+            include(name, opt_in.contains(name))
+        })
+        .cloned()
+        .collect()
+}
 
-    // If 'enable' is specified, only use those rules
-    if global_config.has_enable_list() {
-        if contains_all_keyword(&global_config.enable) || extend_enable_all {
-            // enable: ["ALL"] or extend-enable: ["ALL"] → all rules including opt-in
-            for rule in rules {
-                if !is_disabled(rule.name()) {
-                    enabled_rules.push(dyn_clone::clone_box(&**rule));
-                }
-            }
-        } else {
-            // Merge enable set with extend-enable
-            let mut enabled_set: HashSet<String> = canonical_rule_set(&global_config.enable);
-            for name in &extend_enable_set {
-                enabled_set.insert(name.clone());
-            }
-            for rule in rules {
-                if enabled_set.contains(rule.name()) && !is_disabled(rule.name()) {
-                    enabled_rules.push(dyn_clone::clone_box(&**rule));
-                }
-            }
-        }
-    } else if extend_enable_all {
-        // No explicit enable, but extend-enable: ["ALL"] → all rules including opt-in
-        for rule in rules {
-            if !is_disabled(rule.name()) {
-                enabled_rules.push(dyn_clone::clone_box(&**rule));
-            }
-        }
-    } else {
-        // No explicit enable: use all non-opt-in rules + extend-enable, minus disable
-        for rule in rules {
-            let is_opt_in = opt_in_set.contains(rule.name());
-            let explicitly_extended = extend_enable_set.contains(rule.name());
-            if (!is_opt_in || explicitly_extended) && !is_disabled(rule.name()) {
-                enabled_rules.push(dyn_clone::clone_box(&**rule));
-            }
-        }
-    }
+/// Build the selected built-in rules in registry order. The CLI can override
+/// which rules run without changing the configuration each constructor sees.
+pub fn enabled_rules(config: &crate::config::Config, selection: &GlobalConfig) -> Vec<Box<dyn Rule>> {
+    let include = rule_selection(selection);
+    RULES
+        .iter()
+        .filter(|entry| include(entry.name, entry.opt_in))
+        .map(|entry| (entry.ctor)(config))
+        .collect()
+}
 
-    enabled_rules
+/// Resolve the lists once, before visiting either registry entries or instances.
+fn rule_selection(global: &GlobalConfig) -> impl Fn(&str, bool) -> bool {
+    let mut enabled = canonical_rule_set(&global.enable);
+    let mut disabled = canonical_rule_set(&global.extend_disable);
+    let mut enable_all = contains_all_keyword(&global.enable);
+    let extend_disable_all = contains_all_keyword(&global.extend_disable);
+    let base_disabled = canonical_rule_set(&global.disable);
+
+    // With disable = ["all"], only the explicit enable list survives.
+    // Other entries in disable and additions via extend-enable have no
+    // effect. The final extend-disable still applies to every selection.
+    let disable_all = base_disabled.contains("all");
+    let use_defaults = !disable_all && !global.has_enable_list();
+    if !disable_all {
+        disabled.extend(base_disabled);
+        enabled.extend(canonical_rule_set(&global.extend_enable));
+        enable_all |= contains_all_keyword(&global.extend_enable);
+    }
+    move |name, opt_in| {
+        !extend_disable_all
+            && (enable_all || (use_defaults && !opt_in) || enabled.contains(name))
+            && !disabled.contains(name)
+    }
 }
 
 /// Return `rules` with every rule excluded for `path` by `[per-file-ignores]`
@@ -1032,6 +1006,35 @@ pub fn filter_rules_for_file(
 mod filter_rules_alias_tests {
     use super::*;
     use crate::config::Config;
+
+    #[test]
+    fn builtins_follow_selection_in_registry_order() {
+        let config = Config::default();
+        let names = |selection: &GlobalConfig| {
+            enabled_rules(&config, selection)
+                .iter()
+                .map(|r| r.name().to_owned())
+                .collect::<Vec<_>>()
+        };
+        let mut selection = GlobalConfig::default();
+        let defaults = names(&selection);
+        assert!(defaults.iter().any(|name| name == "MD013"));
+        assert!(!defaults.iter().any(|name| name == "MD060"));
+        selection.enable_is_explicit = true;
+        assert!(names(&selection).is_empty());
+        selection.extend_enable = vec!["table-format".into()];
+        assert_eq!(names(&selection), ["MD060"]);
+        selection.enable = vec!["MD033".into(), "line-length".into()];
+        assert_eq!(names(&selection), ["MD013", "MD033", "MD060"]);
+        selection.disable = vec!["MD013".into()];
+        assert_eq!(names(&selection), ["MD033", "MD060"]);
+        selection.disable.push("aLL".into());
+        assert_eq!(names(&selection), ["MD013", "MD033"]);
+        selection.extend_disable = vec!["no-inline-html".into()];
+        assert_eq!(names(&selection), ["MD013"]);
+        selection.extend_disable = vec!["ALL".into()];
+        assert!(names(&selection).is_empty());
+    }
 
     /// `filter_rules` must accept aliases in `disable` even when the caller
     /// builds a `GlobalConfig` directly (bypassing the canonicalisation

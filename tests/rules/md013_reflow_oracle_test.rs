@@ -188,6 +188,30 @@ fn the_settings_reach_md013() {
 }
 
 #[test]
+fn prepared_reflow_matches_the_cli_across_documents() {
+    let scratch = tempfile::tempdir().unwrap();
+    let file = scratch.path().join("input.md");
+    let settings = ReflowSettings::with_mode(Mode::SentencePerLine, 0);
+    let run = super::reflow_semantics::prepare_reflow(&settings);
+    let prose = "First sentence here. Second sentence here.\n";
+    let wrapped = "First sentence here.\nSecond sentence here.\n";
+    let code = "```\nFirst. Second.\n```\n";
+    for (input, expected) in [(prose, wrapped), (code, code), (prose, wrapped)] {
+        std::fs::write(&file, input).unwrap();
+        let result = std::process::Command::new(env!("CARGO_BIN_EXE_rumdl"))
+            .arg("fmt")
+            .args(settings.cli_args())
+            .arg(&file)
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+        let output = std::fs::read_to_string(&file).unwrap();
+        assert_eq!(output, expected);
+        assert_eq!(run(input).unwrap(), output);
+    }
+}
+
+#[test]
 fn correct_reflow_passes_in_every_mode() {
     let input = "This paragraph is long enough to be wrapped at forty columns. It has two \
                  sentences, a [link](https://example.com) and some *emphasis* in it.\n";

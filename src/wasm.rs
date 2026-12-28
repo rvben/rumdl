@@ -53,11 +53,11 @@ use crate::config::file_source::{ConfigFileSource, InMemoryConfigFiles};
 use crate::config::{Config, ConfigError, ConfigLoaded, ConfigSource, MarkdownFlavor, SourcedConfig};
 use crate::rule::{LintWarning, Severity};
 use crate::rule_config_serde::{is_rule_name, json_to_rule_config_with_warnings, toml_value_to_json};
-use crate::rules::{all_rules, filter_rules};
+use crate::rules::{all_rules, enabled_rules};
 use crate::types::LineLength;
-use crate::utils::utf8_offsets::byte_offset_to_char_offset;
 
-/// Warning with fix range converted to character offsets for JavaScript
+/// Keep absent fields out of the JavaScript API and move the owned warning
+/// into the response without copying messages or replacement text.
 #[derive(Serialize)]
 struct JsWarning {
     message: String,
@@ -67,61 +67,50 @@ struct JsWarning {
     end_column: usize,
     severity: Severity,
     #[serde(skip_serializing_if = "Option::is_none")]
-    fix: Option<JsFix>,
+    fix: Option<crate::rule::Fix>,
     #[serde(skip_serializing_if = "Option::is_none")]
     rule_name: Option<String>,
 }
 
-/// Fix with character offsets instead of byte offsets
-#[derive(Serialize)]
-struct JsFix {
-    range: JsRange,
-    replacement: String,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    additional_edits: Vec<JsFix>,
-}
-
-/// Range with character offsets for JavaScript
-#[derive(Serialize)]
-struct JsRange {
-    start: usize,
-    end: usize,
-}
-
-/// Convert a LintWarning to a JsWarning with character offsets.
-///
-/// Fix byte ranges already address the supplied string, including its BOM.
-fn convert_warning_for_js(warning: &LintWarning, content: &str) -> JsWarning {
-    fn fix_to_js(fix: &crate::rule::Fix, content: &str) -> JsFix {
-        JsFix {
-            range: JsRange {
-                start: byte_offset_to_char_offset(content, fix.range.start),
-                end: byte_offset_to_char_offset(content, fix.range.end),
-            },
-            replacement: fix.replacement.clone(),
-            additional_edits: fix.additional_edits.iter().map(|e| fix_to_js(e, content)).collect(),
+/// Columns already count code points. Only edit ranges address UTF-8 bytes.
+/// Collect endpoints separately because a paired edit can precede its primary
+/// edit or overlap a different warning. Sort the pointers, leaving the order
+/// of warnings and edits intact, then count each part of the text just once.
+fn warnings_for_js(warnings: Vec<LintWarning>, content: &str) -> Vec<JsWarning> {
+    fn endpoints<'a>(fix: &'a mut crate::rule::Fix, offsets: &mut Vec<&'a mut usize>) {
+        offsets.push(&mut fix.range.start);
+        offsets.push(&mut fix.range.end);
+        for edit in &mut fix.additional_edits {
+            endpoints(edit, offsets);
         }
     }
-    let js_fix = warning.fix.as_ref().map(|fix| fix_to_js(fix, content));
 
-    // rumdl reports columns as character positions already (see LintContext and
-    // #670), so they pass straight through. Do NOT run byte->char conversion here:
-    // that would double-adjust the column and under-count on lines with multi-byte
-    // characters. Only the fix range below needs conversion, since Fix ranges are
-    // byte offsets into the content.
-    let column = warning.column;
-    let end_column = warning.end_column;
-
-    JsWarning {
-        message: warning.message.clone(),
-        line: warning.line,
-        column,
-        end_line: warning.end_line,
-        end_column,
-        severity: warning.severity,
-        fix: js_fix,
-        rule_name: warning.rule_name.clone(),
+    let mut result: Vec<_> = warnings
+        .into_iter()
+        .map(|w| JsWarning {
+            message: w.message,
+            line: w.line,
+            column: w.column,
+            end_line: w.end_line,
+            end_column: w.end_column,
+            severity: w.severity,
+            fix: w.fix,
+            rule_name: w.rule_name,
+        })
+        .collect();
+    let mut offsets = Vec::new();
+    for fix in result.iter_mut().filter_map(|w| w.fix.as_mut()) {
+        endpoints(fix, &mut offsets);
     }
+    offsets.sort_unstable();
+    let (mut byte, mut chars) = (0, 0);
+    for offset in offsets {
+        let next = content.ceil_char_boundary(*offset);
+        chars += content[byte..next].chars().count();
+        byte = next;
+        *offset = chars;
+    }
+    result
 }
 
 /// Initialize the WASM module with better panic messages
@@ -198,6 +187,9 @@ pub struct LinterConfig {
     /// Markdown flavor: "standard", "mkdocs", "mdx", "pandoc", "quarto", "obsidian", "kramdown", "azure_devops", "myst", "hugo", "mdg", or preview flavor "gh-aw"
     pub flavor: Option<String>,
 
+    /// Inline dollar math policy for MD013 reflow.
+    pub dollar_math: Option<String>,
+
     /// Rules allowed to apply fixes (if specified, only these rules are fixed)
     pub fixable: Option<Vec<String>>,
 
@@ -254,6 +246,13 @@ impl LinterConfig {
         // Apply flavor
         config.global.flavor = self.markdown_flavor();
 
+        if let Some(value) = self.dollar_math.as_deref() {
+            match value.parse() {
+                Ok(policy) => config.global.dollar_math = Some(policy),
+                Err(message) => warnings.push(message),
+            }
+        }
+
         // Apply fixable / unfixable
         if let Some(ref fixable) = self.fixable {
             config.global.fixable.clone_from(fixable);
@@ -278,7 +277,7 @@ impl LinterConfig {
                         .to_string(),
                 );
             }
-            let registry = crate::config::registry::default_registry();
+            let registry = crate::config::registry::validation_registry();
             for (rule_name, json_value) in rules {
                 // Only process keys that look like rule names (MD###)
                 if !is_rule_name(rule_name) {
@@ -309,6 +308,12 @@ impl LinterConfig {
                     config.rules.insert(canonical, rule_config);
                 }
             }
+            warnings.extend(
+                registry
+                    .section_problems(&config)
+                    .into_iter()
+                    .map(|(_, problem)| problem),
+            );
         }
 
         // Apply per-rule `enabled = true/false` to global enable/disable lists
@@ -515,14 +520,19 @@ fn linter_from_request(request: ConfigFilesRequest) -> Result<Linter, String> {
         sourced.global.flavor.value = flavor;
     }
 
-    let registry = crate::config::registry::default_registry();
+    let registry = crate::config::registry::validation_registry();
+    let load_warnings = std::mem::take(&mut sourced.discovery_warnings);
     let (config, validation_warnings) = sourced.validate_into(registry).map_err(|e| e.to_string())?;
     let flavor = config.global.flavor;
 
     Ok(Linter {
         config,
         flavor,
-        config_warnings: validation_warnings.into_iter().map(|w| w.message).collect(),
+        config_warnings: validation_warnings
+            .into_iter()
+            .map(|w| w.message)
+            .chain(load_warnings)
+            .collect(),
     })
 }
 
@@ -606,8 +616,8 @@ impl Linter {
     /// - `column`: 1-indexed column number
     /// - `fix`: Optional fix object with `range.start`, `range.end`, `replacement`
     ///
-    /// Note: Fix ranges use character offsets (not byte offsets) for JavaScript compatibility.
-    /// This is important for multi-byte UTF-8 characters like `æ` or emoji.
+    /// Fix ranges count Unicode code points in the original input, including a
+    /// leading BOM. Index `Array.from(content)` to use these offsets in JavaScript.
     // `path: Option<String>` is the wasm_bindgen boundary signature the npm/browser API
     // exposes; taking an owned Option is idiomatic there and must stay stable for JS
     // callers, so the by-value pass is intentional rather than a missed borrow.
@@ -619,15 +629,13 @@ impl Linter {
             return "[]".to_string();
         }
 
-        let all = all_rules(&self.config);
-        let rules = filter_rules(&all, &self.config.global);
+        let rules = enabled_rules(&self.config, &self.config.global);
         let run = crate::document_run::DocumentRun::new(content, &rules, &self.config)
             .config_path(path.as_deref().map(std::path::Path::new));
 
         match run.analyze().map(|analysis| analysis.warnings) {
             Ok(warnings) => {
-                // Convert byte offsets to character offsets for JavaScript
-                let js_warnings: Vec<JsWarning> = warnings.iter().map(|w| convert_warning_for_js(w, content)).collect();
+                let js_warnings = warnings_for_js(warnings, content);
                 serde_json::to_string(&js_warnings).unwrap_or_else(|_| "[]".to_string())
             }
             Err(e) => format!(r#"[{{"error": "{e}"}}]"#),
@@ -652,8 +660,7 @@ impl Linter {
             return content.to_string();
         }
 
-        let all = all_rules(&self.config);
-        let rules = filter_rules(&all, &self.config.global);
+        let rules = enabled_rules(&self.config, &self.config.global);
 
         let run = crate::document_run::DocumentRun::new(content, &rules, &self.config)
             .config_path(path.as_deref().map(std::path::Path::new));
@@ -691,6 +698,7 @@ impl Linter {
             "unfixable": self.config.global.unfixable,
             "line_length": self.config.global.line_length.get(),
             "flavor": self.flavor.to_string(),
+            "dollar_math": self.config.global.dollar_math,
             "rules": rules_json
         })
         .to_string()
@@ -961,6 +969,15 @@ mod tests {
     }
 
     #[test]
+    fn from_config_files_surfaces_values_that_loading_dropped() {
+        let req = request(".rumdl.toml", &[(".rumdl.toml", Some("flavor = \"mkdoks\"\n"))]);
+        let linter = linter_from_request(req).unwrap();
+        let warnings: Vec<String> = serde_json::from_str(&linter.get_config_warnings()).unwrap();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("mkdoks"), "{warnings:?}");
+    }
+
+    #[test]
     fn test_get_version() {
         let version = get_version();
         assert!(!version.is_empty());
@@ -1038,6 +1055,38 @@ mod tests {
         let internal = config.to_config();
         assert!(internal.global.disable.contains(&"MD041".to_string()));
         assert_eq!(internal.global.line_length.get(), 100);
+    }
+
+    #[test]
+    fn dollar_math_reaches_sentence_reflow() {
+        let text = "It costs $5. Then it costs $10 more.\n";
+        for (policy, expected) in [
+            ("pandoc", "It costs $5.\nThen it costs $10 more.\n"),
+            ("arithmatex", "It costs $5.\nThen it costs $10 more.\n"),
+            ("any-pair-of-dollar-signs", text),
+        ] {
+            let config: LinterConfig = serde_json::from_value(serde_json::json!({
+                "enable": ["MD013"],
+                "dollar-math": policy,
+                "MD013": {"reflow": true, "reflow-mode": "sentence-per-line"}
+            }))
+            .unwrap();
+            let linter = Linter::from_linter_config(&config).unwrap();
+            assert_eq!(linter.fix(text, None), expected, "{policy}");
+            let reported: serde_json::Value = serde_json::from_str(&linter.get_config()).unwrap();
+            assert_eq!(reported["dollar_math"], policy);
+        }
+    }
+
+    #[test]
+    fn invalid_dollar_math_warns_and_keeps_the_flavor_default() {
+        let config = LinterConfig {
+            dollar_math: Some("unknown".to_string()),
+            ..Default::default()
+        };
+        let (internal, warnings) = config.to_config_with_warnings();
+        assert!(internal.global.dollar_math.is_none());
+        assert!(warnings.iter().any(|message| message.contains("dollar-math")));
     }
 
     #[test]
@@ -1332,7 +1381,48 @@ mod tests {
         );
     }
 
-    // byte_offset_to_char_offset tests are in utils/utf8_offsets.rs
+    #[test]
+    fn js_edits_keep_their_order_across_unicode_and_shared_endpoints() {
+        use crate::rule::Fix;
+        let text = "\u{feff}é🌳X";
+        let warning = |fix| LintWarning {
+            message: "test".into(),
+            line: 1,
+            column: 3,
+            end_line: 1,
+            end_column: 4,
+            severity: Severity::Warning,
+            rule_name: None,
+            fix,
+        };
+        let bundle = Fix::with_additional_edits(
+            9..10,
+            "Y".into(),
+            vec![Fix::new(3..5, "a".into()), Fix::new(9..9, "!".into())],
+        );
+        let js = warnings_for_js(
+            vec![
+                warning(Some(bundle)),
+                warning(None),
+                warning(Some(Fix::new(5..9, "🌲".into()))),
+            ],
+            text,
+        );
+        let value = serde_json::to_value(js).unwrap();
+        assert_eq!(value[0]["column"], 3);
+        assert_eq!(value[0]["fix"]["range"], serde_json::json!({"start":3,"end":4}));
+        assert_eq!(
+            value[0]["fix"]["additional_edits"][0]["range"],
+            serde_json::json!({"start":1,"end":2})
+        );
+        assert_eq!(
+            value[0]["fix"]["additional_edits"][1]["range"],
+            serde_json::json!({"start":3,"end":3})
+        );
+        assert!(value[1].get("fix").is_none());
+        assert_eq!(value[2]["fix"]["range"], serde_json::json!({"start":2,"end":3}));
+        assert!(value[2]["fix"].get("additional_edits").is_none());
+    }
 
     #[test]
     fn test_check_norwegian_letter_fix_offset() {
@@ -1910,10 +2000,31 @@ mod tests {
         // Config should still be applied for valid values
         assert!(internal.rules.contains_key("MD013"));
 
-        // Should have a warning about invalid value type
-        assert_eq!(warnings.len(), 1);
+        // The first names the field, the second says that the whole section is unused.
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
         assert!(warnings[0].contains("[MD013]"), "Warning should include rule name");
         assert!(warnings[0].contains("line-length"), "Warning should mention field name");
+        assert!(
+            warnings[1].ends_with("Using default values for rule MD013."),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn test_config_warnings_value_the_rule_rejects() {
+        let config = LinterConfig {
+            rules: Some(std::collections::HashMap::from([(
+                "MD035".to_string(),
+                serde_json::json!({"style": "dash"}),
+            )])),
+            ..Default::default()
+        };
+        let (_, warnings) = config.to_config_with_warnings();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("Invalid configuration for rule MD035"),
+            "{warnings:?}"
+        );
     }
 
     #[test]

@@ -1,6 +1,7 @@
 //! Source coordinates shared by the CLI and editor. Resolve document
 //! structure before any producer starts collecting paragraph text.
 
+use super::attr_guard::{AttrGuard, Dialect};
 use super::{footnotes, line_ends_in_code_span};
 use crate::config::MarkdownFlavor;
 use crate::lint_context::LintContext;
@@ -32,6 +33,7 @@ pub(super) struct ReflowPlan {
     locked: Vec<bool>,
     tab_breaks: Vec<bool>,
     pub note_columns: Vec<usize>,
+    attributes: Option<AttrGuard>,
 }
 
 impl ReflowPlan {
@@ -120,7 +122,32 @@ impl ReflowPlan {
             locked,
             tab_breaks,
             note_columns,
+            attributes: None,
         }
+    }
+
+    /// Guard attribute lists against sentence reflow in this dialect.
+    pub(super) fn guard_attr_lists(&mut self, ctx: &LintContext, dialect: Dialect) {
+        self.attributes = Some(AttrGuard::new(ctx, dialect));
+    }
+
+    /// An attribute line at the edge of a paragraph, which stays out of it.
+    pub(super) fn attr_edge_line(&self, index: usize) -> bool {
+        self.attributes.as_ref().is_some_and(|guard| guard.is_edge_line(index))
+    }
+
+    /// Whether an edit keeps the gaps around every attribute list.
+    pub(super) fn preserves_attr_lists(&self, ctx: &LintContext, range: Range<usize>, replacement: &str) -> bool {
+        self.attributes
+            .as_ref()
+            .is_none_or(|guard| guard.preserves(ctx.content, range, replacement))
+    }
+
+    /// Edits that share a gap next to an attribute list.
+    pub(super) fn attr_conflicts<'a>(&self, ctx: &LintContext, edits: impl Iterator<Item = &'a Fix>) -> HashSet<usize> {
+        self.attributes
+            .as_ref()
+            .map_or_else(HashSet::new, |guard| guard.conflicts(ctx.content, edits))
     }
 
     /// Multiple diagnostics can share a fix. Assemble each distinct edit
@@ -242,7 +269,8 @@ impl ReflowPlan {
     /// words share a line and on how far a line is indented.
     pub(super) fn preserves_line_meaning(&self, ctx: &LintContext, range: Range<usize>, replacement: &str) -> bool {
         let source = &ctx.content[range.clone()];
-        (ctx.flavor != MarkdownFlavor::MkDocs || keeps_block_markers(source, replacement))
+        self.preserves_attr_lists(ctx, range.clone(), replacement)
+            && (ctx.flavor != MarkdownFlavor::MkDocs || keeps_block_markers(source, replacement))
             && self
                 .phrases
                 .as_ref()

@@ -239,27 +239,17 @@ fn mkdocs_html_markdown_div_with_raw_html_on_the_opener_line_is_left_alone() {
 
 // ---- Real binary -------------------------------------------------------------------
 
-/// `rumdl check --fix --no-cache --enable rule` over `doc`; the file
-/// content afterwards.
+fn cli_fix_all(docs: &[impl AsRef<str>], rule: &str) -> Vec<String> {
+    // MD060 is opt-in. The config enables it without adding any other rule.
+    crate::cli::fix_batch::fix_files(
+        docs,
+        &["--enable", rule],
+        Some("[MD060]\nenabled = true\nstyle = \"aligned\"\n"),
+    )
+}
+
 fn cli_fix(doc: &str, rule: &str) -> String {
-    let dir = tempfile::tempdir().unwrap();
-    let file = dir.path().join("doc.md");
-    std::fs::write(&file, doc).unwrap();
-    // MD060 is opt-in; the config turns it on without adding any other rule.
-    let config = dir.path().join("rumdl.toml");
-    std::fs::write(&config, "[MD060]\nenabled = true\nstyle = \"aligned\"\n").unwrap();
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_rumdl"))
-        .args(["check", "--fix", "--no-cache", "--enable", rule, "--config"])
-        .arg(&config)
-        .arg(&file)
-        .output()
-        .unwrap();
-    assert!(
-        matches!(output.status.code(), Some(0 | 1)),
-        "rumdl failed on {doc:?}: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    std::fs::read_to_string(&file).unwrap()
+    cli_fix_all(&[doc], rule).pop().unwrap()
 }
 
 #[test]
@@ -275,24 +265,24 @@ fn cli_fixes_keep_the_structure_of_every_reported_shape() {
         "|a|b|\n|- -|--|\n",
         "- x\n|a|b|\n|-|-|\n",
     ];
+    let mut variants = Vec::new();
     for doc in bug_inputs {
-        // Variants: in a list item, in a blockquote, nested.
-        let variants = [
-            doc.to_string(),
-            doc.lines().map(|line| format!("- {line}\n")).collect::<String>(),
-            doc.lines().map(|line| format!("> {line}\n")).collect::<String>(),
-            doc.lines().map(|line| format!("> - {line}\n")).collect::<String>(),
-        ];
-        for variant in variants {
-            for rule in ["MD055", "MD058", "MD060"] {
-                let once = cli_fix(&variant, rule);
-                assert_eq!(
-                    html(&once),
-                    html(&variant),
-                    "{rule} changed the structure of {variant:?} into {once:?}"
-                );
-                assert_eq!(cli_fix(&once, rule), once, "{rule} is not idempotent on {variant:?}");
-            }
+        variants.push(doc.to_string());
+        for prefix in ["- ", "> ", "> - "] {
+            variants.push(doc.lines().map(|line| format!("{prefix}{line}\n")).collect());
+        }
+    }
+    for rule in ["MD055", "MD058", "MD060"] {
+        let fixed = cli_fix_all(&variants, rule);
+        let again = cli_fix_all(&fixed, rule);
+        for (i, variant) in variants.iter().enumerate() {
+            let once = &fixed[i];
+            assert_eq!(
+                html(once),
+                html(variant),
+                "{rule} changed the structure of {variant:?} into {once:?}"
+            );
+            assert_eq!(&again[i], once, "{rule} is not idempotent on {variant:?}");
         }
     }
 }
@@ -867,8 +857,13 @@ fn is_plain_layout(name: &str, first: &str) -> bool {
     !first.contains('\t') && !name.contains("wide") && !name.contains("item in item")
 }
 
-fn table_rule_names() -> Vec<&'static str> {
-    vec!["MD055", "MD056", "MD058", "MD060"]
+const TABLE_RULES: [&str; 4] = ["MD055", "MD056", "MD058", "MD060"];
+
+fn container_docs(rows: &[&str]) -> Vec<String> {
+    CONTAINERS
+        .iter()
+        .map(|&(_, first, rest)| contained(first, rest, rows))
+        .collect()
 }
 
 #[test]
@@ -878,16 +873,22 @@ fn well_formed_tables_in_every_container_are_not_corrupted_by_any_table_rule() {
         &["a|b", "-|-", "x|y"],
         &["| a | b |", "|:-:|--:|", "| 1 | 2 |"],
     ];
-    for &(name, first, rest) in CONTAINERS {
-        for rows in tables {
-            let doc = contained(first, rest, rows);
-            let before = html(&doc);
-            assert!(before.contains("<table>"), "{name}: comrak reads no table in {doc:?}");
-            for rule in table_rule_names() {
-                let once = cli_fix(&doc, rule);
+    for rows in tables {
+        let docs = container_docs(rows);
+        let before: Vec<_> = docs.iter().map(|doc| html(doc)).collect();
+        for rule in TABLE_RULES {
+            let fixed = cli_fix_all(&docs, rule);
+            let again = cli_fix_all(&fixed, rule);
+            for (i, &(name, _, _)) in CONTAINERS.iter().enumerate() {
+                let doc = &docs[i];
+                let once = &fixed[i];
+                assert!(
+                    before[i].contains("<table>"),
+                    "{name}: comrak reads no table in {doc:?}"
+                );
                 assert_eq!(
-                    html(&once),
-                    before,
+                    html(once),
+                    before[i],
                     "{rule} changed the structure of the table in {name}: {doc:?} became {once:?}"
                 );
                 if rule == "MD056" {
@@ -897,8 +898,7 @@ fn well_formed_tables_in_every_container_are_not_corrupted_by_any_table_rule() {
                     );
                 }
                 assert_eq!(
-                    cli_fix(&once, rule),
-                    once,
+                    &again[i], once,
                     "{rule} is not idempotent on the table in {name}: {doc:?}"
                 );
             }
@@ -908,14 +908,16 @@ fn well_formed_tables_in_every_container_are_not_corrupted_by_any_table_rule() {
 
 #[test]
 fn md056_pads_and_trims_rows_in_every_container_without_moving_them() {
-    for &(name, first, rest) in CONTAINERS {
-        let doc = contained(first, rest, &["|a|b|", "|-|", "|x|y|z|"]);
-        let once = cli_fix(&doc, "MD056");
+    let docs = container_docs(&["|a|b|", "|-|", "|x|y|z|"]);
+    let fixed = cli_fix_all(&docs, "MD056");
+    for (i, &(name, first, rest)) in CONTAINERS.iter().enumerate() {
+        let doc = &docs[i];
+        let once = &fixed[i];
         if !is_plain_layout(name, first) && once == doc {
             continue;
         }
         assert!(
-            html(&once).contains("<table>"),
+            html(once).contains("<table>"),
             "MD056 lost the table in {name}: {doc:?} became {once:?}"
         );
         for (index, line) in once.lines().enumerate() {
@@ -926,8 +928,8 @@ fn md056_pads_and_trims_rows_in_every_container_without_moving_them() {
             );
         }
         assert_eq!(
-            html(&once).matches("<th>").count(),
-            html(&once).matches("<td>").count().min(2),
+            html(once).matches("<th>").count(),
+            html(once).matches("<td>").count().min(2),
             "MD056 left rows with unequal cells in {name}: {once:?}"
         );
     }
@@ -935,12 +937,14 @@ fn md056_pads_and_trims_rows_in_every_container_without_moving_them() {
 
 #[test]
 fn md055_restyles_rows_in_every_container_without_moving_them() {
-    for &(name, first, rest) in CONTAINERS {
-        let doc = contained(first, rest, &["a|b", "-|-", "x|y"]);
-        let once = cli_fix(&doc, "MD055");
+    let docs = container_docs(&["a|b", "-|-", "x|y"]);
+    let fixed = cli_fix_all(&docs, "MD055");
+    for (i, &(name, first, rest)) in CONTAINERS.iter().enumerate() {
+        let doc = &docs[i];
+        let once = &fixed[i];
         assert_eq!(
-            html(&once),
-            html(&doc),
+            html(once),
+            html(doc),
             "MD055 changed the structure of {name}: {doc:?} became {once:?}"
         );
         for (index, line) in once.lines().enumerate() {
@@ -955,12 +959,14 @@ fn md055_restyles_rows_in_every_container_without_moving_them() {
 
 #[test]
 fn md060_reformats_a_table_in_every_container_keeping_its_prefixes() {
-    for &(name, first, rest) in CONTAINERS {
-        let doc = contained(first, rest, &["|a|b|", "|-|-|", "|x|y|"]);
-        let once = cli_fix(&doc, "MD060");
+    let docs = container_docs(&["|a|b|", "|-|-|", "|x|y|"]);
+    let fixed = cli_fix_all(&docs, "MD060");
+    for (i, &(name, first, rest)) in CONTAINERS.iter().enumerate() {
+        let doc = &docs[i];
+        let once = &fixed[i];
         assert_eq!(
-            html(&once),
-            html(&doc),
+            html(once),
+            html(doc),
             "MD060 changed the structure of {name}: {doc:?} became {once:?}"
         );
         for (index, line) in once.lines().enumerate() {
@@ -983,14 +989,16 @@ fn md060_reformats_a_table_in_every_container_keeping_its_prefixes() {
 fn a_table_after_a_definition_keeps_its_structure_in_every_container() {
     // The header is indented four columns past its container, so the blank line
     // MD058 would add above it turns it into indented code.
-    for &(name, first, rest) in CONTAINERS {
-        let doc = contained(first, rest, &["[a]: /url", "    |a|b|", "|-|-|", "|x|y|"]);
-        let before = html(&doc);
-        for rule in table_rule_names() {
-            let once = cli_fix(&doc, rule);
+    let docs = container_docs(&["[a]: /url", "    |a|b|", "|-|-|", "|x|y|"]);
+    let before: Vec<_> = docs.iter().map(|doc| html(doc)).collect();
+    for rule in TABLE_RULES {
+        let fixed = cli_fix_all(&docs, rule);
+        for (i, &(name, _, _)) in CONTAINERS.iter().enumerate() {
+            let doc = &docs[i];
+            let once = &fixed[i];
             assert_eq!(
-                html(&once),
-                before,
+                html(once),
+                before[i],
                 "{rule} changed the structure after a definition in {name}: {doc:?} became {once:?}"
             );
         }
@@ -999,9 +1007,11 @@ fn a_table_after_a_definition_keeps_its_structure_in_every_container() {
 
 #[test]
 fn md058_still_separates_a_table_from_the_definition_above_it_in_every_container() {
-    for &(name, first, rest) in CONTAINERS {
-        let doc = contained(first, rest, &["[a]: /url", "|a|b|", "|-|-|", "|x|y|"]);
-        let once = cli_fix(&doc, "MD058");
+    let docs = container_docs(&["[a]: /url", "|a|b|", "|-|-|", "|x|y|"]);
+    let fixed = cli_fix_all(&docs, "MD058");
+    for (i, &(name, first, _)) in CONTAINERS.iter().enumerate() {
+        let doc = &docs[i];
+        let once = &fixed[i];
         if is_plain_layout(name, first) {
             assert_ne!(once, doc, "MD058 reported nothing for {name}: {doc:?}");
         }
@@ -1010,10 +1020,10 @@ fn md058_still_separates_a_table_from_the_definition_above_it_in_every_container
         }
         // The blank line also lets the definition take effect, so only the table is compared.
         let table = |html: String| html.find("<table>").map(|start| html[start..].to_string());
-        assert!(table(html(&once)).is_some(), "MD058 lost the table in {name}: {once:?}");
+        assert!(table(html(once)).is_some(), "MD058 lost the table in {name}: {once:?}");
         assert_eq!(
-            table(html(&once)),
-            table(html(&doc)),
+            table(html(once)),
+            table(html(doc)),
             "MD058 changed the table in {name}: {doc:?} became {once:?}"
         );
         assert_eq!(once.lines().count(), doc.lines().count() + 1, "{name}: {once:?}");
@@ -1456,14 +1466,13 @@ fn md056_still_reports_a_delimiter_row_with_the_wrong_cell_count_in_every_contai
 
 #[test]
 fn md056_fixes_are_idempotent_in_every_container() {
-    for &(name, first, rest) in CONTAINERS {
-        let doc = contained(first, rest, &["|a|b|", "|-|", "|x|y|z|"]);
-        let once = cli_fix(&doc, "MD056");
-        assert_eq!(
-            cli_fix(&once, "MD056"),
-            once,
-            "MD056 is not idempotent in {name}: {doc:?}"
-        );
+    let docs = container_docs(&["|a|b|", "|-|", "|x|y|z|"]);
+    let fixed = cli_fix_all(&docs, "MD056");
+    let again = cli_fix_all(&fixed, "MD056");
+    for (i, &(name, _, _)) in CONTAINERS.iter().enumerate() {
+        let doc = &docs[i];
+        let once = &fixed[i];
+        assert_eq!(&again[i], once, "MD056 is not idempotent in {name}: {doc:?}");
     }
 }
 /// A header written after an ordered marker other than `1.` is cell text when the
@@ -1800,26 +1809,6 @@ fn md055_styles() -> Vec<MD055TablePipeStyle> {
     .collect()
 }
 
-/// `fix` under `rule`, asserting that both oracles read the same document after
-/// it as before and that a second fix changes nothing.
-fn assert_md055_keeps_meaning(rule: &MD055TablePipeStyle, doc: &str, comrak_before: &str, pulldown_before: &str) {
-    let ctx = LintContext::new(doc, MarkdownFlavor::Standard, None);
-    let fixed = rule.fix(&ctx).unwrap();
-    if fixed == doc {
-        return;
-    }
-    assert_eq!(html(&fixed), comrak_before, "comrak: {doc:?} became {fixed:?}");
-    assert_eq!(
-        pulldown_html(&fixed),
-        pulldown_before,
-        "pulldown: {doc:?} became {fixed:?}"
-    );
-    let again = rule
-        .fix(&LintContext::new(&fixed, MarkdownFlavor::Standard, None))
-        .unwrap();
-    assert_eq!(again, fixed, "not idempotent: {doc:?}");
-}
-
 /// The four ways a row can carry its outer pipes, for cells `cells`.
 fn row_shapes(cells: &[&str]) -> Vec<String> {
     let inner = cells.join(" | ");
@@ -1849,11 +1838,27 @@ fn cell_rows<'a>(cols: usize, alphabet: &[&'a str]) -> Vec<Vec<&'a str>> {
     rows
 }
 
+/// Check every style on the same input. A rewrite gets a fresh context for
+/// the second fix, and both parsers must agree with their original rendering.
 fn assert_all_md055_styles_keep_meaning(doc: &str) {
-    let comrak_before = html(doc);
-    let pulldown_before = pulldown_html(doc);
+    let ctx = LintContext::new(doc, MarkdownFlavor::Standard, None);
+    let comrak_before = std::cell::LazyCell::new(|| html(doc));
+    let pulldown_before = std::cell::LazyCell::new(|| pulldown_html(doc));
     for rule in md055_styles() {
-        assert_md055_keeps_meaning(&rule, doc, &comrak_before, &pulldown_before);
+        let fixed = rule.fix(&ctx).unwrap();
+        if fixed == doc {
+            continue;
+        }
+        assert_eq!(html(&fixed), *comrak_before, "comrak: {doc:?} became {fixed:?}");
+        assert_eq!(
+            pulldown_html(&fixed),
+            *pulldown_before,
+            "pulldown: {doc:?} became {fixed:?}"
+        );
+        let again = rule
+            .fix(&LintContext::new(&fixed, MarkdownFlavor::Standard, None))
+            .unwrap();
+        assert_eq!(again, fixed, "not idempotent: {doc:?}");
     }
 }
 
