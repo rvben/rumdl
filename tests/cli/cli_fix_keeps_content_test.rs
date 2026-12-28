@@ -1318,3 +1318,16 @@ fn the_spaces_after_a_nested_marker_keep_the_code_below_it() {
         "# T\n\n1. - foo\n\n         code\n"
     );
 }
+
+/// A `<pre>` block that opens after a quote or list marker keeps the spaces in
+/// its text, on its opening line too.
+#[test]
+fn a_pre_block_on_a_marker_line_keeps_its_spaces() {
+    for source in [
+        "# T\n\n> <pre>x   =  1</pre>\n",
+        "# T\n\n- <pre>x   =  1</pre>\n",
+        "# T\n\n1. <pre>x   =  1\n   y  =  2</pre>\n",
+    ] {
+        assert_eq!(stable(source, &[]), source);
+    }
+}
