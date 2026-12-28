@@ -520,6 +520,12 @@ impl Rule for MD064NoMultipleConsecutiveSpaces {
                     continue;
                 }
 
+                // The opening line of an HTML block that follows a quote or list
+                // marker is not skipped above, so that rules can read the marker.
+                if ctx.html_block_range_at(abs_byte_start).is_some() {
+                    continue;
+                }
+
                 // Inline HTML is raw: spaces in a comment or inside a tag (an
                 // attribute value like `title="a  b"`) are not prose to collapse.
                 if ctx.is_in_obsidian_comment(abs_byte_start)
@@ -769,6 +775,29 @@ mod tests {
         let ctx = LintContext::new(content, crate::config::MarkdownFlavor::Standard, None);
         let columns: Vec<usize> = rule.check(&ctx).unwrap().iter().map(|w| w.column).collect();
         assert_eq!(columns, vec![5, 17, 27]);
+    }
+
+    #[test]
+    fn test_skip_html_block_on_a_marker_line() {
+        let rule = MD064NoMultipleConsecutiveSpaces::new();
+        for content in [
+            "> <pre>a  b</pre>\n",
+            "- <pre>a  b</pre>\n",
+            "1. > <pre>a  b\n   > c  d</pre>\n",
+            "> <div>a  b</div>\n",
+        ] {
+            let ctx = LintContext::new(content, crate::config::MarkdownFlavor::Standard, None);
+            let result = rule.check(&ctx).unwrap();
+            assert!(result.is_empty(), "{content:?}: {result:?}");
+            assert_eq!(rule.fix(&ctx).unwrap(), content);
+        }
+
+        // Text next to inline HTML opens no HTML block, and neither does the
+        // paragraph after one.
+        for content in ["> a  <b>b</b>\n", "> <pre>a  b</pre>\n>\n> c  d\n"] {
+            let ctx = LintContext::new(content, crate::config::MarkdownFlavor::Standard, None);
+            assert_eq!(rule.check(&ctx).unwrap().len(), 1, "{content:?}");
+        }
     }
 
     #[test]
