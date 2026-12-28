@@ -161,11 +161,11 @@ impl MD010NoHardTabs {
     /// it ends first.
     fn offset_at_column(line: &str, column: usize) -> usize {
         let mut col = 0;
-        for (i, b) in line.bytes().enumerate() {
+        for (i, c) in line.char_indices() {
             if col >= column {
                 return i;
             }
-            col += if b == b'\t' { 4 - col % 4 } else { 1 };
+            col += if c == '\t' { 4 - col % 4 } else { 1 };
         }
         line.len()
     }
@@ -2304,5 +2304,12 @@ mod tests {
         assert_eq!(MD010NoHardTabs::structural_prefix("[^1]:\tx", None), (6, 0));
         assert_eq!(MD010NoHardTabs::structural_prefix("[^1]:x", None), (0, 0));
         assert_eq!(MD010NoHardTabs::structural_prefix("[^1]:", None), (5, 0));
+    }
+
+    #[test]
+    fn offset_at_column_counts_characters_not_bytes() {
+        assert_eq!(MD010NoHardTabs::offset_at_column("éx", 1), 2);
+        assert_eq!(MD010NoHardTabs::offset_at_column("éx", 2), 3);
+        assert_eq!(MD010NoHardTabs::offset_at_column("[^€]:x", 4), 6);
     }
 }
