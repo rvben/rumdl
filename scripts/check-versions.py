@@ -55,16 +55,21 @@ def main() -> int:
     drift: list[str] = []
     for rule in rules:
         pattern = search_to_regex(rule["search"])
-        for match in glob(rule["glob"], root_dir=str(ROOT), recursive=True):
+        files = sorted(glob(rule["glob"], root_dir=str(ROOT), recursive=True))
+        if not files:
+            drift.append(f"  {rule['glob']}: no matching files")
+        for match in files:
             file_path = ROOT / match
             content = file_path.read_text()
-            stale = [m for m in pattern.finditer(content) if m.group(1) != version]
-            if not stale:
-                continue
-            for m in stale:
+            references = list(pattern.finditer(content))
+            if not references:
+                drift.append(f"  {match}: pattern not found for rule {rule['search']!r}")
+            for m in references:
+                if m.group(1) == version:
+                    continue
                 line_no = content.count("\n", 0, m.start()) + 1
                 drift.append(
-                    f"  {match}:{line_no}: rule {rule['search']!r} — found "
+                    f"  {match}:{line_no}: rule {rule['search']!r} - found "
                     f"version {m.group(1)}, expected {version}"
                 )
 

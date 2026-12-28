@@ -430,7 +430,7 @@ fuzz-all: fuzz-seed-corpus
 # A type check on stable (no sanitizer or nightly needed) turns that into a CI
 # failure on the commit that caused it.
 check-fuzz:
-	cargo check --manifest-path fuzz/Cargo.toml --bins
+	cargo check --locked --manifest-path fuzz/Cargo.toml --bins
 
 # Measure how closely rumdl and markdownlint agree over markdownlint's own test
 # corpus (cloned and pinned by the script). Reports agreed / rumdl-only /
@@ -605,6 +605,7 @@ test-release-scripts:
 	uv run --no-project --with pyyaml==6.0.4 python scripts/windows_workflows_test.py
 	python3 scripts/schemastore_pr_test.py
 	python3 scripts/release_assets_test.py
+	python3 scripts/check_versions_test.py
 	python3 scripts/artifact_sizes_test.py
 	python3 scripts/heavy_job_test.py
 
