@@ -6,6 +6,7 @@
 //! text. Counting blocks alone would pass a fence leaving its item for the top
 //! level, and a block whose text gained a newline.
 
+use super::fix_batch::fix_files;
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 use std::fs;
 use std::process::Command;
@@ -136,28 +137,29 @@ const UNTERMINATED_WHITESPACE_TAIL: &[&str] = &["> ```\n> ", "```\n  ", "> ```\n
 
 #[test]
 fn no_default_fix_moves_or_edits_a_code_block() {
-    for content in CORPUS {
+    for (content, fixed) in CORPUS.iter().zip(fix_files(CORPUS, &[], None)) {
         let before = structure(content);
-        let after = structure(&fix(content, &[]));
+        let after = structure(&fixed);
         assert_eq!(before, after, "{content:?}");
     }
 }
 
 #[test]
 fn the_fence_rule_alone_keeps_every_code_block_where_it_is() {
-    for content in CORPUS.iter().chain(UNTERMINATED_WHITESPACE_TAIL) {
+    let inputs = [CORPUS, UNTERMINATED_WHITESPACE_TAIL].concat();
+    for (content, fixed) in inputs.iter().zip(fix_files(&inputs, STRICT, None)) {
         let before = structure(content);
-        let after = structure(&fix(content, STRICT));
+        let after = structure(&fixed);
         assert_eq!(before, after, "{content:?}");
     }
 }
 
 #[test]
 fn fixing_twice_changes_nothing_more() {
-    for content in CORPUS {
-        for extra in [&[][..], STRICT] {
-            let once = fix(content, extra);
-            let twice = fix(&once, extra);
+    for extra in [&[][..], STRICT] {
+        let first = fix_files(CORPUS, extra, None);
+        let second = fix_files(&first, extra, None);
+        for ((content, once), twice) in CORPUS.iter().zip(&first).zip(&second) {
             assert_eq!(once, twice, "{content:?} with {extra:?}");
         }
     }
