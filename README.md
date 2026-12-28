@@ -286,7 +286,7 @@ Multi-arch images (amd64, arm64) are published to the GitHub Container Registry 
 docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/data" ghcr.io/rvben/rumdl:latest check .
 
 # Pin a specific version
-docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/data" ghcr.io/rvben/rumdl:0.3.0 check .
+docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/data" ghcr.io/rvben/rumdl:0.4.4 check .
 ```
 
 The image runs as a non-root user by default, so it never writes root-owned files into your project.
