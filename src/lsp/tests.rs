@@ -6355,6 +6355,79 @@ async fn test_goto_definition_cursor_on_link_text() {
 }
 
 #[tokio::test]
+async fn navigation_skips_literal_links_and_references() {
+    let server = create_test_server();
+    let dir = test_temp_path("rumdl-nav-literals/docs");
+    let uri = Url::from_file_path(dir.join("index.md")).unwrap();
+    let target = Url::from_file_path(dir.join("file.md")).unwrap();
+    let text = concat!(
+        "---\ntitle: [text](file.md)\n---\n\n",
+        "```md\n[text](file.md)\n```\n\n",
+        "    [text](file.md)\n\n",
+        "<!-- [text][g] -->\n\n",
+        "`[text`](file.md)\n\n",
+        "[text][g]\n\n[g]: file.md\n",
+    );
+    for (url, content) in [(uri.clone(), text), (target.clone(), "# Heading\n")] {
+        server.documents.write().await.insert(
+            url,
+            DocumentEntry {
+                content: content.to_owned(),
+                version: Some(1),
+                from_disk: false,
+            },
+        );
+    }
+
+    for (line, character) in [(1, 10), (5, 2), (5, 9), (8, 6), (10, 7), (12, 3)] {
+        let pos = Position::new(line, character);
+        assert!(server.handle_goto_definition(&uri, pos).await.is_none(), "{pos:?}");
+        assert!(server.handle_hover(&uri, pos).await.is_none(), "{pos:?}");
+    }
+    for line in [14, 16] {
+        let pos = Position::new(line, 2);
+        let Some(GotoDefinitionResponse::Scalar(location)) = server.handle_goto_definition(&uri, pos).await else {
+            panic!("No definition at {pos:?}");
+        };
+        assert_eq!(location.uri, target);
+        assert!(server.handle_hover(&uri, pos).await.is_some());
+    }
+}
+
+#[tokio::test]
+async fn navigation_uses_the_rendered_destination_across_lines() {
+    let server = create_test_server();
+    let dir = test_temp_path("rumdl-nav-multiline/docs");
+    let uri = Url::from_file_path(dir.join("index.md")).unwrap();
+    let target = Url::from_file_path(dir.join("file.md")).unwrap();
+    let text = concat!(
+        "\u{feff}🎉 [first\r\nsecond](<file.md> \"a ) title\")\r\n\r\n",
+        "[`a]b`](file&#46;md)\r\n\r\n",
+        "[title](file.md \"open (\")\r\n",
+    );
+    for (url, content) in [(uri.clone(), text), (target.clone(), "# Heading\n")] {
+        server.documents.write().await.insert(
+            url,
+            DocumentEntry {
+                content: content.to_owned(),
+                version: Some(1),
+                from_disk: false,
+            },
+        );
+    }
+
+    for (line, character) in [(0, 4), (0, 9), (1, 3), (1, 13), (3, 2), (3, 10), (5, 2)] {
+        let pos = Position::new(line, character);
+        let Some(GotoDefinitionResponse::Scalar(location)) = server.handle_goto_definition(&uri, pos).await else {
+            panic!("No definition at {pos:?}");
+        };
+        assert_eq!(location.uri, target, "{pos:?}");
+        assert!(server.handle_hover(&uri, pos).await.is_some(), "{pos:?}");
+    }
+    assert!(server.handle_goto_definition(&uri, Position::new(0, 3)).await.is_none());
+}
+
+#[tokio::test]
 async fn test_goto_definition_cursor_on_link_text_follows_the_anchor() {
     use crate::workspace_index::{FileIndex, HeadingIndex};
 
