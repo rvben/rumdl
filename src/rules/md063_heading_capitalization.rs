@@ -188,11 +188,11 @@ const SELF_RENDERING_ELEMENTS: &[&str] = &[
 ];
 
 // Regex to match a trailing {#id} or attribute list like { #id } or {: .class key="val" }
-// Unquoted list items exclude backticks, brackets, parens and <>; quoted values exclude backticks
+// A list other than {#...} holds no backtick, bracket, paren, <> or $, which could close code, a link, a tag or math
 static CUSTOM_ID_REGEX: LazyLock<Regex> = LazyLock::new(|| {
-    let item = r#"[^\s{}`=()\[\]<>"']+"#;
+    let item = r#"[^\s{}`=()\[\]<>$"']+"#;
     Regex::new(&format!(
-        r#"(?:\s*\{{#[^}}]+\}}|(?:^|\s)\s*\{{:?[ \t]*(?:(?:[#.]{item}|{item}=(?:"[^"`]*"|'[^'`]*'|{item}))[ \t]*)+\}})\s*$"#
+        r#"(?:\s*\{{#[^}}]+\}}|(?:^|\s)\s*\{{:?[ \t]*(?:(?:[#.]{item}|{item}=(?:"[^"`()\[\]<>$]*"|'[^'`()\[\]<>$]*'|{item}))[ \t]*)+\}})\s*$"#
     ))
     .unwrap()
 });
@@ -3019,6 +3019,17 @@ mod tests {
                 HeadingCapStyle::AllCaps,
                 "## styled heading { #my-id }\n",
                 "## STYLED HEADING { #my-id }\n",
+            ),
+            // A quoted value does not reach back into a link title or math
+            (
+                HeadingCapStyle::AllCaps,
+                "## see [guide](my-file \"title { key='value\") tail' }\n",
+                "## SEE [GUIDE](my-file \"title { key='value\") TAIL' }\n",
+            ),
+            (
+                HeadingCapStyle::AllCaps,
+                "## see $x { y=\"z }$ tail\" }\n",
+                "## SEE $x { y=\"z }$ TAIL\" }\n",
             ),
         ] {
             let rule = create_rule_with_style(style);
