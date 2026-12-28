@@ -4,7 +4,7 @@ use std::process::Command;
 
 /// Run one fix pass on independent documents with identical settings.
 /// Every input gets its own file and the results follow input order.
-pub(super) fn fix_files(inputs: &[impl AsRef<str>], extra: &[&str], config: Option<&str>) -> Vec<String> {
+pub(crate) fn fix_files(inputs: &[impl AsRef<str>], extra: &[&str], config: Option<&str>) -> Vec<String> {
     assert!(!inputs.is_empty());
     let dir = tempfile::tempdir().unwrap();
     let mut command = Command::new(env!("CARGO_BIN_EXE_rumdl"));
