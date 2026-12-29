@@ -676,13 +676,11 @@ impl MD034NoBareUrls {
 
     #[inline]
     pub fn should_skip_content(&self, content: &str) -> bool {
-        // Skip if content has no URLs, XMPP URIs, or email addresses
-        // Fast byte scanning for common URL/email/xmpp indicators
-        let bytes = content.as_bytes();
-        let has_colon = bytes.contains(&b':');
-        let has_at = bytes.contains(&b'@');
-        let has_www = content.contains("www.");
-        !has_colon && !has_at && !has_www
+        // Protocol URLs require ://. Both email and XMPP require @.
+        // Masking templates with ampersands cannot introduce any of these markers.
+        !content.contains('@')
+            && crate::utils::find_ascii_delimiter(content, "://").is_none()
+            && crate::utils::find_ascii_delimiter(content, "www.").is_none()
     }
 
     /// Remove trailing punctuation that is likely sentence punctuation, not part of the URL
@@ -973,6 +971,10 @@ impl MD034NoBareUrls {
             }
         }
 
+        if !has_at {
+            return warnings;
+        }
+
         // Email scanning restarts at the beginning of the line.
         let mut email_columns = ColumnCursor::default();
         for cap in EMAIL_PATTERN.captures_iter(line) {
@@ -1176,13 +1178,20 @@ impl MD034NoBareUrls {
     /// expressions evaluated after parsing, not as templates, so it is checked
     /// as written.
     fn check_through_templates(&self, ctx: &LintContext) -> Vec<LintWarning> {
+        if self.should_skip_content(ctx.content) {
+            return Vec::new();
+        }
         let regions = ctx.jinja_ranges().iter().chain(ctx.shortcode_ranges());
-        if ctx.flavor.supports_jsx() || regions.clone().next().is_none() || self.should_skip_content(ctx.content) {
+        if ctx.flavor.supports_jsx() || regions.clone().next().is_none() {
             return self.check_context(ctx);
         }
         let mut masked = ctx.parser_input().as_bytes().to_vec();
         let mut in_template = vec![false; masked.len()];
+        // Only addresses starting inside a template need the original reading.
+        // The closing brace cannot split a scheme, www. or an email local part.
+        let mut check_source = false;
         for &(start, end) in regions {
+            check_source = check_source || !self.should_skip_content(&ctx.content[start..end]);
             masked[start..end].fill(b'&');
             in_template[start..end].fill(true);
         }
@@ -1190,7 +1199,12 @@ impl MD034NoBareUrls {
 
         let mut warnings = Vec::new();
         let mut source_positions = PositionCursor::new(ctx);
-        for mut warning in sorted_by_position(self.check_context(ctx)) {
+        let source_warnings = if check_source {
+            self.check_context(ctx)
+        } else {
+            Vec::new()
+        };
+        for mut warning in sorted_by_position(source_warnings) {
             let range = source_positions.byte_at(warning.line, warning.column)
                 ..source_positions.byte_at(warning.end_line, warning.end_column);
             if !in_template.get(range.start).copied().unwrap_or(false) {
@@ -1209,6 +1223,9 @@ impl MD034NoBareUrls {
         // Regions begin and end at ASCII delimiters, so each replaced byte
         // belongs to a character that lies wholly inside a region.
         let masked = String::from_utf8(masked).expect("masking whole characters keeps UTF-8 valid");
+        if self.should_skip_content(&masked) {
+            return warnings;
+        }
         let masked_ctx = LintContext::new(&masked, ctx.flavor, None);
 
         let mut masked_positions = PositionCursor::new(&masked_ctx);
@@ -1249,12 +1266,6 @@ impl MD034NoBareUrls {
     /// Check a document whose template regions are already masked or absent.
     fn check_context(&self, ctx: &LintContext) -> Vec<LintWarning> {
         let mut warnings = Vec::new();
-        let content = ctx.content;
-
-        // Quick skip for content without URLs
-        if self.should_skip_content(content) {
-            return warnings;
-        }
 
         // Reference-definition lines are detected by rumdl's shared parser (which
         // understands blockquote-prefixed definitions and the full CommonMark
@@ -1379,7 +1390,8 @@ impl Rule for MD034NoBareUrls {
     }
 
     fn should_skip(&self, ctx: &crate::lint_context::LintContext) -> bool {
-        !ctx.likely_has_links_or_images() && self.should_skip_content(ctx.content)
+        ctx.candidate_line_indices(crate::lint_context::LineCandidateKind::Url)
+            .is_empty()
     }
 
     #[inline]
@@ -1434,6 +1446,39 @@ fn is_scheme_without_host(url: &str) -> bool {
 mod tests {
     use super::*;
     use crate::config::MarkdownFlavor;
+
+    #[test]
+    fn template_prefilter_requires_a_possible_address() {
+        let rule = MD034NoBareUrls::default();
+        for source in [
+            "Reference: {{ page.title }}",
+            "{{#include file.md:3:8}}",
+            "Time: 12:45",
+            "www",
+        ] {
+            assert!(rule.should_skip_content(source), "{source}");
+        }
+
+        for address in [
+            "https://example.org",
+            "ftps://example.org/file",
+            "www.example.org",
+            "a@example.org",
+            "xmpp:a@example.org",
+        ] {
+            for source in [
+                format!("{{{{ page.title }}}} {address}"),
+                format!("{{{{ include {address} }}}}"),
+            ] {
+                let ctx = LintContext::new(&source, MarkdownFlavor::Standard, None);
+                assert!(!rule.should_skip(&ctx), "{source}");
+                let warnings = rule.check(&ctx).unwrap();
+                assert_eq!(warnings.len(), 1, "{source}");
+                let fix = warnings[0].fix.as_ref().unwrap();
+                assert_eq!(&source[fix.range.clone()], address);
+            }
+        }
+    }
 
     /// The option reaches the rule through the config in both spellings and is
     /// off by default.
