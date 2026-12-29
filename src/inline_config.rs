@@ -21,11 +21,14 @@
 //! `configure-file` differs from every other directive in two ways: its comment
 //! may span multiple lines, and a rule may be given a boolean instead of an
 //! options object to turn it off (`false`) or on (`true`) for the whole file.
+//! Among the options, `enabled` does the same and `severity` sets how the rule reports.
 //! Directives inside fenced code blocks are ignored.
 
 use crate::config::{Config, MarkdownFlavor};
 use crate::markdownlint_config::markdownlint_to_rumdl_rule_key;
+use crate::rule::Severity;
 use crate::utils::code_block_utils::CodeBlockUtils;
+use serde::Deserialize;
 use serde_json::Value as JsonValue;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -450,22 +453,20 @@ impl InlineConfig {
                 continue;
             };
             for (rule_name, rule_config) in obj {
-                // A boolean turns a rule off or back on, e.g.
-                // `{ "no-trailing-spaces": false }`, so route those to the
-                // disable set instead of storing them as rule options.
                 let normalized = normalize_rule_name(rule_name);
-                if let Some(enabled) = rule_config.as_bool() {
-                    if enabled {
+                match entry_enabled(rule_config) {
+                    Some(true) => {
                         config.file_disabled_rules.remove(&normalized);
-                    } else {
-                        config.file_disabled_rules.insert(normalized);
                     }
-                    continue;
+                    Some(false) => {
+                        config.file_disabled_rules.insert(normalized.clone());
+                    }
+                    None => {}
                 }
                 // Store under the canonical rule id so lookups by `MDxxx` also
                 // find configs written with an alias, e.g.
                 // `{ "line-length": { "line_length": 70 } }`. Anything but options
-                // is reported and changes nothing.
+                // or a boolean is reported and changes nothing.
                 if rule_config.is_object() {
                     config.file_rule_config.insert(normalized, rule_config.clone());
                 }
@@ -729,6 +730,19 @@ impl InlineConfig {
     /// Get all configuration overrides from configure-file comments
     pub fn get_all_rule_configs(&self) -> &HashMap<String, JsonValue> {
         &self.file_rule_config
+    }
+
+    /// The severity that a configure-file comment gives a rule.
+    pub fn rule_severity(&self, rule_name: &str) -> Option<Severity> {
+        self.get_rule_config(rule_name).and_then(entry_severity)
+    }
+
+    /// Every rule that a configure-file comment gives a severity.
+    pub fn rule_severities(&self) -> HashMap<String, Severity> {
+        self.file_rule_config
+            .iter()
+            .filter_map(|(rule, options)| Some((rule.clone(), entry_severity(options)?)))
+            .collect()
     }
 
     /// Export the disabled rules data for storage in FileIndex.
@@ -1344,7 +1358,7 @@ pub fn collect_disable_sites(
         });
     }
 
-    // A configure-file entry given `false` turns its rule off for the whole file,
+    // A configure-file entry can turn its rule off for the whole file,
     // exactly as disable-file does. The comment may span lines, so it is scanned
     // over the document and its span is clipped to the line it opens on.
     for (offset, json_config) in scan_configure_file_comments(content) {
@@ -1356,7 +1370,7 @@ pub fn collect_disable_sites(
         };
         let rules: Vec<String> = obj
             .iter()
-            .filter(|(_, value)| value.as_bool() == Some(false))
+            .filter(|(_, value)| entry_enabled(value) == Some(false))
             .map(|(name, _)| name.clone())
             .collect();
         if rules.is_empty() {
@@ -1582,6 +1596,18 @@ fn inline_option_problems(
     })
 }
 
+/// Whether a configure-file entry turns its rule on or off, with a boolean in the
+/// place of the options, as in `{ "no-trailing-spaces": false }`, or as `enabled`
+/// among them.
+fn entry_enabled(entry: &JsonValue) -> Option<bool> {
+    entry.as_bool().or_else(|| entry.get("enabled")?.as_bool())
+}
+
+/// The severity among the options of a configure-file entry.
+fn entry_severity(entry: &JsonValue) -> Option<Severity> {
+    Severity::deserialize(entry.get("severity")?).ok()
+}
+
 /// Whether `value` is `null` or an array or table with one, which no option takes.
 fn holds_null(value: &JsonValue) -> bool {
     match value {
@@ -1735,6 +1761,24 @@ fn collect_inline_config_warnings(
                     for (key, _) in options.iter().filter(|(_, value)| holds_null(value)) {
                         warnings.push(ignored(format!("Ignoring null in option '{key}' for rule {canonical}")));
                     }
+                    if let Some(value) = options
+                        .get("enabled")
+                        .filter(|value| !value.is_null() && !value.is_boolean())
+                    {
+                        warnings.push(ignored(format!(
+                            "Expected true or false in option 'enabled' for rule {canonical}, found {}. It is ignored",
+                            crate::markdownlint_config::describe(value)
+                        )));
+                    }
+                    if let Some(value) = options.get("severity")
+                        && !value.is_null()
+                        && entry_severity(rule_config).is_none()
+                    {
+                        warnings.push(ignored(format!(
+                            "Invalid severity {} for rule {canonical}. Valid values: error, warning, info",
+                            crate::markdownlint_config::describe(value)
+                        )));
+                    }
                     let base = base.get_or_init(|| {
                         let mut base = config.clone();
                         base.global.flavor = flavor;
@@ -1760,7 +1804,7 @@ fn collect_inline_config_warnings(
                     )));
                 }
             }
-            if rule_config.as_bool() == Some(true) {
+            if entry_enabled(rule_config) == Some(true) {
                 flag_enable(rule_name, "configure-file", line_number, offset);
             }
         }
@@ -1925,7 +1969,7 @@ mod tests {
         let source = concat!(
             "<!-- rumdl-enable MD009 -->\n",
             "<!-- rumdl-disable MD999 -->\n",
-            "<!-- rumdl-configure-file {\"MD011\":true,\"MD013\":{\"line-lenght\":40}} -->\n",
+            "<!-- rumdl-configure-file {\"MD010\":{\"enabled\":true},\"MD011\":true,\"MD013\":{\"line-lenght\":40}} -->\n",
             "<!-- rumdl-enable MD013 -->\n",
             "```markdown\n",
             "<!-- rumdl-enable MD010 -->\n",
@@ -1962,7 +2006,14 @@ mod tests {
                         .iter()
                         .map(|warning| (warning.rule_name.as_str(), warning.line_number))
                         .collect::<Vec<_>>(),
-                    vec![("MD999", 2), ("MD013", 3), ("MD009", 1), ("MD011", 3), ("MD013", 4)],
+                    vec![
+                        ("MD999", 2),
+                        ("MD013", 3),
+                        ("MD009", 1),
+                        ("MD010", 3),
+                        ("MD011", 3),
+                        ("MD013", 4)
+                    ],
                     "{flavor:?}",
                 );
             }
@@ -3111,6 +3162,37 @@ This is a test line."#;
         let inline_config = InlineConfig::from_content(content);
 
         assert!(!inline_config.is_rule_disabled("MD012", 1));
+    }
+
+    #[test]
+    fn configure_file_options_can_hold_enabled_and_a_severity() {
+        let inline_config = InlineConfig::from_content(concat!(
+            "<!-- rumdl-configure-file { \"MD012\": false, \"MD009\": { \"enabled\": false } } -->\n",
+            "<!-- rumdl-configure-file { \"MD012\": { \"enabled\": true, \"maximum\": 2 } } -->\n",
+            "<!-- rumdl-configure-file { \"line-length\": { \"severity\": \"Info\", \"line-length\": 90 } } -->\n",
+            "<!-- rumdl-configure-file { \"MD010\": { \"severity\": \"loud\", \"enabled\": 0 } } -->\n",
+        ));
+
+        assert!(inline_config.is_rule_disabled("MD009", 1));
+        for rule in ["MD010", "MD012", "MD013"] {
+            assert!(!inline_config.is_rule_disabled(rule, 1), "{rule}");
+        }
+        for (rule, severity) in [("MD012", None), ("MD013", Some(Severity::Info)), ("MD010", None)] {
+            assert!(inline_config.get_rule_config(rule).is_some(), "{rule}");
+            assert_eq!(inline_config.rule_severity(rule), severity, "{rule}");
+        }
+        assert_eq!(
+            inline_config.rule_severities(),
+            HashMap::from([("MD013".to_string(), Severity::Info)])
+        );
+
+        // Neither one reaches the rule as an option of its own.
+        let merged = Config::default().merge_with_inline_config(&inline_config);
+        let keys = |rule: &str| merged.rules[rule].values.keys().map(String::as_str).collect::<Vec<_>>();
+        assert_eq!(keys("MD012"), ["maximum"]);
+        assert_eq!(keys("MD013"), ["line-length"]);
+        assert_eq!(merged.get_rule_severity("MD013"), Some(Severity::Info));
+        assert_eq!(merged.get_rule_severity("MD010"), None);
     }
 
     #[test]

@@ -163,6 +163,13 @@ severity = "error"
 
 Valid severity values: `"error"`, `"warning"`, `"info"` (case-insensitive)
 
+A document can set the severity of a rule for itself, in a
+[`configure-file` comment](inline-configuration.md#configure-rules-for-file):
+
+```markdown
+<!-- rumdl-configure-file { "MD013": { "severity": "info" } } -->
+```
+
 Severity affects:
 
 - Exit codes: Use `--fail-on` to control which severities cause exit code 1

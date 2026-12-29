@@ -366,13 +366,10 @@ fn build_index(
         crate::lint_context::LintContext::new(content, flavor, source_file)
     );
 
-    // Export inline disable data to the FileIndex so cross-file checks honor
-    // `<!-- rumdl-disable -->` blocks on the lint-cache fast path, exactly as
+    // Record the inline comments in the FileIndex so cross-file checks honor
+    // them on the lint-cache fast path, exactly as
     // lint_and_index does on the normal path.
-    let (file_disabled, persistent_transitions, line_disabled) = lint_ctx.inline_config().export_for_file_index();
-    file_index.file_disabled_rules = file_disabled;
-    file_index.persistent_transitions = persistent_transitions;
-    file_index.line_disabled_rules = line_disabled;
+    file_index.record_inline_config(lint_ctx.inline_config());
 
     // Only call contribute_to_index for cross-file rules (no rule checking!)
     time_section!("index: contribute cross-file data", {
@@ -786,10 +783,7 @@ fn check_document_context(
     let inline_config = lint_ctx.inline_config();
 
     // Export inline config data to FileIndex for cross-file rule filtering
-    let (file_disabled, persistent_transitions, line_disabled) = inline_config.export_for_file_index();
-    file_index.file_disabled_rules = file_disabled;
-    file_index.persistent_transitions = persistent_transitions;
-    file_index.line_disabled_rules = line_disabled;
+    file_index.record_inline_config(inline_config);
 
     // Analyze content characteristics for rule filtering
     let characteristics = time_function!(
@@ -904,7 +898,7 @@ fn check_document_context(
                         Some(&mut suppressed)
                     };
                     let filtered_warnings =
-                        retain_reportable_warnings(lint_ctx, config, rule.name(), rule_warnings, record);
+                        retain_reportable_warnings(lint_ctx, effective_config, rule.name(), rule_warnings, record);
                     warnings.extend(filtered_warnings);
                 }
                 Err(e) => {
@@ -948,9 +942,10 @@ fn check_document_context(
             paths.embedded_depth,
         );
         let record = (!suppression_observers.is_empty()).then_some(&mut suppressed);
+        // Each finding has the severity that applies in its own block already.
         warnings.extend(retain_reportable_warnings(
             lint_ctx,
-            Some(config),
+            None,
             "embedded-markdown",
             embedded,
             record,
@@ -980,7 +975,7 @@ fn check_document_context(
             match rule.check_suppressions(lint_ctx, &report) {
                 Ok(rule_warnings) => {
                     let filtered_warnings =
-                        retain_reportable_warnings(lint_ctx, config, rule.name(), rule_warnings, None);
+                        retain_reportable_warnings(lint_ctx, effective_config, rule.name(), rule_warnings, None);
                     warnings.extend(filtered_warnings);
                 }
                 Err(e) => {
@@ -1071,17 +1066,17 @@ pub fn run_cross_file_checks(
             rule.cross_file_check(file_path, file_index, workspace_index)
         ) {
             Ok(rule_warnings) => {
+                // The document's own severity replaces that of the config.
+                let severity = config.and_then(|cfg| {
+                    let inline = file_index.inline_severities.get(rule.name()).copied();
+                    inline.or_else(|| cfg.get_rule_severity(rule.name()))
+                });
                 // Filter cross-file warnings based on inline config stored in file_index
                 let filtered: Vec<_> = rule_warnings
                     .into_iter()
                     .filter(|w| !file_index.is_rule_disabled_at_line(rule.name(), w.line))
                     .map(|mut warning| {
-                        // Apply severity override from config if present
-                        if let Some(cfg) = config
-                            && let Some(override_severity) = cfg.get_rule_severity(rule.name())
-                        {
-                            warning.severity = override_severity;
-                        }
+                        warning.severity = severity.unwrap_or(warning.severity);
                         warning
                     })
                     .collect();

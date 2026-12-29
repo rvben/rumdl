@@ -26,6 +26,7 @@ mod cli_heading_attribute_panic_test;
 mod cli_html_comment_links_test;
 mod cli_inline_compact_directives_test;
 mod cli_inline_directives_test;
+mod cli_inline_severity_test;
 mod cli_integration_tests;
 mod cli_issue_846_test;
 mod cli_json_config_test;

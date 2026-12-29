@@ -204,8 +204,8 @@ pub(crate) fn detect_for_context(
 }
 
 /// The first marker this document's own suppressions leave standing, at the
-/// severity configuration gives the rule. The caller has already decided that
-/// the rule runs at all.
+/// severity that the document or else the configuration gives the rule. The caller
+/// has already decided that the rule runs at all.
 fn detect_suppressed(
     content: &str,
     markers: &[Marker],
@@ -224,7 +224,10 @@ fn detect_suppressed(
         .iter()
         .find(|marker| !inline.is_rule_disabled(RULE_NAME, marker.line))?
         .warning();
-    if let Some(severity) = config.get_rule_severity(RULE_NAME) {
+    if let Some(severity) = inline
+        .rule_severity(RULE_NAME)
+        .or_else(|| config.get_rule_severity(RULE_NAME))
+    {
         warning.severity = severity;
     }
     Some(warning)

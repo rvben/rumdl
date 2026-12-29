@@ -628,11 +628,20 @@ impl Config {
         let mut merged = self.clone();
 
         for (rule_name, json_override) in overrides {
-            let options = json_override.as_object().into_iter().flatten();
+            // These two are no options of the rule itself. A severity has its own
+            // field, and `enabled` counts among the disable comments.
+            let options = json_override
+                .as_object()
+                .into_iter()
+                .flatten()
+                .filter(|(key, _)| !matches!(key.as_str(), "severity" | "enabled"));
             merged.set_own_options(
                 rule_name,
                 options.filter_map(|(key, value)| Some((key.replace('_', "-"), json_to_toml(value)?))),
             );
+            if let Some(severity) = inline_config.rule_severity(rule_name) {
+                merged.rules.entry(rule_name.clone()).or_default().severity = Some(severity);
+            }
         }
 
         merged
