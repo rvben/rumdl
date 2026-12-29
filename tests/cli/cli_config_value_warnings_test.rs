@@ -228,6 +228,59 @@ fn a_usable_config_reports_nothing() {
     assert_eq!(stderr(&output), "");
 }
 
+#[test]
+fn a_number_outside_the_range_of_an_md073_option_is_reported() {
+    for (option, expected) in [
+        (
+            "required-over-lines = -1",
+            "Invalid required-over-lines for MD073: -1 (expected 0 or more)",
+        ),
+        ("indent = -1", "Invalid indent for MD073: -1 (expected 0 or more)"),
+        ("min-level = 0", "Invalid min-level for MD073: 0 (expected 1 to 6)"),
+        ("max-level = 9", "Invalid max-level for MD073: 9 (expected 1 to 6)"),
+    ] {
+        for (name, section) in [(".rumdl.toml", "MD073"), ("pyproject.toml", "tool.rumdl.MD073")] {
+            let config = format!("[{section}]\nenabled = true\n{option}\n");
+            let (output, _) = run("check", &[], name, &config, "# Title\n");
+            assert_eq!(stderr(&output).trim(), format!("[config warning] {expected}"), "{name}");
+        }
+    }
+}
+
+#[test]
+fn numbers_at_the_ends_of_the_md073_ranges_report_nothing() {
+    for config in [
+        "[MD073]\nrequired-over-lines = 0\nindent = 0\nmin-level = 1\nmax-level = 6\n",
+        "[MD073]\nrequired-over-lines = 100\nindent = 4\nmin-level = 6\nmax-level = 6\n",
+    ] {
+        let (output, _) = run("check", &["--deny-config-warnings"], ".rumdl.toml", config, "# Title\n");
+        assert!(output.status.success(), "{}", stderr(&output));
+        assert_eq!(stderr(&output), "");
+    }
+}
+
+/// The project only points at the file that `extends` names, so its text is not shown.
+#[test]
+fn an_unusable_number_from_an_extends_file_is_withheld() {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join(".rumdl.toml"), "extends = \"base.toml\"\n").unwrap();
+    fs::write(dir.path().join("base.toml"), "[MD073]\nrequired-over-lines = -1\n").unwrap();
+    fs::write(dir.path().join("doc.md"), "# Title\n").unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_rumdl"))
+        .current_dir(dir.path())
+        .env_remove("RUST_LOG")
+        .args(["check", "--no-cache", "doc.md"])
+        .output()
+        .unwrap();
+    let stderr = stderr(&output);
+    assert_eq!(stderr.matches("[config warning]").count(), 1, "{stderr}");
+    assert!(
+        stderr.contains("MD073") && stderr.contains("required-over-lines"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("-1"), "{stderr}");
+}
+
 /// `fmt` writes the MD035 style into the document, so text that is no divider must
 /// never get that far.
 #[test]

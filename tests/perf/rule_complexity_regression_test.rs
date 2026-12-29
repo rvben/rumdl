@@ -3874,6 +3874,35 @@ fn test_md051_linear_complexity() {
 }
 
 #[test]
+fn test_md073_missing_toc_linear_complexity() {
+    let sizes = [500, 1000, 2000];
+    let iterations = 5;
+    let mut config = Config::default();
+    config.rules.insert(
+        "MD073".into(),
+        rumdl_lib::config::RuleConfig {
+            severity: None,
+            values: toml::from_str("enabled = true\nrequired-over-lines = 20").unwrap(),
+        },
+    );
+    let rule = MD073TocValidation::from_config(&config);
+
+    let durations: Vec<_> = sizes
+        .iter()
+        .map(|&size| {
+            let content = generate_heading_document(size);
+            let ctx = LintContext::new(&content, MarkdownFlavor::Standard, None);
+            let warnings = rule.check(&ctx).unwrap();
+            assert_eq!(warnings.len(), 1);
+            assert!(warnings[0].fix.is_some());
+            measure_rule_time_with_context(rule.as_ref(), &ctx, iterations)
+        })
+        .collect();
+
+    assert_linear_complexity("MD073 missing TOC", &durations, 3.0);
+}
+
+#[test]
 fn test_md053_linear_complexity() {
     let sizes = [500, 1000, 2000];
     let iterations = 5;

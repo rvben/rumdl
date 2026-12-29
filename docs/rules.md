@@ -41,7 +41,7 @@ The following rules are **disabled by default** because they enforce opinionated
 | [MD063](md063.md) | Heading capitalization        | Style varies by guide (AP, Chicago, APA)                                  |
 | [MD070](md070.md) | Nested code fence             | Auto-fix modifies document structure, false positives on docs             |
 | [MD072](md072.md) | Frontmatter key sort          | Many projects prefer semantic ordering over alphabetical                  |
-| [MD073](md073.md) | TOC validation                | Requires specific TOC markers in document                                 |
+| [MD073](md073.md) | TOC validation                | Checks TOCs between TOC markers; can require a TOC in long files          |
 | [MD074](md074.md) | MkDocs nav validation         | Requires `flavor = "mkdocs"` to activate                                  |
 | [MD080](md080.md) | Heading anchor collision      | Collisions are functional under platform auto-suffixing                   |
 | [MD082](md082.md) | No empty sections             | Empty sections are sometimes intentional stubs                            |

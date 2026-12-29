@@ -11,6 +11,7 @@ use crate::code_block_tools::{
 use crate::config as rumdl_config;
 use crate::lint_context::LintContext;
 use crate::rule::{LintWarning, Rule};
+use crate::rules::MD073TocValidation;
 
 /// Maximum recursion depth for linting nested markdown blocks.
 ///
@@ -63,6 +64,8 @@ pub fn has_fenced_code_blocks(content: &str) -> bool {
 
 /// Fragments have no path of their own. Use the parent's resolved flavor
 /// for extraction, directive suppression and recursive checks and fixes.
+/// Inline options recreate rules from this configuration, so it disables the
+/// line limit of MD073, as [`fragment_rule`] does.
 pub fn embedded_config(
     config: &rumdl_config::Config,
     flavor: rumdl_config::MarkdownFlavor,
@@ -71,7 +74,23 @@ pub fn embedded_config(
     if flavor != config.markdown_flavor() {
         embedded.to_mut().set_explicit_flavor(flavor);
     }
+    if config.rules.contains_key("MD073")
+        && let Some(md073) = embedded.to_mut().rules.get_mut("MD073")
+    {
+        md073
+            .values
+            .insert("required-over-lines".into(), toml::Value::Integer(0));
+    }
     embedded
+}
+
+/// The rule as it applies to a fragment: a code block or a doc comment. The
+/// `required-over-lines` of MD073 limits the length of a file, not of a fragment.
+pub fn fragment_rule(rule: &(dyn Rule + 'static)) -> Box<dyn Rule> {
+    match rule.as_any().downcast_ref::<MD073TocValidation>() {
+        Some(md073) => Box::new(md073.without_line_limit()),
+        None => dyn_clone::clone_box(rule),
+    }
 }
 
 /// Check markdown content embedded in fenced code blocks with `markdown` or `md` language.
@@ -126,7 +145,7 @@ pub(crate) fn check_embedded_markdown_blocks_raw(
         let block_rules: Vec<Box<dyn Rule>> = rules
             .iter()
             .filter(|rule| !matches!(rule.name(), "MD041" | "MD047" | "MD102"))
-            .map(|rule| dyn_clone::clone_box(&**rule))
+            .map(|rule| fragment_rule(&**rule))
             .collect();
         let paths = crate::DocumentPaths {
             embedded_rules: Some(&block_rules),
