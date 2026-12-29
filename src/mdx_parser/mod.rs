@@ -46,6 +46,66 @@ pub fn to_mdast(value: &str, options: &ParseOptions) -> Result<mdast::Node, mess
     to_mdast::compile(&events, parse_state.bytes)
 }
 
+#[derive(Default)]
+pub(crate) struct CommonMarkSpans {
+    pub(crate) html: Vec<core::ops::Range<usize>>,
+    pub(crate) code: Vec<core::ops::Range<usize>>,
+    /// End of the innermost heading, item or quote around each HTML
+    /// range. Closing that container can implicitly close a pre element.
+    html_container_ends: Vec<usize>,
+}
+
+impl CommonMarkSpans {
+    pub(crate) fn html_container_end(&self, byte: usize) -> Option<usize> {
+        let i = self.html.partition_point(|range| range.end <= byte);
+        self.html
+            .get(i)
+            .filter(|range| range.contains(&byte))
+            .map(|_| self.html_container_ends[i])
+    }
+}
+
+/// Source passed through as HTML in place. Tags in image labels become
+/// alt text, and footnote definitions can move to the end of the document.
+pub(crate) fn commonmark_html_ranges(value: &str, options: &ParseOptions) -> Result<CommonMarkSpans, message::Message> {
+    use event::{Kind, Name};
+
+    let (events, _) = parser::parse(value, options, DocumentLabels::default())?;
+    let mut ranges = CommonMarkSpans::default();
+    let mut hidden = 0;
+    let mut start = 0;
+    let mut containers = Vec::new();
+    let mut pending = Vec::new();
+    for event in events {
+        match (event.kind, event.name) {
+            (Kind::Enter, Name::HeadingAtx | Name::HeadingSetext | Name::BlockQuote | Name::ListItem) => {
+                containers.push(pending.len());
+            }
+            (Kind::Exit, Name::HeadingAtx | Name::HeadingSetext | Name::BlockQuote | Name::ListItem) => {
+                if let Some(first) = containers.pop() {
+                    // Each range belongs to its innermost container only.
+                    for i in pending.drain(first..) {
+                        ranges.html_container_ends[i] = event.point.index;
+                    }
+                }
+            }
+            (Kind::Enter, Name::Image | Name::GfmFootnoteDefinition) => hidden += 1,
+            (Kind::Exit, Name::Image | Name::GfmFootnoteDefinition) => hidden -= 1,
+            (Kind::Enter, Name::HtmlFlow | Name::HtmlText | Name::CodeText) => start = event.point.index,
+            (Kind::Exit, Name::HtmlFlow | Name::HtmlText) if hidden == 0 => {
+                if !containers.is_empty() {
+                    pending.push(ranges.html.len());
+                }
+                ranges.html_container_ends.push(value.len());
+                ranges.html.push(start..event.point.index);
+            }
+            (Kind::Exit, Name::CodeText) => ranges.code.push(start..event.point.index),
+            _ => {}
+        }
+    }
+    Ok(ranges)
+}
+
 #[cfg(test)]
 mod tests;
 

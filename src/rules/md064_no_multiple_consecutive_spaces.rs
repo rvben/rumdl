@@ -147,8 +147,17 @@ impl MD064NoMultipleConsecutiveSpaces {
         // `1.` or `- -` and `1. -` for items nested on one line. The spaces
         // after the last marker set where that item's content starts, which the
         // item's continuation lines are aligned to, so removing one moves the
-        // content away from them. MD030 owns those spaces.
-        !before_text.is_empty() && before_text.split_ascii_whitespace().all(Self::is_list_marker)
+        // content away from them. MD030 owns those spaces. A blockquote may open
+        // between two markers (`- > 1.`), with or without a space after its `>`.
+        let mut ends_with_marker = false;
+        for token in before_text.split_ascii_whitespace() {
+            let token = token.trim_start_matches('>');
+            ends_with_marker = Self::is_list_marker(token);
+            if !ends_with_marker && !token.is_empty() {
+                return false;
+            }
+        }
+        ends_with_marker
     }
 
     /// Whether `token` is a list marker: `*`, `-`, `+`, or one to nine digits
@@ -511,6 +520,12 @@ impl Rule for MD064NoMultipleConsecutiveSpaces {
                     continue;
                 }
 
+                // The opening line of an HTML block that follows a quote or list
+                // marker is not skipped above, so that rules can read the marker.
+                if ctx.html_block_range_at(abs_byte_start).is_some() {
+                    continue;
+                }
+
                 // Inline HTML is raw: spaces in a comment or inside a tag (an
                 // attribute value like `title="a  b"`) are not prose to collapse.
                 if ctx.is_in_obsidian_comment(abs_byte_start)
@@ -763,6 +778,29 @@ mod tests {
     }
 
     #[test]
+    fn test_skip_html_block_on_a_marker_line() {
+        let rule = MD064NoMultipleConsecutiveSpaces::new();
+        for content in [
+            "> <pre>a  b</pre>\n",
+            "- <pre>a  b</pre>\n",
+            "1. > <pre>a  b\n   > c  d</pre>\n",
+            "> <div>a  b</div>\n",
+        ] {
+            let ctx = LintContext::new(content, crate::config::MarkdownFlavor::Standard, None);
+            let result = rule.check(&ctx).unwrap();
+            assert!(result.is_empty(), "{content:?}: {result:?}");
+            assert_eq!(rule.fix(&ctx).unwrap(), content);
+        }
+
+        // Text next to inline HTML opens no HTML block, and neither does the
+        // paragraph after one.
+        for content in ["> a  <b>b</b>\n", "> <pre>a  b</pre>\n>\n> c  d\n"] {
+            let ctx = LintContext::new(content, crate::config::MarkdownFlavor::Standard, None);
+            assert_eq!(rule.check(&ctx).unwrap().len(), 1, "{content:?}");
+        }
+    }
+
+    #[test]
     fn test_multiple_issues_one_line() {
         let rule = MD064NoMultipleConsecutiveSpaces::new();
 
@@ -960,6 +998,10 @@ Normal paragraph.
             "- 1.  foo\n",
             "* + -  foo\n",
             "> - -  foo\n",
+            "- > 1.  foo\n  >\n  >         code\n",
+            "1. > -  foo\n",
+            "- >-  foo\n",
+            "> - > > *  foo\n",
         ] {
             let ctx = LintContext::new(content, crate::config::MarkdownFlavor::Standard, None);
             let result = rule.check(&ctx).unwrap();
@@ -969,7 +1011,7 @@ Normal paragraph.
 
         // Spaces in the content after the markers are still flagged, and text
         // before a dash is no marker.
-        for content in ["- -  foo  bar\n", "a -  foo\n"] {
+        for content in ["- -  foo  bar\n", "a -  foo\n", "- > -  foo  bar\n", "- > a -  foo\n"] {
             let ctx = LintContext::new(content, crate::config::MarkdownFlavor::Standard, None);
             assert_eq!(rule.check(&ctx).unwrap().len(), 1, "{content:?}");
         }

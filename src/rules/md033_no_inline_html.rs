@@ -1672,6 +1672,13 @@ impl MD033NoInlineHtml {
         opening_tag: &str,
         tag_byte_start: usize,
     ) -> Option<(std::ops::Range<usize>, String)> {
+        // A visible MkDocs backslash before the opening tag could
+        // escape the replacement emphasis marker or link bracket.
+        if ctx.flavor == crate::config::MarkdownFlavor::MkDocs
+            && crate::utils::header_id_utils::is_backslash_escaped(ctx.content, tag_byte_start)
+        {
+            return None;
+        }
         let fix = self.calculate_fix_candidate(ctx, index, opening_tag, tag_byte_start)?;
         // The raw closing-tag index also sees tags inside comments.
         if ctx.is_in_obsidian_comment(fix.0.end.saturating_sub(1)) {
@@ -2239,6 +2246,24 @@ mod tests {
         // Only reports opening tags, not closing tags
         assert_eq!(result.len(), 1); // Only <div>, not </div>
         assert!(result[0].message.starts_with("Inline HTML found: <div>"));
+    }
+
+    #[test]
+    fn backslashes_do_not_hide_mkdocs_html_or_escape_a_fix() {
+        let rule = MD033NoInlineHtml::with_fix(true);
+        for content in [r"a \<b>text</b>", r#"a \<a href="x">text</a>"#, r"a \<br> text"] {
+            let ctx = LintContext::new(content, crate::config::MarkdownFlavor::MkDocs, None);
+            let warnings = rule.check(&ctx).unwrap();
+            assert_eq!(warnings.len(), 1, "{content}");
+            assert_eq!(warnings[0].column, 4, "{content}");
+            assert!(warnings[0].fix.is_none(), "{content}");
+        }
+        let ctx = LintContext::new(r"a \\<b>text</b>", crate::config::MarkdownFlavor::MkDocs, None);
+        let warnings = rule.check(&ctx).unwrap();
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].fix.is_some());
+        let ctx = LintContext::new(r"a `\<b>text</b>`", crate::config::MarkdownFlavor::MkDocs, None);
+        assert!(rule.check(&ctx).unwrap().is_empty());
     }
 
     #[test]

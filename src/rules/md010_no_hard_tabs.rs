@@ -131,7 +131,8 @@ impl MD010NoHardTabs {
             let quotes = match detail.content_column {
                 Some(content_column) => {
                     let code_start = Self::offset_at_column(opener, content_column + 4);
-                    let quotes = opener[..code_start].bytes().filter(|&b| b == b'>').count();
+                    // A `>` inside a footnote label belongs to its text.
+                    let quotes = Self::structural_prefix(&opener[..code_start], None).1;
                     lines.insert(
                         first + 1,
                         CodeLine {
@@ -2280,6 +2281,30 @@ mod tests {
                     "{content:?} at {spaces_per_tab}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn indented_code_after_a_unicode_footnote_uses_the_container_width() {
+        for label in ["x", "€", "xxxx", "🦀🦀🦀🦀"] {
+            let prefix = format!("[^{label}]: - > ");
+            let padding = 8 - prefix.chars().count() % 4;
+            let source = format!("{prefix}\t\tTest\n");
+            let expected = format!("{prefix}{}Test\n", " ".repeat(padding));
+            assert_eq!(fixed_with(2, true, &source), expected, "{label}");
+        }
+    }
+
+    #[test]
+    fn quote_characters_in_footnote_labels_do_not_open_containers() {
+        for label in ["axb", "a>b", "é>è"] {
+            let first = format!("[^{label}]: -     code\n");
+            let source = format!("{first}          >\tbar\n");
+            assert_eq!(fixed_with(2, true, &source), format!("{first}          >  bar\n"));
+
+            let first = format!("[^{label}]: - >     code\n");
+            let source = format!("{first}      >     >\tbar\n");
+            assert_eq!(fixed_with(2, true, &source), format!("{first}      >     >  bar\n"));
         }
     }
 

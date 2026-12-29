@@ -84,6 +84,8 @@ const OTHER_NAMES: &[&str] = &[
     "showFound",
 ];
 
+/// Drop JSONC comments and the trailing comma allowed after the last
+/// member of an object or element of an array.
 pub(crate) fn strip_jsonc_comments(content: &str) -> String {
     let mut result = String::with_capacity(content.len());
     let mut chars = content.chars().peekable();
@@ -94,9 +96,9 @@ pub(crate) fn strip_jsonc_comments(content: &str) -> String {
 
     while let Some(ch) = chars.next() {
         if line_comment {
-            if ch == '\n' {
+            if matches!(ch, '\r' | '\n') {
                 line_comment = false;
-                result.push('\n');
+                result.push(ch);
             }
             continue;
         }
@@ -105,8 +107,8 @@ pub(crate) fn strip_jsonc_comments(content: &str) -> String {
             if ch == '*' && matches!(chars.peek(), Some('/')) {
                 chars.next();
                 block_comment = false;
-            } else if ch == '\n' {
-                result.push('\n');
+            } else if matches!(ch, '\r' | '\n') {
+                result.push(ch);
             }
             continue;
         }
@@ -138,6 +140,11 @@ pub(crate) fn strip_jsonc_comments(content: &str) -> String {
                 }
                 Some('*') => {
                     chars.next();
+                    // A comment separates tokens. In particular 1/*...*/2
+                    // must not become the valid number 12.
+                    if !result.is_empty() && !result.ends_with(char::is_whitespace) {
+                        result.push(' ');
+                    }
                     block_comment = true;
                     continue;
                 }
@@ -145,18 +152,23 @@ pub(crate) fn strip_jsonc_comments(content: &str) -> String {
             }
         }
 
-        // Markdownlint allows a trailing comma after the final object
-        // member or array element, even when a comment follows it.
         if matches!(ch, '}' | ']') {
-            let end = result.trim_end().len();
-            if result[..end].ends_with(',') {
-                result.remove(end - 1);
+            const WS: [char; 4] = [' ', '\t', '\n', '\r'];
+            if let Some(prefix) = result.trim_end_matches(WS).strip_suffix(',')
+                && let Some(previous) = prefix.trim_end_matches(WS).chars().next_back()
+                && !matches!(previous, '[' | '{' | ',' | ':')
+            {
+                result.remove(prefix.len());
             }
         }
 
         result.push(ch);
     }
 
+    if block_comment {
+        // Leave the opener for the JSON parser to reject even after a complete value.
+        result.push_str("/*");
+    }
     result
 }
 
@@ -168,9 +180,10 @@ pub(crate) fn strip_jsonc_comments(content: &str) -> String {
 /// spreading would change precedence when an existing property is overwritten.
 fn read_markdownlint_options(path: &str) -> Result<IndexMap<String, serde_json::Value>, String> {
     let content = fs::read_to_string(path).map_err(|e| format!("Failed to read config file {path}: {e}"))?;
-    if path.ends_with(".json") || path.ends_with(".jsonc") {
+    let name = path.to_ascii_lowercase();
+    if name.ends_with(".json") || name.ends_with(".jsonc") {
         serde_json::from_str(&strip_jsonc_comments(&content)).map_err(|e| format!("Failed to parse JSON {path}: {e}"))
-    } else if path.ends_with(".yaml") || path.ends_with(".yml") {
+    } else if name.ends_with(".yaml") || name.ends_with(".yml") {
         serde_saphyr::from_str_with_options(&content, crate::utils::yaml::options())
             .map_err(|e| format!("Failed to parse YAML {path}: {e}"))
     } else {
@@ -705,12 +718,48 @@ mod tests {
     }
 
     #[test]
+    fn jsonc_does_not_repair_invalid_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".markdownlint.jsonc");
+        for input in [
+            "{,}",
+            "{ /* comment */ , }",
+            r#"{"MD033":{"allowed_elements":[ /* comment */ , ]}}"#,
+            r#"{"MD013": false,,}"#,
+            r#"{"MD013": ,}"#,
+            r#"{"MD013": tr/* comment */ue,}"#,
+            r#"{"MD013":{"line_length": 8/* comment */0,},}"#,
+            r#"{"MD013": false,} /* unfinished"#,
+            "{\"MD013\": false,\u{00a0}}",
+        ] {
+            fs::write(&path, input).unwrap();
+            let error = load_markdownlint_config(path.to_str().unwrap()).unwrap_err();
+            assert!(error.contains("Failed to parse JSON"), "{input}: {error}");
+        }
+    }
+
+    #[test]
+    fn jsonc_keeps_string_contents_and_line_endings() {
+        let input = r#"{"names": ["\uD83C\uDF31", "\u0022,]", "\\", "\/\/",],}"#;
+        let parsed: serde_json::Value = serde_json::from_str(&strip_jsonc_comments(input)).unwrap();
+        assert_eq!(parsed["names"], serde_json::json!(["\u{1f331}", "\",]", "\\", "//"]));
+
+        for newline in ["\r", "\r\n", "\n"] {
+            let input = format!("{{// rules{newline}\"names\": [\"a,]\", \"b\\\" /* c */,}}\",], /* end */ }}");
+            let result = strip_jsonc_comments(&input);
+            assert!(result.contains(newline));
+            let parsed: serde_json::Value = serde_json::from_str(&result).unwrap();
+            assert_eq!(parsed["names"], serde_json::json!(["a,]", "b\" /* c */,}"]));
+        }
+    }
+
+    #[test]
     fn strip_jsonc_trailing_commas_removed() {
         let input = "{ \"a\": [1, 2, ], \"b\": { \"c\": \",]\", // note\n }, /* end */ }";
         let result = strip_jsonc_comments(input);
         assert_eq!(result, "{ \"a\": [1, 2 ], \"b\": { \"c\": \",]\" \n }  }");
         // Only one comma may follow the last element.
-        assert_eq!(strip_jsonc_comments("[1,,]"), "[1,]");
+        assert!(serde_json::from_str::<serde_json::Value>(&strip_jsonc_comments("[1,,]")).is_err());
     }
 
     // ---- markdownlint_to_rumdl_rule_key tests ----

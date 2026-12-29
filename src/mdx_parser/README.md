@@ -15,6 +15,8 @@ Integration adaptations:
 - Absolute `crate::` paths point into `crate::mdx_parser`.
 - The module uses the parent library's `alloc` import; crate-only attributes
   are removed, and upstream lint policy is isolated from rumdl's lint policy.
+- MD013 uses the tokenizer's HTML and inline code ranges to distinguish
+  raw HTML elements from examples when reflowing paragraphs.
 - The HTML renderer is compiled only for parser regression tests.
 - Standalone-crate documentation examples are marked `ignore`; upstream inline
   unit tests remain enabled. Upstream optional `serde` and `log` features remain

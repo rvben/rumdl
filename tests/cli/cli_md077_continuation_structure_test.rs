@@ -7,6 +7,7 @@
 //! would pass `-\n  a` becoming `-\n a`, which has the same blocks with the
 //! paragraph in another place.
 
+use super::fix_batch::fix_files;
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 use std::fs;
 use std::process::Command;
@@ -151,19 +152,18 @@ const CORPUS: &[&str] = &[
 
 #[test]
 fn md077_alone_keeps_every_block_where_it_is() {
-    for content in CORPUS {
+    for (content, after) in CORPUS.iter().zip(fix_files(CORPUS, MD077, None)) {
         let before = structure(content);
-        let after = fix(content, MD077);
         assert_eq!(before, structure(&after), "{content:?} became {after:?}");
     }
 }
 
 #[test]
 fn fixing_twice_changes_nothing_more() {
-    for content in CORPUS {
-        for extra in [&[][..], MD077] {
-            let once = fix(content, extra);
-            let twice = fix(&once, extra);
+    for extra in [&[][..], MD077] {
+        let first = fix_files(CORPUS, extra, None);
+        let second = fix_files(&first, extra, None);
+        for ((content, once), twice) in CORPUS.iter().zip(&first).zip(&second) {
             assert_eq!(once, twice, "{content:?} with {extra:?}");
         }
     }

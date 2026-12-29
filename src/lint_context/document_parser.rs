@@ -12,7 +12,7 @@ use crate::config::MarkdownFlavor;
 use crate::utils::code_block_utils::{CodeBlockUtils, ParseResult};
 use crate::utils::parser_options::{MarkdownBody, closing_fence_view, rumdl_parser_options_for};
 use crate::utils::shortcode_utils::{
-    HighlightPair, active_highlights, likely_highlights, mask_highlight_bodies, unclosed_highlights,
+    HighlightPair, HighlightTags, likely_highlights, mask_highlight_bodies, unclosed_highlights,
 };
 use crate::utils::skip_context::ByteRange;
 use pulldown_cmark::{BrokenLink, CowStr, Event, LinkType, Parser, Tag, TagEnd};
@@ -286,10 +286,21 @@ impl<'a> ParsedDocument<'a> {
         if !input.contains("highlight") {
             return (parsed, Vec::new());
         }
-        let unclosed_in =
-            |parsed: &Self| unclosed_highlights(input, &parsed.structure.code_blocks, &parsed.structure.code_spans);
+        // Masking changes which tags are literal, but pairing always reads the same input.
+        let tags = HighlightTags::read(input);
+        if !tags.has_pairs() {
+            return (parsed, Vec::new());
+        }
+        let unclosed_in = |parsed: &Self| {
+            unclosed_highlights(
+                input,
+                &tags,
+                &parsed.structure.code_blocks,
+                &parsed.structure.code_spans,
+            )
+        };
         let unclosed = unclosed_in(&parsed);
-        let mut highlights = likely_highlights(input, |at| {
+        let mut highlights = likely_highlights(input, &tags, |at| {
             unclosed.binary_search(&at).is_ok() || LintContext::binary_search_ranges(&parsed.structure.code_spans, at)
         });
         if !highlights.is_empty() {
@@ -300,7 +311,7 @@ impl<'a> ParsedDocument<'a> {
         let unclosed = unclosed_in(&parsed);
         for _ in 0..MAX_ROUNDS {
             let body_start = offsets.get(parsed.front_matter_end).copied().unwrap_or(source.len());
-            let found = active_highlights(input, |at| {
+            let found = tags.active(|at| {
                 at < body_start
                     || unclosed.binary_search(&at).is_ok()
                     || LintContext::binary_search_ranges(&parsed.structure.code_blocks, at)

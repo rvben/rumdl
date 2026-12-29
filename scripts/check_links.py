@@ -63,7 +63,9 @@ def check_external(lychee, directory, inputs):
     report = json.loads(result.stdout)
     failures = 0
     inconclusive = 0
-    for source, links in report["error_map"].items():
+    # Lychee 0.24 lists timeouts in timeout_map, older versions in error_map.
+    unreachable = [*report["error_map"].items(), *report.get("timeout_map", {}).items()]
+    for source, links in unreachable:
         for link in links:
             status = link["status"]
             code = status.get("code")

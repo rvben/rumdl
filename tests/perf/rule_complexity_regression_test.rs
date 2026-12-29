@@ -15,8 +15,10 @@
 //!
 //! ## When These Tests Run
 //!
-//! These tests run in the `performance` profile with serial execution to
-//! minimize system noise. They are excluded from `ci` and `dev` profiles.
+//! The complexity target runs these cases concurrently on Linux. Use
+//! `MeasurementClock` for all timings so scheduling delays are excluded.
+//! Other platforms run one case at a time.
+//! These tests are excluded from the `ci` and `dev` profiles.
 //!
 //! To run manually:
 //! ```sh
@@ -4304,7 +4306,7 @@ fn table_confirmation_linear_complexity() {
     let build = |count: usize| "- x\n\n|a|b|\n|-|-|\n\n".repeat(count);
     let measure = |count: usize| {
         let content = build(count);
-        let start = std::time::Instant::now();
+        let start = MeasurementClock::now();
         let ctx =
             rumdl_lib::lint_context::LintContext::new(&content, rumdl_lib::config::MarkdownFlavor::Standard, None);
         assert_eq!(ctx.table_blocks.len(), count);
@@ -4326,7 +4328,7 @@ fn carved_table_confirmation_linear_complexity() {
     // container from its opener.
     let measure = |count: usize| {
         let content = format!("!!! note\n\n{}", "    |a|b|\n    |-|-|\n\n".repeat(count));
-        let start = std::time::Instant::now();
+        let start = MeasurementClock::now();
         let ctx = rumdl_lib::lint_context::LintContext::new(&content, rumdl_lib::config::MarkdownFlavor::MkDocs, None);
         assert_eq!(ctx.table_blocks.len(), count);
         start.elapsed().as_secs_f64()
@@ -4346,7 +4348,7 @@ fn flavor_masked_header_confirmation_linear_complexity() {
     // masks must be looked up without scanning all the others.
     let measure = |pipes: usize| {
         let content = format!("a | `{}`\n-|-\n", "x|".repeat(pipes));
-        let start = std::time::Instant::now();
+        let start = MeasurementClock::now();
         let ctx = rumdl_lib::lint_context::LintContext::new(&content, rumdl_lib::config::MarkdownFlavor::MkDocs, None);
         assert_eq!(ctx.table_blocks.len(), 1);
         start.elapsed().as_secs_f64()
@@ -4366,7 +4368,7 @@ fn rejected_definition_table_confirmation_linear_complexity() {
     // scan every definition.
     let measure = |count: usize| {
         let content = "term\n:warning:\n\n|a|b|\n|-|-|\n\n".repeat(count);
-        let start = std::time::Instant::now();
+        let start = MeasurementClock::now();
         let ctx =
             rumdl_lib::lint_context::LintContext::new(&content, rumdl_lib::config::MarkdownFlavor::Standard, None);
         assert_eq!(ctx.table_blocks.len(), count);
@@ -4387,7 +4389,7 @@ fn rejected_definition_run_confirmation_linear_complexity() {
     // non-blank lines: each table must not rescan the run above it.
     let measure = |count: usize| {
         let content = format!("term\n:warning:\n\n{}", "# s\n|a|b|\n|-|-|\n".repeat(count));
-        let start = std::time::Instant::now();
+        let start = MeasurementClock::now();
         let ctx =
             rumdl_lib::lint_context::LintContext::new(&content, rumdl_lib::config::MarkdownFlavor::Standard, None);
         assert_eq!(ctx.table_blocks.len(), count);
@@ -4412,7 +4414,7 @@ fn nested_list_table_confirmation_linear_complexity() {
             "  - c\n".repeat(count),
             "\n  |a|b|\n  |-|-|\n".repeat(count)
         );
-        let start = std::time::Instant::now();
+        let start = MeasurementClock::now();
         let ctx =
             rumdl_lib::lint_context::LintContext::new(&content, rumdl_lib::config::MarkdownFlavor::Standard, None);
         assert!(!ctx.table_blocks.is_empty());

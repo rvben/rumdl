@@ -22,7 +22,7 @@ pub(crate) struct DocumentAnchors {
     pub attributes: Vec<Range<usize>>,
     /// Material setting anchors are indexed, but are not local HTML targets.
     pub settings: Vec<Range<usize>>,
-    heading_lines: Vec<usize>,
+    pub heading_lines: Vec<usize>,
     styles: [OnceLock<Vec<HeadingAnchor>>; 5],
 }
 

@@ -590,16 +590,18 @@ impl<'a> Parsed<'a> {
     }
 
     pub(crate) fn push(&mut self, event: Event<'a>, range: &Range<usize>) {
+        let end_line = line_at(&self.line_starts, range.end.saturating_sub(1).max(range.start));
         let line = match event {
             Event::End(_) => {
                 self.depth -= 1;
-                line_at(&self.line_starts, range.end.saturating_sub(1).max(range.start))
+                end_line
             }
+            // The start can only be on the last line or an earlier one.
+            _ if range.start >= self.line_starts[end_line] => end_line,
             _ => line_at(&self.line_starts, range.start),
         };
         self.places.push((line, self.depth));
-        self.ends
-            .push(line_at(&self.line_starts, range.end.saturating_sub(1).max(range.start)));
+        self.ends.push(end_line);
         if matches!(event, Event::Start(_)) {
             self.depth += 1;
         }

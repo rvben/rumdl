@@ -8,10 +8,13 @@ use crate::config::MarkdownFlavor;
 use crate::lint_context::LintContext;
 use crate::utils::header_id_utils::is_backslash_escaped;
 use crate::utils::html_block::TYPE_1_BLOCK_ELEMENTS;
+use crate::utils::skip_context::SkipRegions;
 
 pub(super) struct Regions {
     pub tables: Vec<bool>,
     pub literal: Vec<bool>,
+    /// TeX that can contain apparent HTML openers.
+    pub(super) tex: SkipRegions,
     pub resumed: Vec<bool>,
     pub(super) parsed_items: Vec<Range<usize>>,
     // The innermost parsed item (ordinal and depth) for each table header.
@@ -153,8 +156,19 @@ impl Regions {
         let mut tables = super::gfm_table_lines(ctx, &parsed_items);
         let mut resumed = vec![false; ctx.lines.len()];
         let mut dividers = std::collections::HashSet::new();
+        let mut tex = Vec::new();
         if ctx.footnote_lines.is_empty() {
+            if ctx.flavor.is_pandoc_compatible() && ctx.content.contains('<') && ctx.content.contains('\\') {
+                // The scan also marks literal lines inside notes. Keep only
+                // the outer TeX spans when there are no notes.
+                for span in literal_spans(ctx, ctx, ctx.raw_lines(), &mut literal.clone()) {
+                    if ctx.content[span.clone()].starts_with('\\') {
+                        tex.push((span.start, span.end));
+                    }
+                }
+            }
             return Self {
+                tex: SkipRegions::new(tex),
                 tables,
                 literal,
                 resumed,
@@ -260,7 +274,7 @@ impl Regions {
 
         let pandoc = ctx.flavor.is_pandoc_compatible();
         let mut tex_lines = std::collections::HashMap::new();
-        mark_literals(ctx, ctx, &lines, &tables, &mut literal, &mut tex_lines);
+        mark_literals(ctx, ctx, &lines, &tables, &mut literal, &mut tex_lines, &mut tex);
         let native = ctx.native_list_source();
         if pandoc {
             for range in note_bodies(ctx) {
@@ -294,7 +308,7 @@ impl Regions {
                 }
                 let visible = String::from_utf8(visible).expect("only ASCII fence delimiters are masked");
                 let parsed = LintContext::new(&visible, ctx.flavor, None);
-                mark_literals(ctx, &parsed, &lines, &tables, &mut literal, &mut tex_lines);
+                mark_literals(ctx, &parsed, &lines, &tables, &mut literal, &mut tex_lines, &mut tex);
                 // The original parse treats the rest of the note as
                 // code. Preserve complete inline spans recovered across
                 // a newline before any collector can trim their indent.
@@ -382,6 +396,7 @@ impl Regions {
             }
         }
         Self {
+            tex: SkipRegions::new(tex),
             tables,
             literal,
             resumed,
@@ -494,14 +509,7 @@ pub(super) fn opening_math_end(ctx: &LintContext, start: usize, first: &str, bra
         .map_or(start, |s| start + s.end_line)
 }
 
-fn mark_literals(
-    ctx: &LintContext,
-    parsed: &LintContext,
-    lines: &[&str],
-    tables: &[bool],
-    literal: &mut [bool],
-    tex_lines: &mut std::collections::HashMap<usize, TexLine>,
-) {
+fn literal_spans(ctx: &LintContext, parsed: &LintContext, lines: &[&str], literal: &mut [bool]) -> Vec<Range<usize>> {
     // A literal block can contain an apparent footnote definition.
     // Match outside openers across the document, but only pair a
     // command starting in a note with a closer in that same note.
@@ -536,15 +544,35 @@ fn mark_literals(
         spans.extend(tex);
         spans.sort_unstable_by_key(|span| (span.start, std::cmp::Reverse(span.end)));
     }
+    let mut through = 0;
+    spans.retain(|span| {
+        if span.start < through {
+            return false;
+        }
+        through = span.end;
+        true
+    });
+    spans
+}
+
+fn mark_literals(
+    ctx: &LintContext,
+    parsed: &LintContext,
+    lines: &[&str],
+    tables: &[bool],
+    literal: &mut [bool],
+    tex_lines: &mut std::collections::HashMap<usize, TexLine>,
+    tex_regions: &mut Vec<(usize, usize)>,
+) {
+    let pandoc = ctx.flavor.is_pandoc_compatible();
+    let spans = literal_spans(ctx, parsed, lines, literal);
     for ((flag, info), table) in literal.iter_mut().zip(&ctx.lines).zip(tables) {
         *flag &= info.in_footnote_definition || *table;
     }
-    let mut through = 0;
     for span in spans {
-        if span.start < through {
-            continue;
+        if pandoc && ctx.content[span.clone()].starts_with('\\') {
+            tex_regions.push((span.start, span.end));
         }
-        through = span.end;
         let first = ctx.line_number_at_offset(span.start) - 1;
         let end = ctx.line_number_at_offset(span.end - 1);
         // An apparent definition can be inside a multiline command.
@@ -667,25 +695,47 @@ fn mark_templates(ctx: &LintContext, keep: &mut [bool]) {
 /// of opener in source order, including tags after a comment's end.
 fn html_spans(ctx: &LintContext, notes: &[Range<usize>], keep: &mut [bool], spans: &mut Vec<Range<usize>>) {
     let mut pending: Option<(usize, &str, bool)> = None;
-    let mut raw: Option<(usize, &str)> = None;
+    let mut raw: Vec<&crate::lint_context::HtmlTag> = Vec::new();
+    let mut suspended = None;
     let tags = ctx.html_tags();
     let mut tags = tags.iter().peekable();
     let mut resume: usize = 0;
-    let mut notes = notes.iter().peekable();
+    let mut remaining = notes.iter().peekable();
+    let mut spills = false;
     for (i, info) in ctx.lines.iter().enumerate() {
-        // An element opened in a definition ends with the note. An
-        // earlier element can contain several apparent definitions.
-        if let Some(note) = notes.next_if(|note| note.end == i) {
+        // A pre element ends with its list item. A raw-text child
+        // can consume that end tag and the markup between notes.
+        if let Some(note) = remaining.next_if(|note| note.end == i) {
             let start = ctx.lines[note.start].byte_offset;
-            if let Some((first, _)) = raw
-                && first >= start
+            if let Some(first) = raw.first()
+                && first.byte_offset >= start
             {
-                spans.push(first..info.byte_offset);
-                raw = None;
+                spills |= raw.last().is_some_and(|tag| tag.tag_name != "pre");
+                spans.push(first.byte_offset..info.byte_offset);
+                raw.clear();
             }
             if pending.is_some_and(|(first, _, _)| first >= start) {
                 pending = None;
             }
+            if let Some((elements, comment, count)) = suspended.take() {
+                // Keep the ranges in source order. The outer span can
+                // still turn out to be inside TeX, so protect only the
+                // literals that belong to this note.
+                for span in spans.drain(count..) {
+                    let first = ctx.line_number_at_offset(span.start) - 1;
+                    let end = ctx.line_number_at_offset(span.end - 1);
+                    keep[first..end].fill(true);
+                }
+                raw = elements;
+                pending = comment;
+            }
+        }
+        // A renderer can move a note outside the raw element that
+        // surrounds its definition. Read that note on its own.
+        if remaining.peek().is_some_and(|note| note.start == i)
+            && (!raw.is_empty() || pending.is_some() && !ctx.flavor.is_pandoc_compatible())
+        {
+            suspended = Some((std::mem::take(&mut raw), pending.take(), spans.len()));
         }
         let line = info.content(ctx.content);
         let mut cursor = resume.saturating_sub(info.byte_offset);
@@ -695,7 +745,7 @@ fn html_spans(ctx: &LintContext, notes: &[Range<usize>], keep: &mut [bool], span
                 cursor += close + end.len();
                 // The inline tokenizer keeps comments atomic. Splitting
                 // the paragraph here can separate a tag from its attributes.
-                if raw.is_none() && (first < info.byte_offset || !inline) {
+                if raw.is_empty() && (first < info.byte_offset || !inline) {
                     spans.push(first..info.byte_offset + cursor);
                 }
                 pending = None;
@@ -709,28 +759,32 @@ fn html_spans(ctx: &LintContext, notes: &[Range<usize>], keep: &mut [bool], span
             let tag = tags.next_if(|tag| tag.byte_offset == byte);
             // An unmatched inline example cannot own a subsequent
             // raw block, even when that block uses the same tag.
-            if let Some((first, _)) = raw
+            if let Some(first) = raw.first()
                 && tag.is_some_and(|tag| !tag.is_closing)
                 && ctx.html_block_range_at(byte).is_some()
-                && ctx.html_block_range_at(first).is_none()
-                && !ctx.lines[ctx.line_number_at_offset(first) - 1].in_footnote_definition
+                && ctx.html_block_range_at(first.byte_offset).is_none()
+                && !ctx.lines[first.line - 1].in_footnote_definition
             {
-                raw = None;
+                raw.clear();
             }
-            if let Some((first, name)) = raw {
-                if let Some(tag) = tag.filter(|tag| tag.is_closing && tag.tag_name.eq_ignore_ascii_case(name)) {
-                    spans.push(first..tag.byte_end);
-                    raw = None;
+            if let Some(open) = raw.last() {
+                if let Some(tag) = tag.filter(|tag| tag.is_closing && tag.tag_name == open.tag_name) {
+                    let start = open.byte_offset;
+                    raw.pop();
+                    if raw.is_empty() {
+                        spans.push(start..tag.byte_end);
+                    }
                     resume = tag.byte_end;
                     cursor = resume - info.byte_offset;
                     continue;
                 }
-                // A pre element can contain comments. In script and
-                // style bodies, comment markers are literal text.
-                if !name.eq_ignore_ascii_case("pre") {
+                // Only pre admits nested markup. In script and style
+                // bodies, even comment markers are literal text.
+                if open.tag_name != "pre" {
                     continue;
                 }
-            } else if info.in_code_block
+            }
+            if info.in_code_block
                 || info.in_front_matter
                 || info.in_math_block
                 || ctx.is_in_code_span_byte_with_or_without_math(byte)
@@ -750,14 +804,12 @@ fn html_spans(ctx: &LintContext, notes: &[Range<usize>], keep: &mut [bool], span
                 {
                     keep[i..end].fill(true);
                 }
-                if raw.is_none()
-                    && !tag.is_closing
-                    && !tag.is_self_closing
-                    && TYPE_1_BLOCK_ELEMENTS
-                        .iter()
-                        .any(|name| tag.tag_name.eq_ignore_ascii_case(name))
+                if !tag.is_closing
+                    && (!tag.is_self_closing
+                        || !ctx.flavor.supports_jsx() && remaining.peek().is_some_and(|note| note.contains(&i)))
+                    && TYPE_1_BLOCK_ELEMENTS.contains(&tag.tag_name.as_str())
                 {
-                    raw = Some((byte, tag.tag_name.as_str()));
+                    raw.push(tag);
                 }
                 continue;
             }
@@ -782,11 +834,23 @@ fn html_spans(ctx: &LintContext, notes: &[Range<usize>], keep: &mut [bool], span
             }
         }
     }
-    if let Some((opening, _)) = raw {
-        if let Some((_, end)) = ctx.html_block_range_at(opening) {
+    if let Some(first) = raw.first() {
+        let opening = first.byte_offset;
+        if let Some(note) = remaining.peek()
+            && opening >= ctx.lines[note.start].byte_offset
+        {
+            spills |= raw.last().is_some_and(|tag| tag.tag_name != "pre");
+            spans.push(opening..ctx.content.len());
+        } else if let Some((_, end)) = ctx.html_block_range_at(opening) {
             spans.push(opening..end);
         } else if ctx.lines[ctx.line_number_at_offset(opening) - 1].in_footnote_definition {
             spans.push(opening..ctx.content.len());
+        }
+    }
+    if spills {
+        // Reference order can differ from definition order.
+        for note in notes {
+            keep[note.clone()].fill(true);
         }
     }
 }

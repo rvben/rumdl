@@ -248,51 +248,24 @@ impl IndexWorker {
         // rewrites the entry with the same links and anchors, and re-linting
         // every open file that links here on each pause in typing would cost a
         // full lint per file for an answer that cannot have changed.
-        let previous = {
-            let index = self.workspace_index.read().await;
-            index.get_file(path).cloned()
-        };
-        let changed = previous
-            .as_ref()
-            .is_none_or(|previous| previous.extracted_data_differs(&file_index));
-        // Whether a link is involved on either side, so this file is worth
-        // re-linting itself. A link removed is as much a change as one added:
-        // the diagnostic it produced is on screen until something recomputes it.
-        let links_involved = !file_index.cross_file_links.is_empty()
-            || previous.is_some_and(|previous| !previous.cross_file_links.is_empty());
-
-        // Get old dependents before updating
-        let old_dependents = {
-            let index = self.workspace_index.read().await;
-            index.get_dependents(path)
-        };
-
-        // Update the index
-        {
+        let affected = {
             let mut index = self.workspace_index.write().await;
-            index.update_file(path, file_index);
-        }
+            let previous = index.get_file(path);
+            if previous.is_some_and(|old| !old.extracted_data_differs(&file_index)) {
+                index.update_file(path, file_index);
+                return;
+            }
 
-        if !changed {
-            return;
-        }
-
-        // Get new dependents after updating
-        let new_dependents = {
-            let index = self.workspace_index.read().await;
-            index.get_dependents(path)
+            // Its own cross-file findings were computed against the previous
+            // entry. A link removed matters as much as a link added.
+            let links_involved =
+                !file_index.cross_file_links.is_empty() || previous.is_some_and(|old| !old.cross_file_links.is_empty());
+            let mut affected = index.update_with_dependents(path, Some(file_index));
+            if links_involved {
+                affected.insert(path.to_owned());
+            }
+            affected
         };
-
-        // Request re-lint of affected files (union of old and new dependents)
-        let mut affected: std::collections::HashSet<PathBuf> = old_dependents.into_iter().collect();
-        affected.extend(new_dependents);
-
-        // The file itself: its own cross-file diagnostics were computed against
-        // the entry this update just replaced, which for the document being
-        // typed in is the one the editor holds.
-        if links_involved {
-            affected.insert(path.to_path_buf());
-        }
 
         for dep_path in affected {
             self.request_relint(RelintRequest::File(dep_path)).await;
@@ -335,19 +308,7 @@ impl IndexWorker {
     /// Drop a file from the index, whether it was deleted or stopped being one
     /// the index covers.
     async fn handle_file_removed(&self, path: &Path) {
-        // Get dependents before removing
-        let dependents = {
-            let index = self.workspace_index.read().await;
-            index.get_dependents(path)
-        };
-
-        // Remove from index
-        {
-            let mut index = self.workspace_index.write().await;
-            index.remove_file(path);
-        }
-
-        // Request re-lint of dependent files (they now have broken links)
+        let dependents = self.workspace_index.write().await.update_with_dependents(path, None);
         for dep_path in dependents {
             self.request_relint(RelintRequest::File(dep_path)).await;
         }
@@ -1146,6 +1107,19 @@ More text with [link](./other.md#section).
         let after = build_index("# Installation\n", MarkdownFlavor::default());
 
         assert!(before.extracted_data_differs(&after));
+    }
+
+    #[test]
+    fn test_extracted_data_differs_reports_a_changed_inline_severity() {
+        // The findings about its links come from the index, so a severity that a
+        // comment gives them changes what this file itself reports.
+        let doc = |severity: &str| {
+            let comment = format!(r#"<!-- rumdl-configure-file {{ "MD051": {{ "severity": "{severity}" }} }} -->"#);
+            build_index(&format!("# Guide\n\n{comment}\n"), MarkdownFlavor::default())
+        };
+
+        assert!(doc("info").extracted_data_differs(&doc("error")));
+        assert!(!doc("info").extracted_data_differs(&doc("INFO")));
     }
 
     #[test]

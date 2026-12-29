@@ -368,6 +368,15 @@ pub fn process_stdin(
         .as_deref()
         .is_some_and(|name| rumdl_lib::doc_comment_lint::is_rust_source(std::path::Path::new(name)));
 
+    // Per-file settings (flavor, per-file-ignores) are keyed on the file the
+    // piped text is, wherever the run was started from. A relative name is taken
+    // from the working directory, as a path argument is, and the file need not
+    // exist: an editor names an unsaved buffer the way it names a saved one.
+    let config_path = args
+        .stdin_filename
+        .as_deref()
+        .map(|name| rumdl_lib::discovery::resolve_for_matching(Path::new(name)));
+
     // Read all content from stdin
     let mut input = Vec::new();
     if let Err(e) = io::stdin().read_to_end(&mut input) {
@@ -393,17 +402,10 @@ pub fn process_stdin(
             match rumdl_lib::encoding::decode(&input) {
                 rumdl_lib::encoding::Decoded::Lossy { text, invalid } => (text, Some((input, invalid))),
                 rumdl_lib::encoding::Decoded::Binary { utf16 } => {
-                    let warnings: Vec<_> = rumdl_lib::encoding::detect_binary_for_rules(
-                        utf16,
-                        rules,
-                        config,
-                        args.stdin_filename
-                            .as_deref()
-                            .map(|name| rumdl_lib::discovery::resolve_for_matching(Path::new(name)))
-                            .as_deref(),
-                    )
-                    .into_iter()
-                    .collect();
+                    let warnings: Vec<_> =
+                        rumdl_lib::encoding::detect_binary_for_rules(utf16, rules, config, config_path.as_deref())
+                            .into_iter()
+                            .collect();
                     report_unfixable_input(
                         args,
                         &output_format,
@@ -419,12 +421,8 @@ pub fn process_stdin(
     };
 
     // Preserve the original bytes, including mixed endings, when refusing to format.
-    if let Some(conflict) = rumdl_lib::merge_conflict::detect_for_rules(
-        &content,
-        rules,
-        config,
-        args.stdin_filename.as_deref().map(Path::new),
-    ) {
+    if let Some(conflict) = rumdl_lib::merge_conflict::detect_for_rules(&content, rules, config, config_path.as_deref())
+    {
         let display_name = args.stdin_filename.as_deref().unwrap_or("<stdin>");
         let warnings = vec![conflict];
         let formatted = output_format
@@ -473,15 +471,6 @@ pub fn process_stdin(
     // Normalize to LF for all internal processing
     let original_content = content;
     let content = rumdl_lib::utils::normalize_line_ending(&original_content, rumdl_lib::utils::LineEnding::Lf);
-
-    // Per-file settings (flavor, per-file-ignores) are keyed on the file the
-    // piped text is, wherever the run was started from. A relative name is taken
-    // from the working directory, as a path argument is, and the file need not
-    // exist: an editor names an unsaved buffer the way it names a saved one.
-    let config_path = args
-        .stdin_filename
-        .as_deref()
-        .map(|name| rumdl_lib::discovery::resolve_for_matching(Path::new(name)));
 
     let flavor = config_path
         .as_deref()

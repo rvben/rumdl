@@ -23,7 +23,8 @@ static TAB_MARKER: LazyLock<Regex> = LazyLock::new(|| {
 
 /// The header PyMdown opens a tab with: a quoted label, and modifiers that start a
 /// new set of tabs (`!`) or select the tab (`+`).
-static TAB_HEADER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"^[ \t]*===(?:\+!?|!\+?)? +".*" *\r?$"#).unwrap());
+static TAB_HEADER: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"^[ \t]*===(?:\+!?|!\+?)?[ \t]+".*"[ \t]*\r?$"#).unwrap());
 
 /// Whether PyMdown opens a content tab with a line, at whatever indent it has.
 pub(crate) fn opens_tab(line: &str) -> bool {

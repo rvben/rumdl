@@ -4,6 +4,7 @@
 //! bearing on whether those children are Markdown. Parse MDX once and use its
 //! source positions, including for expressions and attributes on mixed lines.
 
+use super::flavor_detection::js_literal_end;
 use super::line_computation::spanned_lines;
 use super::{
     FootnoteRef, HtmlTag, JsxElement, JsxListItem, LineInfo, ParsedImage, ParsedLink, ReferenceDef, SourcePositions,
@@ -97,6 +98,35 @@ fn parse_without_crashing<T, E: ToString>(parse: impl FnOnce() -> Result<T, E>) 
     match parsed {
         Ok(result) => result.map_err(|error| error.to_string()),
         Err(_) => Err("MDX parser panicked on malformed syntax".to_string()),
+    }
+}
+
+impl super::LintContext<'_> {
+    /// This tokenizer recognizes any case-insensitive Type-1 end tag.
+    /// The primary parser waits for the opening name in lowercase.
+    pub(crate) fn commonmark_html_ranges(&self, extended: bool) -> Option<markdown::CommonMarkSpans> {
+        let mut options = markdown::ParseOptions::default();
+        let source = self.parser_input();
+        let mut input = Cow::Borrowed(source);
+        if extended {
+            options.constructs.gfm_footnote_definition = true;
+            options.constructs.gfm_label_start_footnote = true;
+            options.constructs.math_flow = true;
+            options.constructs.math_text = true;
+            // Python-Markdown permits spaces in note labels. Preserve byte
+            // offsets while letting the GFM reader see those definitions.
+            if source.contains("[^") {
+                static LABEL: std::sync::LazyLock<regex::Regex> =
+                    std::sync::LazyLock::new(|| regex::Regex::new(r"\[\^[^\]\r\n]+\]:").unwrap());
+                input = LABEL.replace_all(source, |m: &regex::Captures<'_>| m[0].replace([' ', '\t'], "_"));
+            }
+        }
+        if self.flavor == crate::config::MarkdownFlavor::MkDocs && input.contains(r"\<") {
+            // Python-Markdown keeps the backslash as text and parses the
+            // tag. Keep the same byte offsets in the CommonMark probe.
+            input = Cow::Owned(input.replace(r"\<", "!<"));
+        }
+        parse_without_crashing(|| markdown::commonmark_html_ranges(&input, &options)).ok()
     }
 }
 
@@ -430,6 +460,31 @@ impl MdxContext {
 
     pub(super) fn javascript_ranges(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
         self.expressions.iter().chain(&self.comments).chain(&self.esm).copied()
+    }
+
+    /// The template literals in the JavaScript, sorted. One within another splits it.
+    pub(super) fn template_literals(&self, content: &str) -> Vec<(usize, usize)> {
+        let mut literals = Vec::new();
+        for &(start, end) in self.expressions.iter().chain(&self.esm) {
+            let code = &content[start..end];
+            if !code.contains('`') {
+                continue;
+            }
+            let last_comment_end = code.rfind("*/").map_or(0, |start| start + 2);
+            let mut pos = 0;
+            while pos < code.len() {
+                let Some(literal_end) = js_literal_end(code, last_comment_end, pos) else {
+                    pos += 1;
+                    continue;
+                };
+                if code.as_bytes()[pos] == b'`' {
+                    literals.push((start + pos, start + literal_end));
+                }
+                pos = literal_end;
+            }
+        }
+        literals.sort_unstable();
+        literals
     }
 
     pub(super) fn take_code_block_details(

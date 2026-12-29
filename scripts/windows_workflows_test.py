@@ -1,6 +1,7 @@
-"""Check CI test partitions, Windows bootstrap and Windows npm packaging."""
+"""Check CI test partitions, tool installs, Windows bootstrap and Windows npm packaging."""
 
 import json
+import re
 import subprocess
 import unittest
 from pathlib import Path
@@ -75,6 +76,25 @@ class WindowsBootstrap(unittest.TestCase):
             if step.get("with", {}).get("tool") == "cargo-binstall"
         ]
         self.assertEqual([step.get("if") for step in installers], ["runner.os == 'Linux'"])
+
+
+class CargoToolInstalls(unittest.TestCase):
+    def test_cargo_tools_are_requested_with_cargo_binstall(self):
+        """mise finds cargo-binstall only when the same install requests it."""
+        root = Path(__file__).resolve().parents[1]
+        requests = {}
+        for path in [root / "Makefile", *sorted((root / ".github/workflows").glob("*.yml"))]:
+            for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+                tools = set(re.findall(r"\bcargo:([a-z][\w-]*)", line.split("#")[0]))
+                if tools:
+                    requests[f"{path.relative_to(root)}:{number}"] = tools
+        self.assertIn({"cargo-binstall", "lychee"}, requests.values())
+        self.assertEqual([where for where, tools in requests.items() if "cargo-binstall" not in tools], [])
+
+    def test_link_check_installs_prebuilt_cargo_binstall(self):
+        job = steps("links.yml", "external-links")
+        setup = next(i for i, step in enumerate(job) if step.get("run") == "make setup-link-check")
+        self.assertIn("cargo-binstall", [step.get("with", {}).get("tool") for step in job[:setup]])
 
 
 class WindowsNpmPackage(unittest.TestCase):

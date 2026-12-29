@@ -104,12 +104,13 @@ fn write_inputs(dir: &Path, inputs: impl IntoIterator<Item = impl AsRef<str>>) -
         .collect()
 }
 
-fn run_examples(
+fn run_examples<const N: usize>(
     config: &str,
     overrides: &[String],
     examples: &[(String, String)],
-    commands: [&str; 2],
+    commands: [&str; N],
 ) -> (tempfile::TempDir, Vec<String>) {
+    assert!(!commands.is_empty());
     assert!(!examples.is_empty());
     let dir = tempfile::tempdir().unwrap();
     fs::write(dir.path().join(".rumdl.toml"), config).unwrap();
@@ -2062,22 +2063,178 @@ fn reflow_preserves_mkdocs_container_headers_beside_a_footnote_table() {
 }
 
 #[test]
-fn reflow_distinguishes_unclosed_inline_tags_from_raw_blocks_before_notes() {
+fn reflow_preserves_raw_elements_until_their_closing_tag_or_end_of_file() {
     let mut cases = ReflowCases::default();
     let prose = "This ordinary paragraph is much longer than forty columns and should wrap.";
     for tag in ["script", "textarea", "pre", "style"] {
         for suffix in ["", "\n[^1]: Short note.\n"] {
             let input = format!("The <{tag}> tag is discussed here.\n\n{prose}\n{suffix}");
-            let expected = input.replace("longer than", "longer\nthan");
-            cases.footnote_width("standard", &input, &expected, 40);
+            // The browser reads the following paragraph as part of the element.
+            cases.footnote_width("standard", &input, &input, 40);
+            for mention in [format!("`<{tag}>`"), format!("\\<{tag}>")] {
+                let plain = format!("The {mention} tag is discussed here.\n\n{prose}\n{suffix}");
+                let expected = plain.replace("longer than", "longer\nthan");
+                cases.footnote_width("standard", &plain, &expected, 40);
+            }
             let block = format!("<{tag}>\n\n{prose}\n{suffix}");
             cases.footnote_width("standard", &block, &block, 40);
         }
         let input = format!(
             "The <{tag}> tag is discussed here.\n\n{prose}\n\n[^1]: Short note.\n\n<{tag}>\n    Very long   raw text with trailing whitespace.   \n</{tag}>\n"
         );
-        let expected = input.replace("longer than", "longer\nthan");
-        cases.footnote_width("standard", &input, &expected, 40);
+        cases.footnote_width("standard", &input, &input, 40);
+    }
+    cases.run();
+}
+
+#[test]
+fn a_raw_element_can_continue_into_another_rendered_footnote() {
+    let mut cases = ReflowCases::default();
+    let long = "alpha beta gamma delta epsilon zeta eta theta";
+    for flavor in ["standard", "mkdocs", "pandoc"] {
+        for tag in ["textarea", "script", "style"] {
+            for slash in ["", "/"] {
+                let open = format!("[^1]: x <{tag}{slash}> {long}");
+                let other = format!("[^2]: {long}");
+                // The second definition can be the first note in the output.
+                for input in [
+                    format!("A.[^1] B.[^2]\n\n{open}\n\n{other}\n"),
+                    format!("A.[^1] B.[^2]\n\n{other}\n\n{open}\n"),
+                ] {
+                    cases.footnote_width(flavor, &input, &input, 40);
+                }
+                let closed = format!("A.[^1] B.[^2]\n\n{open} </{tag}>\n\n{other}\n");
+                let expected = closed.replace(&other, "[^2]: alpha beta gamma delta epsilon\n    zeta eta theta");
+                cases.footnote_width(flavor, &closed, &expected, 40);
+            }
+        }
+    }
+    cases.run();
+}
+
+#[test]
+fn a_raw_text_child_of_pre_can_swallow_the_next_footnote() {
+    let mut cases = ReflowCases::default();
+    let long = "[^2]: alpha beta gamma delta epsilon zeta eta theta";
+    let wrapped = "[^2]: alpha beta gamma delta epsilon\n    zeta eta theta";
+    for tag in ["textarea", "script", "style"] {
+        for parent in ["<pre>", "<pre><pre>"] {
+            let open = format!("[^1]: {parent}<{tag}>");
+            for input in [
+                format!("A.[^1] B.[^2]\n\n{open}\n{long}\n"),
+                format!("A.[^1] B.[^2]\n\n{long}\n{open}\n"),
+                format!("A.[^1] B.[^2]\n\n{open}</pre>\n{long}\n"),
+            ] {
+                cases.footnote_width("pandoc", &input, &input, 40);
+            }
+            // Only a pre element remains when the first note ends.
+            let closed = format!("A.[^1] B.[^2]\n\n{open}</{tag}>\n{long}\n");
+            cases.footnote_width("pandoc", &closed, &closed.replace(long, wrapped), 40);
+        }
+    }
+    cases.run();
+}
+
+#[test]
+fn a_tag_in_inline_code_inside_a_pre_does_not_claim_another_note() {
+    let mut cases = ReflowCases::default();
+    let long = "[^2]: alpha beta gamma delta epsilon zeta eta theta";
+    let wrapped = "[^2]: alpha beta gamma delta epsilon\n    zeta eta theta";
+    let input = format!("A.[^1] B.[^2]\n\n[^1]: x <pre>`<textarea>`\n\n{long}\n");
+    cases.footnote_width("pandoc", &input, &input.replace(long, wrapped), 40);
+    cases.run();
+}
+
+#[test]
+fn an_outer_raw_element_cannot_hide_a_tag_in_a_moved_note() {
+    let mut cases = ReflowCases::default();
+    let note = "[^2]: alpha beta gamma delta epsilon zeta eta theta";
+    for flavor in ["standard", "mkdocs", "pandoc"] {
+        for (start, end) in [("<textarea>", "</textarea>"), ("<!--", "-->")] {
+            if flavor == "pandoc" && start == "<!--" {
+                // A Pandoc comment can include the apparent definition.
+                continue;
+            }
+            let input = format!("A.[^1] B.[^2]\n\nx {start}\n\n[^1]: x <textarea>\n\ny {end}\n\n{note}\n");
+            cases.footnote_width(flavor, &input, &input, 40);
+        }
+    }
+    cases.run();
+}
+
+#[test]
+fn a_quote_in_a_list_does_not_join_math_across_items() {
+    let mut cases = ReflowCases::default();
+    let long = "this is a line of text long enough to need wrapping after raw HTML";
+    for flavor in ["standard", "mkdocs"] {
+        for indent in ["  ", "    "] {
+            let input = format!("x <textarea>\n\n- a\n{indent}> Price $5\n- </textarea> tail y$\n\n{long}\n");
+            cases.footnote_width(flavor, &input, &input.replace("to need", "to\nneed"), 40);
+        }
+    }
+    cases.run();
+}
+
+#[test]
+fn a_reader_without_footnotes_can_render_an_opening_tag_in_place() {
+    let mut cases = ReflowCases::default();
+    let long = "this is a line of text long enough to need wrapping after raw HTML";
+    for flavor in ["standard", "mkdocs"] {
+        for tag in ["pre", "textarea", "style", "script"] {
+            let input = format!("A.[^1]\n\n[^1]: x <{tag}>\n\n{long}\n");
+            cases.footnote_width(flavor, &input, &input, 40);
+        }
+    }
+    cases.run();
+}
+
+#[test]
+fn a_container_end_can_close_pre_but_cannot_close_a_textarea() {
+    let mut cases = ReflowCases::default();
+    let long = "this is a line of text long enough to need wrapping after raw HTML";
+    for prefix in ["# x ", "> x ", "- x ", "## ", "> A\n>\n> ", "- A\n\n    "] {
+        for tag in ["pre", "textarea", "style", "script"] {
+            let input = format!("{prefix}<{tag}>\n\n{long}\n");
+            let expected = if tag == "pre" {
+                input.replace("to need", "to\nneed")
+            } else {
+                input.clone()
+            };
+            cases.footnote_width("standard", &input, &expected, 40);
+        }
+    }
+    // The textarea consumes the closing blockquote as text.
+    let nested = format!("> x <pre><textarea>\n\n</textarea>\n\n{long}\n");
+    cases.footnote_width("standard", &nested, &nested, 40);
+    let outside = format!("> A\n>\n<pre>\n\n{long}\n");
+    cases.footnote_width("standard", &outside, &outside, 40);
+    let input = format!("# x <pre>\n\n{long}\n");
+    cases.footnote_width("pandoc", &input, &input, 40);
+    cases.run();
+}
+
+#[test]
+fn a_new_quote_separates_math_on_either_side_of_its_marker() {
+    let mut cases = ReflowCases::default();
+    let long = "this is a line of text long enough to need wrapping after raw HTML";
+    for body in [
+        "text\n> \\[a </textarea> b\\]",
+        "\\[a </textarea> b\\]\n> quote",
+        "> text\n> > \\[a </textarea> b\\]",
+        "text\n> \\[a\n> </textarea> b\\]",
+        "> \\[a\n> > </textarea> b\\]",
+        "text\n> \\begin{a}foo </textarea> bar\\end{a}",
+    ] {
+        let prefix = format!("<textarea/>x\n\n{body}\n\n{long}\n\n</textarea>\n\n");
+        let input = format!("{prefix}{long}\n");
+        let expected = format!("{prefix}{}\n", long.replace("to need", "to\nneed"));
+        cases.footnote_width("mkdocs", &input, &expected, 40);
+    }
+    for body in ["Price $5\n> </textarea> tail y$", "> Price $5\n> > </textarea> tail y$"] {
+        let input = format!("<textarea/>x\n\n{body}\n\n{long}\n");
+        let expected = input.replace("to need", "to\nneed");
+        cases.footnote_width("mkdocs", &input, &expected, 40);
+        cases.footnote_width("pandoc", &input, &input, 40);
     }
     cases.run();
 }
@@ -4846,23 +5003,15 @@ fn reflow_keeps_code_below_a_pandoc_note_that_a_reference_ended() {
     for flavor in ["pandoc", "quarto"] {
         for mode in ["default", "normalize", "semantic-line-breaks"] {
             let options = [&format!("MD013.reflow-mode=\"{mode}\""), "MD013.line-length=30"];
-            for input in [
+            let config = format!("[global]\nflavor = \"{flavor}\"\n\n[MD013]\nreflow = true\n");
+            let examples = [
                 format!("[^1]: alpha gamma\n[^2] eta xi\n\n    {code}\n\n    {code}\n"),
                 format!("> [^1]: alpha gamma\n> [^2] eta xi\n>\n>     {code}\n"),
                 format!("- a\n\n  [^1]: alpha gamma\n  [^2] eta xi\n\n      {code}\n"),
                 format!("[^1]: alpha gamma\n [^2] eta xi\n[^3]: nu iota\n\n    {code}\n"),
-            ] {
-                let dir = tempfile::tempdir().unwrap();
-                let path = dir.path().join("doc.md");
-                fs::write(
-                    dir.path().join(".rumdl.toml"),
-                    format!("[global]\nflavor = \"{flavor}\"\n\n[MD013]\nreflow = true\n"),
-                )
-                .unwrap();
-                fs::write(&path, &input).unwrap();
-                run_with("fmt", dir.path(), &options);
-                assert_eq!(fs::read_to_string(&path).unwrap(), input, "{flavor} {mode}");
-            }
+            ]
+            .map(|input| (input.clone(), input));
+            run_examples(&config, &options.map(str::to_owned), &examples, ["fmt"]);
             for first in ["[^2] eta xi nu", "alpha [^2] eta"] {
                 let input = format!("[^1]: {first}\n\n    iota eta iota gamma nu gamma alpha beta beta\n");
                 let output = format!("[^1]: {first}\n\n    iota eta iota gamma nu\n    gamma alpha beta beta\n");
@@ -4880,19 +5029,12 @@ fn reflow_keeps_item_paragraphs_in_a_note_whose_list_has_no_blank_line_above() {
     let text = "eta omicron iota kappa iota omicron beta kappa";
     for flavor in ["standard", "gfm", "pandoc", "quarto"] {
         for mode in ["default", "normalize"] {
-            let options = [&format!("MD013.reflow-mode=\"{mode}\""), "MD013.line-length=30"];
-            let run = |input: &str| {
-                let dir = tempfile::tempdir().unwrap();
-                let path = dir.path().join("doc.md");
-                fs::write(
-                    dir.path().join(".rumdl.toml"),
-                    format!("[global]\nflavor = \"{flavor}\"\n\n[MD013]\nreflow = true\n"),
-                )
-                .unwrap();
-                fs::write(&path, input).unwrap();
-                run_with("fmt", dir.path(), &options);
-                fs::read_to_string(&path).unwrap()
-            };
+            let options = [
+                format!("MD013.reflow-mode=\"{mode}\""),
+                "MD013.line-length=30".to_owned(),
+            ];
+            let config = format!("[global]\nflavor = \"{flavor}\"\n\n[MD013]\nreflow = true\n");
+            let mut examples = Vec::new();
             for input in [
                 format!("[^1]: - alpha gamma\n    - beta\n\n      {text}\n"),
                 format!("[^1]: 10. alpha gamma\n    - beta\n\n      {text}\n"),
@@ -4902,24 +5044,28 @@ fn reflow_keeps_item_paragraphs_in_a_note_whose_list_has_no_blank_line_above() {
                 format!("[^1]: - alpha gamma\n\n       - theta\n\n       {text}\n"),
                 format!("[^1]: alpha\n\n    - gamma\n\n      - theta\n\n      {text}\n"),
             ] {
-                assert_eq!(run(&input), input, "{flavor} {mode}");
+                examples.push((input.clone(), input));
             }
+            // In Pandoc and Quarto a list cannot start immediately below the note text.
             let below_text = format!("[^1]: alpha\n    - beta\n\n      {text}\n");
-            let pandoc = matches!(flavor, "pandoc" | "quarto");
-            assert_eq!(run(&below_text) != below_text, pandoc, "{flavor} {mode}");
+            let expected = if matches!(flavor, "pandoc" | "quarto") {
+                "[^1]: alpha\n    - beta\n\n    eta omicron iota kappa\n    iota omicron beta kappa\n".to_owned()
+            } else {
+                below_text.clone()
+            };
+            examples.push((below_text, expected));
             // An item on the marker line owns text from its own column on, so
             // this paragraph belongs to the note and wraps.
-            assert_eq!(
-                run(&format!("[^1]: - alpha\n\n      {text}\n")),
-                "[^1]: - alpha\n\n    eta omicron iota kappa\n    iota omicron beta kappa\n",
-                "{flavor} {mode}"
-            );
+            examples.push((
+                format!("[^1]: - alpha\n\n      {text}\n"),
+                "[^1]: - alpha\n\n    eta omicron iota kappa\n    iota omicron beta kappa\n".to_owned(),
+            ));
             // The first item still wraps, whatever follows it.
-            assert_eq!(
-                run("[^1]: - alpha gamma beta omicron iota\n    - beta\n\n      eta `a\n      b` nu\n"),
-                "[^1]: - alpha gamma beta\n    omicron iota\n    - beta\n\n      eta `a\n      b` nu\n",
-                "{flavor} {mode}"
-            );
+            examples.push((
+                "[^1]: - alpha gamma beta omicron iota\n    - beta\n\n      eta `a\n      b` nu\n".to_owned(),
+                "[^1]: - alpha gamma beta\n    omicron iota\n    - beta\n\n      eta `a\n      b` nu\n".to_owned(),
+            ));
+            run_examples(&config, &options, &examples, ["fmt"]);
         }
     }
 }

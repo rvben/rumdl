@@ -459,6 +459,370 @@ fn md013_reflow_leaves_a_marker_run_inside_an_html_block_of_an_item() {
     }
 }
 
+#[test]
+fn reflow_resumes_after_a_raw_text_end_tag_in_an_item() {
+    let prose = "this is a line of text long enough to need wrapping after raw HTML";
+    for html in [
+        "<pre>raw</PRE>",
+        "<script>\n  raw</ScrIPt>tail",
+        "<textarea>raw</TEXTAREA>",
+    ] {
+        let prefix = format!("- item\n  {html}\n  ");
+        let source = format!("{prefix}{prose}\n");
+        let fixed = fmt(REFLOW, "MD013", &source);
+        assert_ne!(fixed, source, "{source}");
+        assert!(fixed.starts_with(&prefix), "{fixed}");
+        assert_eq!(blocks(&fixed), blocks(&source));
+        assert_eq!(fmt(REFLOW, "MD013", &fixed), fixed);
+    }
+    for html in [
+        "<pre>\n  </presto>",
+        "<script />",
+        "<textarea>",
+        "<textarea/>",
+        "<textarea>raw</pre>",
+        "<script>\n  const t = \"</style>\";",
+        "<pre title=\"</pre>\">",
+        "<pre><textarea>\n  </pre>",
+        "<pre>\n  <textarea>\n  </pre>",
+        "<pre>\n  <!-- </pre> -->",
+    ] {
+        let source = format!("- item\n  {html}\n  {prose}\n");
+        assert_eq!(fmt(REFLOW, "MD013", &source), source);
+    }
+}
+
+#[test]
+fn reflow_keeps_the_contents_of_raw_elements_literal() {
+    let literal = "  this is a line of text long enough to need wrapping after raw HTML";
+    for (open, close) in [
+        ("<pre>\n  <textarea>\n  </pre>", "</textarea>\n  </pre>"),
+        ("<script>\n  const t = \"</style>\";", "</script>"),
+        ("<pre title=\"</pre>\">", "</pre>"),
+        ("<textarea/>", "</textarea>"),
+        ("<pre>\n  </pre><script>", "</script>"),
+    ] {
+        for leader in ["", "- ", "- item\n  "] {
+            let prefix = format!("{leader}{open}\n{literal}\n  {close}\n");
+            let source = format!("{prefix}\n{literal}\n");
+            let fixed = fmt(REFLOW, "MD013", &source);
+            assert!(fixed.starts_with(&prefix), "{fixed}");
+        }
+    }
+}
+
+#[test]
+fn markdown_that_escapes_an_end_tag_does_not_close_a_raw_element() {
+    let long = "this is a line of text long enough to need wrapping after raw HTML";
+    for (open, hidden, end) in [
+        ("<pre>x</style>", "`</pre>`", "</pre>"),
+        ("<pre>x</style>", "    </pre>", "</pre>"),
+        ("<pre>x</style>", "![</pre>](img.png)", "</pre>"),
+        ("<pre>x</style>", "![</pre>][img]\n\n[img]: img.png", "</pre>"),
+        (
+            "<textarea/>",
+            "[^1]: Note mentioning </textarea> in a footnote.",
+            "</textarea>",
+        ),
+        ("<pre>x</style>", "[^1]: A note\n    </pre> and more", "</pre>"),
+        (r#"<pre title="</pre>">"#, "[^1]: note\n\n    </pre> more", "</pre>"),
+        (
+            "<textarea/>",
+            "[^two words]: Note mentioning </textarea> here.",
+            "</textarea>",
+        ),
+        ("<pre>x</style>", "[^two words]: A note\n    </pre> more", "</pre>"),
+        ("<pre>x</style>", "A $ sign and $x </pre> y$", "</pre>"),
+        ("<pre>x</style>", "$x\n</pre>\ny$", "</pre>"),
+        ("<pre>x</style>", r"Price $x \$ and </pre> y$", "</pre>"),
+        ("<textarea/>x", r"A $5 before \$x and </textarea> y$", "</textarea>"),
+        ("<textarea/>", "Price $5 and $x </textarea> y$", "</textarea>"),
+        ("<pre>x</style>", "$$\n</pre>\n$$", "</pre>"),
+        (r#"<script title="</script>">"#, "$a </script> b$", "</script>"),
+        ("<script>x</style>", "[label](</script>)", "</script>"),
+        ("<style>x</pre>", "[x](u \"a </style>\")", "</style>"),
+        ("<textarea>x</pre>", "[label]: </textarea>", "</textarea>"),
+    ] {
+        let prefix = format!("{open}\n\n{hidden}\n\n{long}\n\n{end}\n\n");
+        let source = format!("{prefix}{long}\n");
+        let fixed = fmt(REFLOW, "MD013", &source);
+        assert!(fixed.starts_with(&prefix), "{fixed}");
+        assert_ne!(fixed, source, "prose after the real end tag should wrap");
+    }
+}
+
+#[test]
+fn dollars_in_separate_paragraphs_do_not_hide_a_raw_end_tag() {
+    let long = "this is a line of text long enough to need wrapping after raw HTML";
+    for body in [
+        "Price $5.\n\n</pre>\n\nA price of 5$.",
+        "`$x`\n\n</pre>\n\nMath y$.",
+        "$x\n  \n</pre>\ny$",
+        "Price $5\n\n</pre> and y$",
+    ] {
+        let source = format!("<pre>x</style>\n\n{body}\n\n{long}\n");
+        let fixed = fmt(REFLOW, "MD013", &source);
+        assert!(fixed.contains("</pre>"));
+        assert!(!fixed.contains(long), "{fixed}");
+    }
+}
+
+#[test]
+fn a_dollar_inside_an_html_block_cannot_pair_with_later_prose() {
+    let long = "this is a line of text long enough to need wrapping after raw HTML";
+    for body in ["$x", "Price $5"] {
+        let prefix = format!("<pre>\n\n{body}\n</pre>\ny$\n\n");
+        let source = format!("{prefix}{long}\n");
+        let fixed = fmt(REFLOW, "MD013", &source);
+        assert!(fixed.starts_with(&prefix), "{fixed}");
+        assert!(!fixed.contains(long), "{fixed}");
+    }
+}
+
+#[test]
+fn display_math_in_lists_and_quotes_can_hide_an_end_tag() {
+    let long = "this is a line of text long enough to need wrapping after raw HTML";
+    for body in [r"\[x </textarea> y\]", r"\begin{equation}x </textarea> y\end{equation}"] {
+        for prefix in [
+            format!("> <textarea/>x\n>\n> {body}\n>\n> {long}\n>\n> </textarea>\n\n"),
+            format!("- <textarea/>x\n- {body}\n\n{long}\n\n</textarea>\n\n"),
+        ] {
+            let source = format!("{prefix}{long}\n");
+            let fixed = fmt(REFLOW, "MD013", &source);
+            assert!(fixed.starts_with(&prefix), "{fixed}");
+            assert_ne!(fixed, source);
+        }
+    }
+}
+
+#[test]
+fn dollars_across_quote_paragraphs_or_list_items_do_not_pair() {
+    let long = "this is a line of text long enough to need wrapping after raw HTML";
+    for prefix in [
+        "> <textarea/>x\n>\n> Price $5\n>\n> </textarea> tail y$\n\n",
+        "- <textarea/>x\n- Price $5\n- </textarea> tail y$\n\n",
+    ] {
+        let source = format!("{prefix}{long}\n");
+        let fixed = fmt(REFLOW, "MD013", &source);
+        assert!(fixed.starts_with(prefix), "{fixed}");
+        assert!(!fixed.contains(long), "{fixed}");
+    }
+}
+
+#[test]
+fn arithmetic_in_a_raw_element_can_hide_an_end_tag_without_dollars() {
+    let long = "this is a line of text long enough to need wrapping after raw HTML";
+    for body in [
+        r"A \(x </textarea> y\)",
+        "A $x\n- </textarea> y$",
+        r"\[x </textarea> y\]",
+        "\\[x\n</textarea>\ny\\]",
+        r"\begin{equation}x </textarea> y\end{equation}",
+    ] {
+        let prefix = format!("<textarea/>x\n\n{body}\n\n{long}\n\n</textarea>\n\n");
+        let source = format!("{prefix}{long}\n");
+        let fixed = fmt(REFLOW, "MD013", &source);
+        assert!(fixed.starts_with(&prefix), "{fixed}");
+        assert_ne!(fixed, source);
+    }
+}
+
+#[test]
+fn a_dollar_in_literal_text_cannot_open_math_around_an_end_tag() {
+    let long = "this is a line of text long enough to need wrapping after raw HTML";
+    for body in [r"Price \$x and </pre> y$", "Price `$x` and </pre> y$"] {
+        let prefix = format!("<pre>x</style>\n\n{body}\n\n");
+        let source = format!("{prefix}{long}\n");
+        let fixed = fmt(REFLOW, "MD013", &source);
+        assert!(fixed.starts_with(&prefix), "{fixed}");
+        assert!(!fixed.contains(long), "{fixed}");
+    }
+}
+
+#[test]
+fn an_inline_raw_element_protects_the_paragraphs_before_its_end() {
+    let long = "this is a line of text long enough to need wrapping after raw HTML";
+    for tag in ["textarea", "pre", "script", "style"] {
+        for opener in [format!("x <{tag}/>"), format!("x <{tag}>"), format!("$$\n<{tag}>\n$$")] {
+            let prefix = format!("{opener}\n\n{long}\n\n</{tag}>\n\n");
+            let source = format!("{prefix}{long}\n");
+            let fixed = fmt(REFLOW, "MD013", &source);
+            assert!(fixed.starts_with(&prefix), "{fixed}");
+            assert_ne!(fixed, source, "{source}");
+        }
+        let source = format!("x `<{tag}/>`\n\n{long}\n\n</{tag}>\n");
+        assert_ne!(fmt(REFLOW, "MD013", &source), source);
+    }
+}
+
+#[test]
+fn an_apparent_second_opener_inside_raw_text_cannot_steal_the_close() {
+    let long = "alpha beta gamma delta epsilon zeta eta theta";
+    for tag in ["textarea", "script", "style"] {
+        let prefix = format!("x <{tag}> {long}\n\nThe <{tag}> tag is discussed here.\n\n</{tag}>\n\n");
+        let source = format!("{prefix}{long}\n");
+        let fixed = fmt(REFLOW, "MD013", &source);
+        assert!(fixed.starts_with(&prefix), "{fixed}");
+        assert_ne!(fixed, source, "{source}");
+    }
+}
+
+#[test]
+fn inline_pre_can_enclose_a_separate_pre_block() {
+    let long = "this is a line of text long enough to need wrapping after raw HTML";
+    let prefix = format!("x <pre>\n\n{long}\n\n<pre>inner</pre>\n\n{long}\n\n</pre>\n\n");
+    let source = format!("{prefix}{long}\n");
+    let fixed = fmt(REFLOW, "MD013", &source);
+    assert!(fixed.starts_with(&prefix), "{fixed}");
+    assert_ne!(fixed, source);
+}
+
+#[test]
+fn a_display_after_a_fence_can_hide_the_end_of_an_element() {
+    let long = "this is a line of text long enough to need wrapping after raw HTML";
+    for before in ["```\nf\n```", "~~~py\nx\n~~~", "    code", "# Heading", "---"] {
+        let prefix = format!("<textarea/>x\n\n{before}\n\\[a </textarea> b\\]\n\n{long}\n\n</textarea>\n\n");
+        let source = format!("{prefix}{long}\n");
+        let fixed = fmt(REFLOW, "MD013", &source);
+        assert!(fixed.starts_with(&prefix), "{fixed}");
+        assert_ne!(fixed, source);
+    }
+    let source = format!("<textarea/>x\n\ntext\n\\[a </textarea> b\\]\n\n{long}\n");
+    assert_ne!(fmt(REFLOW, "MD013", &source), source);
+}
+
+#[test]
+fn a_backslash_before_a_mkdocs_html_tag_is_visible_text() {
+    let long = "this is a line of text long enough to need wrapping after raw HTML";
+    for tag in ["textarea", "pre", "style", "script"] {
+        let prefix = format!("\\<{tag}/>\n\n{long}\n\n</{tag}>\n\n");
+        let source = format!("{prefix}{long}\n");
+        let mkdocs = format!("[global]\nflavor = \"mkdocs\"\n{REFLOW}");
+        let fixed = fmt(&mkdocs, "MD013", &source);
+        assert!(fixed.starts_with(&prefix), "{fixed}");
+        assert_ne!(fixed, source);
+        let standard = fmt(REFLOW, "MD013", &source);
+        assert!(!standard.contains(long), "{standard}");
+    }
+}
+
+#[test]
+fn a_pandoc_equation_following_prose_can_hide_a_closing_tag() {
+    let long = "this is a line of text long enough to need wrapping after raw HTML";
+    let config = format!("[global]\nflavor = \"pandoc\"\n{REFLOW}");
+    let prefix = format!(
+        "<textarea/>x\n\nText\n\\begin{{equation}}a </textarea> b\\end{{equation}}\n\n{long}\n\n</textarea>\n\n"
+    );
+    let source = format!("{prefix}{long}\n");
+    let fixed = fmt(&config, "MD013", &source);
+    assert!(fixed.starts_with(&prefix), "{fixed}");
+    assert_ne!(fixed, source);
+}
+
+#[test]
+fn a_raw_opener_in_a_dollar_block_can_reach_an_html_reader() {
+    let long = "this is a line of text long enough to need wrapping after raw HTML";
+    for tag in ["pre", "textarea", "script", "style"] {
+        for body in [format!("$$\n<{tag}/>\n$$"), format!("$$x\n<{tag}/>\ny$$")] {
+            let prefix = format!("{body}\n\n{long}\n\n</{tag}>\n\n");
+            let source = format!("{prefix}{long}\n");
+            let fixed = fmt(REFLOW, "MD013", &source);
+            assert!(fixed.starts_with(&prefix), "{fixed}");
+            assert_ne!(fixed, source, "{fixed}");
+        }
+        let fenced = format!("```html\n<{tag}/>\n```\n\n");
+        let source = format!("{fenced}{long}\n\n</{tag}>\n");
+        let fixed = fmt(REFLOW, "MD013", &source);
+        assert!(fixed.starts_with(&fenced), "{fixed}");
+        assert!(!fixed.contains(long), "{fixed}");
+    }
+}
+
+#[test]
+fn two_bracketed_formulas_cannot_hide_the_closing_tag_between_them() {
+    let long = "this is a line of text long enough to need wrapping after raw HTML";
+    let prefix = "<textarea/>x\n\n\\[a\\] </textarea> \\[b\\]\n\n";
+    let source = format!("{prefix}{long}\n");
+    let fixed = fmt(REFLOW, "MD013", &source);
+    assert!(fixed.starts_with(prefix), "{fixed}");
+    assert!(!fixed.contains(long), "{fixed}");
+
+    for body in [
+        r"\[x \\] </textarea> y\]",
+        r"\begin{equation}a\end{equation} </textarea> \begin{equation}b\end{equation}",
+    ] {
+        let prefix = format!("<textarea/>x\n\n{body}\n\n{long}\n\n</textarea>\n\n");
+        let source = format!("{prefix}{long}\n");
+        let fixed = fmt(REFLOW, "MD013", &source);
+        assert!(fixed.starts_with(&prefix), "{fixed}");
+        assert_ne!(fixed, source);
+    }
+}
+
+#[test]
+fn a_formula_in_raw_html_cannot_hide_a_closing_tag_after_a_mismatched_end() {
+    let long = "this is a line of text long enough to need wrapping after raw HTML";
+    for body in [
+        r"\[a </pre> b\]",
+        r"\begin{equation}a\end{equation} </pre> \begin{equation}b\end{equation}",
+    ] {
+        let prefix = format!("<pre>x</style>\n\n{body}\n\n");
+        let source = format!("{prefix}{long}\n");
+        let fixed = fmt(REFLOW, "MD013", &source);
+        assert!(fixed.starts_with(&prefix), "{fixed}");
+        assert!(!fixed.contains(long), "{fixed}");
+    }
+}
+
+#[test]
+fn a_display_math_opener_inside_raw_html_cannot_hide_its_closing_tag() {
+    let long = "this is a line of text long enough to need wrapping after raw HTML";
+    for body in ["\\[x\n</pre>\ny\\]", "\\begin{equation}\nx </pre> y\n\\end{equation}"] {
+        let prefix = format!("<pre>\n\n{body}\n\n");
+        let source = format!("{prefix}{long}\n");
+        let fixed = fmt(REFLOW, "MD013", &source);
+        assert!(fixed.starts_with(&prefix), "{fixed}");
+        assert!(!fixed.contains(long), "{fixed}");
+    }
+}
+
+#[test]
+fn a_raw_tag_in_a_tex_example_cannot_claim_following_prose() {
+    let long = "this is a line of text long enough to need wrapping after raw HTML";
+    let config = "[global]\nflavor = \"pandoc\"\n\n[MD013]\nreflow = true\nline-length = 30\n";
+    for tag in ["<div><pre>", r#"<pre title="</pre>">"#] {
+        for example in ["plain", "[^1]: Example footnote"] {
+            let prefix = format!("\\begin{{verbatim}}\n\n{tag}\n\n{example}\n\n\\end{{verbatim}}\n\n");
+            let source = format!("{prefix}{long}\n");
+            let fixed = fmt(config, "MD013", &source);
+            assert!(fixed.starts_with(&prefix), "{fixed}");
+            assert_ne!(fixed, source, "prose after the environment should wrap");
+        }
+    }
+}
+
+#[test]
+fn adjacent_raw_elements_in_a_quote_keep_their_contents() {
+    let long = "this is a line of text long enough to need wrapping after raw HTML";
+    let prefix = format!("> <pre></pre><script/>\n> {long}\n> </script>\n\n");
+    let source = format!("{prefix}{long}\n");
+    let fixed = fmt(REFLOW, "MD013", &source);
+    assert!(fixed.starts_with(&prefix), "{fixed}");
+    assert_ne!(fixed, source);
+}
+
+#[test]
+fn a_slash_does_not_close_a_textarea_after_list_or_quote_markers() {
+    let long = "this is a line of text long enough to need wrapping after raw HTML";
+    for (marker, blank, margin) in [("> ", ">", "> "), ("1. ", "", "   "), ("> - ", ">", ">   ")] {
+        let prefix = format!("{marker}<textarea/>x\n{blank}\n{margin}{long}\n{margin}</textarea>\n\n");
+        let source = format!("{prefix}{long}\n");
+        let fixed = fmt(REFLOW, "MD013", &source);
+        assert!(fixed.starts_with(&prefix), "{fixed}");
+        assert_ne!(fixed, source);
+    }
+}
+
 /// A marker run ending in a no-break space is paragraph text, since only
 /// spaces and tabs may follow a break's markers, so it is reflowed.
 #[test]

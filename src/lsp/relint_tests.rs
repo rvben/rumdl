@@ -475,6 +475,165 @@ async fn test_dependent_document_is_relinted_when_its_target_changes() {
     );
 }
 
+/// Neither the partial nor its link changes during the edits below.
+#[tokio::test]
+async fn quarto_partial_is_relinted_when_a_sibling_or_the_main_document_changes() {
+    let temp = tempfile::tempdir().unwrap();
+    let slides = "{{< include _a.qmd >}}\n\n{{< include _b.qmd >}}\n";
+    let link = "[Results](#results)\n";
+    let root = write_workspace(
+        &temp,
+        &[
+            (".rumdl.toml", ENABLE_MD051),
+            ("slides.qmd", slides),
+            ("_a.qmd", "# Results\n"),
+            ("_b.qmd", link),
+        ],
+    );
+    let (main, a, b) = (root.join("slides.qmd"), root.join("_a.qmd"), root.join("_b.qmd"));
+    let client = LspTestClient::start(&root.join(".rumdl.toml"));
+    client.initialize(&root, push_capabilities()).await;
+    client.notify("initialized", json!({})).await;
+    client.wait_for_index_ready().await;
+    client.did_open(&b, link).await;
+    assert!(client.wait_for_publishes(&b, 1).await[0].is_empty());
+
+    client.did_open(&a, "# Results\n").await;
+    client.did_change(&a, 2, "# Renamed\n").await;
+    client.wait_for_diagnostic(&b, "#results").await;
+    let count = client.publishes_for(&b).await.len();
+    client.did_change(&a, 3, "# Results\n").await;
+    assert!(client.wait_for_publishes(&b, count + 1).await[count].is_empty());
+
+    client.did_open(&main, slides).await;
+    client.did_change(&main, 2, "{{< include _a.qmd >}}\n").await;
+    assert!(
+        client.wait_for_publishes(&b, count + 2).await[count + 1]
+            .iter()
+            .any(|d| d.contains("#results"))
+    );
+    client.did_change(&main, 3, slides).await;
+    assert!(client.wait_for_publishes(&b, count + 3).await[count + 2].is_empty());
+}
+
+#[tokio::test]
+async fn quarto_duplicate_ids_change_when_a_sibling_heading_is_renamed() {
+    let temp = tempfile::tempdir().unwrap();
+    let link = "# Results\n\n[Second](#results-1)\n";
+    let root = write_workspace(
+        &temp,
+        &[
+            (".rumdl.toml", ENABLE_MD051),
+            ("slides.qmd", "{{< include _a.qmd >}}\n\n{{< include _b.qmd >}}\n"),
+            ("_a.qmd", "# Results\n"),
+            ("_b.qmd", link),
+        ],
+    );
+    let (a, b) = (root.join("_a.qmd"), root.join("_b.qmd"));
+    let client = LspTestClient::start(&root.join(".rumdl.toml"));
+    client.initialize(&root, push_capabilities()).await;
+    client.notify("initialized", json!({})).await;
+    client.wait_for_index_ready().await;
+    client.did_open(&b, link).await;
+    assert!(client.wait_for_publishes(&b, 1).await[0].is_empty());
+
+    client.did_open(&a, "# Results\n").await;
+    client.did_change(&a, 2, "# Different\n").await;
+    client.wait_for_diagnostic(&b, "#results-1").await;
+    let count = client.publishes_for(&b).await.len();
+    client.did_change(&a, 3, "# Results\n").await;
+    assert!(client.wait_for_publishes(&b, count + 1).await[count].is_empty());
+}
+
+#[tokio::test]
+async fn quarto_nested_partial_is_relinted_when_its_parent_changes_directory_context() {
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::create_dir(temp.path().join("sub")).unwrap();
+    let link = "[Parent](#parent)\n";
+    let root = write_workspace(
+        &temp,
+        &[
+            (".rumdl.toml", ENABLE_MD051),
+            ("sub/parent.qmd", "# Parent\n\n{{< include leaf.qmd >}}\n"),
+            ("sub/leaf.qmd", link),
+            ("leaf.qmd", "# Other\n"),
+        ],
+    );
+    let leaf = root.join("sub/leaf.qmd");
+    let main = root.join("main.qmd");
+    let client = LspTestClient::start(&root.join(".rumdl.toml"));
+    client.initialize(&root, push_capabilities()).await;
+    client.notify("initialized", json!({})).await;
+    client.wait_for_index_ready().await;
+    client.did_open(&leaf, link).await;
+    assert!(client.wait_for_publishes(&leaf, 1).await[0].is_empty());
+
+    // The new main moves the nested include to the other leaf.qmd.
+    let watched = |kind: i32| json!({"changes": [{"uri": Url::from_file_path(&main).unwrap(), "type": kind}]});
+    std::fs::write(&main, "{{< include sub/parent.qmd >}}\n").unwrap();
+    client.notify("workspace/didChangeWatchedFiles", watched(1)).await;
+    client.wait_for_diagnostic(&leaf, "#parent").await;
+    let count = client.publishes_for(&leaf).await.len();
+    std::fs::remove_file(&main).unwrap();
+    client.notify("workspace/didChangeWatchedFiles", watched(3)).await;
+    assert!(client.wait_for_publishes(&leaf, count + 1).await[count].is_empty());
+}
+
+#[tokio::test]
+async fn quarto_project_root_changes_refresh_pull_diagnostics_and_code_actions() {
+    let temp = tempfile::tempdir().unwrap();
+    let text = "[Slides](#slides)\n";
+    let root = write_workspace(
+        &temp,
+        &[
+            (".rumdl.toml", ENABLE_MD051),
+            ("slides.qmd", "# Slides\n\n{{< include /_part.qmd >}}\n"),
+            ("_part.qmd", text),
+        ],
+    );
+    let part = root.join("_part.qmd");
+    let client = LspTestClient::start(&root.join(".rumdl.toml"));
+    client.initialize(&root, pull_capabilities()).await;
+    client.notify("initialized", json!({})).await;
+    client.wait_for_index_ready().await;
+    client.did_open(&part, text).await;
+    client.wait_for_stored_text(text).await;
+    assert_eq!(client.pull_codes(&part).await, ["MD051"]);
+
+    let marker = root.join("_quarto.yml");
+    std::fs::write(&marker, "project:\n  type: default\n").unwrap();
+    client
+        .notify(
+            "workspace/didChangeWatchedFiles",
+            json!({
+                "changes": [
+                    {"uri": Url::from_file_path(&marker).unwrap(), "type": 1},
+                    {"uri": Url::from_file_path(root.join(".rumdl.toml")).unwrap(), "type": 2}
+                ]
+            }),
+        )
+        .await;
+    client.wait_for_refresh_request().await;
+    assert!(client.pull_codes(&part).await.is_empty());
+
+    // The current buffer, not the old position in the workspace, drives both.
+    let moved = "New line\n\n[Slides](#slides)\n";
+    client.did_change(&part, 2, moved).await;
+    client.wait_for_stored_text(moved).await;
+    assert!(client.pull_codes(&part).await.is_empty());
+    let response = client
+        .request(
+            "textDocument/codeAction",
+            json!({
+                "textDocument": {"uri": Url::from_file_path(&part).unwrap()},
+                "range": {"start": {"line": 2, "character": 0}, "end": {"line": 2, "character": 1}},
+                "context": {"diagnostics": [], "only": ["quickfix"]}
+            }),
+        )
+        .await;
+    assert_eq!(response["result"], json!([]), "{response}");
+}
+
 /// MD102 reads the link target from disk, so its warning goes stale when the
 /// target appears or disappears. The watched-file events for the target must
 /// re-lint the open document that links to it.

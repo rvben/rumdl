@@ -11,6 +11,7 @@
 //! The oracle renders the document before and after the fix with pulldown-cmark
 //! and compares the block structure, including thematic breaks and tables.
 
+use super::fix_batch::fix_files;
 use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 use std::fs;
 use std::process::Command;
@@ -136,12 +137,12 @@ const EXTRA_RULES: &[&[&str]] = &[
 fn lazy_indented_lines_keep_their_structure_under_every_rule() {
     let mut failures = Vec::new();
     for extra in EXTRA_RULES {
-        for source in LAZY_ROWS {
-            let fixed = run_fix(source, extra);
-            if structure(source) != structure(&fixed) {
+        let first = fix_files(LAZY_ROWS, extra, None);
+        let second = fix_files(&first, extra, None);
+        for ((source, fixed), again) in LAZY_ROWS.iter().zip(&first).zip(&second) {
+            if structure(source) != structure(fixed) {
                 failures.push(format!("{extra:?} {source:?} -> {fixed:?}"));
             }
-            let again = run_fix(&fixed, extra);
             if again != fixed {
                 failures.push(format!(
                     "{extra:?} not idempotent: {source:?} -> {fixed:?} -> {again:?}"

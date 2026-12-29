@@ -2,6 +2,7 @@
 
 use pulldown_cmark::{Event, Options, Parser};
 use std::fs;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use tempfile::tempdir;
 
@@ -26,21 +27,25 @@ fn structure(content: &str) -> Vec<String> {
     events
 }
 
-fn cli(command: &str, path: &std::path::Path, config: &std::path::Path) -> Output {
+fn cli(command: &str, paths: &[PathBuf], config: &Path) -> Output {
     Command::new(env!("CARGO_BIN_EXE_rumdl"))
         .args(command.split_ascii_whitespace())
         .args(["--no-cache", "--config"])
         .arg(config)
-        .arg(path)
+        .args(paths)
         .output()
         .expect("run rumdl")
 }
 
 fn assert_reflows(content: &str, expected: &str, extra: &str) {
-    assert_with_config(
-        content,
-        expected,
+    assert_link_cases(&[(content, expected)], extra);
+}
+
+fn assert_link_cases(cases: &[(&str, &str)], extra: &str) {
+    assert_cases(
+        cases,
         &format!("reflow-mode = \"sentence-per-line\"\nlink-text-punctuation = \"trailing\"\n{extra}"),
+        0,
     );
 }
 
@@ -49,41 +54,61 @@ fn assert_with_config(content: &str, expected: &str, settings: &str) {
 }
 
 fn assert_at_width(content: &str, expected: &str, settings: &str, width: usize) {
+    assert_cases(&[(content, expected)], settings, width);
+}
+
+fn assert_cases(cases: &[(&str, &str)], settings: &str, width: usize) {
+    assert!(!cases.is_empty());
     let dir = tempdir().unwrap();
-    let path = dir.path().join("doc.md");
+    let paths: Vec<_> = (0..cases.len())
+        .map(|i| dir.path().join(format!("doc{i}.md")))
+        .collect();
     let config = dir.path().join(".rumdl.toml");
-    fs::write(&path, content).unwrap();
     fs::write(
         &config,
         format!("[global]\nenable = [\"MD013\"]\n[MD013]\nline-length = {width}\nreflow = true\n{settings}"),
     )
     .unwrap();
-    let check = cli("check", &path, &config);
-    assert_eq!(
-        check.status.code(),
-        Some(i32::from(content != expected)),
-        "{content:?}: {check:?}"
-    );
-    if content != expected {
-        assert!(
-            String::from_utf8_lossy(&check.stdout).contains("[MD013]"),
+    // Check each file alone so a sibling's diagnostic cannot satisfy the assertion.
+    for (path, &(content, expected)) in paths.iter().zip(cases) {
+        fs::write(path, content).unwrap();
+        let check = cli("check", std::slice::from_ref(path), &config);
+        assert_eq!(
+            check.status.code(),
+            Some(i32::from(content != expected)),
             "{content:?}: {check:?}"
         );
+        if content != expected {
+            assert!(
+                String::from_utf8_lossy(&check.stdout).contains("[MD013]"),
+                "{content:?}: {check:?}"
+            );
+        }
+        assert!(check.stderr.is_empty(), "{content:?}: {check:?}");
     }
-    assert!(check.stderr.is_empty(), "{content:?}: {check:?}");
     for command in ["fmt", "check --fix"] {
-        fs::write(&path, content).unwrap();
-        let output = cli(command, &path, &config);
+        for (path, &(content, _)) in paths.iter().zip(cases) {
+            fs::write(path, content).unwrap();
+        }
+        let output = cli(command, &paths, &config);
         assert!(output.status.success(), "{output:?}");
         assert!(output.stderr.is_empty(), "{output:?}");
-        let formatted = fs::read_to_string(&path).unwrap();
-        assert_eq!(formatted, expected);
-        assert_eq!(structure(content), structure(&formatted), "rendered structure changed");
-        let check = cli("check", &path, &config);
-        assert!(check.status.success(), "{content:?}: {check:?}");
-        let second = cli("fmt", &path, &config);
+        for (path, &(content, expected)) in paths.iter().zip(cases) {
+            let formatted = fs::read_to_string(path).unwrap();
+            assert_eq!(formatted, expected, "{command} {content:?}");
+            assert_eq!(structure(content), structure(&formatted), "rendered structure changed");
+        }
+        let check = cli("check", &paths, &config);
+        assert!(check.status.success(), "{check:?}");
+        let second = cli("fmt", &paths, &config);
         assert!(second.status.success(), "{second:?}");
-        assert_eq!(fs::read_to_string(&path).unwrap(), expected, "fmt is not idempotent");
+        for (path, &(content, expected)) in paths.iter().zip(cases) {
+            assert_eq!(
+                fs::read_to_string(path).unwrap(),
+                expected,
+                "fmt is not idempotent for {content:?}"
+            );
+        }
     }
 }
 
@@ -99,14 +124,14 @@ fn terminal_link_and_image_punctuation_can_end_the_sentence() {
 #[test]
 fn link_labels_need_a_strict_sentence_opener_even_in_relaxed_mode() {
     for extra in ["", "require-sentence-capital = false"] {
-        for content in [
+        let cases = [
             "Visit [Yahoo!](https://yahoo.test) today.\n",
             "See [What's new?](changelog) for details.\n",
             "Read [the docs.](docs) then continue.\n",
             "Read [Done.](docs) `next_part` continues.\n",
-        ] {
-            assert_reflows(content, content, extra);
-        }
+        ]
+        .map(|text| (text, text));
+        assert_link_cases(&cases, extra);
         assert_reflows(
             "Read [Done.](docs) 2. Next item.\n",
             "Read [Done.](docs) 2.\nNext item.\n",
@@ -122,7 +147,7 @@ fn link_labels_need_a_strict_sentence_opener_even_in_relaxed_mode() {
 
 #[test]
 fn only_terminal_visible_literal_punctuation_counts() {
-    for content in [
+    let cases = [
         "Read [docs](https://example.test/v1. \"Title.\") Next part.\n",
         "Read [`foo.`](docs) Next part.\n",
         "Read [Done.<!-- note -->](docs) Next part.\n",
@@ -135,9 +160,9 @@ fn only_terminal_visible_literal_punctuation_counts() {
         "Read [Done.](docs), next part.\n",
         "Read [Done.][missing] Next part.\n",
         "Read [Done.][] Next part.\n",
-    ] {
-        assert_reflows(content, content, "");
-    }
+    ]
+    .map(|text| (text, text));
+    assert_link_cases(&cases, "");
     assert_reflows(
         "See ![Done](image.png). Next sentence.\n",
         "See ![Done](image.png).\nNext sentence.\n",
@@ -152,16 +177,16 @@ fn only_terminal_visible_literal_punctuation_counts() {
 
 #[test]
 fn label_abbreviations_initials_and_numeric_labels_stay_together() {
-    for content in [
+    let cases = [
         "Ask [Dr.](docs) Smith.\n",
         "See [e.g.](docs) Next example.\n",
         "By [J.](docs) Rowling.\n",
         "See [1.](docs) Next item.\n",
         "See [v2.](docs) Next release.\n",
         "See [Acme.](docs) Next release.\n",
-    ] {
-        assert_reflows(content, content, "abbreviations = [\"Acme\"]");
-    }
+    ]
+    .map(|text| (text, text));
+    assert_link_cases(&cases, "abbreviations = [\"Acme\"]");
     assert_reflows(
         "Read [Wait...](docs) Then continue.\n",
         "Read [Wait...](docs)\nThen continue.\n",
@@ -176,7 +201,7 @@ fn label_abbreviations_initials_and_numeric_labels_stay_together() {
 
 #[test]
 fn formatting_nesting_and_external_closers_travel_with_the_whole_link() {
-    for (source, expected) in [
+    let cases = [
         (
             "Read **[Done.](docs)** Next sentence.\n",
             "Read **[Done.](docs)**\nNext sentence.\n",
@@ -209,28 +234,31 @@ fn formatting_nesting_and_external_closers_travel_with_the_whole_link() {
             "Read [Done.](docs)[^note] Next sentence.\n\n[^note]: A note.\n",
             "Read [Done.](docs)[^note]\nNext sentence.\n\n[^note]: A note.\n",
         ),
-    ] {
-        assert_reflows(source, expected, "");
-    }
+    ];
+    assert_link_cases(&cases, "");
 }
 
 #[test]
 fn defined_reference_links_and_images_break_after_the_complete_construct() {
-    for link in [
+    let links = [
         "[Done.][ref]",
         "[Done.][]",
         "[Done.]",
         "![Done.][ref]",
         "![Done.][]",
         "![Done.]",
-    ] {
+    ];
+    let documents = links.map(|link| {
         let definitions = "\n[ref]: https://example.test \"Title.\"\n[Done.]: image.png\n";
-        assert_reflows(
-            &format!("Read {link} Next sentence.\n{definitions}"),
-            &format!("Read {link}\nNext sentence.\n{definitions}"),
-            "",
-        );
-    }
+        (
+            format!("Read {link} Next sentence.\n{definitions}"),
+            format!("Read {link}\nNext sentence.\n{definitions}"),
+        )
+    });
+    let cases = documents
+        .each_ref()
+        .map(|(input, expected)| (input.as_str(), expected.as_str()));
+    assert_link_cases(&cases, "");
 }
 
 #[test]
@@ -264,7 +292,7 @@ fn default_and_explicit_ignore_leave_link_punctuation_opaque() {
 
 #[test]
 fn sentence_modes_and_containers_share_the_same_boundary_policy() {
-    for (source, expected) in [
+    let cases = [
         (
             "Read [Done.](docs) Next sentence.\n",
             "Read [Done.](docs)\nNext sentence.\n",
@@ -277,16 +305,12 @@ fn sentence_modes_and_containers_share_the_same_boundary_policy() {
             "- Read [Done.](docs) Next sentence.\n",
             "- Read [Done.](docs)\n  Next sentence.\n",
         ),
-    ] {
-        for mode in ["sentence-per-line", "semantic-line-breaks", "sentence-pack"] {
-            let settings = format!("reflow-mode = \"{mode}\"\nlink-text-punctuation = \"trailing\"");
-            // With an unlimited budget, sentence-pack retains both sentences on one line.
-            assert_with_config(
-                source,
-                if mode == "sentence-pack" { source } else { expected },
-                &settings,
-            );
-        }
+    ];
+    for mode in ["sentence-per-line", "semantic-line-breaks", "sentence-pack"] {
+        let settings = format!("reflow-mode = \"{mode}\"\nlink-text-punctuation = \"trailing\"");
+        // With an unlimited budget, sentence-pack retains both sentences on one line.
+        let expected = cases.map(|(source, split)| (source, if mode == "sentence-pack" { source } else { split }));
+        assert_cases(&expected, &settings, 0);
     }
     let aside = "Read (see [Done.](docs) Next part) before continuing.\n";
     assert_with_config(

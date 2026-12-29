@@ -1489,6 +1489,9 @@ pub struct LazyContLine {
 /// - May have spaces between characters
 /// - No other characters allowed
 pub fn is_horizontal_rule_line(line: &str) -> bool {
+    if !matches!(line.as_bytes().first(), Some(b'-' | b'*' | b'_' | b' ' | b'\r')) {
+        return false;
+    }
     // CommonMark: HRs can have 0-3 spaces of leading indentation. A tab among the
     // leading whitespace reaches the next multiple of four, so it is four or more.
     let leading = &line[..line.len() - line.trim_start_matches([' ', '\t']).len()];

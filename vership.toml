@@ -7,6 +7,12 @@ unconventional = "exclude"
 [verify]
 tap = "rvben/homebrew-rumdl"
 
+# The fuzz crate has a separate lockfile for its path dependency on rumdl.
+[[version_files]]
+glob = "fuzz/Cargo.lock"
+search = "name = \"rumdl\"\nversion = \"{prev}\""
+replace = "name = \"rumdl\"\nversion = \"{version}\""
+
 [[version_files]]
 glob = "README.md"
 search = "rev: v{prev}"
@@ -16,6 +22,16 @@ replace = "rev: v{version}"
 glob = "README.md"
 search = "mise use rumdl@{prev}"
 replace = "mise use rumdl@{version}"
+
+[[version_files]]
+glob = "README.md"
+search = 'version: "{prev}"'
+replace = 'version: "{version}"'
+
+[[version_files]]
+glob = "README.md"
+search = "ghcr.io/rvben/rumdl:{prev}"
+replace = "ghcr.io/rvben/rumdl:{version}"
 
 [[version_files]]
 glob = "docs/global-settings.md"

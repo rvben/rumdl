@@ -18,9 +18,6 @@ pub(crate) struct HighlightNeighbors {
     pub(crate) references: Vec<String>,
     /// Where each footnote reference on a line recorded as code starts, sorted.
     footnote_references: Vec<usize>,
-    /// The number of each line recorded as code that a footnote definition starts
-    /// on, sorted.
-    footnote_definitions: Vec<usize>,
 }
 
 impl HighlightNeighbors {
@@ -56,12 +53,6 @@ impl HighlightNeighbors {
                     neighbors.references.push(format!("^{}", restore(&range, &id)));
                     neighbors.footnote_references.push(range.start);
                 }
-                Event::Start(Tag::FootnoteDefinition(_)) => {
-                    let line = ctx.line_number_at_offset(range.start);
-                    if ctx.lines[line - 1].in_code_block {
-                        neighbors.footnote_definitions.push(line);
-                    }
-                }
                 _ => {}
             }
         }
@@ -70,10 +61,6 @@ impl HighlightNeighbors {
 
     pub(super) fn has_footnote_reference(&self, start: usize) -> bool {
         self.footnote_references.binary_search(&start).is_ok()
-    }
-
-    pub(super) fn has_footnote_definition(&self, line: usize) -> bool {
-        self.footnote_definitions.binary_search(&line).is_ok()
     }
 }
 

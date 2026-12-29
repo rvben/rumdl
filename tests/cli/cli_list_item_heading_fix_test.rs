@@ -5,6 +5,7 @@
 //! pass `- x\n\n  ## a` becoming `- x\n\n## a`, which has the same headings, items
 //! and code blocks with the heading in another place.
 
+use super::fix_batch::fix_files;
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 use std::fs;
 use std::process::Command;
@@ -72,40 +73,18 @@ fn structure(content: &str) -> Structure {
     }
 }
 
-fn fix_command(extra: &[&str]) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_rumdl"));
-    command.args(["check", "--isolated", "--no-cache", "--fix"]).args(extra);
-    command
-}
-
-/// The document after `rumdl check --fix`, with the given extra arguments.
 fn fix(content: &str, extra: &[&str]) -> String {
-    let dir = tempdir().unwrap();
-    let path = dir.path().join("doc.md");
-    fs::write(&path, content).unwrap();
-    // The exit status reports what is left unfixed, which is not under test.
-    fix_command(extra).arg(&path).output().expect("run rumdl check --fix");
-    fs::read_to_string(&path).unwrap()
+    fix_files(&[content], extra, None).remove(0)
 }
 
-/// Run one rule over all fixtures and read each fixed document in fixture order.
-fn fix_batch(contents: &[&str], rule: &str) -> Vec<String> {
-    let dir = tempdir().unwrap();
-    let names: Vec<_> = (0..contents.len()).map(|index| format!("doc-{index}.md")).collect();
-    for (name, content) in names.iter().zip(contents) {
-        fs::write(dir.path().join(name), content).unwrap();
+fn assert_stable(contents: &[&str]) {
+    for extra in [&[][..], STRICT] {
+        let once = fix_files(contents, extra, None);
+        let twice = fix_files(&once, extra, None);
+        for ((content, first), second) in contents.iter().zip(once).zip(twice) {
+            assert_eq!(first, second, "{content:?} with {extra:?}");
+        }
     }
-    let output = fix_command(&["--enable", rule])
-        .current_dir(dir.path())
-        .args(&names)
-        .output()
-        .expect("run rumdl check --fix on the fixture batch");
-    // Diagnostics can remain after fixes. Any other exit status is a CLI failure.
-    assert!(matches!(output.status.code(), Some(0 | 1)), "{rule}: {output:?}");
-    names
-        .iter()
-        .map(|name| fs::read_to_string(dir.path().join(name)).unwrap())
-        .collect()
 }
 
 const STRICT: &[&str] = &["--enable", "MD022,MD023"];
@@ -172,31 +151,25 @@ const CORPUS: &[&str] = &[
 
 #[test]
 fn no_default_fix_moves_a_heading_out_of_its_container() {
-    for content in CORPUS {
+    for (content, fixed) in CORPUS.iter().zip(fix_files(CORPUS, &[], None)) {
         let before = structure(content);
-        let after = structure(&fix(content, &[]));
+        let after = structure(&fixed);
         assert_eq!(before.shape(), after.shape(), "{content:?}");
     }
 }
 
 #[test]
 fn the_heading_rules_alone_keep_every_heading_where_it_is() {
-    for content in CORPUS {
+    for (content, fixed) in CORPUS.iter().zip(fix_files(CORPUS, STRICT, None)) {
         let before = structure(content);
-        let after = structure(&fix(content, STRICT));
+        let after = structure(&fixed);
         assert_eq!(before, after, "{content:?}");
     }
 }
 
 #[test]
 fn fixing_twice_changes_nothing_more() {
-    for content in CORPUS {
-        for extra in [&[][..], STRICT] {
-            let once = fix(content, extra);
-            let twice = fix(&once, extra);
-            assert_eq!(once, twice, "{content:?} with {extra:?}");
-        }
-    }
+    assert_stable(CORPUS);
 }
 
 /// Exact results for the shapes that corrupted a heading: the container's indent
@@ -266,23 +239,6 @@ fn the_oracle_detects_a_heading_leaving_its_item() {
     );
 }
 
-/// The document after `rumdl check --fix` with a config file, so a rule can be
-/// set to a given style.
-fn fix_with_config(content: &str, config: &str) -> String {
-    let dir = tempdir().unwrap();
-    let path = dir.path().join("doc.md");
-    let config_path = dir.path().join("rumdl.toml");
-    fs::write(&path, content).unwrap();
-    fs::write(&config_path, config).unwrap();
-    Command::new(env!("CARGO_BIN_EXE_rumdl"))
-        .args(["check", "--no-cache", "--fix", "--config"])
-        .arg(&config_path)
-        .arg(&path)
-        .output()
-        .expect("run rumdl check --fix");
-    fs::read_to_string(&path).unwrap()
-}
-
 /// Headings whose first line carries the list marker, in every container shape
 /// the parser accepts them in, beside controls that are no headings.
 const MARKER_LINE_CORPUS: &[&str] = &[
@@ -348,13 +304,15 @@ const MARKER_LINE_CORPUS: &[&str] = &[
 
 #[test]
 fn no_default_fix_corrupts_a_heading_on_a_marker_line() {
-    for content in MARKER_LINE_CORPUS {
-        // MD069 flattens the second marker of `- - a` whatever follows it.
-        if content.contains("- - ") {
-            continue;
-        }
+    // MD069 flattens the second marker of `- - a` whatever follows it.
+    let inputs: Vec<_> = MARKER_LINE_CORPUS
+        .iter()
+        .copied()
+        .filter(|s| !s.contains("- - "))
+        .collect();
+    for (content, fixed) in inputs.iter().zip(fix_files(&inputs, &[], None)) {
         let before = structure(content);
-        let after = structure(&fix(content, &[]));
+        let after = structure(&fixed);
         assert_eq!(before.shape(), after.shape(), "{content:?}");
     }
 }
@@ -367,7 +325,7 @@ fn each_heading_rule_alone_keeps_a_marker_line_heading_in_its_item() {
         "MD001", "MD003", "MD018", "MD019", "MD020", "MD021", "MD022", "MD023", "MD024", "MD025", "MD026", "MD036",
         "MD041", "MD043", "MD063", "MD065", "MD066", "MD069", "MD077",
     ] {
-        let fixed = fix_batch(MARKER_LINE_CORPUS, rule);
+        let fixed = fix_files(MARKER_LINE_CORPUS, &["--enable", rule], None);
         for (content, fixed) in MARKER_LINE_CORPUS.iter().zip(fixed) {
             let before = structure(content);
             let after = structure(&fixed);
@@ -391,24 +349,19 @@ fn each_heading_rule_alone_keeps_a_marker_line_heading_in_its_item() {
 fn md003_styles_keep_a_marker_line_heading_in_its_item() {
     for style in ["atx", "atx_closed", "setext", "setext_with_atx", "consistent"] {
         let config = format!("[global]\nenable = [\"MD003\"]\n\n[MD003]\nstyle = \"{style}\"\n");
-        for content in MARKER_LINE_CORPUS {
+        let once = fix_files(MARKER_LINE_CORPUS, &[], Some(&config));
+        let twice = fix_files(&once, &[], Some(&config));
+        for ((content, fixed), second) in MARKER_LINE_CORPUS.iter().zip(once).zip(twice) {
             let before = structure(content);
-            let fixed = fix_with_config(content, &config);
             assert_eq!(before, structure(&fixed), "{style} {content:?} -> {fixed:?}");
-            assert_eq!(fixed, fix_with_config(&fixed, &config), "{style} {content:?}");
+            assert_eq!(fixed, second, "{style} {content:?}");
         }
     }
 }
 
 #[test]
 fn fixing_a_marker_line_heading_twice_changes_nothing_more() {
-    for content in MARKER_LINE_CORPUS {
-        for extra in [&[][..], STRICT] {
-            let once = fix(content, extra);
-            let twice = fix(&once, extra);
-            assert_eq!(once, twice, "{content:?} with {extra:?}");
-        }
-    }
+    assert_stable(MARKER_LINE_CORPUS);
 }
 
 /// Exact results: the marker stays in front of whatever the rule writes.
@@ -451,7 +404,11 @@ fn marker_line_headings_are_rewritten_behind_their_marker() {
         ),
     ] {
         let config = config(rule, body);
-        assert_eq!(fix_with_config(content, &config), expected, "{rule} {content:?}");
+        assert_eq!(
+            fix_files(&[content], &[], Some(&config)).remove(0),
+            expected,
+            "{rule} {content:?}"
+        );
     }
 }
 

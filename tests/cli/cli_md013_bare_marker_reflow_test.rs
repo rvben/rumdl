@@ -12,6 +12,7 @@
 //! pass a paragraph that left its item for the top level.
 
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+use rumdl_lib::exit_codes::{SUCCESS, VIOLATIONS_FOUND};
 use std::fs;
 use std::process::Command;
 use tempfile::tempdir;
@@ -84,32 +85,41 @@ fn tree(content: &str) -> String {
     out.join(" ")
 }
 
-/// The documents after `rumdl check --fix` with MD013 reflow at width 40, one
-/// binary run for the whole batch. The exit status reports what is left unfixed,
-/// which is not under test.
-fn fix_all(documents: &[String], extra: &[&str]) -> Vec<String> {
+/// Keep the same files on disk across passes so a second fix reads the
+/// first fix's output directly. Each pass captures every document in order.
+fn fix_all<const PASSES: usize>(documents: &[impl AsRef<str>]) -> [Vec<String>; PASSES] {
     let dir = tempdir().unwrap();
     let config = dir.path().join("rumdl.toml");
     fs::write(&config, CONFIG).unwrap();
     let docs = dir.path().join("docs");
     fs::create_dir(&docs).unwrap();
-    for (n, content) in documents.iter().enumerate() {
-        fs::write(docs.join(format!("d{n}.md")), content).unwrap();
-    }
-    Command::new(env!("CARGO_BIN_EXE_rumdl"))
-        .args(["check", "--no-cache", "--fix", "--enable", "MD013", "--config"])
-        .arg(&config)
-        .args(extra)
-        .arg(&docs)
-        .output()
-        .expect("run rumdl check --fix");
-    (0..documents.len())
-        .map(|n| fs::read_to_string(docs.join(format!("d{n}.md"))).unwrap())
-        .collect()
+    let paths: Vec<_> = documents
+        .iter()
+        .enumerate()
+        .map(|(n, content)| {
+            let path = docs.join(format!("d{n}.md"));
+            fs::write(&path, content.as_ref()).unwrap();
+            path
+        })
+        .collect();
+    std::array::from_fn(|_| {
+        let output = Command::new(env!("CARGO_BIN_EXE_rumdl"))
+            .args(["check", "--no-cache", "--fix", "--enable", "MD013", "--config"])
+            .arg(&config)
+            .arg(&docs)
+            .output()
+            .expect("run rumdl check --fix");
+        assert!(
+            matches!(output.status.code(), Some(SUCCESS | VIOLATIONS_FOUND)),
+            "{output:?}"
+        );
+        paths.iter().map(|path| fs::read_to_string(path).unwrap()).collect()
+    })
 }
 
 fn fix(content: &str) -> String {
-    fix_all(&[content.to_string()], &[]).remove(0)
+    let [mut fixed] = fix_all(&[content]);
+    fixed.remove(0)
 }
 
 const LONG: &str = "This is not in the list at all. It is a long sentence that wraps around twice.";
@@ -163,7 +173,7 @@ fn corpus() -> Vec<String> {
 #[test]
 fn reflow_keeps_every_block_in_the_container_it_was_written_in() {
     let docs = corpus();
-    let fixed = fix_all(&docs, &[]);
+    let [fixed] = fix_all(&docs);
     let mut failures = Vec::new();
     for (before, after) in docs.iter().zip(&fixed) {
         if tree(before) != tree(after) {
@@ -186,8 +196,7 @@ fn reflow_keeps_every_block_in_the_container_it_was_written_in() {
 #[test]
 fn fixing_twice_changes_nothing_more() {
     let docs = corpus();
-    let once = fix_all(&docs, &[]);
-    let twice = fix_all(&once, &[]);
+    let [once, twice] = fix_all(&docs);
     let unstable: Vec<String> = once
         .iter()
         .zip(&twice)

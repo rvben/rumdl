@@ -10,6 +10,7 @@ mod completion;
 pub mod config_info;
 mod config_problems;
 mod configuration;
+mod editor_settings;
 pub mod index_worker;
 mod line_endings;
 mod linting;
@@ -24,7 +25,11 @@ pub use server::RumdlLanguageServer;
 pub use types::{RumdlLspConfig, warning_to_code_actions, warning_to_diagnostic};
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use tokio::net::TcpListener;
+use tokio::sync::Notify;
+use tower::ServiceExt;
+use tower_lsp::jsonrpc::Request;
 use tower_lsp::{ClientSocket, LspService, Server};
 
 /// What a fallible language-server operation returns.
@@ -160,7 +165,20 @@ pub async fn start_server(config_path: Option<&str>, no_config: bool) -> Result<
 
     log::info!("Starting rumdl Language Server Protocol server");
 
-    Server::new(stdin, stdout, socket).serve(service).await;
+    // tower-lsp 0.20 handles `exit` but keeps reading until EOF. Some editors
+    // wait for the process to exit before closing stdin.
+    let exit = Arc::new(Notify::new());
+    let signal = exit.clone();
+    let service = service.map_request(move |request: Request| {
+        if request.method() == "exit" && request.id().is_none() {
+            signal.notify_one();
+        }
+        request
+    });
+    tokio::select! {
+        () = Server::new(stdin, stdout, socket).serve(service) => {}
+        () = exit.notified() => {}
+    }
 
     Ok(())
 }

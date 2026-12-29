@@ -1,4 +1,5 @@
 use super::*;
+use crate::config::is_valid_rule_name;
 use crate::lsp::types::{warning_to_code_actions, warning_to_diagnostic};
 use crate::rule::LintWarning;
 use indoc::indoc;
@@ -2365,13 +2366,6 @@ async fn test_issue_182_capability_detection_no_text_document() {
 }
 
 #[test]
-fn test_resource_limit_constants() {
-    // Verify resource limit constants have expected values
-    assert_eq!(MAX_RULE_LIST_SIZE, 100);
-    assert_eq!(MAX_LINE_LENGTH, 10_000);
-}
-
-#[test]
 fn test_is_valid_rule_name_edge_cases() {
     // Test malformed MDxxx patterns - not in alias map
     assert!(!is_valid_rule_name("MD/01")); // invalid character
@@ -2523,6 +2517,20 @@ fn test_lsp_toml_config_parity_generic() {
                 .collect(),
             },
         ),
+        // The keys inside an option can be names that the user chose
+        (
+            "table value",
+            serde_json::json!({"preferredAliases": {"JavaScript": "js", "Vim Script": null}}),
+            RuleConfig {
+                severity: None,
+                values: [(
+                    "preferred_aliases".to_string(),
+                    toml::Value::Table([("JavaScript".to_string(), "js".into())].into_iter().collect()),
+                )]
+                .into_iter()
+                .collect(),
+            },
+        ),
     ];
 
     for (description, lsp_json, expected_toml_config) in test_configs {
@@ -2549,6 +2557,46 @@ fn test_lsp_toml_config_parity_generic() {
     }
 }
 
+/// The side that `configurationPreference` names wins where both sides set a value.
+#[test]
+fn the_preferred_side_sets_the_line_length_and_the_severity() {
+    use crate::lsp::types::ConfigurationPreference::{EditorFirst, FilesystemFirst};
+    use crate::rule::Severity;
+
+    let of_the_config = |line_length, severity| {
+        let mut config = crate::config::Config::default();
+        config.global.line_length = crate::types::LineLength::new(line_length);
+        let rule = crate::config::RuleConfig {
+            severity,
+            ..Default::default()
+        };
+        config.rules.insert("MD013".to_string(), rule);
+        config
+    };
+    let error = Some(Severity::Error);
+    let info = Some(Severity::Info);
+    let unset = crate::config::Config::default().global.line_length.get();
+    // (preference, what the config sets, what holds)
+    let rows = [
+        (EditorFirst, (100, error), (90, info)),
+        (FilesystemFirst, (100, error), (100, error)),
+        (EditorFirst, (unset, None), (90, info)),
+        (FilesystemFirst, (unset, None), (90, info)),
+    ];
+    for (preference, (line_length, severity), expected) in rows {
+        let settings = serde_json::json!({"lineLength": 90, "MD013": {"severity": "info"}});
+        let editor = RumdlLspConfig {
+            configuration_preference: preference,
+            settings: Some(serde_json::from_value(settings).unwrap()),
+            ..Default::default()
+        };
+        let config = of_the_config(line_length, severity);
+        let config = crate::lsp::configuration::merge_lsp_settings(config, &editor, false);
+        let merged = (config.global.line_length.get(), config.rules["MD013"].severity);
+        assert_eq!(merged, expected, "{preference:?}, {line_length}, {severity:?}");
+    }
+}
+
 /// Under `filesystemFirst`, the config keeps the severity and the options it has.
 #[test]
 fn test_lsp_config_if_absent_preserves_existing() {
@@ -2572,8 +2620,12 @@ fn test_lsp_config_if_absent_preserves_existing() {
         "severity": "info",
         "lineLength": 120
     }});
-    let settings = serde_json::from_value(settings).unwrap();
-    crate::lsp::configuration::apply_lsp_settings_if_absent(&mut config, &settings);
+    let editor = RumdlLspConfig {
+        configuration_preference: crate::lsp::types::ConfigurationPreference::FilesystemFirst,
+        settings: Some(serde_json::from_value(settings).unwrap()),
+        ..Default::default()
+    };
+    let config = crate::lsp::configuration::merge_lsp_settings(config, &editor, false);
 
     let rule = config.rules.get("MD013").expect("Rule should exist");
 
@@ -5075,6 +5127,13 @@ async fn a_setting_that_cannot_be_used_for_a_document_is_reported() {
     let usable = serde_json::json!({"MD013": {"lineLength": 120}});
     let fatal = serde_json::json!({"MD035": {"severity": "fatal"}});
     let unset = serde_json::json!({"MD035": {"severity": null}});
+    let misspelled = serde_json::json!({"line-length": {"lineLenght": 120, "tables": false, "asdfqwer": null}});
+    let nested = |keys: serde_json::Value| serde_json::json!({"MD102": {"boundaries": [keys]}});
+    let known_key = nested(serde_json::json!({"source": ["a/**"], "deny": ["b/**"], "reason": "x", "Reason": null}));
+    let unknown_key = nested(serde_json::json!({"source": ["a/**"], "deny": ["b/**"], "Reason": "x"}));
+    let capitalized =
+        serde_json::json!({"MD102": {"Boundaries": [{"source": ["a/**"], "deny": ["b/**"], "Reason": "x"}]}});
+    let mixed = serde_json::json!({"MD013": {"heading-line_length": 120, "code-block_line_length": 100}});
     let indent = |indent: i64| serde_json::json!({"MD007": {"indent": indent}});
     let aligned = serde_json::json!({"MD007": {"style": "text-aligned"}});
     let disabled = serde_json::json!({"disable": ["MD007"]});
@@ -5105,6 +5164,30 @@ async fn a_setting_that_cannot_be_used_for_a_document_is_reported() {
             &["Invalid severity \"fatal\" for rule MD035", "error, warning, info"],
         ),
         ("", 4, EditorFirst, &unset, none),
+        (
+            "",
+            4,
+            EditorFirst,
+            &misspelled,
+            &["Unknown option for rule MD013: lineLenght (did you mean: line_length?)"],
+        ),
+        ("", 4, EditorFirst, &mixed, none),
+        // The tables in an option are read as a config file has them.
+        ("", 4, EditorFirst, &known_key, none),
+        (
+            "",
+            4,
+            EditorFirst,
+            &unknown_key,
+            &["Unknown option for rule MD102: boundaries.Reason (did you mean: reason?)"],
+        ),
+        (
+            "",
+            4,
+            EditorFirst,
+            &capitalized,
+            &["Unknown option for rule MD102: boundaries.Reason (did you mean: reason?)"],
+        ),
         // The same problem in both places is one problem.
         (bad_project, 4, EditorFirst, &nothing, unusable),
         (bad_project, 4, EditorFirst, &dash, unusable),
@@ -6352,6 +6435,79 @@ async fn test_goto_definition_cursor_on_link_text() {
     // After the closing `)` the cursor is no longer on the link.
     let position = Position { line: 2, character: 17 };
     assert!(server.handle_goto_definition(&current_uri, position).await.is_none());
+}
+
+#[tokio::test]
+async fn navigation_skips_literal_links_and_references() {
+    let server = create_test_server();
+    let dir = test_temp_path("rumdl-nav-literals/docs");
+    let uri = Url::from_file_path(dir.join("index.md")).unwrap();
+    let target = Url::from_file_path(dir.join("file.md")).unwrap();
+    let text = concat!(
+        "---\ntitle: [text](file.md)\n---\n\n",
+        "```md\n[text](file.md)\n```\n\n",
+        "    [text](file.md)\n\n",
+        "<!-- [text][g] -->\n\n",
+        "`[text`](file.md)\n\n",
+        "[text][g]\n\n[g]: file.md\n",
+    );
+    for (url, content) in [(uri.clone(), text), (target.clone(), "# Heading\n")] {
+        server.documents.write().await.insert(
+            url,
+            DocumentEntry {
+                content: content.to_owned(),
+                version: Some(1),
+                from_disk: false,
+            },
+        );
+    }
+
+    for (line, character) in [(1, 10), (5, 2), (5, 9), (8, 6), (10, 7), (12, 3)] {
+        let pos = Position::new(line, character);
+        assert!(server.handle_goto_definition(&uri, pos).await.is_none(), "{pos:?}");
+        assert!(server.handle_hover(&uri, pos).await.is_none(), "{pos:?}");
+    }
+    for line in [14, 16] {
+        let pos = Position::new(line, 2);
+        let Some(GotoDefinitionResponse::Scalar(location)) = server.handle_goto_definition(&uri, pos).await else {
+            panic!("No definition at {pos:?}");
+        };
+        assert_eq!(location.uri, target);
+        assert!(server.handle_hover(&uri, pos).await.is_some());
+    }
+}
+
+#[tokio::test]
+async fn navigation_uses_the_rendered_destination_across_lines() {
+    let server = create_test_server();
+    let dir = test_temp_path("rumdl-nav-multiline/docs");
+    let uri = Url::from_file_path(dir.join("index.md")).unwrap();
+    let target = Url::from_file_path(dir.join("file.md")).unwrap();
+    let text = concat!(
+        "\u{feff}🎉 [first\r\nsecond](<file.md> \"a ) title\")\r\n\r\n",
+        "[`a]b`](file&#46;md)\r\n\r\n",
+        "[title](file.md \"open (\")\r\n",
+    );
+    for (url, content) in [(uri.clone(), text), (target.clone(), "# Heading\n")] {
+        server.documents.write().await.insert(
+            url,
+            DocumentEntry {
+                content: content.to_owned(),
+                version: Some(1),
+                from_disk: false,
+            },
+        );
+    }
+
+    for (line, character) in [(0, 4), (0, 9), (1, 3), (1, 13), (3, 2), (3, 10), (5, 2)] {
+        let pos = Position::new(line, character);
+        let Some(GotoDefinitionResponse::Scalar(location)) = server.handle_goto_definition(&uri, pos).await else {
+            panic!("No definition at {pos:?}");
+        };
+        assert_eq!(location.uri, target, "{pos:?}");
+        assert!(server.handle_hover(&uri, pos).await.is_some(), "{pos:?}");
+    }
+    assert!(server.handle_goto_definition(&uri, Position::new(0, 3)).await.is_none());
 }
 
 #[tokio::test]
@@ -11950,59 +12106,6 @@ async fn test_did_change_configuration_partial_payload_does_not_clobber_other_fl
 }
 
 #[test]
-fn test_merge_lsp_config_overlays_only_present_keys() {
-    // A partial payload changes only its keys; every omitted field keeps its
-    // current value (not its default).
-    let current = RumdlLspConfig {
-        enable_link_navigation: false,
-        config_path: Some("/explicit.toml".to_string()),
-        ..RumdlLspConfig::default()
-    };
-    let merged = merge_lsp_config(&current, &serde_json::json!({ "enableSymbols": false }))
-        .expect("merge of a valid object payload must succeed");
-
-    assert!(!merged.enable_symbols, "the present key is applied");
-    assert!(
-        !merged.enable_link_navigation,
-        "an omitted bool keeps its current (non-default) value"
-    );
-    assert_eq!(
-        merged.config_path.as_deref(),
-        Some("/explicit.toml"),
-        "an omitted configPath is preserved, not reset"
-    );
-}
-
-#[test]
-fn test_merge_lsp_config_full_snapshot_applies_every_key() {
-    // A full snapshot overlays every field, so it fully applies.
-    let current = RumdlLspConfig {
-        enable_symbols: false,
-        enable_linting: false,
-        ..RumdlLspConfig::default()
-    };
-    let merged = merge_lsp_config(
-        &current,
-        &serde_json::json!({ "enableLinting": true, "enableSymbols": true, "enableLinkNavigation": false }),
-    )
-    .unwrap();
-
-    assert!(merged.enable_linting);
-    assert!(merged.enable_symbols);
-    assert!(!merged.enable_link_navigation);
-}
-
-#[test]
-fn test_merge_lsp_config_non_object_payload_returns_none() {
-    // The defensive path: a non-object payload yields None so the caller leaves the
-    // config unchanged rather than clobbering it.
-    let current = RumdlLspConfig::default();
-    assert!(merge_lsp_config(&current, &serde_json::json!("not an object")).is_none());
-    assert!(merge_lsp_config(&current, &serde_json::json!(42)).is_none());
-    assert!(merge_lsp_config(&current, &serde_json::Value::Null).is_none());
-}
-
-#[test]
 fn test_symbols_config_serde_roundtrip() {
     // Verify `enableSymbols: false` round-trips correctly through serde
     let json = r#"{"enableSymbols": false}"#;
@@ -13045,7 +13148,7 @@ line_length = 40
 /// The fix establishes an invariant — every `Config` returned from a
 /// mutation boundary has canonical rule IDs in its rule lists — enforced
 /// by `Config::canonicalize_rule_lists` in `From<SourcedConfig> for Config`,
-/// LSP `apply_lsp_settings_*`, and WASM `to_config_with_warnings`.
+/// LSP `merge_lsp_settings`, and WASM `to_config_with_warnings`.
 ///
 /// This test asserts both halves of the parity contract:
 /// 1. `MD033` is filtered out of the LSP's enabled rule set.
@@ -18349,9 +18452,9 @@ async fn test_editor_only_keeps_a_given_config() {
                 crate::config::MarkdownFlavor::MkDocs,
                 "{case}"
             );
-            if settings.is_some() {
-                assert!(effective.global.disable.contains(&"MD041".to_string()), "{case}");
-            }
+            let rules = crate::rules::enabled_rules(&effective, &effective.global);
+            let runs = rules.iter().any(|rule| rule.name() == "MD041");
+            assert_eq!(runs, settings.is_none(), "{case}");
         }
     }
 }

@@ -99,6 +99,7 @@ percent-encoding = "2.3"
 pep440_rs = { version = "0.7.3", default-features = false }
 
 # LSP dependencies (native only)
+tower = { version = "0.4", default-features = false, features = ["util"], optional = true }
 tower-lsp = { version = "0.20", optional = true }
 # LSP needs async file/stdio/TCP I/O, tasks, synchronization, timers and macros.
 # Keep the existing parking_lot runtime locks; process and signal support are
@@ -137,6 +138,7 @@ default = ["parallel", "native"]
 parallel = ["rayon"]
 profiling = []
 native = [
+    "dep:tower",
     "tower-lsp",
     "tokio",
     "env_logger",

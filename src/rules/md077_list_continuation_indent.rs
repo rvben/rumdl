@@ -159,7 +159,7 @@ impl MD077ListContinuationIndent {
     /// Whether `text` holds nothing but spaces and tabs, the only whitespace
     /// CommonMark's block structure counts as blank.
     fn is_cm_blank(text: &str) -> bool {
-        text.trim_matches([' ', '\t']).is_empty()
+        text.bytes().all(|byte| matches!(byte, b' ' | b'\t'))
     }
 
     /// Check if a trimmed line is a block-level construct (not list continuation).
@@ -190,10 +190,23 @@ impl MD077ListContinuationIndent {
         (ch == b'`' || ch == b'~') && bytes[1] == ch && bytes[2] == ch
     }
 
-    /// Whether a line is the delimiter of a fenced code block. Inside an
-    /// indented code block, fence-like text is code content.
+    /// Whether a line is the delimiter of a fenced code block: its opener or
+    /// its closer. Fence-like text inside a block is code content.
     fn is_fence_delimiter(ctx: &NativeListSource<'_, '_>, info: &LineInfo, trimmed: &str) -> bool {
-        Self::is_code_fence(trimmed) && ctx.fenced_block_overlaps_line(info)
+        if !Self::is_code_fence(trimmed) || !ctx.fenced_block_overlaps_line(info) {
+            return false;
+        }
+        if ctx.fenced_block_opened_on_line(info).is_some() {
+            return true;
+        }
+        // A closer is the last line of its block and repeats the opening run.
+        // An unclosed block can end on fence-like text that does not.
+        let after = ctx.code_block_details.partition_point(|b| b.start < info.byte_offset);
+        ctx.code_block_details[..after].last().is_some_and(|block| {
+            let opener = &ctx.content[block.start..];
+            let run = opener.bytes().take_while(|&b| Some(b) == opener.bytes().next()).count();
+            block.end <= info.byte_offset + info.byte_len + 1 && trimmed.starts_with(&opener[..run])
+        })
     }
 
     /// Column of the `>` that opens a blockquote deeper than `depth`, if the
@@ -6277,5 +6290,21 @@ mod tests {
         }
         // Both answers occur, so a rule that stayed silent would not pass.
         assert!((1..documents.len()).contains(&flagged), "{flagged}");
+    }
+
+    #[test]
+    fn fence_like_text_inside_an_unclosed_block_is_not_duplicated() {
+        for (content, fixed) in [
+            (
+                "10. ten\n\n   ```\n   ~~~\nhello\n",
+                "10. ten\n\n    ```\n    ~~~\n    hello\n",
+            ),
+            (
+                "10. ten\n\n   ````\n   ```\nhello\n",
+                "10. ten\n\n    ````\n    ```\n    hello\n",
+            ),
+        ] {
+            assert_eq!(fix(content), fixed, "{content:?}");
+        }
     }
 }

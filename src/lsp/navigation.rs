@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 
 use tower_lsp::lsp_types::*;
 
-use super::position::{byte_to_utf16_offset, char_column_to_utf16, utf16_to_byte_offset};
+use super::position::{byte_to_utf16_offset, char_column_to_utf16, lsp_position_to_byte_offset};
 use super::server::RumdlLanguageServer;
 use crate::config::MarkdownFlavor;
 use crate::utils::anchor_styles::AnchorStyle;
@@ -51,23 +51,6 @@ impl FullLinkTarget {
     }
 }
 
-/// Strip a CommonMark link title from a link target.
-///
-/// Link titles start after an ASCII space or tab followed by `"`, `'`, or `(`.
-/// E.g., `guide.md "My Title"` -> `guide.md`
-fn strip_link_title(target: &str) -> &str {
-    for (i, c) in target.char_indices() {
-        if !matches!(c, ' ' | '\t') {
-            continue;
-        }
-        let after = &target[i + 1..];
-        if after.starts_with('"') || after.starts_with('\'') || after.starts_with('(') {
-            return target[..i].trim_end_matches([' ', '\t']);
-        }
-    }
-    target
-}
-
 /// Check whether a link target is an external URL (has a protocol or `www.` prefix).
 ///
 /// External URLs like `https://example.com` or `mailto:user@host` have no
@@ -88,139 +71,102 @@ fn root_relative_link_resolves(content_roots: &[PathBuf], link_target: &str, tar
         .any(|root| normalize_relative_path(&root.join(link_target)) == *target)
 }
 
-/// Find the position of the closing `)` that balances with the opening `(`.
-///
-/// CommonMark allows balanced parentheses in link destinations, e.g.
-/// `[text](file(1).md)`. This helper tracks nesting depth to find the
-/// correct closing paren.
-fn find_balanced_close_paren(s: &str) -> Option<usize> {
-    let mut depth: usize = 0;
-    for (i, ch) in s.char_indices() {
-        match ch {
-            '(' => depth += 1,
-            ')' => {
-                if depth == 0 {
-                    return Some(i);
+/// A link's source range covers its label, destination and title. The parser
+/// also resolves escaped characters, nested brackets and reference labels.
+fn detect_link_target(text: &str, position: Position, flavor: MarkdownFlavor) -> Option<FullLinkTarget> {
+    use pulldown_cmark::LinkType;
+
+    if !text.contains('[') {
+        return None;
+    }
+    let source = crate::utils::bom::strip_bom(text);
+    let cursor = lsp_position_to_byte_offset(text, position).checked_sub(text.len() - source.len())?;
+    // A link may wrap across lines, but cannot start in a previous paragraph.
+    // Check through the cursor's line for a definition with leading indentation.
+    let rest = &source[cursor..];
+    let end = cursor + rest.find(['\r', '\n']).unwrap_or(rest.len());
+    if !source[..end].rsplit("\n\n").next()?.contains('[') {
+        return None;
+    }
+    let ctx = crate::lint_context::LintContext::new(source, flavor, None);
+    let line = position.line as usize + 1;
+    if ctx.line_info(line)?.content(source).contains("]:")
+        && let Some(definition) = ctx
+            .body_reference_definitions()
+            .find(|def| ctx.line_number_at_offset(def.start) == line)
+    {
+        return Some(FullLinkTarget::from_destination(definition.url));
+    }
+
+    let links = ctx.links_starting_before_or_at(cursor).iter().map(|link| {
+        (
+            link.line,
+            link.byte_offset,
+            link.byte_end,
+            link.byte_offset + 1 + link.text.len(),
+            link.link_type,
+            link.url.as_ref(),
+            link.reference_id.as_deref(),
+        )
+    });
+    // The exclamation mark of a linked image belongs to the enclosing link.
+    let images = ctx
+        .images()
+        .iter()
+        .take_while(|image| image.byte_offset < cursor)
+        .map(|image| {
+            (
+                image.line,
+                image.byte_offset,
+                image.byte_end,
+                image.byte_offset + 2 + image.alt_text.len(),
+                image.link_type,
+                image.url.as_ref(),
+                image.reference_id.as_deref(),
+            )
+        });
+
+    // The innermost rendered label wins. A destination or title belongs
+    // to the inline link, even when it contains reference-shaped text.
+    links
+        .chain(images)
+        .filter_map(|(line, start, end, label_end, kind, url, label)| {
+            if cursor >= end || !ctx.is_body_markdown(line, start) {
+                return None;
+            }
+            let target = match kind {
+                LinkType::Inline => url,
+                LinkType::Reference | LinkType::Collapsed | LinkType::Shortcut => {
+                    // The inline parser may have seen a definition inside a
+                    // comment. Only a visible definition supplies a target.
+                    let definition = ctx.reference_definition(label?)?;
+                    if !ctx.is_body_markdown(definition.line, definition.byte_offset) {
+                        return None;
+                    }
+                    &definition.destination
                 }
-                depth -= 1;
-            }
-            _ => {}
-        }
-    }
-    None
-}
-
-/// Detect the full link target when the cursor is anywhere inside `](...)`.
-///
-/// Scans backward from the cursor to find `](` and forward to find the closing
-/// `)`, then extracts the complete file path and optional anchor.
-fn detect_full_link_target(text: &str, position: Position) -> Option<FullLinkTarget> {
-    let line_num = position.line as usize;
-    let utf16_cursor = position.character as usize;
-
-    let lines: Vec<&str> = text.lines().collect();
-    if line_num >= lines.len() {
-        return None;
-    }
-    let line = lines[line_num];
-
-    // Convert UTF-16 cursor to byte offset
-    let byte_cursor = utf16_to_byte_offset(line, utf16_cursor)?;
-
-    let before_cursor = &line[..byte_cursor];
-
-    // Find the last `](` before the cursor
-    let link_open = before_cursor.rfind("](")?;
-    let content_start = link_open + 2;
-
-    // Find the balanced closing `)` after the content start
-    let after_open = &line[content_start..];
-    let close_paren = find_balanced_close_paren(after_open)?;
-
-    let raw_content = &after_open[..close_paren];
-
-    // Verify the cursor is within the link target (between `](` and `)`)
-    let content_end = content_start + close_paren;
-    if byte_cursor < content_start || byte_cursor > content_end {
-        return None;
-    }
-
-    // Heuristic: odd number of backticks before `](` suggests code span
-    let backtick_count = before_cursor[..link_open].chars().filter(|&c| c == '`').count();
-    if backtick_count % 2 != 0 {
-        return None;
-    }
-
-    // Strip angle brackets: [text](<path.md>) -> path.md
-    let content = raw_content.trim();
-    let content = if content.starts_with('<') && content.ends_with('>') {
-        &content[1..content.len() - 1]
-    } else {
-        content
-    };
-
-    // Strip link title: guide.md "Title" -> guide.md
-    let content = strip_link_title(content);
-
-    // Split on first `#` to separate file path from anchor
-    if let Some(hash_pos) = content.find('#') {
-        Some(FullLinkTarget {
-            file_path: content[..hash_pos].to_string(),
-            anchor: content[hash_pos + 1..].to_string(),
+                _ => return None,
+            };
+            let in_target = kind == LinkType::Inline && cursor > label_end;
+            Some((in_target, start, end, kind, target))
         })
-    } else {
-        Some(FullLinkTarget {
-            file_path: content.to_string(),
-            anchor: String::new(),
-        })
-    }
-}
-
-/// Detect the full link target when the cursor is on the text of an inline
-/// link `[text](target)`, from its opening `[` up to the `(`.
-///
-/// The text is a balanced pair of brackets followed by `(`. Brackets nest, as
-/// in `[see [1]](notes.md)`, a backslash-escaped bracket is ordinary text, and
-/// the innermost link around the cursor wins: on the alt text of
-/// `[![alt](img.png)](page.md)` that is the image. The target is the one
-/// `detect_full_link_target` reads from just inside the `(`.
-///
-/// The reference-style forms are tried before this, so a `[1]` with a
-/// definition, in the example above, still leads to that definition.
-fn detect_link_text_target(text: &str, position: Position) -> Option<FullLinkTarget> {
-    let line = text.lines().nth(position.line as usize)?;
-    let byte_cursor = utf16_to_byte_offset(line, position.character as usize)?;
-
-    let mut open_brackets = Vec::new();
-    let mut chars = line.char_indices();
-    while let Some((i, ch)) = chars.next() {
-        match ch {
-            '\\' => {
-                chars.next();
-            }
-            '[' => open_brackets.push(i),
-            ']' => {
-                if let Some(open) = open_brackets.pop()
-                    && (open..=i + 1).contains(&byte_cursor)
-                    && line[i + 1..].starts_with('(')
-                {
-                    // The line is passed as a document of its own, so that a
-                    // pair that is not a link costs one line to try.
-                    let inside_paren = Position {
-                        line: 0,
-                        character: byte_to_utf16_offset(line, i + 2),
-                    };
-                    // Brackets that are not a link, as in a code span, may
-                    // still be inside the text of one.
-                    if let Some(link) = detect_full_link_target(line, inside_paren) {
-                        return Some(link);
+        .max_by_key(|&(in_target, start, ..)| (in_target, start))
+        .map(|(_, start, end, kind, url)| {
+            // Some container links retain written entities. Parse just the
+            // selected source to decode once, including escaped ampersands.
+            if kind == LinkType::Inline && url.contains('&') {
+                use pulldown_cmark::{Event, Parser, Tag};
+                let written = &source[start..end];
+                for (event, range) in Parser::new(written).into_offset_iter() {
+                    if range == (0..written.len())
+                        && let Event::Start(Tag::Link { dest_url, .. } | Tag::Image { dest_url, .. }) = event
+                    {
+                        return FullLinkTarget::from_destination(&dest_url);
                     }
                 }
             }
-            _ => {}
-        }
-    }
-    None
+            FullLinkTarget::from_destination(url)
+        })
 }
 
 /// The location of an indexed link in `source_lines`, the lines of the file
@@ -301,141 +247,6 @@ fn find_same_file_fragment_links(carrier: &str, uri: &Url, anchor: &str) -> Vec<
         }
     }
     locations
-}
-
-/// Detect a reference-style link at the cursor and resolve it to a `FullLinkTarget`.
-///
-/// Handles three CommonMark reference link forms:
-/// - Full reference: `[text][ref-id]`
-/// - Collapsed reference: `[text][]`
-/// - Shortcut reference: `[text]`
-///
-/// Also handles cursor on a reference definition line: `[ref-id]: target.md`
-///
-/// Returns `None` if the cursor is not on a reference link or the reference
-/// definition cannot be found in the document.
-fn detect_ref_link_target(text: &str, position: Position, flavor: MarkdownFlavor) -> Option<FullLinkTarget> {
-    let line_num = position.line as usize;
-    let utf16_cursor = position.character as usize;
-
-    let lines: Vec<&str> = text.lines().collect();
-    if line_num >= lines.len() {
-        return None;
-    }
-    let line = lines[line_num];
-    let byte_cursor = utf16_to_byte_offset(line, utf16_cursor)?;
-
-    // First, check if cursor is on a reference definition line: `[ref-id]: target`
-    if line.contains("]:")
-        && let Some(target) = detect_ref_definition(text, line_num, flavor)
-    {
-        return Some(target);
-    }
-
-    // Detect reference link usage and resolve it
-    let ref_id = detect_ref_link_usage(line, byte_cursor)?;
-    resolve_reference_to_target(text, &ref_id, flavor)
-}
-
-/// Detect whether the cursor is on a reference link usage and return the ref ID.
-///
-/// Recognises:
-/// - `[text][ref-id]` — full reference (returns `ref-id`)
-/// - `[text][]`       — collapsed reference (returns `text`)
-/// - `[text]`         — shortcut reference (returns `text`, only when no `(` follows)
-fn detect_ref_link_usage(line: &str, byte_cursor: usize) -> Option<String> {
-    // Heuristic: odd number of backticks before cursor suggests code span
-    let backtick_count = line[..byte_cursor].chars().filter(|&c| c == '`').count();
-    if backtick_count % 2 != 0 {
-        return None;
-    }
-
-    // Skip reference definitions (lines like `[ref]: target`)
-    let trimmed = line.trim_start();
-    if trimmed.starts_with('[')
-        && let Some(colon_pos) = trimmed.find("]:")
-        && colon_pos == trimmed.find(']').unwrap_or(0)
-    {
-        return None;
-    }
-
-    let before = &line[..byte_cursor];
-
-    // Find the nearest `[` before cursor
-    let open = before.rfind('[')?;
-
-    // Find its matching `]`
-    let from_open = &line[open..];
-    let rel_close = from_open.find(']')?;
-    let close = open + rel_close;
-
-    // Cursor must be within this bracket pair
-    if byte_cursor > close {
-        return None;
-    }
-
-    let bracket_content = &line[open + 1..close];
-
-    // Check if this bracket pair is the second part of `[text][ref-id]`
-    // i.e. a `]` immediately precedes our `[`
-    if open > 0 && line.as_bytes()[open - 1] == b']' {
-        if bracket_content.is_empty() {
-            // Collapsed: `[text][]` — ref ID is the text from the first bracket
-            let text_open = line[..open - 1].rfind('[')?;
-            let text_content = &line[text_open + 1..open - 1];
-            return Some(text_content.to_lowercase());
-        }
-        // Full reference: `[text][ref-id]` — cursor is in [ref-id]
-        return Some(bracket_content.to_lowercase());
-    }
-
-    // Cursor is in the first (or only) bracket pair
-    let after_close = &line[close + 1..];
-
-    // Full reference `[text][ref-id]`: cursor is on [text], extract ref-id
-    if after_close.starts_with('[')
-        && let Some(ref_close) = after_close[1..].find(']')
-    {
-        let ref_id = &after_close[1..=ref_close];
-        if !ref_id.is_empty() {
-            return Some(ref_id.to_lowercase());
-        }
-    }
-
-    // Collapsed reference `[text][]`: cursor is on [text]
-    if after_close.starts_with("[]") {
-        return Some(bracket_content.to_lowercase());
-    }
-
-    // Shortcut reference `[text]`: no `(` or `[` follows
-    if !after_close.starts_with('(') && !after_close.starts_with('[') && !bracket_content.is_empty() {
-        return Some(bracket_content.to_lowercase());
-    }
-
-    None
-}
-
-/// The target of the reference definition on line `line_num` (0-based) of
-/// `text`, if the document reads one there. A line shaped like a definition
-/// is text inside another definition's title, a code block or an HTML block,
-/// so the whole document is read to tell.
-fn detect_ref_definition(text: &str, line_num: usize, flavor: MarkdownFlavor) -> Option<FullLinkTarget> {
-    let context = crate::lint_context::LintContext::new(crate::utils::bom::strip_bom(text), flavor, None);
-    context
-        .reference_definitions()
-        .iter()
-        .find(|definition| definition.line == line_num + 1)
-        .map(|definition| FullLinkTarget::from_destination(&definition.url))
-}
-
-/// Scan the document for a reference definition `[ref_id]: target` and
-/// return the parsed target.
-///
-/// Definitions inside fenced code blocks and code spans are skipped,
-/// matching CommonMark semantics.
-fn resolve_reference_to_target(text: &str, ref_id: &str, flavor: MarkdownFlavor) -> Option<FullLinkTarget> {
-    let context = crate::lint_context::LintContext::new(crate::utils::bom::strip_bom(text), flavor, None);
-    context.get_reference_url(ref_id).map(FullLinkTarget::from_destination)
 }
 
 /// Language hint for a fenced code block based on a file's extension.
@@ -579,9 +390,7 @@ impl RumdlLanguageServer {
         let text = self.get_analysis_content(uri).await?;
         let flavor = self.resolve_flavor_for_uri(uri).await;
 
-        let link = detect_full_link_target(&text, position)
-            .or_else(|| detect_ref_link_target(&text, position, flavor))
-            .or_else(|| detect_link_text_target(&text, position))?;
+        let link = detect_link_target(&text, position, flavor)?;
 
         // External URLs have no local file to navigate to
         if is_external_url(&link.file_path) {
@@ -620,9 +429,7 @@ impl RumdlLanguageServer {
         let text = self.get_analysis_content(uri).await?;
         let flavor = self.resolve_flavor_for_uri(uri).await;
 
-        let link = detect_full_link_target(&text, position)
-            .or_else(|| detect_ref_link_target(&text, position, flavor))
-            .or_else(|| detect_link_text_target(&text, position))?;
+        let link = detect_link_target(&text, position, flavor)?;
 
         // External URLs: show the URL itself
         if is_external_url(&link.file_path) {
@@ -825,10 +632,7 @@ impl RumdlLanguageServer {
         }
 
         // Check if cursor is on a link (inline or reference-style)
-        if let Some(link) = detect_full_link_target(&text, position)
-            .or_else(|| detect_ref_link_target(&text, position, flavor))
-            .or_else(|| detect_link_text_target(&text, position))
-        {
+        if let Some(link) = detect_link_target(&text, position, flavor) {
             // External URLs have no local file to find references for
             if is_external_url(&link.file_path) {
                 return None;
@@ -1463,12 +1267,12 @@ mod tests {
         assert_eq!(target.file_path, "guide.md");
         assert_eq!(target.anchor, "old");
         let cursor = Position { line: 0, character: 3 };
-        let found = detect_ref_link_target(text, cursor, MarkdownFlavor::Standard).expect("definition line");
+        let found = detect_link_target(text, cursor, MarkdownFlavor::Standard).expect("definition line");
         assert_eq!(found.file_path, "guide.md");
         // A mark that is not at the start of the document is ordinary text.
         let later = "# T\n\n\u{feff}[ref]: guide.md\n";
         let cursor = Position { line: 2, character: 3 };
-        assert!(detect_ref_link_target(later, cursor, MarkdownFlavor::Standard).is_none());
+        assert!(detect_link_target(later, cursor, MarkdownFlavor::Standard).is_none());
 
         let text = "\u{feff}[ref]: #old\n\n[x][ref]\n";
         let renames = [("old".to_string(), "new".to_string())];
@@ -1577,10 +1381,79 @@ mod tests {
     }
 
     #[test]
+    fn navigation_uses_the_first_visible_reference_definition() {
+        let hidden = "[go][r]\n\n%%\n\n[r]: hidden.md\n\n%%\n";
+        let position = Position::new(0, 2);
+        let target = |text: &str| detect_link_target(text, position, MarkdownFlavor::Obsidian);
+        assert!(target(hidden).is_none());
+        let visible = format!("{hidden}\n[R]: visible.md\n");
+        assert_eq!(target(&visible).unwrap().file_path, "visible.md");
+        let image = format!("!{visible}");
+        assert_eq!(target(&image).unwrap().file_path, "visible.md");
+    }
+
+    #[test]
+    fn navigation_skips_hidden_inner_references_and_literal_titles() {
+        let target = |text: &str, column| {
+            detect_link_target(text, Position::new(0, column), MarkdownFlavor::Obsidian).map(|link| link.file_path)
+        };
+        for (link, column) in [
+            ("[![alt][r]](outer.md)", 3),
+            ("![outer [inner][r] tail](outer.md)", 11),
+            ("![outer ![inner][r] tail](outer.md)", 11),
+        ] {
+            let hidden = format!("{link}\n\n%%\n\n[r]: hidden.md\n\n%%\n");
+            assert_eq!(target(&hidden, column).as_deref(), Some("outer.md"), "{link}");
+            let visible = format!("{hidden}\n[R]: inner.md\n");
+            assert_eq!(target(&visible, column).as_deref(), Some("inner.md"), "{link}");
+        }
+        for marker in ["", "!"] {
+            let title = format!("{marker}[go](outer.md \"![alt][r]\")\n\n[r]: inner.md\n");
+            let column = title.find("alt").unwrap() as u32;
+            assert_eq!(target(&title, column).as_deref(), Some("outer.md"), "{title}");
+        }
+    }
+
+    #[test]
+    fn navigation_uses_the_body_definition_after_a_hidden_empty_destination() {
+        for marker in ["", "!"] {
+            let text = format!("{marker}[go][r]\n\n%%\n\n[r]: <>\n\n%%\n\n[r]: visible.md\n");
+            let link = detect_link_target(&text, Position::new(0, 2), MarkdownFlavor::Obsidian).unwrap();
+            assert_eq!(link.file_path, "visible.md");
+        }
+    }
+
+    #[test]
+    fn navigation_decodes_entities_once_before_splitting_fragments() {
+        for (written, expected) in [
+            ("p&#32;q.md", "p q.md"),
+            ("a&amp;amp;b.md", "a&amp;b.md"),
+            (r"a\&amp;b.md", "a&amp;b.md"),
+            (r"a\(b\).md", "a(b).md"),
+            (r"a\!b.md", "a!b.md"),
+        ] {
+            for prefix in ["", "!!! note\n\n    "] {
+                for marker in ["", "!"] {
+                    let source = format!("{prefix}{marker}[t]({written}#here)\n");
+                    let cursor = source.find("[t]").unwrap() + 1;
+                    let position = if prefix.is_empty() {
+                        Position::new(0, cursor as u32)
+                    } else {
+                        Position::new(2, (cursor - prefix.len() + 4) as u32)
+                    };
+                    let target = detect_link_target(&source, position, MarkdownFlavor::MkDocs).unwrap();
+                    assert_eq!(target.file_path, expected, "{source}");
+                    assert_eq!(target.anchor, "here", "{source}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn test_detect_full_link_target_file_only() {
         let text = "See [link](guide.md) here.\n";
         let position = Position { line: 0, character: 14 };
-        let result = detect_full_link_target(text, position);
+        let result = detect_link_target(text, position, MarkdownFlavor::Standard);
         assert!(result.is_some());
         let link = result.unwrap();
         assert_eq!(link.file_path, "guide.md");
@@ -1591,7 +1464,7 @@ mod tests {
     fn test_detect_full_link_target_file_with_anchor() {
         let text = "See [link](guide.md#install) here.\n";
         let position = Position { line: 0, character: 14 };
-        let result = detect_full_link_target(text, position);
+        let result = detect_link_target(text, position, MarkdownFlavor::Standard);
         assert!(result.is_some());
         let link = result.unwrap();
         assert_eq!(link.file_path, "guide.md");
@@ -1602,7 +1475,7 @@ mod tests {
     fn test_detect_full_link_target_same_file_anchor() {
         let text = "See [below](#configuration) here.\n";
         let position = Position { line: 0, character: 15 };
-        let result = detect_full_link_target(text, position);
+        let result = detect_link_target(text, position, MarkdownFlavor::Standard);
         assert!(result.is_some());
         let link = result.unwrap();
         assert_eq!(link.file_path, "");
@@ -1613,7 +1486,7 @@ mod tests {
     fn test_detect_full_link_target_cursor_outside_link() {
         let text = "Just some text here.\n";
         let position = Position { line: 0, character: 5 };
-        let result = detect_full_link_target(text, position);
+        let result = detect_link_target(text, position, MarkdownFlavor::Standard);
         assert!(result.is_none());
     }
 
@@ -1622,7 +1495,7 @@ mod tests {
         let text = "See [link](guide.md) here.\n";
         // Cursor right after `](`
         let position = Position { line: 0, character: 11 };
-        let result = detect_full_link_target(text, position);
+        let result = detect_link_target(text, position, MarkdownFlavor::Standard);
         assert!(result.is_some());
         let link = result.unwrap();
         assert_eq!(link.file_path, "guide.md");
@@ -1633,7 +1506,7 @@ mod tests {
         let text = "See [link](guide.md) here.\n";
         // Cursor right before `)`
         let position = Position { line: 0, character: 19 };
-        let result = detect_full_link_target(text, position);
+        let result = detect_link_target(text, position, MarkdownFlavor::Standard);
         assert!(result.is_some());
         let link = result.unwrap();
         assert_eq!(link.file_path, "guide.md");
@@ -1643,7 +1516,7 @@ mod tests {
     fn test_detect_full_link_target_in_code_span() {
         let text = "See `[link](guide.md)` here.\n";
         let position = Position { line: 0, character: 15 };
-        let result = detect_full_link_target(text, position);
+        let result = detect_link_target(text, position, MarkdownFlavor::Standard);
         assert!(result.is_none(), "Should not detect links inside code spans");
     }
 
@@ -1651,7 +1524,7 @@ mod tests {
     fn test_detect_full_link_target_with_title() {
         let text = r#"See [link](guide.md "Title") here."#;
         let position = Position { line: 0, character: 14 };
-        let result = detect_full_link_target(text, position);
+        let result = detect_link_target(text, position, MarkdownFlavor::Standard);
         assert!(result.is_some());
         let link = result.unwrap();
         assert_eq!(link.file_path, "guide.md");
@@ -1662,7 +1535,7 @@ mod tests {
     fn test_detect_full_link_target_with_single_quote_title() {
         let text = "See [link](guide.md 'Title') here.";
         let position = Position { line: 0, character: 14 };
-        let result = detect_full_link_target(text, position);
+        let result = detect_link_target(text, position, MarkdownFlavor::Standard);
         assert!(result.is_some());
         let link = result.unwrap();
         assert_eq!(link.file_path, "guide.md");
@@ -1672,7 +1545,7 @@ mod tests {
     fn test_detect_full_link_target_with_paren_title() {
         let text = "See [link](guide.md (Title)) here.";
         let position = Position { line: 0, character: 14 };
-        let result = detect_full_link_target(text, position);
+        let result = detect_link_target(text, position, MarkdownFlavor::Standard);
         assert!(result.is_some());
         let link = result.unwrap();
         assert_eq!(link.file_path, "guide.md");
@@ -1682,7 +1555,7 @@ mod tests {
     fn test_detect_full_link_target_preserves_nbsp_in_filename() {
         let text = "See [link](guide\u{00A0}(v2).md) here.";
         let position = Position { line: 0, character: 14 };
-        let result = detect_full_link_target(text, position);
+        let result = detect_link_target(text, position, MarkdownFlavor::Standard);
         assert!(result.is_some());
         let link = result.unwrap();
         assert_eq!(link.file_path, "guide\u{00A0}(v2).md");
@@ -1693,7 +1566,7 @@ mod tests {
     fn test_detect_full_link_target_with_title_and_anchor() {
         let text = r#"See [link](guide.md#install "Install Guide") here."#;
         let position = Position { line: 0, character: 14 };
-        let result = detect_full_link_target(text, position);
+        let result = detect_link_target(text, position, MarkdownFlavor::Standard);
         assert!(result.is_some());
         let link = result.unwrap();
         assert_eq!(link.file_path, "guide.md");
@@ -1704,7 +1577,7 @@ mod tests {
     fn test_detect_full_link_target_angle_brackets() {
         let text = "See [link](<guide.md>) here.";
         let position = Position { line: 0, character: 14 };
-        let result = detect_full_link_target(text, position);
+        let result = detect_link_target(text, position, MarkdownFlavor::Standard);
         assert!(result.is_some());
         let link = result.unwrap();
         assert_eq!(link.file_path, "guide.md");
@@ -1715,7 +1588,7 @@ mod tests {
     fn test_detect_full_link_target_angle_brackets_with_anchor() {
         let text = "See [link](<guide.md#install>) here.";
         let position = Position { line: 0, character: 14 };
-        let result = detect_full_link_target(text, position);
+        let result = detect_link_target(text, position, MarkdownFlavor::Standard);
         assert!(result.is_some());
         let link = result.unwrap();
         assert_eq!(link.file_path, "guide.md");
@@ -1723,34 +1596,45 @@ mod tests {
     }
 
     #[test]
-    fn test_strip_link_title_after_tab() {
-        assert_eq!(strip_link_title("file.md\t\"Title\""), "file.md");
+    fn link_titles_and_angled_paths_are_parsed_together() {
+        for (text, path) in [
+            ("[a](file.md\t\"Title\")", "file.md"),
+            ("[a](file.md 'Title')", "file.md"),
+            ("[a](file.md (Title))", "file.md"),
+            ("[a](file.md)", "file.md"),
+            ("[a](<my file.md> \"Title\")", "my file.md"),
+            ("[a](my%20file.md)", "my%20file.md"),
+        ] {
+            for character in [1, 5] {
+                let target = detect_link_target(text, Position::new(0, character), MarkdownFlavor::Standard).unwrap();
+                assert_eq!(target.file_path, path, "{text}");
+            }
+        }
     }
 
     #[test]
-    fn test_strip_link_title_double_quotes() {
-        assert_eq!(strip_link_title(r#"file.md "Title""#), "file.md");
+    fn navigation_uses_the_innermost_parsed_destination() {
+        for (text, character, path) in [
+            ("![outer ![inner](i.png) tail](o.png)", 8, "o.png"),
+            ("![outer ![inner](i.png) tail](o.png)", 11, "i.png"),
+            ("![outer ![inner](i.png) tail](o.png)", 25, "o.png"),
+            ("![outer ![inner](i.png) tail](o.png)", 31, "o.png"),
+            ("[![alt][]](outer.md)\n\n[alt]: inner.png", 8, "inner.png"),
+            ("[x](page.md \"![alt][r]\")\n\n[r]: wrong.png", 16, "page.md"),
+        ] {
+            let target = detect_link_target(text, Position::new(0, character), MarkdownFlavor::Standard)
+                .unwrap_or_else(|| panic!("{text} at {character}"));
+            assert_eq!(target.file_path, path, "{text} at {character}");
+        }
     }
 
     #[test]
-    fn test_strip_link_title_single_quotes() {
-        assert_eq!(strip_link_title("file.md 'Title'"), "file.md");
-    }
-
-    #[test]
-    fn test_strip_link_title_parens() {
-        assert_eq!(strip_link_title("file.md (Title)"), "file.md");
-    }
-
-    #[test]
-    fn test_strip_link_title_no_title() {
-        assert_eq!(strip_link_title("file.md"), "file.md");
-    }
-
-    #[test]
-    fn test_strip_link_title_with_spaces_in_path() {
-        // Space not followed by title delimiter should not strip
-        assert_eq!(strip_link_title("my file.md"), "my file.md");
+    fn a_fence_in_an_obsidian_comment_does_not_hide_the_link() {
+        let text = "%%\n~~~\n%%\n\n[visible](page.md)";
+        let position = Position::new(4, 3);
+        assert!(detect_link_target(text, position, MarkdownFlavor::Standard).is_none());
+        let target = detect_link_target(text, position, MarkdownFlavor::Obsidian).unwrap();
+        assert_eq!(target.file_path, "page.md");
     }
 
     #[test]
@@ -1800,32 +1684,11 @@ mod tests {
     // =========================================================================
 
     #[test]
-    fn test_find_balanced_close_paren_simple() {
-        assert_eq!(find_balanced_close_paren("file.md)"), Some(7));
-    }
-
-    #[test]
-    fn test_find_balanced_close_paren_nested() {
-        // file(1).md)  — the inner `(1)` should not terminate the search
-        assert_eq!(find_balanced_close_paren("file(1).md)"), Some(10));
-    }
-
-    #[test]
-    fn test_find_balanced_close_paren_double_nested() {
-        assert_eq!(find_balanced_close_paren("a(b(c)).md)"), Some(10));
-    }
-
-    #[test]
-    fn test_find_balanced_close_paren_no_close() {
-        assert_eq!(find_balanced_close_paren("file.md"), None);
-    }
-
-    #[test]
     fn test_detect_full_link_target_nested_parens() {
         let text = "See [manpage](file(1).md) here.\n";
         // Cursor on "file(1).md"
         let position = Position { line: 0, character: 18 };
-        let result = detect_full_link_target(text, position);
+        let result = detect_link_target(text, position, MarkdownFlavor::Standard);
         assert!(result.is_some(), "Should handle balanced parens in link target");
         let link = result.unwrap();
         assert_eq!(link.file_path, "file(1).md");
@@ -1836,7 +1699,7 @@ mod tests {
     fn test_detect_full_link_target_double_nested_parens() {
         let text = "See [x](a(b(c)).md) here.\n";
         let position = Position { line: 0, character: 12 };
-        let result = detect_full_link_target(text, position);
+        let result = detect_link_target(text, position, MarkdownFlavor::Standard);
         assert!(result.is_some(), "Should handle double-nested parens");
         let link = result.unwrap();
         assert_eq!(link.file_path, "a(b(c)).md");
@@ -1846,13 +1709,12 @@ mod tests {
     // Cursor on the link text
     // =========================================================================
 
-    /// The runs of UTF-16 columns of a one-line document where the text of an
-    /// inline link is detected, as `first-last target`. The columns go up to
-    /// the one after the last character.
-    fn link_text_runs(line: &str) -> Vec<String> {
+    /// Runs of UTF-16 columns resolving to the same URL, including both
+    /// delimiters and the destination. The final column is just past the line.
+    fn link_target_runs(line: &str) -> Vec<String> {
         let mut runs: Vec<(u32, u32, String)> = Vec::new();
         for character in 0..=line.encode_utf16().count() as u32 {
-            let Some(link) = detect_link_text_target(line, Position { line: 0, character }) else {
+            let Some(link) = detect_link_target(line, Position::new(0, character), MarkdownFlavor::Standard) else {
                 continue;
             };
             let target = if link.anchor.is_empty() {
@@ -1872,72 +1734,68 @@ mod tests {
 
     #[test]
     fn test_detect_link_text_target_cursor_on_text() {
-        // Issue #1127: `Link` is columns 1 to 4. The text is detected from its
-        // `[` (column 0) to the `(` (column 6), where the target takes over.
-        assert_eq!(link_text_runs("[Link](./file.md)"), ["0-6 ./file.md"]);
+        assert_eq!(link_target_runs("[Link](./file.md)"), ["0-16 ./file.md"]);
     }
 
     #[test]
     fn test_detect_link_text_target_with_anchor_and_title() {
         assert_eq!(
-            link_text_runs("See [link](guide.md#install) here."),
-            ["4-10 guide.md#install"]
+            link_target_runs("See [link](guide.md#install) here."),
+            ["4-27 guide.md#install"]
         );
-        assert_eq!(link_text_runs(r#"[text](guide.md "Title")"#), ["0-6 guide.md"]);
-        assert_eq!(link_text_runs("[below](#configuration)"), ["0-7 #configuration"]);
+        assert_eq!(link_target_runs(r#"[text](guide.md "Title")"#), ["0-23 guide.md"]);
+        assert_eq!(link_target_runs("[below](#configuration)"), ["0-22 #configuration"]);
         assert_eq!(
-            link_text_runs("[site](https://example.com)"),
-            ["0-6 https://example.com"]
+            link_target_runs("[site](https://example.com)"),
+            ["0-26 https://example.com"]
         );
     }
 
     #[test]
     fn test_detect_link_text_target_formatted_text() {
-        assert_eq!(link_text_runs("[**bold** text](file.md)"), ["0-15 file.md"]);
-        assert_eq!(link_text_runs("[`code`](file.md)"), ["0-8 file.md"]);
+        assert_eq!(link_target_runs("[**bold** text](file.md)"), ["0-23 file.md"]);
+        assert_eq!(link_target_runs("[`code`](file.md)"), ["0-16 file.md"]);
         // `[int](` is in a code span, so it is no link, but it is in the text of one.
-        assert_eq!(link_text_runs("[`list[int]()`](types.md)"), ["0-15 types.md"]);
+        assert_eq!(link_target_runs("[`list[int]()`](types.md)"), ["0-24 types.md"]);
     }
 
     #[test]
     fn test_detect_link_text_target_image() {
         // The `!` (column 0) is not part of the alt text.
-        assert_eq!(link_text_runs("![alt](img.png)"), ["1-6 img.png"]);
-        // The image (columns 2 to 15) is the innermost link around its alt
-        // text, and its target (columns 8 to 15) is in the text of the outer link.
+        assert_eq!(link_target_runs("![alt](img.png)"), ["1-14 img.png"]);
         assert_eq!(
-            link_text_runs("[![alt](img.png)](guide.md)"),
-            ["0-1 guide.md", "2-7 img.png", "8-17 guide.md"]
+            link_target_runs("[![alt](img.png)](guide.md)"),
+            ["0-1 guide.md", "2-15 img.png", "16-26 guide.md"]
         );
     }
 
     #[test]
     fn test_detect_link_text_target_brackets_in_text() {
-        assert_eq!(link_text_runs("[see [1]](notes.md)"), ["0-9 notes.md"]);
-        assert_eq!(link_text_runs(r"[a \] b](file.md)"), ["0-8 file.md"]);
+        assert_eq!(link_target_runs("[see [1]](notes.md)"), ["0-18 notes.md"]);
+        assert_eq!(link_target_runs(r"[a \] b](file.md)"), ["0-16 file.md"]);
         // An unclosed `[` before the link does not take its closing bracket.
-        assert_eq!(link_text_runs("[todo [Link](file.md)"), ["6-12 file.md"]);
+        assert_eq!(link_target_runs("[todo [Link](file.md)"), ["6-20 file.md"]);
         // An escaped `[` opens no link text.
-        assert!(link_text_runs(r"\[not a link\](file.md)").is_empty());
+        assert!(link_target_runs(r"\[not a link\](file.md)").is_empty());
     }
 
     #[test]
     fn test_detect_link_text_target_among_other_links() {
         assert_eq!(
-            link_text_runs("[x](file.md) and [y](guide.md)"),
-            ["0-3 file.md", "17-20 guide.md"]
+            link_target_runs("[x](file.md) and [y](guide.md)"),
+            ["0-11 file.md", "17-29 guide.md"]
         );
         assert_eq!(
-            link_text_runs("[x](file.md)[y](guide.md)"),
-            ["0-3 file.md", "12-15 guide.md"]
+            link_target_runs("[x](file.md)[y](guide.md)"),
+            ["0-11 file.md", "12-24 guide.md"]
         );
     }
 
     #[test]
     fn test_detect_link_text_target_after_multibyte_chars() {
         // Positions are UTF-16 code units: `á` is one and the emoji is two.
-        assert_eq!(link_text_runs("Olá 🎉 [Link](./file.md)"), ["7-13 ./file.md"]);
-        assert_eq!(link_text_runs("[日本語 🎉](file.md)"), ["0-8 file.md"]);
+        assert_eq!(link_target_runs("Olá 🎉 [Link](./file.md)"), ["7-23 ./file.md"]);
+        assert_eq!(link_target_runs("[日本語 🎉](file.md)"), ["0-16 file.md"]);
     }
 
     #[test]
@@ -1947,11 +1805,11 @@ mod tests {
             "[text][ref]",
             "[text][]",
             "[text]",
-            "[ref]: guide.md",
+            "[text](my file.md)",
             "[link](guide.md",
             "See `[link](guide.md)` here.",
         ] {
-            assert!(link_text_runs(text).is_empty(), "{text}");
+            assert!(link_target_runs(text).is_empty(), "{text}");
         }
     }
 
@@ -2047,6 +1905,17 @@ mod tests {
     // =========================================================================
     // Reference-style link detection
     // =========================================================================
+
+    fn detect_ref_definition(text: &str, line: u32, flavor: MarkdownFlavor) -> Option<FullLinkTarget> {
+        detect_link_target(text, Position::new(line, 0), flavor)
+    }
+
+    /// Exercise reference resolution through a usage following the document.
+    fn resolve_reference_to_target(text: &str, label: &str, flavor: MarkdownFlavor) -> Option<FullLinkTarget> {
+        let document = format!("{text}\n\n[link][{label}]");
+        let line = document.lines().count() as u32 - 1;
+        detect_link_target(&document, Position::new(line, 1), flavor)
+    }
 
     #[test]
     fn test_detect_ref_definition_basic() {
@@ -2170,60 +2039,23 @@ mod tests {
     }
 
     #[test]
-    fn test_detect_ref_link_usage_full_reference() {
-        // [text][ref-id]  — cursor on "text"
-        let line = "See [guide text][guide] here.";
-        let result = detect_ref_link_usage(line, 8);
-        assert_eq!(result.as_deref(), Some("guide"));
-    }
-
-    #[test]
-    fn test_detect_ref_link_usage_collapsed_reference() {
-        // [text][]  — cursor on "text"
-        let line = "See [guide][] here.";
-        let result = detect_ref_link_usage(line, 7);
-        assert_eq!(result.as_deref(), Some("guide"));
-    }
-
-    #[test]
-    fn test_detect_ref_link_usage_shortcut_reference() {
-        // [text]  — cursor on "text"
-        let line = "See [guide] here.";
-        let result = detect_ref_link_usage(line, 7);
-        assert_eq!(result.as_deref(), Some("guide"));
-    }
-
-    #[test]
-    fn test_detect_ref_link_usage_cursor_in_second_bracket() {
-        // [text][ref-id]  — cursor on "ref-id" (second bracket pair)
-        let line = "See [text][guide] here.";
-        // Cursor at 'g' in "guide" (index 11)
-        let result = detect_ref_link_usage(line, 11);
-        assert_eq!(result.as_deref(), Some("guide"));
-    }
-
-    #[test]
-    fn test_detect_ref_link_usage_cursor_in_empty_second_bracket() {
-        // [text][]  — cursor in the empty second bracket
-        let line = "See [guide][] here.";
-        // Cursor at index 12 (between the empty [])
-        let result = detect_ref_link_usage(line, 12);
-        assert_eq!(result.as_deref(), Some("guide"));
-    }
-
-    #[test]
-    fn test_detect_ref_link_usage_not_inline_link() {
-        // Should not match `[text](url)` — that's an inline link, not a reference
-        let line = "See [link](guide.md) here.";
-        let result = detect_ref_link_usage(line, 7);
-        assert!(result.is_none(), "Should not match inline links");
-    }
-
-    #[test]
-    fn test_detect_ref_link_usage_in_code_span() {
-        let line = "See `[guide]` here.";
-        let result = detect_ref_link_usage(line, 8);
-        assert!(result.is_none(), "Should not match inside code spans");
+    fn reference_uses_resolve_from_either_pair_of_brackets() {
+        for (line, character) in [
+            ("See [guide text][guide] here.", 8),
+            ("See [guide][] here.", 7),
+            ("See [guide] here.", 7),
+            ("See [text][guide] here.", 11),
+            ("See [guide][] here.", 12),
+        ] {
+            let text = format!("{line}\n\n[guide]: guide.md");
+            let link = detect_link_target(&text, Position::new(0, character), MarkdownFlavor::Standard).unwrap();
+            assert_eq!(link.file_path, "guide.md", "{text}");
+        }
+        let text = "See `[guide]` here.\n\n[guide]: guide.md";
+        assert!(detect_link_target(text, Position::new(0, 8), MarkdownFlavor::Standard).is_none());
+        let inline = "See [link](guide.md) here.\n\n[link]: wrong.md";
+        let target = detect_link_target(inline, Position::new(0, 7), MarkdownFlavor::Standard).unwrap();
+        assert_eq!(target.file_path, "guide.md");
     }
 
     #[test]
@@ -2231,7 +2063,7 @@ mod tests {
         let text = "See [click here][guide] for info.\n\n[guide]: guide.md#install\n";
         // Cursor on "click here"
         let position = Position { line: 0, character: 8 };
-        let result = detect_ref_link_target(text, position, MarkdownFlavor::default());
+        let result = detect_link_target(text, position, MarkdownFlavor::default());
         assert!(result.is_some(), "Should resolve full reference link");
         let link = result.unwrap();
         assert_eq!(link.file_path, "guide.md");
@@ -2242,7 +2074,7 @@ mod tests {
     fn test_detect_ref_link_target_collapsed_reference() {
         let text = "See [guide][] for info.\n\n[guide]: guide.md\n";
         let position = Position { line: 0, character: 7 };
-        let result = detect_ref_link_target(text, position, MarkdownFlavor::default());
+        let result = detect_link_target(text, position, MarkdownFlavor::default());
         assert!(result.is_some(), "Should resolve collapsed reference link");
         let link = result.unwrap();
         assert_eq!(link.file_path, "guide.md");
@@ -2253,7 +2085,7 @@ mod tests {
         let text = "[guide]: guide.md#install\n";
         // Cursor on the definition line
         let position = Position { line: 0, character: 5 };
-        let result = detect_ref_link_target(text, position, MarkdownFlavor::default());
+        let result = detect_link_target(text, position, MarkdownFlavor::default());
         assert!(result.is_some(), "Should resolve reference definition line");
         let link = result.unwrap();
         assert_eq!(link.file_path, "guide.md");
@@ -2264,7 +2096,7 @@ mod tests {
     fn test_detect_ref_link_target_external_url() {
         let text = "See [example] for info.\n\n[example]: https://example.com\n";
         let position = Position { line: 0, character: 7 };
-        let result = detect_ref_link_target(text, position, MarkdownFlavor::default());
+        let result = detect_link_target(text, position, MarkdownFlavor::default());
         assert!(result.is_some());
         let link = result.unwrap();
         // The target is an external URL — is_external_url should catch this at the handler level

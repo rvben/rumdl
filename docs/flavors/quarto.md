@@ -86,6 +86,48 @@ This is a callout.
 
 **Affected rules**: MD034 (bare URLs - URLs in shortcodes not flagged), MD042, MD051, MD052
 
+### Links between included files
+
+Run `rumdl check .` with the main document and its partials in the same
+scan. For example, `slides.qmd` can assemble two sections with
+[Quarto includes](https://quarto.org/docs/authoring/includes.html).
+
+```markdown
+{{< include _results.qmd >}}
+
+{{< include _summary.qmd >}}
+```
+
+If `_results.qmd` contains `## Results {#sec-results}`, [MD051](../md051.md)
+accepts `[the results](#sec-results)` in `_summary.qmd` and in `slides.qmd`.
+A partial can also link back to a heading in the main document. When several
+documents include the same partial, an anchor in any of them satisfies a link
+in that partial. The main documents still have separate sets of anchors.
+
+Put each include on its own line and separate it from surrounding prose with
+blank lines. Consecutive includes can share a block. Includes inside code
+blocks, HTML comments or other shortcodes do not contribute Markdown anchors.
+Nested paths are relative to the main document's directory. A leading `/`
+starts at the nearest `_quarto.yml` above the main document.
+
+Only files in the scan contribute anchors. For a link in a `.md` partial to
+use this lookup, select the Quarto flavor for that file too. Checking
+`_summary.qmd` alone still reports the missing anchor. So does checking a
+partial that no document includes. A link with a file path, such as
+`other.qmd#results`, keeps its usual cross-file checks.
+
+Automatic heading IDs are numbered in the order Quarto assembles the
+document. If both partials contain `## Results` without an explicit ID, the
+first heading is `#results` and the second is `#results-1`. Including the
+same partial twice also introduces a second occurrence. An explicit heading
+ID keeps its name and reserves it for subsequent automatic IDs. For example,
+if `#results-1` is already taken, the next duplicate uses `#results-2`.
+
+MD051 uses the indexed source and does not run Quarto filters. An ID created
+or changed by a filter can differ from the ID seen by the linter. Give a
+heading that contains a shortcode an explicit ID if other files link to it.
+Quarto uses internal placeholders when generating IDs for such headings.
+
 ### Div Blocks and Callouts
 
 Quarto div syntax with attributes:
@@ -133,7 +175,7 @@ Inline math $\alpha + \beta$ is also recognized.
 | MD042 | Flag empty links            | Skip citations and shortcodes            |
 | MD049 | Check emphasis consistency  | Skip math blocks                         |
 | MD050 | Check strong consistency    | Skip math blocks                         |
-| MD051 | Validate link fragments     | Skip citations and shortcodes            |
+| MD051 | Validate link fragments     | Resolve fragments across includes and skip citations and shortcodes |
 | MD052 | Flag undefined references   | Skip citations and shortcodes            |
 
 ## Limitations

@@ -116,27 +116,50 @@ fn highlight_tag(tag: &str) -> Option<(u8, bool)> {
 /// `content`, in the order the pairs close, and the opening tags that nothing closes.
 /// Hugo passes what is between a pair to its code renderer, whichever delimiters are
 /// used, so it is never Markdown.
-fn pair_highlight_tags(content: &str) -> (Vec<HighlightPair>, ByteRanges) {
-    let mut open: Vec<(u8, (usize, usize))> = Vec::new();
-    let mut pairs = Vec::new();
-    for (start, end) in shortcode_ranges(content) {
-        match highlight_tag(&content[start..end]) {
-            Some((delimiter, true)) => {
-                if let Some(&(marker, opener)) = open.last()
-                    && marker == delimiter
-                {
-                    open.pop();
-                    pairs.push(HighlightPair {
-                        opener,
-                        closer: (start, end),
-                    });
+pub(crate) struct HighlightTags {
+    pairs: Vec<HighlightPair>,
+    never_closed: ByteRanges,
+}
+
+impl HighlightTags {
+    pub(crate) fn read(content: &str) -> Self {
+        let mut open: Vec<(u8, (usize, usize))> = Vec::new();
+        let mut pairs = Vec::new();
+        for (start, end) in shortcode_ranges(content) {
+            match highlight_tag(&content[start..end]) {
+                Some((delimiter, true)) => {
+                    if let Some(&(marker, opener)) = open.last()
+                        && marker == delimiter
+                    {
+                        open.pop();
+                        pairs.push(HighlightPair {
+                            opener,
+                            closer: (start, end),
+                        });
+                    }
                 }
+                Some((delimiter, false)) => open.push((delimiter, (start, end))),
+                None => {}
             }
-            Some((delimiter, false)) => open.push((delimiter, (start, end))),
-            None => {}
+        }
+        Self {
+            pairs,
+            never_closed: open.into_iter().map(|(_, tag)| tag).collect(),
         }
     }
-    (pairs, open.into_iter().map(|(_, tag)| tag).collect())
+
+    pub(crate) fn has_pairs(&self) -> bool {
+        !self.pairs.is_empty()
+    }
+
+    /// Filter pairs in closing order. A literal opener still consumes its closer.
+    pub(crate) fn active(&self, is_literal: impl Fn(usize) -> bool) -> Vec<HighlightPair> {
+        self.pairs
+            .iter()
+            .copied()
+            .filter(|pair| !is_literal(pair.opener.0))
+            .collect()
+    }
 }
 
 /// The byte ranges of a paired `highlight` shortcode's two tags.
@@ -153,7 +176,7 @@ pub(crate) fn active_highlights(content: &str, is_literal: impl Fn(usize) -> boo
     if !content.contains("highlight") {
         return Vec::new();
     }
-    let (mut pairs, _) = pair_highlight_tags(content);
+    let mut pairs = HighlightTags::read(content).pairs;
     pairs.retain(|pair| !is_literal(pair.opener.0));
     pairs
 }
@@ -227,7 +250,7 @@ fn second_body_in(
     fence: Fence,
     never_closed: &[(usize, usize)],
 ) -> Option<usize> {
-    let (_, open) = pair_highlight_tags(&content[block.0..block.1]);
+    let open = HighlightTags::read(&content[block.0..block.1]).never_closed;
     let opener = open
         .iter()
         .map(|&(start, end)| (block.0 + start, block.0 + end))
@@ -276,9 +299,14 @@ fn rest_of_line_is_blank(text: &str) -> bool {
 /// fence that could close it too, or one of its marker left open further on.
 pub(crate) fn unclosed_highlights(
     content: &str,
+    tags: &HighlightTags,
     code_blocks: &[(usize, usize)],
     code_spans: &[(usize, usize)],
 ) -> Vec<usize> {
+    // A closing tag can only be an example inside a block or span of code.
+    if code_blocks.is_empty() && code_spans.is_empty() {
+        return Vec::new();
+    }
     // Where the last fence of each marker that nothing closes starts.
     let mut left_open: Option<[usize; 2]> = None;
     // Many closing tags can share a block of code, so each is read once: whether it is
@@ -287,7 +315,7 @@ pub(crate) fn unclosed_highlights(
     let mut fences: HashMap<usize, Option<(Fence, bool)>> = HashMap::new();
     let mut first_lines: HashMap<usize, usize> = HashMap::new();
     let mut second_bodies: HashMap<usize, Option<usize>> = HashMap::new();
-    let (mut pairs, never_closed) = pair_highlight_tags(content);
+    let mut pairs = tags.pairs.clone();
     pairs.sort_unstable_by_key(|pair| pair.opener.0);
     // Many shortcodes can share a line, so what is before each on it is read once.
     let mut read_to = 0;
@@ -305,7 +333,7 @@ pub(crate) fn unclosed_highlights(
                     Some((fence @ (marker, _), true)) if alone => {
                         second_bodies
                             .entry(block.0)
-                            .or_insert_with(|| second_body_in(content, block, fence, &never_closed))
+                            .or_insert_with(|| second_body_in(content, block, fence, &tags.never_closed))
                             .is_none_or(|at| at < closer.1)
                             && left_open.get_or_insert_with(|| {
                                 ['`', '~'].map(|marker| {
@@ -347,10 +375,11 @@ pub(crate) fn unclosed_highlights(
 /// tells which opening tags the parser reads as text in `content` as it is
 /// written: masking what follows a tag in a code span would remove the backticks
 /// that make it one.
-pub(crate) fn likely_highlights(content: &str, is_literal: impl Fn(usize) -> bool) -> Vec<HighlightPair> {
-    if !content.contains("highlight") {
-        return Vec::new();
-    }
+pub(crate) fn likely_highlights(
+    content: &str,
+    paired: &HighlightTags,
+    is_literal: impl Fn(usize) -> bool,
+) -> Vec<HighlightPair> {
     let mut tags = shortcode_ranges(content).peekable();
     let mut fence: Option<Fence> = None;
     let mut open_bodies = 0usize;
@@ -384,7 +413,7 @@ pub(crate) fn likely_highlights(content: &str, is_literal: impl Fn(usize) -> boo
             }
         }
     }
-    active_highlights(content, |at| literal.binary_search(&at).is_ok())
+    paired.active(|at| literal.binary_search(&at).is_ok())
 }
 
 /// The whole lines of `content` that hold the bodies of `pairs`, as sorted,
@@ -766,11 +795,13 @@ fn inline_highlights(text: &str) -> Vec<HighlightPair> {
     if !text.contains("highlight") {
         return Vec::new();
     }
+    let tags = HighlightTags::read(text);
+    if !tags.has_pairs() {
+        return Vec::new();
+    }
     let spans = super::parser_options::inline_code_span_ranges(text);
-    let unclosed = unclosed_highlights(text, &[], &spans);
-    active_highlights(text, |at| {
-        unclosed.binary_search(&at).is_ok() || containing(&spans, at).is_some()
-    })
+    let unclosed = unclosed_highlights(text, &tags, &[], &spans);
+    tags.active(|at| unclosed.binary_search(&at).is_ok() || containing(&spans, at).is_some())
 }
 
 /// Add `bodies` to the sorted code ranges in `blocks`, giving each body

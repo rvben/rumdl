@@ -330,6 +330,8 @@ test-performance:
 	@echo "Tests run serially to reduce noise - be patient!"
 	$(HEAVY) cargo nextest run --profile performance
 
+# The performance profile keeps wall-clock measurements exclusive.
+test-complexity: export NEXTEST_TEST_THREADS ?= 2
 test-complexity:
 	@echo "Running O(n²) complexity regression tests..."
 	@echo "These tests verify all rules maintain linear O(n) complexity."
@@ -428,7 +430,7 @@ fuzz-all: fuzz-seed-corpus
 # A type check on stable (no sanitizer or nightly needed) turns that into a CI
 # failure on the commit that caused it.
 check-fuzz:
-	cargo check --manifest-path fuzz/Cargo.toml --bins
+	cargo check --locked --manifest-path fuzz/Cargo.toml --bins
 
 # Measure how closely rumdl and markdownlint agree over markdownlint's own test
 # corpus (cloned and pinned by the script). Reports agreed / rumdl-only /
@@ -603,6 +605,7 @@ test-release-scripts:
 	uv run --no-project --with pyyaml==6.0.4 python scripts/windows_workflows_test.py
 	python3 scripts/schemastore_pr_test.py
 	python3 scripts/release_assets_test.py
+	python3 scripts/check_versions_test.py
 	python3 scripts/artifact_sizes_test.py
 	python3 scripts/heavy_job_test.py
 
@@ -636,7 +639,7 @@ benchmark-chart:
 
 .PHONY: setup-link-check resolve-lychee check-links-external test-link-check
 setup-link-check:
-	./scripts/mise-install.sh rust python cargo:lychee
+	./scripts/mise-install.sh rust python cargo:cargo-binstall cargo:lychee
 
 # Share one lookup across link checks without probing mise on every Make run.
 # The shim refuses to read .mise.toml inside an untrusted Git snapshot,

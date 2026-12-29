@@ -1663,6 +1663,26 @@ mod tests {
         assert!(ignore_action(&warning, &uri, &span).is_none());
     }
 
+    /// A comment in code is text, so it cannot ignore anything there.
+    #[test]
+    fn no_finding_in_the_code_of_a_footnote_can_be_ignored() {
+        let uri = Url::parse("untitled:note.md").unwrap();
+        let text = "ref[^a]\n\n[^a]: Note\n\n    text\twide\n\n        code\twide\n";
+        for (line, offered) in [(5, true), (7, false)] {
+            let warning = LintWarning {
+                line,
+                column: 9,
+                end_line: line,
+                end_column: 10,
+                rule_name: Some("MD010".into()),
+                message: "Hard tab".into(),
+                severity: Severity::Warning,
+                fix: None,
+            };
+            assert_eq!(ignore_action(&warning, &uri, text).is_some(), offered, "line {line}");
+        }
+    }
+
     #[test]
     fn test_create_ignore_line_action_uses_rumdl_syntax() {
         let warning = LintWarning {

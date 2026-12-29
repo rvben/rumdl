@@ -4381,6 +4381,10 @@ pub(crate) fn starts_block_construct(text: &str) -> bool {
         // dangling references elsewhere in the document). A label holds at most
         // 999 characters after any `^`, so its end is searched no further.
         b'[' => {
+            // A label cannot close beyond 1001 four-byte characters.
+            if memchr::memchr(b']', &bytes[1..bytes.len().min(1 + 1001 * 4)]).is_none() {
+                return false;
+            }
             let mut escaped = false;
             let mut label_close = None;
             for (i, c) in text.char_indices().skip(1).take(1001) {
@@ -5659,6 +5663,9 @@ pub(crate) fn tab_sensitive_break(ctx: &crate::lint_context::LintContext, idx: u
 pub(crate) fn is_plain_prose_line(line: &str) -> bool {
     !line.ends_with("  ")
         && line.split([' ', '\t']).filter(|word| !word.is_empty()).all(|word| {
+            if word.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
+                return true;
+            }
             let stem = word.strip_suffix([',', ';', ':', '.', '!', '?']).unwrap_or(word);
             if word.ends_with('.')
                 && (stem.chars().count() == 1
@@ -6043,7 +6050,13 @@ fn wrap_plain_words(words: &[(&str, &str)], options: &ReflowOptions, lines: &mut
 /// text that can fill its line, so the work stays proportional to the output.
 fn cascade_split_line(text: &str, options: &ReflowOptions, footnotes: Option<&HashSet<String>>) -> Vec<String> {
     let line_length = options.line_length;
-    let length_mode = options.length_mode;
+    // For ASCII without CR every prefix has its byte width. Check once
+    // per sentence to avoid rescanning prefixes at each candidate split.
+    let length_mode = if text.is_ascii() && !text.contains('\r') {
+        ReflowLengthMode::Bytes
+    } else {
+        options.length_mode
+    };
     let attr_lists = options.attr_lists;
     let myst_roles = options.myst_roles;
     let defined_references = options.defined_references.as_ref();
@@ -9213,9 +9226,10 @@ mod tests {
 
     #[test]
     fn starts_block_construct_detects_the_longest_labels() {
-        let label = "a".repeat(999);
-        assert!(starts_block_construct(&format!("[{label}]: url")));
-        assert!(starts_block_construct(&format!("[^{label}]: note")));
+        for label in ["a".repeat(999), "🌲".repeat(999)] {
+            assert!(starts_block_construct(&format!("[{label}]: url")));
+            assert!(starts_block_construct(&format!("[^{label}]: note")));
+        }
     }
 
     #[test]

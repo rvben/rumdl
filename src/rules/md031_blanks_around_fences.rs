@@ -1468,6 +1468,21 @@ mod bare_marker_tests {
     }
 
     #[test]
+    fn an_admonition_below_text_in_a_nested_definition_stays_there() {
+        // Python-Markdown reads these admonitions as code behind a blank line.
+        for content in [
+            "- item\n\n    Term\n    :   Text\n        !!! note\n            body\n",
+            "!!! tip\n\n    - item\n\n        Term\n        :   Text\n            === \"A\"\n                body\n",
+            "- item\n\n    Term\n    :   Text\n        !!! note\n            body\n        !!! tip\n            body\n",
+            "- item\n\n    Term\n    :   Text\n        !!! note\n            body\n        text\n        !!! tip\n            body\n",
+            "- item\n\n    Term\n    :   !!! note\n            body\n        !!! tip\n            body\n",
+        ] {
+            let rule = MD031BlanksAroundFences::default();
+            assert_eq!(fixed_with(&rule, content, MarkdownFlavor::MkDocs), content);
+        }
+    }
+
+    #[test]
     fn colon_fences_and_directives_stay_under_a_bare_marker() {
         let rule = MD031BlanksAroundFences::default();
         let colon = "-\n  :::python\n  x\n  :::\n";

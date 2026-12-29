@@ -152,12 +152,38 @@ class MakeTargets(unittest.TestCase):
                 self.assertIn("heavy_job.py --tests ", self.recipe(target))
                 self.assertNotIn("heavy_job.py", self.recipe(target, CI="true"))
 
-    def test_serial_profiles_keep_their_own_thread_count(self):
+    def test_performance_targets_manage_their_own_thread_count(self):
         for target in ("test-performance", "test-complexity"):
             with self.subTest(target):
                 recipe = self.recipe(target)
                 self.assertIn("heavy_job.py cargo", recipe)
                 self.assertNotIn("--tests", recipe)
+
+    def test_complexity_bounds_workers_and_respects_overrides(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cargo = Path(tmp) / "cargo"
+            cargo.write_text('#!/bin/sh\necho "workers=${NEXTEST_TEST_THREADS-unset}"\n')
+            cargo.chmod(0o755)
+            env = {k: v for k, v in os.environ.items() if k not in (*MANAGED, "CI", "MAKEFLAGS", "MAKELEVEL")}
+            env.update(PATH=f"{tmp}:{env['PATH']}", RUMDL_HEAVY_LOCK=str(Path(tmp) / "lock"))
+            for target, override, expected in (
+                ("test-performance", {}, "unset"),
+                ("test-complexity", {}, "2"),
+                ("test-complexity", {"NEXTEST_TEST_THREADS": "1"}, "1"),
+            ):
+                with self.subTest(target=target, override=override):
+                    result = subprocess.run(
+                        ["make", target], cwd=ROOT, env={**env, **override},
+                        capture_output=True, text=True, check=True, timeout=10,
+                    )
+                    self.assertIn(f"workers={expected}", result.stdout.splitlines())
+
+    def test_concurrent_complexity_cases_use_the_measurement_clock(self):
+        # The non-Unix fallback inside MeasurementClock is the only elapsed timer.
+        source = (ROOT / "tests/perf/rule_complexity_regression_test.rs").read_text()
+        fallback = r"#\[cfg\(not\(unix\)\)\]\s*\{\s*Self\(Instant::now\(\)\)\s*\}"
+        for line in re.sub(fallback, "", source).splitlines():
+            self.assertNotRegex(line, r"\bInstant\s*::\s*now\b")
 
     def test_push_archive_is_private_to_each_run(self):
         recipe = self.recipe("test-push")
