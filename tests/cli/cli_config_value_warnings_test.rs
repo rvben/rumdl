@@ -1699,6 +1699,30 @@ fn the_server_tells_which_editor_settings_it_cannot_use() {
     }
 }
 
+/// `enabled` is no option of the rule itself, and has its message in the words of the
+/// one for a config file.
+#[test]
+fn the_server_tells_which_enabled_it_cannot_use() {
+    let dir = tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let cases = [
+        (serde_json::json!({"enabled": "false"}), Some("string")),
+        (serde_json::json!({"enabled": 0}), Some("integer")),
+        (serde_json::json!({"enabled": {"a": 1}}), Some("table")),
+        (serde_json::json!({"enabled": false}), None),
+        (serde_json::json!({"enabled": null}), None),
+    ];
+    for (options, found) in cases {
+        let expected: Vec<_> = found
+            .map(|found| format!("Type mismatch for MD018.enabled: expected boolean, got {found}"))
+            .into_iter()
+            .collect();
+        let mut server = Server::start(&root, serde_json::json!({"no-missing-space-atx": options}));
+        server.open(&root.join("a.md"));
+        assert_eq!(server.warnings(expected.len()), expected, "{options}");
+    }
+}
+
 /// The user reads about the text in their own settings, and an unusable value that
 /// the project's config took from another one does not stand in for it.
 #[test]

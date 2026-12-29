@@ -2517,6 +2517,20 @@ fn test_lsp_toml_config_parity_generic() {
                 .collect(),
             },
         ),
+        // The keys inside an option can be names that the user chose
+        (
+            "table value",
+            serde_json::json!({"preferredAliases": {"JavaScript": "js", "Vim Script": null}}),
+            RuleConfig {
+                severity: None,
+                values: [(
+                    "preferred_aliases".to_string(),
+                    toml::Value::Table([("JavaScript".to_string(), "js".into())].into_iter().collect()),
+                )]
+                .into_iter()
+                .collect(),
+            },
+        ),
     ];
 
     for (description, lsp_json, expected_toml_config) in test_configs {
@@ -2543,6 +2557,46 @@ fn test_lsp_toml_config_parity_generic() {
     }
 }
 
+/// The side that `configurationPreference` names wins where both sides set a value.
+#[test]
+fn the_preferred_side_sets_the_line_length_and_the_severity() {
+    use crate::lsp::types::ConfigurationPreference::{EditorFirst, FilesystemFirst};
+    use crate::rule::Severity;
+
+    let of_the_config = |line_length, severity| {
+        let mut config = crate::config::Config::default();
+        config.global.line_length = crate::types::LineLength::new(line_length);
+        let rule = crate::config::RuleConfig {
+            severity,
+            ..Default::default()
+        };
+        config.rules.insert("MD013".to_string(), rule);
+        config
+    };
+    let error = Some(Severity::Error);
+    let info = Some(Severity::Info);
+    let unset = crate::config::Config::default().global.line_length.get();
+    // (preference, what the config sets, what holds)
+    let rows = [
+        (EditorFirst, (100, error), (90, info)),
+        (FilesystemFirst, (100, error), (100, error)),
+        (EditorFirst, (unset, None), (90, info)),
+        (FilesystemFirst, (unset, None), (90, info)),
+    ];
+    for (preference, (line_length, severity), expected) in rows {
+        let settings = serde_json::json!({"lineLength": 90, "MD013": {"severity": "info"}});
+        let editor = RumdlLspConfig {
+            configuration_preference: preference,
+            settings: Some(serde_json::from_value(settings).unwrap()),
+            ..Default::default()
+        };
+        let config = of_the_config(line_length, severity);
+        let config = crate::lsp::configuration::merge_lsp_settings(config, &editor, false);
+        let merged = (config.global.line_length.get(), config.rules["MD013"].severity);
+        assert_eq!(merged, expected, "{preference:?}, {line_length}, {severity:?}");
+    }
+}
+
 /// Under `filesystemFirst`, the config keeps the severity and the options it has.
 #[test]
 fn test_lsp_config_if_absent_preserves_existing() {
@@ -2566,8 +2620,12 @@ fn test_lsp_config_if_absent_preserves_existing() {
         "severity": "info",
         "lineLength": 120
     }});
-    let settings = serde_json::from_value(settings).unwrap();
-    crate::lsp::configuration::apply_lsp_settings_if_absent(&mut config, &settings);
+    let editor = RumdlLspConfig {
+        configuration_preference: crate::lsp::types::ConfigurationPreference::FilesystemFirst,
+        settings: Some(serde_json::from_value(settings).unwrap()),
+        ..Default::default()
+    };
+    let config = crate::lsp::configuration::merge_lsp_settings(config, &editor, false);
 
     let rule = config.rules.get("MD013").expect("Rule should exist");
 
@@ -5070,6 +5128,11 @@ async fn a_setting_that_cannot_be_used_for_a_document_is_reported() {
     let fatal = serde_json::json!({"MD035": {"severity": "fatal"}});
     let unset = serde_json::json!({"MD035": {"severity": null}});
     let misspelled = serde_json::json!({"line-length": {"lineLenght": 120, "tables": false, "asdfqwer": null}});
+    let nested = |keys: serde_json::Value| serde_json::json!({"MD102": {"boundaries": [keys]}});
+    let known_key = nested(serde_json::json!({"source": ["a/**"], "deny": ["b/**"], "reason": "x", "Reason": null}));
+    let unknown_key = nested(serde_json::json!({"source": ["a/**"], "deny": ["b/**"], "Reason": "x"}));
+    let capitalized =
+        serde_json::json!({"MD102": {"Boundaries": [{"source": ["a/**"], "deny": ["b/**"], "Reason": "x"}]}});
     let mixed = serde_json::json!({"MD013": {"heading-line_length": 120, "code-block_line_length": 100}});
     let indent = |indent: i64| serde_json::json!({"MD007": {"indent": indent}});
     let aligned = serde_json::json!({"MD007": {"style": "text-aligned"}});
@@ -5109,6 +5172,22 @@ async fn a_setting_that_cannot_be_used_for_a_document_is_reported() {
             &["Unknown option for rule MD013: lineLenght (did you mean: line_length?)"],
         ),
         ("", 4, EditorFirst, &mixed, none),
+        // The tables in an option are read as a config file has them.
+        ("", 4, EditorFirst, &known_key, none),
+        (
+            "",
+            4,
+            EditorFirst,
+            &unknown_key,
+            &["Unknown option for rule MD102: boundaries.Reason (did you mean: reason?)"],
+        ),
+        (
+            "",
+            4,
+            EditorFirst,
+            &capitalized,
+            &["Unknown option for rule MD102: boundaries.Reason (did you mean: reason?)"],
+        ),
         // The same problem in both places is one problem.
         (bad_project, 4, EditorFirst, &nothing, unusable),
         (bad_project, 4, EditorFirst, &dash, unusable),

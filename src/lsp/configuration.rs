@@ -10,10 +10,12 @@ use tower_lsp::lsp_types::*;
 
 use crate::config::editorconfig::{self, EditorConfigWarning};
 use crate::config::{
-    Config, ConfigLoaded, ConfigValidated, DiscoveredConfigError, MARKDOWNLINT_CONFIG_FILES, RULE_ALIAS_MAP,
-    RUMDL_CONFIG_FILES, SourcedConfig, is_valid_rule_name, normalize_key, resolve_rule_name_alias, suggest_similar_key,
+    Config, ConfigLoaded, ConfigValidated, DiscoveredConfigError, GlobalConfig, MARKDOWNLINT_CONFIG_FILES,
+    RULE_ALIAS_MAP, RUMDL_CONFIG_FILES, SourcedConfig, is_valid_rule_name, normalize_key, resolve_rule_name_alias,
+    suggest_similar_key, toml_type_name, unknown_table_array_keys,
 };
 use crate::inline_config::normalize_rule_name;
+use crate::rule_config_serde::json_to_toml_value;
 
 use super::config_info::{CONFIG_CHANGED_NOTIFICATION, ConfigInfo, ConfigInfoParams};
 use super::server::{ConfigCacheEntry, ConfigResolver, RumdlLanguageServer};
@@ -116,88 +118,92 @@ enum ResolvedProjectConfig {
 /// client's `configPath`, which is an editor setting itself) is no discovered
 /// one: `file_config` is that config, and editor settings apply over it.
 /// `explicit_config` says whether one was given.
-fn merge_lsp_settings(file_config: Config, lsp_config: &RumdlLspConfig, explicit_config: bool) -> Config {
+pub(super) fn merge_lsp_settings(file_config: Config, lsp_config: &RumdlLspConfig, explicit_config: bool) -> Config {
     let preference = lsp_config.configuration_preference;
     let mut config = if preference == ConfigurationPreference::EditorOnly && !explicit_config {
         Config::default()
     } else {
         file_config
     };
-    if let Some(settings) = &lsp_config.settings {
-        if preference == ConfigurationPreference::FilesystemFirst {
-            apply_lsp_settings_if_absent(&mut config, settings);
-        } else {
-            apply_lsp_settings_to_config(&mut config, settings);
+    let mut editor = editor_config(lsp_config);
+    let config_first = preference == ConfigurationPreference::FilesystemFirst;
+    if config_first {
+        // What the config says about a rule stands.
+        for (rule, section) in &mut editor.rules {
+            if let Some(own) = config.rules.get(rule) {
+                if own.severity.is_some() {
+                    section.severity = None;
+                }
+                if !own.values.is_empty() {
+                    section.values.clear();
+                }
+            }
         }
     }
-    apply_rule_lists(&mut config, lsp_config);
+    editor.apply_per_rule_enabled();
+    apply_rule_lists(&mut config, editor.global);
+
+    let line_length = lsp_config.settings.as_ref().and_then(|settings| settings.line_length);
+    if let Some(line_length) = line_length.filter(|_| !config_first || config.global.line_length.get() == 80) {
+        config.global.line_length = crate::types::LineLength::new(line_length);
+    }
+    for (rule, section) in editor.rules {
+        let severity = &mut config.rules.entry(rule.clone()).or_default().severity;
+        *severity = section.severity.or(*severity);
+        config.set_own_options(&rule, section.values);
+    }
     config.canonicalize_rule_lists();
     config
 }
 
-/// Select rules by the lists of the editor, which it can send as `enableRules` and
-/// `disableRules` and inside `settings`. They count under every
-/// `configurationPreference`.
-///
-/// An `enable` list replaces what the config selects, and an empty list counts as
-/// none. A rule that the config or the editor disables by name does not run. "all"
-/// in a `disable` list spares the rules that an `enable` list names, as it does in a
-/// config file.
-fn apply_rule_lists(config: &mut Config, lsp_config: &RumdlLspConfig) {
+/// The rules that the editor selects and the options that it gives them, as a config of
+/// their own. It can send the lists of rules as `enableRules` and `disableRules` and
+/// inside `settings`.
+fn editor_config(lsp_config: &RumdlLspConfig) -> Config {
     let joined =
         |lists: [Option<&Vec<String>>; 2]| -> Vec<String> { lists.into_iter().flatten().flatten().cloned().collect() };
     let settings = lsp_config.settings.as_ref();
-    let enable = joined([
+    let mut editor = Config::default();
+    editor.global.enable = joined([
         lsp_config.enable_rules.as_ref(),
         settings.and_then(|settings| settings.enable.as_ref()),
     ]);
-    let disable = joined([
+    editor.global.disable = joined([
         lsp_config.disable_rules.as_ref(),
         settings.and_then(|settings| settings.disable.as_ref()),
     ]);
+    for (rule_name, rule_config) in settings.into_iter().flat_map(rule_settings) {
+        // "all" stands for every rule in a list, but it has no options.
+        if resolve_rule_name_alias(rule_name).is_some() {
+            apply_rule_config(&mut editor, rule_name, rule_config);
+        }
+    }
+    editor.canonicalize_rule_lists();
+    editor
+}
 
-    if !enable.is_empty() {
-        config.global.enable = enable;
+/// Select rules by the lists of the editor. They count under every
+/// `configurationPreference`.
+///
+/// An `enable` list replaces what the config selects, and an empty list counts as
+/// none. `extend_enable` holds the rules that the editor turns on in their own options,
+/// and adds them. A rule that the config or the editor disables by name does not run.
+/// "all" in a `disable` list spares the rules that an `enable` list names, as it does in
+/// a config file.
+fn apply_rule_lists(config: &mut Config, editor: GlobalConfig) {
+    if !editor.enable.is_empty() {
+        config.global.enable = editor.enable;
         config.global.extend_enable.clear();
     }
-    let is_all = |name: &String| name.eq_ignore_ascii_case("all");
-    let (all, named): (Vec<_>, Vec<_>) = disable.into_iter().partition(is_all);
+    config.global.extend_enable.extend(editor.extend_enable);
+    let is_all = |name: &String| name == "all";
+    let (all, named): (Vec<_>, Vec<_>) = editor.disable.into_iter().partition(is_all);
     config.global.extend_disable.extend(named);
     if !all.is_empty() && !config.global.disable.iter().any(is_all) {
         // Next to "all", the names in `disable` have no effect. Those of the config
         // move to the list where they keep it.
         config.global.extend_disable.append(&mut config.global.disable);
         config.global.disable = all;
-    }
-}
-
-fn apply_lsp_settings_to_config(config: &mut Config, settings: &LspRuleSettings) {
-    if let Some(line_length) = settings.line_length {
-        config.global.line_length = crate::types::LineLength::new(line_length);
-    }
-    for (rule_name, rule_config) in rule_settings(settings) {
-        apply_rule_config(config, rule_name, rule_config);
-    }
-}
-
-pub(super) fn apply_lsp_settings_if_absent(config: &mut Config, settings: &LspRuleSettings) {
-    if config.global.line_length.get() == 80
-        && let Some(line_length) = settings.line_length
-    {
-        config.global.line_length = crate::types::LineLength::new(line_length);
-    }
-    // What the config says about a rule stands. The settings can name a rule more
-    // than once, and are put together before they are compared with it.
-    let mut editor = Config::default();
-    for (rule_name, rule_config) in rule_settings(settings) {
-        apply_rule_config(&mut editor, rule_name, rule_config);
-    }
-    for (rule, section) in editor.rules {
-        let existing = config.rules.entry(rule.clone()).or_default();
-        existing.severity = existing.severity.or(section.severity);
-        if existing.values.is_empty() {
-            config.set_own_options(&rule, section.values);
-        }
     }
 }
 
@@ -223,7 +229,7 @@ pub(super) fn apply_rule_config(config: &mut Config, rule_name: &str, rule_confi
                 severity = editor_severity(value);
                 return None;
             }
-            Some((config_key, json_to_toml(value)?))
+            Some((config_key, json_to_toml_value(value)?))
         }),
     );
     if severity.is_some() {
@@ -299,10 +305,22 @@ fn setting_problems(lsp_config: &RumdlLspConfig, base: &Config, merged: &Config)
                 "Invalid severity {severity} for rule {rule}. Valid values: error, warning, info"
             ));
         }
+        for (_, enabled) in options.iter().filter(|(key, _)| camel_to_snake(key) == "enabled") {
+            if let Some(enabled) = json_to_toml_value(enabled).filter(|enabled| !enabled.is_bool()) {
+                problems.push(format!(
+                    "Type mismatch for {rule}.enabled: expected boolean, got {}",
+                    toml_type_name(&enabled)
+                ));
+            }
+        }
         let known: Vec<String> = registry.config_keys_for(&rule).into_iter().flatten().collect();
-        for (key, _) in options.iter().filter(|(_, value)| !value.is_null()) {
+        for (key, value) in options.iter().filter(|(_, value)| !value.is_null()) {
             let option = camel_to_snake(key);
-            if !known.contains(&normalize_key(&option)) {
+            if known.contains(&normalize_key(&option)) {
+                let nested = json_to_toml_value(value)
+                    .map(|value| unknown_table_array_keys(&rule, &normalize_key(&option), &value, registry));
+                problems.extend(nested.into_iter().flatten().map(|warning| warning.message));
+            } else {
                 let suggestion = suggest_similar_key(&option, &known)
                     .map_or_else(String::new, |known| format!(" (did you mean: {known}?)"));
                 problems.push(format!("Unknown option for rule {rule}: {key}{suggestion}"));
@@ -333,25 +351,6 @@ fn camel_to_snake(s: &str) -> String {
         result.push(c.to_lowercase().next().unwrap_or(c));
     }
     result
-}
-
-fn json_to_toml(json: &serde_json::Value) -> Option<toml::Value> {
-    match json {
-        serde_json::Value::Bool(value) => Some(toml::Value::Boolean(*value)),
-        serde_json::Value::Number(value) => value
-            .as_i64()
-            .map(toml::Value::Integer)
-            .or_else(|| value.as_f64().map(toml::Value::Float)),
-        serde_json::Value::String(value) => Some(toml::Value::String(value.clone())),
-        serde_json::Value::Array(values) => Some(toml::Value::Array(values.iter().filter_map(json_to_toml).collect())),
-        serde_json::Value::Object(values) => Some(toml::Value::Table(
-            values
-                .iter()
-                .filter_map(|(key, value)| Some((camel_to_snake(key), json_to_toml(value)?)))
-                .collect(),
-        )),
-        serde_json::Value::Null => None,
-    }
 }
 
 impl RumdlLanguageServer {

@@ -314,7 +314,9 @@ The rule lists work like [those of a config file](global-settings.md#rule-select
 [opt-in rule](global-settings.md#opt-in-rules). A rule that `disableRules` or the
 config file disables by name does not run. `disableRules = ["all"]` turns off every
 rule except those named in `enableRules`, or without it, in `enable` of the config
-file.
+file. `enabled` in the options of a rule adds that rule to the ones that run
+(`true`), even if `disableRules` names it, or takes it out (`false`). A rule that
+the config file disables stays off.
 
 The settings reach the server two ways, and mean the same in both:
 

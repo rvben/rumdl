@@ -754,6 +754,145 @@ async fn the_rule_lists_of_the_editor_go_over_those_of_the_config() {
     }
 }
 
+/// `enabled` in the options of a rule switches that rule on or off, as it does in a
+/// config file. Each case: the options, and the rules that run.
+#[tokio::test]
+async fn enabled_in_the_options_of_a_rule_selects_it() {
+    let default = ["MD012", "MD018", "MD041"];
+    let cases: [(serde_json::Value, &[&str]); 15] = [
+        (serde_json::json!({"MD018": {"enabled": false}}), &["MD012", "MD041"]),
+        // `all` is a word for the lists, and no rule.
+        (serde_json::json!({"settings": {"all": {"enabled": false}}}), &default),
+        (serde_json::json!({"MD018": {"enabled": true}}), &default),
+        (
+            serde_json::json!({"settings": {"table-format": {"enabled": true}}}),
+            &["MD012", "MD018", "MD041", "MD060"],
+        ),
+        // Next to the lists of the editor.
+        (
+            serde_json::json!({"enableRules": ["MD012"], "MD060": {"enabled": true}}),
+            &["MD012", "MD060"],
+        ),
+        (
+            serde_json::json!({"enableRules": ["MD012", "MD018"], "MD018": {"enabled": false}}),
+            &["MD012"],
+        ),
+        (
+            serde_json::json!({"enableRules": ["all"], "disableRules": ["all"], "MD018": {"enabled": false}}),
+            &["MD012", "MD041", "MD060"],
+        ),
+        (
+            serde_json::json!({"disableRules": ["no-missing-space-atx"], "MD018": {"enabled": true}}),
+            &default,
+        ),
+        (
+            serde_json::json!({"disable": ["MD012", "MD018"], "no-missing-space-atx": {"enabled": true}}),
+            &["MD018", "MD041"],
+        ),
+        (
+            serde_json::json!({"disableRules": ["all"], "MD018": {"enabled": true}}),
+            &[],
+        ),
+        // What is said under the ID of the rule counts.
+        (
+            serde_json::json!({"MD018": {"enabled": true}, "no-missing-space-atx": {"enabled": false}}),
+            &default,
+        ),
+        (
+            serde_json::json!({"MD018": {"enabled": false}, "no-missing-space-atx": {"enabled": true}}),
+            &["MD012", "MD041"],
+        ),
+        (serde_json::json!({"MD018": {"enabled": null}}), &default),
+        (serde_json::json!({"MD018": {"enabled": "false"}}), &default),
+        // Other options say nothing about whether the rule runs.
+        (serde_json::json!({"MD060": {"style": "aligned"}}), &default),
+    ];
+    for preference in ["editorFirst", "filesystemFirst", "editorOnly"] {
+        for (options, expected) in &cases {
+            let mut options = options.clone();
+            options["configurationPreference"] = preference.into();
+            assert_eq!(reported_rules("", options.clone()).await, *expected, "{options}");
+        }
+    }
+}
+
+/// Each case: the config, the options, and the rules that run if the editor goes
+/// first and if the config does.
+#[tokio::test]
+async fn enabled_in_the_options_of_a_rule_goes_over_the_config() {
+    let default = ["MD012", "MD018", "MD041"];
+    let without_md012 = ["MD018", "MD041"];
+    let without_md018 = ["MD012", "MD041"];
+    let every = ["MD012", "MD018", "MD041", "MD060"];
+    let cases: [(&str, serde_json::Value, &[&str], &[&str]); 9] = [
+        // A rule that the config disables stays off.
+        (
+            "[global]\ndisable = [\"MD018\"]",
+            serde_json::json!({"MD018": {"enabled": true}}),
+            &without_md018,
+            &without_md018,
+        ),
+        (
+            "[global]\nextend-disable = [\"MD018\"]",
+            serde_json::json!({"disableRules": ["MD018"], "MD018": {"enabled": true}}),
+            &without_md018,
+            &without_md018,
+        ),
+        (
+            "[MD018]\nenabled = false",
+            serde_json::json!({"MD018": {"enabled": true}}),
+            &without_md018,
+            &without_md018,
+        ),
+        (
+            "[global]\nextend-enable = [\"MD060\"]",
+            serde_json::json!({"MD060": {"enabled": false}}),
+            &default,
+            &default,
+        ),
+        (
+            "[global]\nenable = [\"MD012\", \"MD018\"]",
+            serde_json::json!({"MD018": {"enabled": false}, "MD060": {"enabled": true}}),
+            &["MD012", "MD060"],
+            &["MD012", "MD060"],
+        ),
+        // A severity is none of the options that a config can have for a rule.
+        (
+            "[MD018]\nseverity = \"error\"",
+            serde_json::json!({"MD018": {"enabled": false}}),
+            &without_md018,
+            &without_md018,
+        ),
+        // Where the config goes first, its options for a rule replace those of the editor.
+        (
+            "[MD012]\nmaximum = 1",
+            serde_json::json!({"MD012": {"enabled": false}}),
+            &without_md012,
+            &default,
+        ),
+        (
+            "[MD060]\nstyle = \"aligned\"",
+            serde_json::json!({"MD060": {"enabled": true}}),
+            &every,
+            &default,
+        ),
+        (
+            "[MD060]\nenabled = true",
+            serde_json::json!({"MD060": {"enabled": false}}),
+            &default,
+            &every,
+        ),
+    ];
+    for (config, options, editor_first, config_first) in &cases {
+        for (preference, expected) in [("editorFirst", editor_first), ("filesystemFirst", config_first)] {
+            let mut options = options.clone();
+            options["configurationPreference"] = preference.into();
+            let rules = reported_rules(config, options.clone()).await;
+            assert_eq!(rules, **expected, "{config} {options}");
+        }
+    }
+}
+
 /// Server options and rule settings work side by side, in the options at the start as
 /// in a change, with or without a `rumdl` section around them. Each case: what the
 /// editor sends, and the rules that run.
