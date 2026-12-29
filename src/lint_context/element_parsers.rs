@@ -1,3 +1,4 @@
+use super::flavor_detection::leading_columns;
 use super::source_positions::SourcePositions;
 use crate::config::MarkdownFlavor;
 use crate::utils::code_block_utils::CodeBlockUtils;
@@ -32,6 +33,71 @@ fn visit_container_inline_sources(
     }
 }
 
+/// Markdown from a container, without what the container puts before each line.
+#[derive(Clone, Default)]
+pub(super) struct ContainerText {
+    pub(super) text: String,
+    /// Where each line and what follows its indentation begin, in `text` and in the
+    /// document.
+    pub(super) line_map: Vec<(usize, usize)>,
+}
+
+impl ContainerText {
+    /// Add a line that `indented_line` gives, which begins at `offset` in the document.
+    /// Returns where it stands in the text.
+    pub(super) fn push(&mut self, line: &str, offset: usize, start: usize, columns: usize) -> std::ops::Range<usize> {
+        let at = self.text.len();
+        self.line_map.push((at, offset + start.saturating_sub(columns)));
+        self.line_map.push((at + columns, offset + start));
+        self.text.push_str(line);
+        self.text.push('\n');
+        at..self.text.len()
+    }
+
+    /// Leave nothing to read of the line that stands `at` this range.
+    pub(super) fn blank(&mut self, at: &std::ops::Range<usize>) {
+        self.text.replace_range(at.start..at.end - 1, &" ".repeat(at.len() - 1));
+    }
+
+    /// Take as many columns as `margins` says of its indentation off each line that stands at
+    /// one of the `placed` ranges. The lines keep their length.
+    pub(super) fn dedent(&mut self, placed: &[std::ops::Range<usize>], margins: &[usize]) {
+        let mut text = String::with_capacity(self.text.len());
+        let mut copied = 0;
+        for (at, &columns) in placed.iter().zip(margins).filter(|&(_, &columns)| columns > 0) {
+            text.push_str(&self.text[copied..at.start]);
+            text.push_str(&self.text[at.start + columns..at.end - 1]);
+            text.extend(std::iter::repeat_n(' ', columns));
+            copied = at.end - 1;
+            let first = self.line_map.partition_point(|&(from, _)| from < at.start);
+            self.line_map[first].1 += columns;
+            self.line_map[first + 1].0 -= columns;
+        }
+        text.push_str(&self.text[copied..]);
+        self.text = text;
+    }
+
+    /// Make a heading at `column` of the line of a colon fence that stands `at` this range.
+    pub(super) fn colons_to_heading(&mut self, at: &std::ops::Range<usize>, column: usize) {
+        let fence = self.text[at.clone()].trim_start_matches(' ').trim_start_matches(':');
+        let start = at.start + column;
+        let count = at.end - fence.len() - start;
+        self.text
+            .replace_range(start..start + count, &format!("{:count$}", "#"));
+    }
+}
+
+/// The text of `line` from the byte `start` on, behind `columns` spaces.
+///
+/// The parser measures indentation in columns, so what remains of an indentation that
+/// is written with a tab becomes the spaces that the parser counts.
+pub(super) fn indented_line(line: &str, start: usize, columns: usize) -> std::borrow::Cow<'_, str> {
+    match start.checked_sub(columns) {
+        Some(from) if line.as_bytes()[from..start].iter().all(|&byte| byte == b' ') => line[from..].into(),
+        _ => (" ".repeat(columns) + &line[start..]).into(),
+    }
+}
+
 fn visit_mkdocs_inline_sources(
     content: &str,
     lines: &[LineInfo],
@@ -41,18 +107,25 @@ fn visit_mkdocs_inline_sources(
 ) {
     let is_header = |line: &LineInfo| {
         let text = line.content(content);
-        !line.in_code_block && (mkdocs_admonitions::is_admonition_start(text) || mkdocs_tabs::is_tab_marker(text))
+        line.is_container_marker
+            && !line.in_code_block
+            && (mkdocs_admonitions::is_admonition_start(text)
+                || mkdocs_tabs::is_tab_marker(text)
+                || mkdocs_tabs::opens_tab(text))
     };
     // Fences belong to their surrounding list or container. The Markdown
     // parser skips their contents and resumes at the correct list indentation.
     let in_run = |line: &LineInfo| line.in_mkdocs_container() && (separate_blocks || !line.in_code_block);
-    // Process contiguous runs of MkDocs container lines
+    // Process contiguous runs of lines in one MkDocs container. `margins` holds the
+    // column of each body around the current line.
     let mut margins = Vec::new();
+    let mut html_tags = Vec::new();
     let mut i = 0;
     while i < lines.len() {
         // Find start of a container run
         if !in_run(&lines[i]) {
-            if !lines[i].in_mkdocs_container() && !lines[i].is_blank {
+            if !lines[i].in_mkdocs_container() {
+                html_tags.clear();
                 margins.clear();
             }
             i += 1;
@@ -60,22 +133,22 @@ fn visit_mkdocs_inline_sources(
         }
 
         let run_start = i;
-        let header = separate_blocks && is_header(&lines[i]);
-        if separate_blocks && !lines[i].is_blank {
-            margins.truncate(margins.partition_point(|&indent| indent <= lines[i].indent));
+        let header = is_header(&lines[i]);
+        if !lines[i].is_blank {
+            let column = lines[i].visual_indent;
+            margins.truncate(margins.partition_point(|&margin| margin <= column));
             if header {
-                margins.push(lines[i].indent + 4);
+                margins.push(column + 4);
             }
         }
         while i < lines.len() && in_run(&lines[i]) {
             let line = &lines[i];
             // Titles are distinct inline contexts. Returning to a less indented
             // container ends its nested body, whose lines need their own dedent.
-            if separate_blocks
-                && i > run_start
+            if i > run_start
                 && (header
                     || is_header(line)
-                    || !line.is_blank && margins.last().is_some_and(|&indent| line.indent < indent))
+                    || !line.is_blank && margins.last().is_some_and(|&margin| line.visual_indent < margin))
             {
                 break;
             }
@@ -91,47 +164,49 @@ fn visit_mkdocs_inline_sources(
             continue;
         }
 
-        // Compute minimum indentation across content lines only.
-        // Container openers (e.g., `=== "Tab"`, `!!! note`) are structural markers
-        // that should be excluded from the min_indent calculation. For nested
-        // containers (admonition inside content tab), including openers would
-        // prevent stripping enough indent from deeply nested content, causing
-        // pulldown-cmark to misinterpret it as indented code blocks.
-        let min_indent = lines[run_start..run_end]
+        // The indentation that all lines have belongs to the containers around them.
+        let margin = lines[run_start..run_end]
             .iter()
-            .filter(|li| {
-                if li.is_blank || li.indent == 0 {
-                    return false;
-                }
-                !is_header(li)
-            })
-            .map(|li| li.indent)
+            .filter(|li| !li.is_blank && li.visual_indent > 0)
+            .map(|li| li.visual_indent)
             .min()
-            .unwrap_or(if header { lines[run_start].indent } else { 0 });
+            .unwrap_or(0);
 
-        // Build dedented string and line map for offset translation.
-        // Each entry: (byte offset in dedented string, byte offset in original document)
-        let mut dedented = String::new();
-        let mut line_map: Vec<(usize, usize)> = Vec::new();
-
-        let mut html_tags = Vec::new();
-        for li in &lines[run_start..run_end] {
+        let mut dedented = ContainerText::default();
+        // Only a block element opens HTML in a container. An inline tag on the first line is
+        // part of a paragraph, so one starts above it.
+        let first = &lines[run_start];
+        if !separate_blocks && first.content(content).trim_start().starts_with('<') {
+            dedented.push("x", first.byte_offset, 0, 0);
+        }
+        // The margin around the text read so far. A run can go on inside a list item
+        // that opened before a nested body, which the run doesn't have. The indentation
+        // of that text belongs to the item, until a later block returns to a smaller one.
+        let mut text_margin = None;
+        for (index, li) in (run_start..).zip(&lines[run_start..run_end]) {
             let line_content = li.content(content);
-            let bytes_to_strip = min_indent.min(li.indent);
-            let mut stripped = std::borrow::Cow::Borrowed(&line_content[bytes_to_strip..]);
+            let (columns, start) = leading_columns(line_content);
+            if !li.is_blank && !li.in_code_block {
+                let own = if columns > 0 { columns } else { margin };
+                let current = text_margin.get_or_insert(own);
+                if index > run_start && lines[index - 1].is_blank {
+                    *current = own.min(*current);
+                }
+            }
+            let columns = columns.saturating_sub(text_margin.unwrap_or(margin));
+            let mut stripped = indented_line(line_content, start, columns);
             if li.in_mkdocs_html_markdown && !separate_blocks {
-                stripped =
-                    crate::utils::mkdocs_html_markdown::inline_source(&line_content[bytes_to_strip..], &mut html_tags);
+                stripped = crate::utils::mkdocs_html_markdown::inline_source(&stripped, &mut html_tags)
+                    .into_owned()
+                    .into();
             }
             if !separate_blocks && stripped.contains('|') && stripped.contains('`') {
                 stripped = crate::utils::table_utils::TableUtils::mask_pipes_in_inline_code(&stripped).into();
             }
-            line_map.push((dedented.len(), li.byte_offset + bytes_to_strip));
-            dedented.push_str(&stripped);
-            dedented.push('\n');
+            dedented.push(&stripped, li.byte_offset, start, columns);
         }
 
-        visit(&dedented, &line_map);
+        visit(&dedented.text, &dedented.line_map);
     }
 }
 
@@ -225,13 +300,14 @@ pub(super) fn container_inlines(
     flavor: MarkdownFlavor,
     content: &str,
     lines: &[LineInfo],
+    fenced_bodies: &[ContainerText],
     existing_ranges: &[(usize, usize)],
 ) -> ContainerInlines {
     let mut extra = ContainerInlines::default();
     let mut remaining = existing_ranges;
     let mkdocs = flavor == MarkdownFlavor::MkDocs;
     let markers: &[char] = if mkdocs { &['`', '['] } else { &['`'] };
-    visit_container_inline_sources(flavor, content, lines, markers, false, |source, line_map| {
+    let mut visit = |source: &str, line_map: &[(usize, usize)]| {
         if !source.contains('`') && !source.contains("](") {
             return;
         }
@@ -258,7 +334,10 @@ pub(super) fn container_inlines(
                 }
             }
         }
-        let options = if table {
+        // The body of a directive is read as the document is.
+        let options = if !fenced_bodies.is_empty() {
+            rumdl_parser_options_for(source)
+        } else if table {
             Options::ENABLE_TABLES
         } else {
             Options::empty()
@@ -288,7 +367,14 @@ pub(super) fn container_inlines(
                 _ => range.end,
             };
         }
-    });
+    };
+    if fenced_bodies.is_empty() {
+        visit_container_inline_sources(flavor, content, lines, markers, false, visit);
+    } else {
+        for body in fenced_bodies {
+            visit(&body.text, &body.line_map);
+        }
+    }
     extra
 }
 
@@ -387,7 +473,7 @@ pub(super) fn sentence_emphasis(
 
 /// Convert a byte offset in the dedented string back to the original document offset.
 ///
-/// `line_map` entries are `(dedented_line_start, original_line_start)`.
+/// `line_map` entries are `(offset in the dedented string, offset in the document)`.
 fn dedented_to_original(dedented_offset: usize, line_map: &[(usize, usize)]) -> usize {
     // Find the rightmost entry whose dedented_line_start <= dedented_offset
     let idx = line_map
@@ -889,12 +975,68 @@ fn container_code_spans_respect_half_open_primary_ranges() {
                 .filter(|&(start, end)| !existing.iter().any(|&(s, e)| s < end && e > start))
                 .collect();
             assert_eq!(
-                container_inlines(flavor, source, &ctx.lines, &existing).code_spans,
+                container_inlines(flavor, source, &ctx.lines, &[], &existing).code_spans,
                 expected,
                 "{flavor:?} with {existing:?}"
             );
         }
     }
+}
+
+/// The text of a container is read as if its lines started at the column where the text
+/// does, so that what is further in is code only if it is four columns further in.
+#[test]
+fn the_text_of_a_container_is_read_without_its_indentation() {
+    use crate::lint_context::LintContext;
+
+    for (content, expected) in [
+        ("!!! note\n\n    a\n\n        code *x*\n", "\na\n\n    code *x*\n"),
+        ("!!! note\n\n        code *x*\n\n    a\n", "\n    code *x*\n\na\n"),
+        (
+            "!!! note\n\n    a\n\n       b\n\n        code *x*\n",
+            "\na\n\n   b\n\n    code *x*\n",
+        ),
+        // Behind a nested body, the text belongs to the item that holds the body.
+        (
+            "!!! note\n\n    - a\n\n        !!! tip\n\n            b\n\n        c\n    d\n\n        e\n\n            code *x*\n\n    f\n\n        code *y*\n",
+            "c\nd\n\ne\n\n    code *x*\n\nf\n\n    code *y*\n",
+        ),
+    ] {
+        let ctx = LintContext::new(content, MarkdownFlavor::MkDocs, None);
+        let mut sources = Vec::new();
+        visit_container_inline_sources(
+            MarkdownFlavor::MkDocs,
+            content,
+            &ctx.lines,
+            &['*'],
+            true,
+            |source, _| {
+                sources.push(source.to_string());
+            },
+        );
+        assert_eq!(sources, [expected], "{content:?}");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_container_text_keeps_the_place_of_each_line_without_its_indentation() {
+    let mut text = ContainerText::default();
+    let placed = [("    a", 10, 4), ("", 20, 0), ("  bc", 30, 2), ("   d", 40, 3)]
+        .map(|(line, offset, columns)| text.push(line, offset, columns, columns));
+    text.dedent(&placed, &[4, 0, 1, 0]);
+    assert_eq!(text.text, "a    \n\n bc \n   d\n");
+    // What stands at each place of the text stands at this place of the document.
+    let places: Vec<_> = text
+        .text
+        .bytes()
+        .enumerate()
+        .filter(|(_, byte)| byte.is_ascii_alphabetic())
+        .map(|(at, _)| dedented_to_original(at, &text.line_map))
+        .collect();
+    assert_eq!(places, [14, 32, 33, 43]);
+    // So does what is left of an indentation.
+    assert_eq!(dedented_to_original(placed[2].start, &text.line_map), 31);
 }
 
 #[cfg(test)]

@@ -236,12 +236,20 @@ fn reordering_fix(
                     let first = ctx.lines.partition_point(|line| line.byte_offset <= range.start) - 1;
                     let mut last = ctx.lines.partition_point(|line| line.byte_offset < range.end) - 1;
                     // Blank separators belong to their slots, not the definition
-                    // that happened to precede them (including quoted blanks).
-                    while last > first
-                        && strip_blockquote_prefix(ctx.lines[last].content(ctx.content))
-                            .trim_matches([' ', '\t', '\r'])
-                            .is_empty()
-                    {
+                    // that happened to precede them. That includes quoted blanks,
+                    // but a `>` beyond the quotes around the definition is a quote
+                    // or code of its own.
+                    let label_line = ctx.lines[first].content(ctx.content);
+                    let quotes = label_line.split("[^").next().unwrap_or_default().matches('>').count();
+                    let is_blank = |line: &crate::lint_context::LineInfo| {
+                        let mut text = line.content(ctx.content).trim_start_matches([' ', '\t', '\r']);
+                        for _ in 0..quotes {
+                            text = text.strip_prefix('>').unwrap_or(text);
+                            text = text.trim_start_matches([' ', '\t', '\r']);
+                        }
+                        text.is_empty()
+                    };
+                    while last > first && is_blank(&ctx.lines[last]) {
                         last -= 1;
                     }
                     let span = ctx.lines[first].byte_offset
@@ -581,6 +589,28 @@ mod tests {
             (
                 "Refs[^a][^b].\n\n> [^b]: B\n>\n>     Continued B.\n>\n> [^a]: A\n",
                 "Refs[^a][^b].\n\n> [^a]: A\n>\n> [^b]: B\n>\n>     Continued B.\n",
+            ),
+            // A sample of a quote ends the first note.
+            (
+                "Refs[^a][^b].\n\n[^b]: B\n\n        >\n\n[^a]: A\n",
+                "Refs[^a][^b].\n\n[^a]: A\n\n[^b]: B\n\n        >\n",
+            ),
+            // An empty quote ends or fills the first note.
+            (
+                "Refs[^a][^b].\n\n[^b]: B\n\n    >\n\n[^a]: A\n",
+                "Refs[^a][^b].\n\n[^a]: A\n\n[^b]: B\n\n    >\n",
+            ),
+            (
+                "Refs[^a][^b].\n\n[^b]:\n\n    >\n\n[^a]: ~~~\n    code\n    ~~~\n",
+                "Refs[^a][^b].\n\n[^a]: ~~~\n    code\n    ~~~\n\n[^b]:\n\n    >\n",
+            ),
+            (
+                "Refs[^a][^b].\n\n> [^b]: B\n>\n>     >\n>\n> [^a]: A\n",
+                "Refs[^a][^b].\n\n> [^a]: A\n>\n> [^b]: B\n>\n>     >\n",
+            ),
+            (
+                "Refs[^a][^b].\n\n> > [^b]: B\n> >\n> > [^a]: A\n",
+                "Refs[^a][^b].\n\n> > [^a]: A\n> >\n> > [^b]: B\n",
             ),
             (
                 "Refs[^a][^b].\n\n  [^b]: B\n  [^a]: A\n",

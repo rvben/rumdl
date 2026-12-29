@@ -7,20 +7,47 @@ use std::path::Path;
 use clap::ValueEnum;
 use indexmap::IndexMap;
 
-use rumdl_lib::config::{ConfigSource, SourcedConfigFragment};
+use rumdl_lib::config::{ConfigFileKind, ConfigSource, SourcedConfigFragment};
 use rumdl_lib::exit_codes::exit;
 use rumdl_lib::rule::Severity;
 
-#[derive(Clone, Default, ValueEnum)]
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum Format {
-    #[default]
     Toml,
     Json,
 }
 
+/// The format to write in: the one asked for, else the one that rumdl reads `output` as.
+///
+/// The result is an error when rumdl could not read the file back.
+fn output_format(output: Option<&str>, asked: Option<Format>) -> Result<Format, String> {
+    let Some(output) = output else {
+        return Ok(asked.unwrap_or(Format::Toml));
+    };
+    match (ConfigFileKind::of(Path::new(output)), asked) {
+        (ConfigFileKind::Toml, None | Some(Format::Toml)) => Ok(Format::Toml),
+        (ConfigFileKind::Json, None | Some(Format::Json)) => Ok(Format::Json),
+        (ConfigFileKind::Toml, Some(Format::Json)) => Err(format!(
+            "rumdl reads '{output}' as TOML, not as JSON. Leave out '--format json', or choose a name that ends in .json"
+        )),
+        (ConfigFileKind::Json, Some(Format::Toml)) => Err(format!(
+            "rumdl reads '{output}' as JSON, not as TOML. Leave out '--format toml', or choose a name that ends in .toml"
+        )),
+        (ConfigFileKind::Markdownlint, _) => Err(format!(
+            "rumdl reads '{output}' as a markdownlint config, not as its own. Choose a name such as .rumdl.toml or \
+             rumdl-config.json"
+        )),
+    }
+}
+
 /// Handle the import command: convert markdownlint config to rumdl format.
-pub fn handle_import(file: String, output: Option<String>, format: Format, dry_run: bool) {
+pub fn handle_import(file: String, output: Option<String>, format: Option<Format>, dry_run: bool) {
     use rumdl_lib::markdownlint_config;
+
+    let format = output_format(output.as_deref(), format).unwrap_or_else(|e| {
+        eprintln!("{}: {e}", "Error".red().bold());
+        exit::tool_error();
+    });
 
     // Load the markdownlint config file
     let ml_config = match markdownlint_config::load_markdownlint_config(&file) {
@@ -50,7 +77,7 @@ pub fn handle_import(file: String, output: Option<String>, format: Format, dry_r
     // Determine if we're outputting to pyproject.toml
     let is_pyproject = output
         .as_ref()
-        .is_some_and(|p| p.ends_with("pyproject.toml") || p == "pyproject.toml");
+        .is_some_and(|p| Path::new(p).file_name().is_some_and(|name| name == "pyproject.toml"));
 
     // Generate the output
     let output_content = match format {

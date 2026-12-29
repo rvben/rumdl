@@ -29,7 +29,8 @@ rumdl check --fix .              # Lint and auto-fix issues
 | `--enable <RULES>`           | Enable only specific rules                                |
 | `--extend-enable <RULES>`    | Enable rules in addition to the configured ones           |
 | `--extend-disable <RULES>`   | Disable rules in addition to the configured ones          |
-| `--exclude <PATTERNS>`       | Exclude files matching patterns                           |
+| `--exclude <PATTERNS>`       | Replace the configured exclude patterns                   |
+| `--extend-exclude <GLOBS>`   | Add to the configured exclusions or to `--exclude`        |
 | `--include <PATTERNS>`       | Include only files matching patterns                      |
 | `--no-code-block-tools`      | Skip configured tools; keep checking the outer Markdown   |
 | `--only-code-block-tools`    | Run configured tools; skip the outer Markdown             |
@@ -40,7 +41,7 @@ rumdl check --fix .              # Lint and auto-fix issues
 | `--verbose`                  | Show detailed output                                      |
 | `--quiet`                    | Print diagnostics, but suppress summaries                 |
 | `--silent`                   | Suppress diagnostics and summaries                        |
-| `--no-exclude`               | Disable exclude patterns defined in config                |
+| `--no-exclude`               | Disable configured and command-line exclude patterns      |
 | `--stderr`                   | Write diagnostics to stderr instead of stdout             |
 | `--deny-config-warnings`     | Treat configuration warnings as errors (exit code 2)      |
 
@@ -292,7 +293,7 @@ rumdl import .markdownlint.json      # Import from markdownlint config
 rumdl import .markdownlint.jsonc     # JSONC comments are supported
 rumdl import .markdownlint.yaml      # YAML also works
 rumdl import --dry-run .markdownlint.json
-rumdl import --format json .markdownlint.yaml --output rumdl-config.json
+rumdl import .markdownlint.yaml --output rumdl-config.json
 ```
 
 A setting that cannot be converted is left out and reported as a `[config warning]`
@@ -304,11 +305,16 @@ rumdl does not look for a JSON file by itself. Name it with
 
 **Options:**
 
-| Option            | Description                               |
-| ----------------- | ----------------------------------------- |
-| `--dry-run`       | Show the converted config without writing |
-| `--format <FMT>`  | Output format: `toml` or `json`           |
-| `--output <PATH>` | Output file path (default: `.rumdl.toml`) |
+| Option            | Description                                                                             |
+| ----------------- | --------------------------------------------------------------------------------------- |
+| `--dry-run`       | Show the converted config without writing                                               |
+| `--format <FMT>`  | Output format: `toml` or `json` (default: the one that rumdl reads the output file as)  |
+| `--output <PATH>` | Output file path (default: `.rumdl.toml`, or `rumdl-config.json` with `--format json`)  |
+
+The name of the output file decides its format: JSON for `.json` and `.jsonc`, and TOML
+for anything else. An import stops with an error when rumdl could not read the file
+back. That is so for a `--format` that contradicts the name, for `.yaml` and `.yml`
+files, and for the names that markdownlint uses.
 
 ### `rule [<RULE>]`
 
@@ -621,8 +627,16 @@ what is and is not checked.
 
 ### File Filtering
 
+For both `check` and `fmt`, use `--extend-exclude` to skip extra files for one run.
+It accepts the same comma-separated globs as `--exclude`. If you supply both flags,
+`--exclude` replaces the configured list first, regardless of flag order.
+`--no-exclude` disables both lists.
+
 ```bash
-# Exclude directories
+# Keep the project's exclusions and skip generated docs too
+rumdl fmt --extend-exclude "docs/generated,*.tmp.md" .
+
+# Replace the project's exclusions
 rumdl check --exclude "node_modules,dist" .
 
 # Include only specific patterns

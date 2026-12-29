@@ -1663,7 +1663,7 @@ mod tests {
     /// Aliases in `unfixable` (e.g. `"heading-increment"`) must reach
     /// `apply_fixes_iterative` already canonicalised — the runtime invariant
     /// enforced by `Config::canonicalize_rule_lists` at every mutation
-    /// boundary (`From<SourcedConfig> for Config`, LSP `apply_lsp_settings_*`,
+    /// boundary (`From<SourcedConfig> for Config`, LSP `merge_lsp_settings`,
     /// WASM `to_config_with_warnings`). The fix coordinator therefore matches
     /// against `Rule::name()` with plain string equality.
     #[test]

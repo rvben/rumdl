@@ -140,6 +140,14 @@ it on or off for the whole file:
 <!-- rumdl-configure-file { "MD012": false } -->
 ```
 
+As in a config file, the options of any rule can also hold `enabled`, which does the
+same as `true` or `false` above, and `severity` (`"error"`, `"warning"` or `"info"`).
+A severity set here replaces the one that your configuration gives the rule:
+
+```markdown
+<!-- rumdl-configure-file { "MD013": { "line_length": 120, "severity": "info" } } -->
+```
+
 Rule names may be written as either an ID (`MD013`) or an alias
 (`line-length`). Several `configure-file` comments may appear in one document;
 each is applied, and a later one wins for any rule it repeats.
@@ -325,8 +333,8 @@ its own.
 
 A rule that configuration leaves out cannot be re-enabled with an inline
 comment. Rule selection is final: such a rule never runs, so an `enable`,
-`enable-file`, or `configure-file` with `true` targeting it does nothing. rumdl
-warns when this happens, naming the setting that left the rule out.
+`enable-file`, or `configure-file` with `true` or `"enabled": true` targeting it does
+nothing. rumdl warns when this happens, naming the setting that left the rule out.
 
 A rule disabled globally:
 

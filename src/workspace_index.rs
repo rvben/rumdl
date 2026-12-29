@@ -29,6 +29,7 @@ pub use quarto::QuartoDocuments;
 pub(crate) use quarto::QuartoFile;
 
 use crate::lint_context::{LintContext, SourcePositions};
+use crate::rule::Severity;
 
 // =============================================================================
 // URL Decoding Helper
@@ -447,8 +448,11 @@ pub const CACHE_MAGIC: &[u8; 4] = b"RWSI";
 ///
 /// Version 24 preserves heading sources and attributes for plain Markdown
 /// files whose anchors change when included in a Quarto document.
+///
+/// Version 25 adds `FileIndex::inline_severities`. An older entry has no severity
+/// from a comment in the document, which is unchanged.
 #[cfg(feature = "postcard")]
-const CACHE_FORMAT_VERSION: u32 = 24;
+const CACHE_FORMAT_VERSION: u32 = 25;
 
 /// Cache file name within the version directory
 #[cfg(feature = "postcard")]
@@ -548,6 +552,8 @@ pub struct FileIndex {
     pub persistent_transitions: Vec<(usize, HashSet<String>, HashSet<String>)>,
     /// Rules disabled at specific lines via disable-line / disable-next-line
     pub line_disabled_rules: HashMap<usize, HashSet<String>>,
+    /// The severity that a configure-file comment gives a rule in this file
+    pub inline_severities: HashMap<String, Severity>,
 }
 
 /// Information about a heading for cross-file lookup
@@ -1277,6 +1283,7 @@ impl FileIndex {
             file_disabled_rules,
             persistent_transitions,
             line_disabled_rules,
+            inline_severities,
         } = self;
 
         headings != &other.headings
@@ -1294,6 +1301,18 @@ impl FileIndex {
             || file_disabled_rules != &other.file_disabled_rules
             || persistent_transitions != &other.persistent_transitions
             || line_disabled_rules != &other.line_disabled_rules
+            || inline_severities != &other.inline_severities
+    }
+
+    /// Record what the inline comments of the file say about the rules, for the
+    /// checks that run on the index alone.
+    pub fn record_inline_config(&mut self, inline_config: &crate::inline_config::InlineConfig) {
+        (
+            self.file_disabled_rules,
+            self.persistent_transitions,
+            self.line_disabled_rules,
+        ) = inline_config.export_for_file_index();
+        self.inline_severities = inline_config.rule_severities();
     }
 
     /// Add a heading to the index
@@ -2216,7 +2235,7 @@ mod tests {
         // Version 16 still contains the removed reference bookkeeping fields.
         // Use a valid payload so decoding alone cannot mask a reused version.
         let cache_file = temp_dir.join("workspace_index.bin");
-        for version in [16u32, 20, 21, 22, 999] {
+        for version in [16u32, 20, 21, 22, 24, 999] {
             WorkspaceIndex::new().save_to_cache(&temp_dir).unwrap();
             let mut data = fs::read(&cache_file).unwrap();
             data[4..8].copy_from_slice(&version.to_le_bytes());

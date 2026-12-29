@@ -23,6 +23,7 @@ pub(crate) struct NativePreparedStructure<'a> {
     pub(crate) inline_config: InlineConfig,
     /// The code of each `highlight` shortcode written on one line.
     pub(super) highlight_spans: Vec<(usize, usize)>,
+    pub(super) template_literals: Vec<(usize, usize)>,
     pub(super) obsidian: super::ObsidianFenceInput,
     pub(super) front_matter_end: usize,
     pub(super) code_spans_without_math_cache: OnceLock<Vec<(usize, usize)>>,

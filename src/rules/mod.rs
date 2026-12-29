@@ -924,7 +924,7 @@ fn canonical_rule_set(list: &[String]) -> HashSet<String> {
 /// Rule-name entries may be either canonical IDs (`"MD033"`) or aliases
 /// (`"no-inline-html"`); both forms match identically. Canonical IDs are
 /// the norm — every `Config` produced through a mutation boundary
-/// (`From<SourcedConfig> for Config`, LSP `apply_lsp_settings_*`, WASM
+/// (`From<SourcedConfig> for Config`, LSP `merge_lsp_settings`, WASM
 /// `to_config_with_warnings`) is canonicalised by
 /// `Config::canonicalize_rule_lists`. The defensive canonicalisation here
 /// keeps `filter_rules` correct for programmatic callers that build a

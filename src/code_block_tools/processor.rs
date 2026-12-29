@@ -1263,11 +1263,13 @@ impl<'a> CodeBlockToolProcessor<'a> {
             failures: Vec::new(),
         };
 
-        let conflicted = match rules {
-            Some(rules) => crate::merge_conflict::detect_for_analysis(content, rules, config, path).is_some(),
-            None => crate::merge_conflict::detect_configured_for_analysis(content, config, path).is_some(),
+        // The blocks and the document's comments are read in the same flavor.
+        let flavor = Some(self.flavor);
+        let conflict = match rules {
+            Some(rules) => crate::merge_conflict::detect_for_analysis_in(content, rules, config, path, flavor),
+            None => crate::merge_conflict::detect_configured_for_analysis_in(content, config, path, flavor),
         };
-        if conflicted {
+        if conflict.is_some() {
             return Ok(no_output);
         }
 
@@ -4922,6 +4924,28 @@ console.log('hi');
         assert!(!output.failures.is_empty());
         let suppressed = format!("<!-- rumdl-disable MD092 -->\n{content}");
         assert!(processor.format(&suppressed).unwrap().had_errors);
+
+        // The comments are read in the flavor of the blocks, whatever the configuration
+        // says. To Azure DevOps, this one is part of a diagram.
+        let shown = format!("::: mermaid\n<!-- rumdl-disable MD092 -->\n:::\n\n{content}");
+        let rules = crate::rules::all_rules(&crate::config::Config::default());
+        for (flavor, other, formats) in [
+            (MarkdownFlavor::AzureDevOps, MarkdownFlavor::Standard, false),
+            (MarkdownFlavor::Standard, MarkdownFlavor::AzureDevOps, true),
+        ] {
+            let processor = CodeBlockToolProcessor::new(&config, flavor);
+            let mut document_config = crate::config::Config::default();
+            document_config.global.flavor = other;
+            for output in [
+                processor.format_with_config(&shown, &document_config, None).unwrap(),
+                processor
+                    .format_for_rules(&shown, &rules, &document_config, None)
+                    .unwrap(),
+            ] {
+                assert_eq!(output.had_errors, formats, "{flavor:?}");
+                assert_eq!(output.content, shown, "{flavor:?}");
+            }
+        }
     }
 
     /// A linter that enforces a trailing newline (like ryl/yamllint

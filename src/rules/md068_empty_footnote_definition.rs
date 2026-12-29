@@ -19,9 +19,11 @@
 //! [^1]: This is the footnote content.
 //! ```
 
+use crate::config::MarkdownFlavor;
 use crate::rule::{FixCapability, LintError, LintResult, LintWarning, Rule, RuleCategory, Severity};
 use crate::rules::md066_footnote_validation::{FOOTNOTE_DEF_PATTERN, strip_blockquote_prefix};
-use crate::utils::calculate_indentation_width_default;
+use crate::utils::blockquote::parse_blockquote_prefix;
+use crate::utils::code_block_utils::{Enclosure, StrippedLine, strip_enclosure, strip_quotes};
 use regex::Regex;
 use std::sync::LazyLock;
 
@@ -39,55 +41,64 @@ impl MD068EmptyFootnoteDefinition {
         Self
     }
 
-    /// Check if a footnote definition has continuation content on subsequent lines
-    /// Multi-line footnotes have indented continuation paragraphs
-    fn has_continuation_content(&self, ctx: &crate::lint_context::LintContext, def_line_idx: usize) -> bool {
-        // Look at subsequent lines for indented content
-        for next_idx in (def_line_idx + 1)..ctx.lines.len() {
-            if let Some(next_line_info) = ctx.lines.get(next_idx) {
-                // Skip frontmatter, HTML comments, and HTML blocks
-                if next_line_info.in_front_matter
-                    || next_line_info.in_html_comment
-                    || next_line_info.in_mdx_comment
-                    || next_line_info.in_html_block
-                {
-                    continue;
-                }
-
-                let next_line = next_line_info.content(ctx.content);
-                let next_stripped = strip_blockquote_prefix(next_line);
-
-                // NOTE: We intentionally do NOT skip in_code_block blindly because
-                // footnote continuation uses 4-space indentation, which LintContext
-                // interprets as an indented code block. We check the stripped content
-                // to see if it's a legitimate continuation (4+ columns of indentation).
-                // If in_code_block but doesn't start with indentation, it's a fenced code block.
-                if next_line_info.in_code_block && calculate_indentation_width_default(next_stripped) < 4 {
-                    // This is a fenced code block, not an indented continuation
-                    continue;
-                }
-
-                // Empty line - could be paragraph break in multi-line footnote
-                if next_stripped.trim().is_empty() {
-                    continue;
-                }
-
-                // If next non-empty line has 4+ columns of indentation, it's a continuation
-                if calculate_indentation_width_default(next_stripped) >= 4 {
-                    return true;
-                }
-
-                // If it's another footnote definition, the current one has no continuation
-                if FOOTNOTE_DEF_PATTERN.is_match(next_stripped) {
-                    return false;
-                }
-
-                // Non-indented, non-footnote content means no continuation
+    /// Whether content of the footnote stands below the line of its definition: the
+    /// next text in the same quotes and list items is four columns in.
+    ///
+    /// Python-Markdown and Pandoc don't count from the list item, and for them the line
+    /// directly below the definition can leave out quote markers.
+    fn has_continuation_content(ctx: &crate::lint_context::LintContext, def_line_idx: usize) -> bool {
+        const CONTENT_COLUMN: usize = 4;
+        let counts_from_the_page = ctx.flavor == MarkdownFlavor::MkDocs || ctx.flavor.is_pandoc_compatible();
+        let def_line = ctx.lines[def_line_idx].content(ctx.content);
+        let quote_depth = parse_blockquote_prefix(def_line).map_or(0, |quote| quote.nesting_level);
+        let (margin, _) = StrippedLine::default().indent(def_line);
+        let enclosing = if counts_from_the_page {
+            None
+        } else {
+            Self::enclosing(ctx, def_line_idx)
+        };
+        let is_comment = |index: usize| ctx.lines[index].in_html_comment || ctx.lines[index].in_mdx_comment;
+        let mut is_lazy = counts_from_the_page;
+        for (index, line_info) in ctx.lines.iter().enumerate().skip(def_line_idx + 1) {
+            let line = line_info.content(ctx.content);
+            let stripped = match &enclosing {
+                Some(enclosing) => strip_enclosure(line, enclosing).map(|at| (at, true)),
+                None => (if is_lazy { 0 } else { quote_depth }..=quote_depth)
+                    .rev()
+                    .find_map(|depth| Some((strip_quotes(line, depth, margin)?, depth == quote_depth))),
+            };
+            let Some((at, has_all_markers)) = stripped else {
+                return false;
+            };
+            let (columns, Some(_)) = at.indent(line) else {
+                // A blank line within the quotes doesn't end them.
+                is_lazy &= has_all_markers;
+                continue;
+            };
+            // A comment is no content, and goes on wherever its lines start.
+            if is_comment(index) && (is_lazy || is_comment(index - 1)) {
+                continue;
+            }
+            if columns < CONTENT_COLUMN {
                 return false;
             }
+            if !is_comment(index) {
+                return true;
+            }
         }
-
         false
+    }
+
+    /// The quotes and list items that hold the definition on this line, or `None` where
+    /// the parser doesn't read the line as one, such as in a fenced directive of MyST.
+    fn enclosing(ctx: &crate::lint_context::LintContext, def_line_idx: usize) -> Option<Vec<Enclosure>> {
+        let def_line = ctx.lines[def_line_idx].content(ctx.content);
+        let label = def_line.find("[^")?;
+        let enclosing = ctx
+            .parser_blocks()
+            .enclosing(ctx.content, ctx.line_offsets[def_line_idx] + label, def_line);
+        let (_, start) = strip_enclosure(def_line, &enclosing)?.indent(def_line);
+        (start == Some(label)).then_some(enclosing)
     }
 }
 
@@ -145,7 +156,7 @@ impl Rule for MD068EmptyFootnoteDefinition {
                 // Check if content is empty or whitespace-only
                 if content.trim().is_empty() {
                     // Check if this is a multi-line footnote (next line is indented continuation)
-                    let has_continuation = self.has_continuation_content(ctx, line_idx);
+                    let has_continuation = Self::has_continuation_content(ctx, line_idx);
 
                     if !has_continuation {
                         warnings.push(LintWarning {
@@ -189,7 +200,7 @@ mod tests {
     use crate::LintContext;
 
     fn check(content: &str) -> Vec<LintWarning> {
-        let ctx = LintContext::new(content, crate::config::MarkdownFlavor::Standard, None);
+        let ctx = LintContext::new(content, MarkdownFlavor::Standard, None);
         MD068EmptyFootnoteDefinition::new().check(&ctx).unwrap()
     }
 
@@ -292,6 +303,144 @@ mod tests {
         let content = "> Text with [^1].\n>\n> [^1]:\n>     Content on next line.\n";
         let warnings = check(content);
         assert!(warnings.is_empty(), "Blockquote with continuation: {warnings:?}");
+    }
+
+    /// A note holds the code that is indented below it, whatever the code says, and
+    /// ends where another note or unindented code starts.
+    #[test]
+    fn test_definition_next_to_code() {
+        for (content, empty) in [
+            ("[^a]:\n\n        code\n", false),
+            ("[^a]:\n\n        >\n", false),
+            ("> [^a]:\n>\n>         >\n", false),
+            ("> [^a]:\n>\n>\n>     Text\n", false),
+            ("[^a]:\r\n\r\n    Text\r\n", false),
+            ("[^a]:\n    > Text\n", false),
+            // A tab after a marker counts from the marker's column.
+            ("> [^a]:\n>\t  ~~~\n>     code\n>     ~~~\n", false),
+            ("> [^a]:\n>\tText\n", true),
+            // Without all of its markers, a line ends the quote with the note in it.
+            ("> [^a]:\n\n>     >\n", true),
+            ("> [^a]:\n\n>     code\n", true),
+            ("> [^a]:\n\n    code\n", true),
+            ("> > [^a]:\n>\n> >     code\n", true),
+            ("> > [^a]:\n> >\n> >     code\n", false),
+            ("1.  Item\n\n    > [^a]:\n    >     Text\n", false),
+            // A marker four columns further in than the quote is code after it.
+            ("> [^a]:\n>\n    >     sample\n", true),
+            ("   > [^a]:\n>     Text\n", false),
+            // Neither does one that is further in than the marker above allows.
+            ("   > [^a]:\n>\n    >     sample\n", true),
+            // An unquoted comment ends the quote too.
+            ("> [^a]:\n<!-- comment -->\n>     Text\n", true),
+            ("[^a]:\n    ~~~\n    code\n    ~~~\n", false),
+            ("[^a]:\n~~~\n    code\n~~~\n", true),
+            ("[^a]:\n\n[^b]: >     code\n\n    More text.\n", true),
+            ("[^a]:\n\n[^b]: ~~~\n    code\n    ~~~\n", true),
+            // HTML and comments end a note like text does, and only HTML is content.
+            ("[^a]:\n\n<div>Outside</div>\n\n    > sample\n", true),
+            ("[^a]:\n\n<!-- comment -->\n\n    > sample\n", true),
+            ("[^a]:\n\n    <!-- comment -->\n", true),
+            ("[^a]:\n\n    <!-- comment -->\n\n    Text\n", false),
+            ("[^a]:\n\n    <!--\n    comment\n  -->\n\n    Text\n", false),
+            ("[^a]:\n\n    <div>Text</div>\n", false),
+        ] {
+            let lines: Vec<_> = check(content).iter().map(|warning| warning.line).collect();
+            assert_eq!(lines, vec![1; usize::from(empty)], "{content:?}");
+        }
+    }
+
+    /// The content of a note in a list item is four columns further in than the content
+    /// of the item.
+    #[test]
+    fn test_definition_in_a_list_item() {
+        for (content, empty) in [
+            ("- Item\n\n  [^a]:\n\n    Text\n", true),
+            ("- Item\n\n  [^a]:\n\n    > Text\n", true),
+            ("- Item\n\n  [^a]:\n\n     Text\n", true),
+            ("- Item\n\n  [^a]:\n\n      Text\n", false),
+            ("- Item\n\n  [^a]:\n\n      > Text\n", false),
+            ("1. Item\n\n   [^a]:\n\n      Text\n", true),
+            ("1. Item\n\n   [^a]:\n\n       Text\n", false),
+            // One column into the item.
+            ("- Item\n\n   [^a]:\n\n      Text\n", false),
+            ("> - Item\n>\n>   [^a]:\n>\n>     Text\n", true),
+            ("> - Item\n>\n>   [^a]:\n>\n>       Text\n", false),
+            // The columns of the item are outside the quote.
+            ("- Item\n\n  > [^a]:\n  >     Text\n", false),
+            // Quotes and items in each other.
+            ("> 1.  Item\n>\n>     > [^a]:\n>     >     Text\n", false),
+            ("> 1.  Item\n>\n>     > [^a]:\n>     >    Text\n", true),
+            ("- Outer\n\n  > - Inner\n  >\n  >   [^a]:\n  >\n  >     Text\n", true),
+            ("- Outer\n\n  > - Inner\n  >\n  >   [^a]:\n  >\n  >       Text\n", false),
+            // The item has ended, or was none. An empty one ends at the blank line.
+            ("-\n\n  [^a]:\n\n    Text\n", false),
+            ("- Item\n\n[^a]:\n\n    Text\n", false),
+            ("- Item\n[^a]:\n    Text\n", false),
+            ("Text\n\n  [^a]:\n\n    Text\n", false),
+        ] {
+            let warnings = check(content);
+            assert_eq!(warnings.len(), usize::from(empty), "{content:?}: {warnings:?}");
+        }
+    }
+
+    /// Python-Markdown and Pandoc count from the edge of the page, and take an unquoted
+    /// line directly below the definition as part of the quote.
+    #[test]
+    fn test_definition_in_a_list_item_or_quote_by_flavor() {
+        use MarkdownFlavor::{Hugo, Kramdown, MkDocs, MyST, Obsidian, Pandoc, Quarto, Standard};
+
+        for (content, empty, empty_in_lazy_flavors) in [
+            ("- Item\n\n  [^a]:\n    Text\n", true, false),
+            ("1. Item\n\n   [^a]:\n\n    Text\n", true, false),
+            ("> - Item\n>\n>   [^a]:\n>     Text\n", true, false),
+            ("- Item\n\n  [^a]:\n      Text\n", false, false),
+            ("- Item\n\n    > [^a]:\n    >     Text\n", false, false),
+            ("- Item\n\n    > [^a]:\n    >\n    >\n    > Text\n", true, true),
+            ("> [^a]:\n    Text\n", true, false),
+            ("> > [^a]:\n>     Text\n", true, false),
+            (
+                "- > Item\n  >\n  > [^a]:\n    <!-- comment -->\n    Text\n",
+                true,
+                false,
+            ),
+            // Behind a blank line without the marker, the quote has ended for them too.
+            ("> [^a]:\n\n    Text\n", true, true),
+            ("> [^a]:\n>\n    Text\n", true, false),
+            ("> > [^a]:\n> >\n>     Text\n", true, false),
+            ("> > [^a]:\n>\n>     Text\n", true, true),
+            ("> [^a]:\n>\n\n    Text\n", true, true),
+            (
+                "- > Item\n  >\n  > [^a]:\n    <!-- comment -->\n\n    Text\n",
+                true,
+                true,
+            ),
+            ("- Item\n\n  [^a]:\n\nText\n", true, true),
+        ] {
+            for (flavors, empty) in [
+                (&[Standard, Obsidian, Kramdown, MyST, Hugo][..], empty),
+                (&[MkDocs, Pandoc, Quarto], empty_in_lazy_flavors),
+            ] {
+                for &flavor in flavors {
+                    let ctx = LintContext::new(content, flavor, None);
+                    let warnings = MD068EmptyFootnoteDefinition::new().check(&ctx).unwrap();
+                    assert_eq!(
+                        warnings.len(),
+                        usize::from(empty),
+                        "{flavor:?} {content:?}: {warnings:?}"
+                    );
+                }
+            }
+        }
+        // For Pandoc, a comment at the edge of the page is in the note.
+        for flavor in [Pandoc, Quarto] {
+            let ctx = LintContext::new("[^a]:\n\n<!-- comment -->\n    Text\n", flavor, None);
+            assert_eq!(
+                MD068EmptyFootnoteDefinition::new().check(&ctx).unwrap(),
+                [],
+                "{flavor:?}"
+            );
+        }
     }
 
     #[test]
