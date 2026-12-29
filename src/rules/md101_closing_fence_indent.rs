@@ -599,13 +599,18 @@ mod tests {
             "```{note}\nIntro.\n:::{tip}\nBody\n```\n\n  :::\n  literal\n  :::\n",
             "```{csv-table} Example\n:keepspace:\n\nMarker\n:::{note}\n  :::\n```\n",
             "::::{figure} example.png\n---\nalt: |\n  :::{note}\n   :::\n---\nCaption\n::::\n",
-            "::::{figure} example.png\n:alt: value\n  :::{note}\n   :::\n\nCaption\n::::\n",
         ] {
             assert!(check_with(content, MarkdownFlavor::MyST).is_empty(), "{content}");
             assert_eq!(fix_with(content, MarkdownFlavor::MyST), content);
         }
         let content = "::::{tip}\n---\nclass: example\n---\n:::{note}\nBody\n  :::\n::::\n";
         assert_eq!(fix_with(content, MarkdownFlavor::MyST), content.replace("  :::", ":::"));
+        // The options of the first form end at the directive below them, also an indented one.
+        let content = "::::{figure} example.png\n:alt: value\n  :::{note}\n   :::\n\nCaption\n::::\n";
+        assert_eq!(
+            fix_with(content, MarkdownFlavor::MyST),
+            content.replace("   :::", "  :::")
+        );
     }
 
     #[test]

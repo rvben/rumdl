@@ -2,6 +2,7 @@ use crate::config::MarkdownFlavor;
 use crate::utils::mkdocs_html_markdown::{MarkdownHtmlTracker, closes_markdown_element};
 
 use super::ByteRanges;
+use super::element_parsers::{ContainerText, indented_line};
 use super::types::*;
 use std::collections::HashMap;
 
@@ -849,7 +850,7 @@ pub(super) fn detect_container_lines(
 ///
 /// A tab advances to the next four-column stop, which is how the parser counts
 /// one.
-fn leading_columns(line: &str) -> (usize, usize) {
+pub(super) fn leading_columns(line: &str) -> (usize, usize) {
     let mut columns = 0;
     let mut width = 0;
     for byte in line.bytes() {
@@ -973,6 +974,8 @@ const MAX_READINGS: usize = 16;
 /// Whether each line of `text`, the body of a container with a line at each of the
 /// `placed` ranges, is code.
 fn code_in_body(text: &str, placed: &[std::ops::Range<usize>]) -> Vec<bool> {
+    use crate::utils::pymdown_blocks::{FenceSyntax, nested_fences};
+
     let lines = body_lines(text, placed);
     // The title in a header can hold a backtick, and CommonMark takes that line for text.
     let quoting: Vec<bool> = lines
@@ -985,7 +988,7 @@ fn code_in_body(text: &str, placed: &[std::ops::Range<usize>]) -> Vec<bool> {
     let any_quoting = quoting.contains(&true);
     let mut samples = Vec::new();
     if any_quoting {
-        samples = crate::utils::pymdown_blocks::nested_fences(&lines, |_| false);
+        samples = nested_fences(&lines, |_| false);
         samples.retain(|&(first, _)| quoting[first]);
     }
     let mut is_code = vec![false; placed.len()];
@@ -999,7 +1002,9 @@ fn code_in_body(text: &str, placed: &[std::ops::Range<usize>]) -> Vec<bool> {
         }
         let parsed = parse_body(&shown);
         let found = if any_quoting || !parsed.html_blocks.is_empty() {
-            unseen_fences(&lines, placed, &parsed, |index| quoting[index])
+            unseen_fences(&lines, placed, &parsed, FenceSyntax::SuperFences, |index| {
+                quoting[index]
+            })
         } else {
             Vec::new()
         };
@@ -1052,13 +1057,14 @@ fn unseen_fences(
     lines: &[&str],
     placed: &[std::ops::Range<usize>],
     parsed: &crate::utils::code_block_utils::ParseResult,
+    syntax: crate::utils::pymdown_blocks::FenceSyntax,
     is_text: impl Fn(usize) -> bool,
 ) -> Vec<(usize, usize)> {
     let holds = |blocks: &[(usize, usize)], at: &std::ops::Range<usize>| {
         let next = blocks.partition_point(|&(_, to)| to <= at.start);
         blocks.get(next).is_some_and(|&(from, _)| from < at.end)
     };
-    crate::utils::pymdown_blocks::nested_fences(lines, |index| {
+    crate::utils::pymdown_blocks::closed_fences(lines, syntax, |index| {
         let below_html = index > 0 && holds(&parsed.html_blocks, &placed[index - 1]);
         !(below_html || is_text(index)) || holds(&parsed.code_blocks, &placed[index])
     })
@@ -1901,11 +1907,11 @@ impl super::LintContext<'_> {
                 continue;
             }
             let name = myst_colon_directive_opener(text).map(|(_, name)| name);
-            let has_content = name.is_some_and(|name| name != "csv-table" && is_myst_content_directive(name));
+            let has_content = name.is_some_and(holds_markdown);
             if has_content {
                 // YAML and indented option values can contain examples.
                 // Never scan the same option region again for nested fences.
-                options_end = myst_body_start(self.content, info.byte_offset, self.content.len());
+                options_end = info.byte_offset + myst_options_end(&self.content[info.byte_offset..]);
             }
             stack.push(Fence {
                 line: index,
@@ -1942,19 +1948,21 @@ pub(super) fn detect_myst_colon_directives(
     // option lines are structural metadata, not prose, so they are flagged
     // `in_code_block` to keep reflow (MD013) from joining them.
     let mut in_option_region = false;
+    // Where the options of the innermost directive end. A value in them can show an
+    // opener, but a closer ends the directive there too.
+    let mut options_end = 0;
 
-    let container_end = lines
-        .last()
-        .map_or(0, |line| (line.byte_offset + line.byte_len + 1).min(content.len()));
     for line in lines.iter_mut() {
         if line.in_front_matter || line.in_html_comment || line.in_code_block {
             continue;
         }
 
         let line_content = line.content(content);
+        let in_options = line.byte_offset < options_end;
 
-        if let Some((colon_count, name)) = myst_colon_directive_opener(line_content) {
+        if let Some((colon_count, name)) = myst_colon_directive_opener(line_content).filter(|_| !in_options) {
             stack.push((colon_count, line.byte_offset, name));
+            options_end = line.byte_offset + myst_options_end(&content[line.byte_offset..]);
             line.in_myst_directive = true;
             line.is_container_marker = true;
             in_option_region = true;
@@ -1963,11 +1971,10 @@ pub(super) fn detect_myst_colon_directives(
             // Closers match the innermost directive with <= colon count
             let spaces = count_leading_spaces(line_content);
             let rest = if spaces <= 3 { &line_content[spaces..] } else { "" };
-            let colon_count = rest.bytes().take_while(|&b| b == b':').count();
-            let is_bare_colons = colon_count >= 3 && rest[colon_count..].trim().is_empty();
 
-            if is_bare_colons {
+            if let Some(colon_count) = bare_colons(rest) {
                 in_option_region = false;
+                options_end = 0;
                 // Find the innermost directive this closer matches
                 // A closer with N colons closes the innermost directive with <= N colons
                 if let Some(pos) = stack.iter().rposition(|&(c, _, _)| c <= colon_count) {
@@ -2001,14 +2008,20 @@ pub(super) fn detect_myst_colon_directives(
         }
     }
 
-    // An unclosed directive ends with its enclosing body.
+    // An unclosed directive ends with the document.
     for (_, start, name) in stack {
-        target_exclusions.push(directive_target_exclusion(content, start, container_end, name));
-        ranges.push((start, container_end));
+        target_exclusions.push(directive_target_exclusion(content, start, content.len(), name));
+        ranges.push((start, content.len()));
     }
 
     ranges.sort_by_key(|&(s, _)| s);
     ranges
+}
+
+/// The number of colons in `text`, the rest of a line, when it can close a directive.
+fn bare_colons(text: &str) -> Option<usize> {
+    let count = text.bytes().take_while(|&byte| byte == b':').count();
+    (count >= 3 && text[count..].trim().is_empty()).then_some(count)
 }
 
 /// Detect MyST `%` comments and mark their lines.
@@ -2055,16 +2068,22 @@ fn myst_option_field(text: &str) -> bool {
 /// The opaque prefix of a directive, including its initial options. For a
 /// literal or unknown directive the whole body is opaque.
 fn directive_target_exclusion(source: &str, start: usize, end: usize, name: &str) -> (usize, usize) {
-    if !is_myst_content_directive(name) || name == "csv-table" {
+    if !holds_markdown(name) {
         return (start, end);
     }
-    (start, myst_body_start(source, start, end))
+    (start, start + myst_options_end(&source[start..end]))
 }
 
-fn myst_body_start(source: &str, start: usize, end: usize) -> usize {
-    let mut lines = source[start..end].split_inclusive('\n');
-    let mut offset = start + lines.next().map_or(0, str::len);
-    let mut lines = lines.peekable();
+/// Where the options of `directive`, a text that begins with its opener, end.
+fn myst_options_end(directive: &str) -> usize {
+    let opener = directive.find('\n').map_or(directive.len(), |newline| newline + 1);
+    opener + myst_options_len(&directive[opener..])
+}
+
+/// How much of `body`, the lines below the opener of a directive, its options take up.
+fn myst_options_len(body: &str) -> usize {
+    let mut offset = 0;
+    let mut lines = body.split_inclusive('\n').peekable();
     if lines.peek().is_some_and(|line| line.trim() == "---") {
         offset += lines.next().unwrap().len();
         for line in lines {
@@ -2074,17 +2093,10 @@ fn myst_body_start(source: &str, start: usize, end: usize) -> usize {
             }
         }
     } else {
-        let mut option_indent = None;
-        for line in lines {
-            let text = line.trim_start();
-            let indent = line.len() - text.len();
-            if myst_option_field(text) {
-                option_indent = Some(indent);
-            } else if !option_indent.is_some_and(|col| !text.is_empty() && indent > col) {
-                break;
-            }
-            offset += line.len();
-        }
+        offset += lines
+            .take_while(|line| myst_option_field(line.trim_start()))
+            .map(str::len)
+            .sum::<usize>();
     }
     offset
 }
@@ -2211,10 +2223,71 @@ fn is_myst_content_directive(name: &str) -> bool {
     MYST_CONTENT_DIRECTIVES.contains(&name)
 }
 
+/// Whether the body of a directive is Markdown as a whole. CSV cells are data even when
+/// the directive accepts a Markdown caption.
+fn holds_markdown(name: &str) -> bool {
+    is_myst_content_directive(name) && name != "csv-table"
+}
+
+/// Directives with code or data in the body, or the source of a chart.
+const MYST_LITERAL_DIRECTIVES: &[&str] = &[
+    "actdiag",
+    "altair-plot",
+    "anywidget",
+    "autosummary",
+    "bibliography",
+    "blockdiag",
+    "bokeh-plot",
+    "code",
+    "code-block",
+    "code-cell",
+    "csv-table",
+    "digraph",
+    "doctest",
+    "eval-rst",
+    "graph",
+    "graphviz",
+    "index",
+    "inheritance-diagram",
+    "ipython",
+    "jupyter-execute",
+    "literalinclude",
+    "math",
+    "mermaid",
+    "meta",
+    "myst",
+    "nwdiag",
+    "parsed-literal",
+    "plantuml",
+    "plot",
+    "productionlist",
+    "prompt",
+    "raw",
+    "raw-cell",
+    "seqdiag",
+    "sourcecode",
+    "testcleanup",
+    "testcode",
+    "testoutput",
+    "testsetup",
+    "tikz",
+    "toctree",
+    "uml",
+];
+
+/// Whether the body of a directive is known to be a sample or data. An extension can add
+/// a directive with any name, and most of these hold Markdown. A name can go on with the
+/// format of the body, as `raw:latex` does.
+fn holds_sample(name: &str) -> bool {
+    MYST_LITERAL_DIRECTIVES.contains(&name.split(':').next().unwrap_or(name))
+}
+
 /// Detect MyST backtick directives (` ```{name} `) and clear `in_code_block` for
 /// content-bearing directives so their body is linted as markdown.
 ///
 /// Code-bearing directives ({code-cell}, {code-block}, {raw}, etc.) keep `in_code_block = true`.
+///
+/// Returns each body that is markdown, without the code in it.
 pub(super) fn detect_myst_backtick_directives(
     content: &str,
     lines: &mut [LineInfo],
@@ -2222,9 +2295,10 @@ pub(super) fn detect_myst_backtick_directives(
     code_block_details: &[crate::utils::code_block_utils::CodeBlockDetail],
     line_offsets: &[usize],
     target_exclusions: &mut ByteRanges,
-) {
+) -> Vec<ContainerText> {
+    let mut bodies = Vec::new();
     if !flavor.supports_myst_directives() {
-        return;
+        return bodies;
     }
 
     for block in code_block_details {
@@ -2258,33 +2332,24 @@ pub(super) fn detect_myst_backtick_directives(
 
         // For content-bearing directives, clear in_code_block for body lines.
         if is_myst_content_directive(name) {
-            let body_start = myst_body_start(content, block.start, block.end);
-            // CSV cells are data even when the directive accepts a Markdown caption.
-            if name == "csv-table" {
+            if !holds_markdown(name) {
                 target_exclusions.push((block.start, block.end));
             }
-            let mut fence_tracker = FencedCodeTracker::new();
             let body_end = end_line_idx.saturating_sub(usize::from(block.closed)).min(lines.len());
             let start = (start_line_idx + 1).min(body_end);
             // The closer and options retain the fenced block's code protection.
             for line in &mut lines[start..end_line_idx] {
                 line.in_myst_directive = true;
             }
-            let body = &mut lines[start..body_end];
-            for line in body.iter_mut() {
-                if line.byte_offset < body_start {
-                    continue;
-                }
-                let trimmed = line.content(content).trim();
-                // Track nested fenced code blocks within the directive body
-                let in_nested_fence = fence_tracker.process_line(trimmed);
-                if !in_nested_fence {
-                    line.in_code_block = false;
-                }
+            let (mut text, placed) = directive_text(content, &lines[start..body_end], block);
+            let options_end = myst_options_len(&text.text);
+            let options = placed.partition_point(|at| at.start < options_end);
+            for at in &placed[..options] {
+                text.blank(at);
             }
-            // Classify nested literal regions only within this fenced body.
-            // Its fence owns the outer spacing checked by MD031.
-            detect_myst_colon_directives(content, body, flavor, target_exclusions);
+            let body = &mut lines[start + options..body_end];
+            read_directive_body(&mut text, &placed[options..], body);
+            bodies.push(text);
         } else {
             // Code-bearing directive (e.g. `{eval-rst}`, `{code-block}`): the body is
             // opaque code, so keep `in_code_block` set on the body lines. Mark every
@@ -2298,6 +2363,282 @@ pub(super) fn detect_myst_backtick_directives(
             }
         }
     }
+    bodies
+}
+
+/// The directives with colons in the body of a fenced directive.
+#[derive(Default, PartialEq)]
+struct NestedDirectives {
+    /// The lines of the options, and of the samples.
+    literal: Vec<usize>,
+    /// The lines that open or close a directive, and the column where each stands in the
+    /// text around the directive.
+    markers: Vec<(usize, usize)>,
+    /// How many columns of its indentation each line has from the directives around it.
+    margins: Vec<usize>,
+}
+
+/// Read the directives in `text`, the body of a fenced one with a line at each of the
+/// `placed` ranges. A line that `is_hidden` opens and closes nothing, where the second
+/// argument says that it would open a directive. The text of the list items around a line
+/// starts at its `item_column`.
+///
+/// A directive in a sample is part of the sample. The body of any other one is dedented by
+/// as much as its opener is indented.
+fn nested_directives(
+    text: &str,
+    placed: &[std::ops::Range<usize>],
+    is_hidden: impl Fn(usize, bool) -> bool,
+    item_column: impl Fn(usize) -> usize,
+) -> NestedDirectives {
+    struct Open {
+        colons: usize,
+        column: usize,
+        /// Where the text of the list items around the directive starts.
+        start: usize,
+        /// The largest `start` from the first open directive to this one.
+        largest_start: usize,
+        is_sample: bool,
+    }
+    /// The indentation of the directive at this place in the stack, behind the column where
+    /// the text of the list items around it starts.
+    struct Margin {
+        directive: usize,
+        start: usize,
+        columns: usize,
+    }
+
+    let mut found = NestedDirectives::default();
+    let mut stack: Vec<Open> = Vec::new();
+    // Only for the directives with an indentation.
+    let mut margins: Vec<Margin> = Vec::new();
+    let mut options_end = 0;
+    for (index, at) in placed.iter().enumerate() {
+        let line = &text[at.start..at.end - 1];
+        let spaces = count_leading_spaces(line);
+        let rest = &line[spaces..];
+        let dedented = |margins: &[Margin]| {
+            margins.iter().fold(spaces, |column, margin| {
+                column - margin.columns.min(column.saturating_sub(margin.start))
+            })
+        };
+        let column = dedented(&margins);
+        let closing = bare_colons(rest);
+        // Text to the left of a list item ends it, with the directives that are open in it.
+        if closing.is_none() && !rest.is_empty() {
+            let kept = stack.partition_point(|open| open.largest_start <= column);
+            if kept < stack.len() {
+                stack.truncate(kept);
+                margins.truncate(margins.partition_point(|margin| margin.directive < kept));
+                options_end = 0;
+            }
+        }
+        let is_literal = index < options_end || stack.last().is_some_and(|open| open.is_sample);
+
+        let opener = (!is_literal)
+            .then(|| myst_colon_directive_opener(rest))
+            .flatten()
+            .filter(|_| !is_hidden(index, true))
+            .map(|(colons, name)| {
+                let start = if column > 0 { item_column(index).min(column) } else { 0 };
+                (colons, name, start)
+            });
+        if let Some((colons, name, start)) = opener
+            && column <= start + 3
+        {
+            if column > start {
+                margins.push(Margin {
+                    directive: stack.len(),
+                    start,
+                    columns: column - start,
+                });
+            }
+            stack.push(Open {
+                colons,
+                column,
+                start,
+                largest_start: stack.last().map_or(start, |open| open.largest_start.max(start)),
+                is_sample: holds_sample(name),
+            });
+            let options = at.end + myst_options_len(&text[at.end..]);
+            options_end = placed.partition_point(|at| at.start < options);
+            found.markers.push((index, column));
+            found.margins.push(0);
+            continue;
+        }
+
+        if let Some(colons) = closing
+            && let Some(closed) = stack.iter().rposition(|open| open.colons <= colons)
+        {
+            let around = margins.partition_point(|margin| margin.directive < closed);
+            let column = dedented(&margins[..around]);
+            if column <= stack[closed].start + 3 && !is_hidden(index, false) {
+                // This line is not part of a list in the directive.
+                found.markers.push((index, column.min(stack[closed].column)));
+                found.margins.push(0);
+                stack.truncate(closed);
+                margins.truncate(around);
+                options_end = 0;
+                continue;
+            }
+        }
+
+        if is_literal {
+            found.literal.push(index);
+        }
+        found.margins.push(spaces - column);
+    }
+    found
+}
+
+/// Mark the code in `lines`, the body of a fenced directive, each of which stands in
+/// `text` where `placed` says. Leaves nothing in `text` of the samples in nested
+/// directives, nor of the options of the other ones, and takes the indentation of these
+/// off their bodies. The lines that open and close them turn into headings, or into blank
+/// ones below HTML, which end what stands above them as such a line does.
+fn read_directive_body(text: &mut ContainerText, placed: &[std::ops::Range<usize>], lines: &mut [LineInfo]) {
+    use super::document_parser::blocks::BlockFacts;
+    use crate::utils::code_block_utils::strip_enclosure;
+    use crate::utils::parser_options::MarkdownBody;
+    use crate::utils::pymdown_blocks::FenceSyntax;
+    use crate::utils::skip_context::{is_in_html_comment_ranges, scan_html_comments};
+
+    // A sample can hold what opens a block over the text behind it, and a block can hide
+    // what looks like a directive. So the text is read again without the samples until
+    // that finds the same ones.
+    let whole = text.clone();
+    let source = body_lines(&whole.text, placed);
+    let mut known = NestedDirectives::default();
+    // The lines that close a directive below HTML, where a heading is more HTML.
+    let mut ends_html = vec![false; placed.len()];
+    for _ in 0..MAX_READINGS {
+        let parsed = parse_body(&text.text);
+        for line in lines.iter_mut() {
+            line.in_code_block = false;
+            line.is_container_marker = false;
+        }
+        for &(from, to) in &parsed.code_blocks {
+            for line in &mut lines[lines_of((from, to), placed)] {
+                line.in_code_block = true;
+            }
+        }
+        let fences = if parsed.html_blocks.is_empty() {
+            Vec::new()
+        } else {
+            unseen_fences(&source, placed, &parsed, FenceSyntax::CommonMark, |_| false)
+        };
+        for &(first, last) in &fences {
+            for line in &mut lines[first..=last] {
+                line.in_code_block = true;
+            }
+        }
+        let comments = scan_html_comments(&text.text, &parsed.code_spans, &parsed.code_blocks, 0).ranges;
+
+        // Classify nested literal regions only within this fenced body.
+        // Its fence owns the outer spacing checked by MD031.
+        let in_html = |index: usize| {
+            let start = placed[index].start;
+            let next = parsed.html_blocks.partition_point(|&(from, _)| from <= start);
+            next > 0 && start < parsed.html_blocks[next - 1].1
+        };
+        let is_hidden = |index: usize, opens: bool| {
+            // No directive opens in HTML, but one around it can close there.
+            lines[index].in_code_block
+                || (opens && in_html(index))
+                || is_in_html_comment_ranges(&comments, placed[index].start)
+        };
+        let blocks = std::cell::OnceCell::new();
+        let item_column = |index: usize| {
+            let blocks = blocks.get_or_init(|| BlockFacts::parse(MarkdownBody::new(&text.text, &[0], 0)));
+            let line = &text.text[placed[index].clone()];
+            let enclosing = blocks.enclosing(&text.text, placed[index].start, line);
+            strip_enclosure(line, &enclosing).map_or(0, |at| at.col)
+        };
+        let mut read = nested_directives(&whole.text, placed, is_hidden, item_column);
+        read.literal
+            .extend(fences.iter().flat_map(|&(first, last)| first..=last));
+        read.literal.sort_unstable();
+        read.literal.dedup();
+        for &index in &read.literal {
+            lines[index].in_code_block = true;
+        }
+        for &(index, _) in &read.markers {
+            lines[index].is_container_marker = true;
+        }
+        let mut is_settled = read == known;
+        for marker in &read.markers {
+            let index = marker.0;
+            // Only a blank line ends HTML at the column of the heading.
+            if !ends_html[index] && in_html(index) && known.markers.binary_search(marker).is_ok() {
+                ends_html[index] = true;
+                is_settled = false;
+            }
+        }
+        if is_settled {
+            break;
+        }
+        text.clone_from(&whole);
+        text.dedent(placed, &read.margins);
+        for &index in &read.literal {
+            text.blank(&placed[index]);
+        }
+        for &(index, column) in &read.markers {
+            if ends_html[index] {
+                text.blank(&placed[index]);
+            } else {
+                text.colons_to_heading(&placed[index], column);
+            }
+        }
+        known = read;
+    }
+}
+
+/// The `lines` of the body of the fenced directive `block`, without the prefix that the
+/// fence and the containers around it give them, and where each stands in that text.
+fn directive_text(
+    content: &str,
+    lines: &[LineInfo],
+    block: &crate::utils::code_block_utils::CodeBlockDetail,
+) -> (ContainerText, Vec<std::ops::Range<usize>>) {
+    use crate::utils::code_block_utils::{Enclosure, strip_enclosure, visual_column};
+
+    let line_start = content[..block.start].rfind(['\n', '\r']).map_or(0, |end| end + 1);
+    let prefix = &content[line_start..block.start];
+    let opaque = |enclosure: &Enclosure| matches!(enclosure, Enclosure::Opaque { .. });
+    let (enclosing, fence_indent) = if let Some(depth) = block.enclosing.iter().position(opaque) {
+        // How far a line has to be indented in this container is unknown, but no line of
+        // the body stands left of that, and the text that opens it is not wider.
+        let around = &block.enclosing[..depth];
+        let (around, opener) = strip_enclosure(prefix, around).map_or((&[][..], 0), |at| (around, at.col));
+        let columns = lines.iter().filter_map(|line| {
+            let line = line.content(content);
+            let (columns, text) = strip_enclosure(line, around).unwrap_or_default().indent(line);
+            text.map(|_| columns)
+        });
+        let width = visual_column(content, block.start) - opener;
+        (around, columns.min().unwrap_or(0).min(width))
+    } else {
+        let indent = strip_enclosure(prefix, &block.enclosing).map_or(0, |at| at.indent(prefix).0);
+        (&block.enclosing[..], indent)
+    };
+    let mut text = ContainerText::default();
+    let placed = lines
+        .iter()
+        .map(|line| {
+            let line_content = line.content(content);
+            let mut at = strip_enclosure(line_content, enclosing).unwrap_or_default();
+            at.take_whitespace(line_content, fence_indent);
+            let (columns, start) = at.indent(line_content);
+            let (columns, start) = start.map_or((0, line_content.len()), |start| (columns, start));
+            text.push(
+                &indented_line(line_content, start, columns),
+                line.byte_offset,
+                start,
+                columns,
+            )
+        })
+        .collect();
+    (text, placed)
 }
 
 /// Detect MyST role syntax (`{rolename}`content``) and return byte ranges.
@@ -2535,14 +2876,18 @@ mod myst_tests {
                 let input = format!("{fence}{{{name}}}\n(literal)=\n{fence}\n");
                 assert!(!target_flags(&input).contains(&true), "{input}");
             }
-            for metadata in ["---\ncaption: |\n  (metadata)=\n---", ":caption: value\n  (metadata)="] {
+            // Only a `---` block holds indented lines. An option is one line.
+            for (metadata, targets) in [
+                ("---\ncaption: |\n  (metadata)=\n---", &["(body)="][..]),
+                (":caption: value\n  (below)=", &["  (below)=", "(body)="]),
+            ] {
                 let input = format!("{fence}{{note}}\n{metadata}\n(body)=\n{fence}\n");
                 let flagged: Vec<_> = input
                     .lines()
                     .zip(target_flags(&input))
                     .filter_map(|(line, target)| target.then_some(line))
                     .collect();
-                assert_eq!(flagged, ["(body)="], "{input}");
+                assert_eq!(flagged, targets, "{input}");
             }
             let input = format!("{fence}{{note}}\n~~~\n(example)=\n~~~\n(body)=\n{fence}\n");
             let flags = target_flags(&input);

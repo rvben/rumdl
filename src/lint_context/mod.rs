@@ -1442,7 +1442,7 @@ impl<'a> LintContext<'a> {
 
         // Detect MyST backtick directives (```{name}) and clear in_code_block for
         // content-bearing directives so their body is linted as markdown.
-        profile_section!(
+        let myst_bodies = profile_section!(
             "MyST backtick directives",
             profile,
             flavor_detection::detect_myst_backtick_directives(
@@ -1749,14 +1749,18 @@ impl<'a> LintContext<'a> {
         // are only materialized if a caller requests the public CodeSpan view.
         let mut inline_code_ranges = code_span_ranges.clone();
 
-        // The document parser sees indented MkDocs bodies as code blocks
-        // and Markdown-enabled HTML or JSX components as raw HTML.
+        // The document parser sees indented MkDocs bodies and the bodies of fenced
+        // MyST directives as code blocks, and Markdown-enabled HTML or JSX
+        // components as raw HTML.
         let mut container_targets = Vec::new();
-        if flavor == MarkdownFlavor::MkDocs || (flavor == MarkdownFlavor::MDX && mdx_context.is_none()) {
+        if flavor == MarkdownFlavor::MkDocs
+            || (flavor == MarkdownFlavor::MDX && mdx_context.is_none())
+            || !myst_bodies.is_empty()
+        {
             let extra = profile_section!(
                 "Container inline syntax",
                 profile,
-                element_parsers::container_inlines(flavor, scanned, &lines, &code_span_ranges)
+                element_parsers::container_inlines(flavor, scanned, &lines, &myst_bodies, &code_span_ranges)
             );
             container_targets = extra.link_targets;
             if !extra.code_spans.is_empty() {

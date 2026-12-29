@@ -115,6 +115,41 @@ pub(crate) fn add_nested_fences(
 /// Return zero-based opener and closer pairs, ignoring candidate openers
 /// already owned by a parser fence.
 pub(crate) fn nested_fences(lines: &[&str], skip: impl Fn(usize) -> bool) -> Vec<(usize, usize)> {
+    closed_fences(lines, FenceSyntax::SuperFences, skip)
+}
+
+/// Who decides which lines open and close a fence.
+#[derive(Clone, Copy)]
+pub(crate) enum FenceSyntax {
+    CommonMark,
+    SuperFences,
+}
+
+impl FenceSyntax {
+    /// Whether a line with this `marker` and `header` opens a fence.
+    fn opens(self, marker: &str, header: &str) -> bool {
+        match self {
+            Self::CommonMark => marker.starts_with('~') || !header.contains('`'),
+            Self::SuperFences => is_superfence_header(header),
+        }
+    }
+
+    /// Whether `line`, from the column of the fence on, closes the one that `marker` opened.
+    fn closes(self, marker: &str, line: &str) -> bool {
+        match self {
+            Self::CommonMark => {
+                let end = line.trim_start_matches(' ');
+                line.len() - end.len() <= 3
+                    && end.starts_with(marker)
+                    && end.trim_start_matches(&marker[..1]).is_empty()
+            }
+            Self::SuperFences => line == marker,
+        }
+    }
+}
+
+/// The pairs that `nested_fences` returns, in this `syntax`.
+pub(crate) fn closed_fences(lines: &[&str], syntax: FenceSyntax, skip: impl Fn(usize) -> bool) -> Vec<(usize, usize)> {
     let mut fences = Vec::new();
     let mut open: Option<(usize, usize, usize, &str)> = None;
     let mut after_blank = false;
@@ -128,7 +163,7 @@ pub(crate) fn nested_fences(lines: &[&str], skip: impl Fn(usize) -> bool) -> Vec
             }
             if width >= margin && quotes <= depth && !(after_blank && quotes < depth) {
                 after_blank = false;
-                if width == margin && content == marker {
+                if width == margin && syntax.closes(marker, content) {
                     fences.push((first, idx));
                     open = None;
                 }
@@ -141,7 +176,7 @@ pub(crate) fn nested_fences(lines: &[&str], skip: impl Fn(usize) -> bool) -> Vec
         let (margin, depth, text) = fence_margin(raw, usize::MAX);
         if let Some(&mark @ (b'`' | b'~')) = text.as_bytes().first() {
             let width = text.bytes().take_while(|&b| b == mark).count();
-            if width >= 3 && !skip(idx) && is_superfence_header(&text[width..]) {
+            if width >= 3 && !skip(idx) && syntax.opens(&text[..width], &text[width..]) {
                 open = Some((idx, margin, depth, &text[..width]));
                 after_blank = false;
             }

@@ -153,36 +153,40 @@ impl StrippedLine {
 pub(crate) struct OpenContainers(Vec<(Enclosure, usize, StrippedLine)>);
 
 impl OpenContainers {
+    pub(crate) fn open_quote(&mut self, content: &str, range: &std::ops::Range<usize>) {
+        let line_start = line_start_of(content, range.start);
+        self.0
+            .push((Enclosure::Quote { end: range.end }, line_start, StrippedLine::default()));
+    }
+
+    pub(crate) fn open_item(&mut self, content: &str, range: &std::ops::Range<usize>) {
+        let entry = item_content_start(content, range.start)
+            .and_then(|(content_start, line_start)| {
+                let prefix = &content[line_start..range.start];
+                // A parent item that opened on this same line has
+                // its marker in the prefix, so the prefix is read
+                // from where that item's content starts.
+                let same_line = self.0.iter().rposition(|&(parent, parent_line, _)| {
+                    matches!(parent, Enclosure::Item { .. }) && parent_line == line_start
+                });
+                let (mut at, rest) = match same_line {
+                    Some(i) => (self.0[i].2, &self.0[i + 1..]),
+                    None => (StrippedLine::default(), &self.0[..]),
+                };
+                if !rest.iter().all(|&(parent, _, _)| at.take_container(prefix, parent)) {
+                    return None;
+                }
+                let width = content_start.col.checked_sub(at.col)?;
+                Some((Enclosure::Item { width, end: range.end }, line_start, content_start))
+            })
+            .unwrap_or((Enclosure::Opaque { end: range.end }, 0, StrippedLine::default()));
+        self.0.push(entry);
+    }
+
     pub(crate) fn update(&mut self, content: &str, event: &Event<'_>, range: &std::ops::Range<usize>) {
         match event {
-            Event::Start(Tag::BlockQuote(_)) => {
-                let line_start = line_start_of(content, range.start);
-                self.0
-                    .push((Enclosure::Quote { end: range.end }, line_start, StrippedLine::default()));
-            }
-            Event::Start(Tag::Item) => {
-                let entry = item_content_start(content, range.start)
-                    .and_then(|(content_start, line_start)| {
-                        let prefix = &content[line_start..range.start];
-                        // A parent item that opened on this same line has
-                        // its marker in the prefix, so the prefix is read
-                        // from where that item's content starts.
-                        let same_line = self.0.iter().rposition(|&(parent, parent_line, _)| {
-                            matches!(parent, Enclosure::Item { .. }) && parent_line == line_start
-                        });
-                        let (mut at, rest) = match same_line {
-                            Some(i) => (self.0[i].2, &self.0[i + 1..]),
-                            None => (StrippedLine::default(), &self.0[..]),
-                        };
-                        if !rest.iter().all(|&(parent, _, _)| at.take_container(prefix, parent)) {
-                            return None;
-                        }
-                        let width = content_start.col.checked_sub(at.col)?;
-                        Some((Enclosure::Item { width, end: range.end }, line_start, content_start))
-                    })
-                    .unwrap_or((Enclosure::Opaque { end: range.end }, 0, StrippedLine::default()));
-                self.0.push(entry);
-            }
+            Event::Start(Tag::BlockQuote(_)) => self.open_quote(content, range),
+            Event::Start(Tag::Item) => self.open_item(content, range),
             Event::Start(Tag::DefinitionListDefinition | Tag::FootnoteDefinition(_)) => {
                 self.0
                     .push((Enclosure::Opaque { end: range.end }, 0, StrippedLine::default()));
@@ -236,7 +240,7 @@ impl OpenContainers {
         }
     }
 
-    fn enclosing(&self) -> Vec<Enclosure> {
+    pub(crate) fn enclosing(&self) -> Vec<Enclosure> {
         self.0.iter().map(|entry| entry.0).collect()
     }
 
@@ -418,7 +422,7 @@ fn container_column(content: &str, pos: usize) -> usize {
 
 /// Visual column of byte `pos`, counting from the start of its line, with a
 /// tab advancing to the next multiple of four.
-fn visual_column(content: &str, pos: usize) -> usize {
+pub(crate) fn visual_column(content: &str, pos: usize) -> usize {
     let line_start = line_start_of(content, pos);
     content[line_start..pos]
         .chars()
