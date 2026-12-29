@@ -5,6 +5,54 @@ use std::fs;
 use tempfile::TempDir;
 
 #[test]
+fn extend_exclude_applies_to_walks_and_named_files() {
+    let root = TempDir::new().unwrap();
+    let dir = root.path();
+    fs::write(dir.join(".rumdl.toml"), "[global]\nexclude = [\"docs/*\"]\n").unwrap();
+    let files = ["docs/a.md", "out/b.md", "tmp/c.md", "src/d.md"];
+    for file in files {
+        fs::create_dir(dir.join(file).parent().unwrap()).unwrap();
+        fs::write(dir.join(file), "Text   \n").unwrap();
+    }
+
+    let run = |cmd: &str, extra: &[&str], paths: &[&str]| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_rumdl"))
+            .current_dir(dir)
+            .args([
+                cmd,
+                "--no-cache",
+                "--enable",
+                "MD009",
+                "--extend-exclude",
+                "out/*, tmp/*",
+            ])
+            .args(extra)
+            .args(paths)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(i32::from(cmd == "check")), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    for (flags, expected) in [
+        (&[][..], [false, false, false, true]),
+        (&["--exclude", "src/*"][..], [true, false, false, false]),
+        (&["--no-exclude"][..], [true; 4]),
+    ] {
+        for paths in [&["."][..], &files[..]] {
+            let stdout = run("check", flags, paths);
+            assert_eq!(files.map(|f| stdout.contains(&format!("{f}:1:"))), expected, "{stdout}");
+        }
+    }
+    for paths in [&files[..], &["."][..]] {
+        run("fmt", &[], paths);
+        for file in files {
+            let expected = if file == "src/d.md" { "Text\n" } else { "Text   \n" };
+            assert_eq!(fs::read_to_string(dir.join(file)).unwrap(), expected, "{file}");
+        }
+    }
+}
+
+#[test]
 fn test_exclude_patterns_with_explicit_paths() {
     // Create a temporary directory structure
     let temp_dir = TempDir::new().unwrap();
