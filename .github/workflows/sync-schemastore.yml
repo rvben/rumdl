@@ -84,12 +84,6 @@ jobs:
         id: compare
         run: |
           # Compare converted local schema with SchemaStore (both now in same format)
-          LOCAL_FLAVORS=$(jq -r '.definitions.MarkdownFlavor.enum | sort | join(",")' rumdl-schemastore.json)
-          REMOTE_FLAVORS=$(jq -r '.definitions.MarkdownFlavor.enum | sort | join(",")' schemastore-current.json)
-
-          echo "Local flavors: $LOCAL_FLAVORS"
-          echo "Remote flavors: $REMOTE_FLAVORS"
-
           # Normalize both for comparison (sorted keys, ignore whitespace)
           jq -S '.' rumdl-schemastore.json > local-normalized.json
           jq -S '.' schemastore-current.json > remote-normalized.json
@@ -100,12 +94,7 @@ jobs:
           else
             echo "schemas_match=false" >> "$GITHUB_OUTPUT"
             echo "❌ Schemas differ"
-            echo ""
-            echo "=== Key differences ==="
-            # Show flavor differences specifically
-            echo "Flavor differences:"
-            diff <(jq -r '.definitions.MarkdownFlavor.enum[]' schemastore-current.json | sort) \
-                 <(jq -r '.definitions.MarkdownFlavor.enum[]' rumdl-schemastore.json | sort) || true
+            python3 scripts/schemastore_pr.py changes schemastore-current.json rumdl-schemastore.json
           fi
 
       - name: Create PR to SchemaStore
