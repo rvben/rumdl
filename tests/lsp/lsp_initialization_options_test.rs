@@ -753,3 +753,92 @@ async fn the_rule_lists_of_the_editor_go_over_those_of_the_config() {
         }
     }
 }
+
+/// Server options and rule settings work side by side, in the options at the start as
+/// in a change, with or without a `rumdl` section around them. Each case: what the
+/// editor sends, and the rules that run.
+#[tokio::test]
+async fn server_options_and_rule_settings_apply_together() {
+    let cases: [(serde_json::Value, &[&str]); 16] = [
+        (
+            serde_json::json!({"disableRules": ["MD018"], "MD012": {"maximum": 5}}),
+            &["MD041"],
+        ),
+        (
+            serde_json::json!({"MD012": {"maximum": 5}, "enableRules": ["MD012", "MD018"]}),
+            &["MD018"],
+        ),
+        (
+            serde_json::json!({"lineLength": 3, "disableRules": ["MD018"]}),
+            &["MD012", "MD013", "MD041"],
+        ),
+        (
+            serde_json::json!({"enableRules": ["MD012", "MD018"], "disable": ["MD018"]}),
+            &["MD012"],
+        ),
+        (serde_json::json!({"enableLinting": false, "disable": ["MD018"]}), &[]),
+        // Rule settings can stand under `settings`, next to it, or in both places.
+        (
+            serde_json::json!({"settings": {"MD012": {"maximum": 5}}, "disable": ["MD018"]}),
+            &["MD041"],
+        ),
+        (
+            serde_json::json!({"disable": ["MD018"], "settings": {"disable": ["MD012"]}}),
+            &["MD041"],
+        ),
+        // The options of a rule come together, in whatever spelling each place has them.
+        (
+            serde_json::json!({"MD012": {"maximum": null}, "settings": {"MD012": {"maximum": 5}}}),
+            &["MD018", "MD041"],
+        ),
+        (
+            serde_json::json!({"MD013": {"lineLength": 3}, "settings": {"MD013": {"line-length": 100}}}),
+            &["MD012", "MD013", "MD018", "MD041"],
+        ),
+        (
+            serde_json::json!({
+                "MD013": {"line_length": 3},
+                "settings": {"MD013": {"line_length": 90, "lineLength": 100}},
+            }),
+            &["MD012", "MD013", "MD018", "MD041"],
+        ),
+        // What cannot be used takes nothing else along.
+        (
+            serde_json::json!({"enableLinting": "no", "disableRules": ["MD018"], "MD012": {"maximum": 5}}),
+            &["MD041"],
+        ),
+        (
+            serde_json::json!({"disableRules": "MD012", "disable": ["MD018"]}),
+            &["MD012", "MD041"],
+        ),
+        (
+            serde_json::json!({"settings": {"lineLength": "wide", "disable": ["MD018"]}}),
+            &["MD012", "MD041"],
+        ),
+        (
+            serde_json::json!({"settings": 5, "disable": ["MD018"]}),
+            &["MD012", "MD041"],
+        ),
+        (
+            serde_json::json!({"asdfqwer": 1, "disableRules": ["MD018"], "MD012": {"maximum": 5}}),
+            &["MD041"],
+        ),
+        // `null` is a setting that is not set.
+        (
+            serde_json::json!({
+                "enableLinting": null, "enableRules": null, "settings": null, "enable": null,
+                "lineLength": null, "MD041": null, "disable": ["MD018"],
+            }),
+            &["MD012", "MD041"],
+        ),
+    ];
+    let none = serde_json::json!({});
+    for (settings, expected) in &cases {
+        for settings in [settings.clone(), serde_json::json!({ "rumdl": settings })] {
+            let rules = reported_rules("", settings.clone()).await;
+            assert_eq!(rules, *expected, "at the start: {settings}");
+            let rules = reported_rules_after_change("", none.clone(), Some(settings.clone())).await;
+            assert_eq!(rules, *expected, "changed: {settings}");
+        }
+    }
+}

@@ -12,61 +12,15 @@ use tower_lsp::jsonrpc::Result as JsonRpcResult;
 use tower_lsp::lsp_types::*;
 use tower_lsp::{Client, LanguageServer};
 
-use crate::config::{
-    Config, ConfigValidated, MARKDOWNLINT_CONFIG_FILES, RUMDL_CONFIG_FILES, SourcedConfig, is_valid_rule_name,
-    resolve_rule_name_alias,
-};
+use crate::config::{Config, ConfigValidated, MARKDOWNLINT_CONFIG_FILES, RUMDL_CONFIG_FILES, SourcedConfig};
 use crate::discovery::{ExcludeMatchers, is_markdown_extension};
 use crate::lsp::config_info::{ConfigInfo, EXPERIMENTAL_KEY};
 use crate::lsp::config_problems::ConfigProblems;
 use crate::lsp::configuration::ResolvedConfig;
+use crate::lsp::editor_settings;
 use crate::lsp::index_worker::{IndexWorker, SharedIndexState};
-use crate::lsp::types::{IndexState, IndexUpdate, LspRuleSettings, RelintRequest, RumdlLspConfig};
+use crate::lsp::types::{IndexState, IndexUpdate, RelintRequest, RumdlLspConfig};
 use crate::workspace_index::WorkspaceIndex;
-
-/// Maximum number of rules in enable/disable lists (DoS protection)
-const MAX_RULE_LIST_SIZE: usize = 100;
-
-/// Maximum allowed line length value (DoS protection)
-const MAX_LINE_LENGTH: usize = 10_000;
-
-/// Whether a `workspace/didChangeConfiguration` payload names at least one
-/// `RumdlLspConfig` field. Presence decides, not value: a flag set back to its
-/// default (`{"enableAutoFix": false}` after `true`) is as much a server setting
-/// as one moved away from it.
-fn names_lsp_config_field(settings: &serde_json::Value) -> bool {
-    let serde_json::Value::Object(settings) = settings else {
-        return false;
-    };
-    let Ok(serde_json::Value::Object(fields)) = serde_json::to_value(RumdlLspConfig::default()) else {
-        return false;
-    };
-    settings.keys().any(|key| fields.contains_key(key))
-}
-
-/// Merge the keys present in a `workspace/didChangeConfiguration` payload onto the
-/// current LSP config, returning the merged config.
-///
-/// Only the keys the client actually sent are changed; every other field keeps its
-/// current value, so a partial payload (e.g. just `{"enableSymbols": false}`) never
-/// resets omitted fields to their defaults. A client that sends a full snapshot
-/// still fully applies. Returns `None` only if `incoming` is not a JSON object, the
-/// current config cannot be represented as one, or the merged object fails to
-/// deserialize -- all unreachable for the current field types, which round-trip
-/// through serde JSON; the caller treats `None` as "leave the config unchanged"
-/// rather than clobbering omitted fields.
-fn merge_lsp_config(current: &RumdlLspConfig, incoming: &serde_json::Value) -> Option<RumdlLspConfig> {
-    let serde_json::Value::Object(incoming) = incoming else {
-        return None;
-    };
-    let serde_json::Value::Object(mut base) = serde_json::to_value(current).ok()? else {
-        return None;
-    };
-    for (key, value) in incoming {
-        base.insert(key.clone(), value.clone());
-    }
-    serde_json::from_value(serde_json::Value::Object(base)).ok()
-}
 
 /// Represents a document in the LSP server's cache
 #[derive(Clone, Debug, PartialEq)]
@@ -494,10 +448,11 @@ impl LanguageServer for RumdlLanguageServer {
     async fn initialize(&self, params: InitializeParams) -> JsonRpcResult<InitializeResult> {
         log::info!("Initializing rumdl Language Server");
 
-        // Parse client capabilities and configuration
-        if let Some(options) = params.initialization_options
-            && let Ok(config) = serde_json::from_value::<RumdlLspConfig>(options)
-        {
+        // Recorded after the configuration is loaded, which starts a new list of problems.
+        let mut problems = Vec::new();
+        if let Some(options) = params.initialization_options {
+            let mut config = RumdlLspConfig::default();
+            problems = editor_settings::apply(&mut config, &options).problems;
             *self.config.write().await = config;
         }
 
@@ -568,6 +523,9 @@ impl LanguageServer for RumdlLanguageServer {
 
         // Load rumdl configuration with auto-discovery (fallback/default)
         self.load_configuration(false).await;
+        for problem in problems {
+            self.config_resolver.problems.add(problem);
+        }
 
         let (enable_link_navigation, enable_link_completions, enable_symbols) = {
             let config = self.config.read().await;
@@ -863,192 +821,26 @@ impl LanguageServer for RumdlLanguageServer {
     async fn did_change_configuration(&self, params: DidChangeConfigurationParams) {
         log::debug!("Configuration changed: {:?}", params.settings);
 
-        // Parse settings from the notification
-        // Neovim sends: { "rumdl": { "MD013": {...}, ... } }
-        // VSCode might send the full RumdlLspConfig or similar structure
-        let settings_value = params.settings;
-
-        // Try to extract "rumdl" key from settings (Neovim style)
-        let rumdl_settings = if let serde_json::Value::Object(ref obj) = settings_value {
-            obj.get("rumdl").cloned().unwrap_or(settings_value.clone())
-        } else {
-            settings_value
-        };
-
-        // Track if we successfully applied any configuration
-        let mut config_applied = false;
-        let mut warnings: Vec<String> = Vec::new();
-
-        // Try to parse as LspRuleSettings first (Neovim style with "disable", "enable", rule keys)
-        // We check this first because RumdlLspConfig with #[serde(default)] will accept any JSON
-        // and just ignore unknown fields, which would lose the Neovim-style settings
-        if let Ok(rule_settings) = serde_json::from_value::<LspRuleSettings>(rumdl_settings.clone())
-            && (rule_settings.disable.is_some()
-                || rule_settings.enable.is_some()
-                || rule_settings.line_length.is_some()
-                || (!rule_settings.rules.is_empty() && rule_settings.rules.keys().all(|k| is_valid_rule_name(k))))
-        {
-            log::info!("Applied rule settings from configuration (Neovim style)");
-            let mut config = self.config.write().await;
-            config.settings = Some(rule_settings);
-            drop(config);
-            config_applied = true;
-        } else if names_lsp_config_field(&rumdl_settings)
-            && serde_json::from_value::<RumdlLspConfig>(rumdl_settings.clone()).is_ok()
-        {
-            // Merge only the keys the client sent onto the current config (see
-            // `merge_lsp_config`), so a partial payload never clobbers previously-set
-            // fields. The write lock is held across the merge so the read-modify-write
-            // is atomic; the merge is synchronous and `.await`-free, so it cannot
-            // deadlock or stall the executor. A merge failure leaves the config unchanged
-            // rather than falling back to a clobbering whole-struct replace.
-            {
-                let mut config = self.config.write().await;
-                if let Some(merged) = merge_lsp_config(&config, &rumdl_settings) {
-                    *config = merged;
-                    drop(config);
-                    log::info!("Merged LSP configuration from client settings");
-                    config_applied = true;
-                } else {
-                    drop(config);
-                    warnings.push("Could not merge LSP configuration update; keeping current settings".to_string());
-                }
-            }
-        } else if let serde_json::Value::Object(obj) = rumdl_settings {
-            // Otherwise, treat as per-rule settings with manual parsing
-            // Format: { "MD013": { "lineLength": 80 }, "disable": ["MD009"] }
-            let mut config = self.config.write().await;
-
-            // Manual parsing for Neovim format
-            let mut rules = std::collections::HashMap::new();
-            let mut disable = Vec::new();
-            let mut enable = Vec::new();
-            let mut line_length = None;
-            // Whether any key carried a rule setting. A payload that names none
-            // (another extension's keys, `{}`) says nothing about rule settings,
-            // so it must not replace the ones already in effect.
-            let mut names_a_rule_setting = false;
-
-            for (key, value) in obj {
-                match key.as_str() {
-                    "disable" => match serde_json::from_value::<Vec<String>>(value.clone()) {
-                        Ok(d) => {
-                            if d.len() > MAX_RULE_LIST_SIZE {
-                                warnings.push(format!(
-                                    "Too many rules in 'disable' ({} > {}), truncating",
-                                    d.len(),
-                                    MAX_RULE_LIST_SIZE
-                                ));
-                            }
-                            disable = d.into_iter().take(MAX_RULE_LIST_SIZE).collect();
-                            names_a_rule_setting = true;
-                        }
-                        Err(_) => {
-                            warnings.push(format!(
-                                "Invalid 'disable' value: expected array of strings, got {value}"
-                            ));
-                        }
-                    },
-                    "enable" => match serde_json::from_value::<Vec<String>>(value.clone()) {
-                        Ok(e) => {
-                            if e.len() > MAX_RULE_LIST_SIZE {
-                                warnings.push(format!(
-                                    "Too many rules in 'enable' ({} > {}), truncating",
-                                    e.len(),
-                                    MAX_RULE_LIST_SIZE
-                                ));
-                            }
-                            enable = e.into_iter().take(MAX_RULE_LIST_SIZE).collect();
-                            names_a_rule_setting = true;
-                        }
-                        Err(_) => {
-                            warnings.push(format!(
-                                "Invalid 'enable' value: expected array of strings, got {value}"
-                            ));
-                        }
-                    },
-                    // The last two are aliases of a rule as well, whose options are a table.
-                    "lineLength" | "line_length" | "line-length"
-                        if !value.is_object() || resolve_rule_name_alias(&key).is_none() =>
-                    {
-                        if let Some(l) = value.as_u64() {
-                            match usize::try_from(l) {
-                                Ok(len) if len <= MAX_LINE_LENGTH => {
-                                    line_length = Some(len);
-                                    names_a_rule_setting = true;
-                                }
-                                Ok(len) => warnings.push(format!(
-                                    "Invalid 'lineLength' value: {len} exceeds maximum ({MAX_LINE_LENGTH})"
-                                )),
-                                Err(_) => warnings.push(format!("Invalid 'lineLength' value: {l} is too large")),
-                            }
-                        } else {
-                            warnings.push(format!("Invalid 'lineLength' value: expected number, got {value}"));
-                        }
-                    }
-                    // Rule-specific settings (e.g., "MD013": { "lineLength": 80 }), under the ID
-                    // of the rule or an alias. An ID that does not exist is kept, to be reported
-                    // with the other problems in the settings.
-                    _ if key.starts_with("MD") || key.starts_with("md") || resolve_rule_name_alias(&key).is_some() => {
-                        rules.insert(key, value);
-                        names_a_rule_setting = true;
-                    }
-                    _ => {
-                        // Unknown key - warn and ignore
-                        warnings.push(format!("Unknown configuration key: {key}"));
-                    }
-                }
-            }
-
-            let settings = LspRuleSettings {
-                line_length,
-                disable: if disable.is_empty() { None } else { Some(disable) },
-                enable: if enable.is_empty() { None } else { Some(enable) },
-                rules,
-            };
-
-            if names_a_rule_setting {
-                log::info!("Applied Neovim-style rule settings (manual parse)");
-                config.settings = Some(settings);
-                config_applied = true;
-            }
-            drop(config);
-        } else {
-            log::warn!("Could not parse configuration settings: {rumdl_settings:?}");
-        }
-
-        // Log warnings for invalid configuration
-        for warning in &warnings {
-            log::warn!("{warning}");
-        }
-
-        // Notify client of configuration warnings via window/logMessage
-        if !warnings.is_empty() {
-            let message = if warnings.len() == 1 {
-                format!("rumdl: {}", warnings[0])
-            } else {
-                format!("rumdl configuration warnings:\n{}", warnings.join("\n"))
-            };
-            self.client.log_message(MessageType::WARNING, message).await;
-        }
-
-        if !config_applied {
-            log::debug!("No configuration changes applied");
-        }
+        // Changed in place, under one lock: what a message does not name stays as it is.
+        let outcome = editor_settings::apply(&mut *self.config.write().await, &params.settings);
 
         // Clear config cache to pick up new settings
         self.config_resolver.invalidate_cache().await;
 
-        // Reload the global rumdl config so a runtime change to `configPath`
-        // (handled by the parser branches above) takes effect on the next
-        // resolve. Without this, `resolve_config_for_file` would keep returning
-        // the previously-loaded `rumdl_config`, silently ignoring the new path.
-        // Only what is wrong with it is told: the diagnostics refresh below already
-        // surfaces the result, and notifying here can stall when a test or
-        // misbehaving client isn't draining the LSP message channel.
-        if config_applied {
+        // Reload the global rumdl config so a runtime change to `configPath` takes
+        // effect on the next resolve. Without this, `resolve_config_for_file` would
+        // keep returning the previously-loaded `rumdl_config`, silently ignoring the
+        // new path. Only what is wrong with it is told: the diagnostics refresh below
+        // already surfaces the result.
+        if outcome.applied {
             self.load_configuration(false).await;
-            self.send_config_problems();
+        }
+        // After the reload, which starts a new list of problems.
+        for problem in outcome.problems {
+            self.config_resolver.problems.add(problem);
+        }
+        self.send_config_problems();
+        if outcome.applied {
             self.notify_config_changed().await;
 
             // Rebuild the workspace index under the reloaded config: a new

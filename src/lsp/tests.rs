@@ -1,4 +1,5 @@
 use super::*;
+use crate::config::is_valid_rule_name;
 use crate::lsp::types::{warning_to_code_actions, warning_to_diagnostic};
 use crate::rule::LintWarning;
 use indoc::indoc;
@@ -2362,13 +2363,6 @@ async fn test_issue_182_capability_detection_no_text_document() {
         !supports_pull,
         "Should NOT detect pull diagnostic support when text_document is None"
     );
-}
-
-#[test]
-fn test_resource_limit_constants() {
-    // Verify resource limit constants have expected values
-    assert_eq!(MAX_RULE_LIST_SIZE, 100);
-    assert_eq!(MAX_LINE_LENGTH, 10_000);
 }
 
 #[test]
@@ -5075,6 +5069,8 @@ async fn a_setting_that_cannot_be_used_for_a_document_is_reported() {
     let usable = serde_json::json!({"MD013": {"lineLength": 120}});
     let fatal = serde_json::json!({"MD035": {"severity": "fatal"}});
     let unset = serde_json::json!({"MD035": {"severity": null}});
+    let misspelled = serde_json::json!({"line-length": {"lineLenght": 120, "tables": false, "asdfqwer": null}});
+    let mixed = serde_json::json!({"MD013": {"heading-line_length": 120, "code-block_line_length": 100}});
     let indent = |indent: i64| serde_json::json!({"MD007": {"indent": indent}});
     let aligned = serde_json::json!({"MD007": {"style": "text-aligned"}});
     let disabled = serde_json::json!({"disable": ["MD007"]});
@@ -5105,6 +5101,14 @@ async fn a_setting_that_cannot_be_used_for_a_document_is_reported() {
             &["Invalid severity \"fatal\" for rule MD035", "error, warning, info"],
         ),
         ("", 4, EditorFirst, &unset, none),
+        (
+            "",
+            4,
+            EditorFirst,
+            &misspelled,
+            &["Unknown option for rule MD013: lineLenght (did you mean: line_length?)"],
+        ),
+        ("", 4, EditorFirst, &mixed, none),
         // The same problem in both places is one problem.
         (bad_project, 4, EditorFirst, &nothing, unusable),
         (bad_project, 4, EditorFirst, &dash, unusable),
@@ -12020,59 +12024,6 @@ async fn test_did_change_configuration_partial_payload_does_not_clobber_other_fl
         !config.enable_link_navigation,
         "a partial enableSymbols payload must NOT clobber the previously-set enableLinkNavigation"
     );
-}
-
-#[test]
-fn test_merge_lsp_config_overlays_only_present_keys() {
-    // A partial payload changes only its keys; every omitted field keeps its
-    // current value (not its default).
-    let current = RumdlLspConfig {
-        enable_link_navigation: false,
-        config_path: Some("/explicit.toml".to_string()),
-        ..RumdlLspConfig::default()
-    };
-    let merged = merge_lsp_config(&current, &serde_json::json!({ "enableSymbols": false }))
-        .expect("merge of a valid object payload must succeed");
-
-    assert!(!merged.enable_symbols, "the present key is applied");
-    assert!(
-        !merged.enable_link_navigation,
-        "an omitted bool keeps its current (non-default) value"
-    );
-    assert_eq!(
-        merged.config_path.as_deref(),
-        Some("/explicit.toml"),
-        "an omitted configPath is preserved, not reset"
-    );
-}
-
-#[test]
-fn test_merge_lsp_config_full_snapshot_applies_every_key() {
-    // A full snapshot overlays every field, so it fully applies.
-    let current = RumdlLspConfig {
-        enable_symbols: false,
-        enable_linting: false,
-        ..RumdlLspConfig::default()
-    };
-    let merged = merge_lsp_config(
-        &current,
-        &serde_json::json!({ "enableLinting": true, "enableSymbols": true, "enableLinkNavigation": false }),
-    )
-    .unwrap();
-
-    assert!(merged.enable_linting);
-    assert!(merged.enable_symbols);
-    assert!(!merged.enable_link_navigation);
-}
-
-#[test]
-fn test_merge_lsp_config_non_object_payload_returns_none() {
-    // The defensive path: a non-object payload yields None so the caller leaves the
-    // config unchanged rather than clobbering it.
-    let current = RumdlLspConfig::default();
-    assert!(merge_lsp_config(&current, &serde_json::json!("not an object")).is_none());
-    assert!(merge_lsp_config(&current, &serde_json::json!(42)).is_none());
-    assert!(merge_lsp_config(&current, &serde_json::Value::Null).is_none());
 }
 
 #[test]

@@ -316,17 +316,25 @@ config file disables by name does not run. `disableRules = ["all"]` turns off ev
 rule except those named in `enableRules`, or without it, in `enable` of the config
 file.
 
-The same options reach the server two ways, with slightly different nesting:
+The settings reach the server two ways, and mean the same in both:
 
-- **Initialization options** (`init_options` in `vim.lsp.config`): the top-level
-  keys above are passed directly, and rule overrides go under `settings`, e.g.
-  `init_options = { settings = { lineLength = 100 } }`.
-- **Workspace configuration** (`settings` in `vim.lsp.config`, sent via
-  `workspace/didChangeConfiguration`): everything is nested under a `rumdl`
-  section, with rule overrides directly under it, e.g.
-  `settings = { rumdl = { lineLength = 100 } }`.
+- **Initialization options** (`init_options` in `vim.lsp.config`), sent once when
+  the server starts.
+- **Workspace configuration** (`settings` in `vim.lsp.config`), sent via
+  `workspace/didChangeConfiguration` at any time.
 
-Both are honored; use whichever your client makes easier.
+Use whichever your client makes easier. In both, a `rumdl` section around the
+settings is optional, and rule overrides can stand under `settings` or directly next
+to the other keys. These two are the same:
+
+```lua
+init_options = { enableSymbols = false, settings = { lineLength = 100 } }
+settings = { rumdl = { enableSymbols = false, lineLength = 100 } }
+```
+
+A change keeps the settings it does not name, except that the rule overrides in it
+replace all earlier ones. A setting that the server cannot use is reported in the
+editor's log for language servers, and the others still apply.
 
 For example, to run rumdl alongside a navigation-focused Markdown LSP (such as
 marksman or markdown-oxide) as a pure linter/formatter - keeping its diagnostics,
@@ -346,10 +354,9 @@ vim.lsp.config("rumdl", {
 })
 ```
 
-These keys are read from the server's initialization options, so any editor that
-can pass `initializationOptions` to a language server can set them. Capability
-flags like `enableSymbols` are negotiated when the server starts, so changes take
-effect after the server (re)starts.
+Any editor that can pass `initializationOptions` to a language server can set these.
+Capability flags like `enableSymbols` are negotiated when the server starts, so
+changes take effect after the server (re)starts.
 
 ## Troubleshooting
 

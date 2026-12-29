@@ -11,7 +11,7 @@ use tower_lsp::lsp_types::*;
 use crate::config::editorconfig::{self, EditorConfigWarning};
 use crate::config::{
     Config, ConfigLoaded, ConfigValidated, DiscoveredConfigError, MARKDOWNLINT_CONFIG_FILES, RULE_ALIAS_MAP,
-    RUMDL_CONFIG_FILES, SourcedConfig, is_valid_rule_name, resolve_rule_name_alias, suggest_similar_key,
+    RUMDL_CONFIG_FILES, SourcedConfig, is_valid_rule_name, normalize_key, resolve_rule_name_alias, suggest_similar_key,
 };
 use crate::inline_config::normalize_rule_name;
 
@@ -275,6 +275,7 @@ fn unknown_rules(lsp_config: &RumdlLspConfig) -> Vec<String> {
 /// What the editor's settings ask of a rule in vain. `merged` is `base` with those
 /// settings. Anything in them that is `null` counts as not set.
 fn setting_problems(lsp_config: &RumdlLspConfig, base: &Config, merged: &Config) -> Vec<String> {
+    let registry = crate::config::validation_registry();
     let mut problems = Vec::new();
     let mut rules = std::collections::BTreeSet::new();
     for (name, value) in lsp_config.settings.iter().flat_map(rule_settings) {
@@ -298,10 +299,18 @@ fn setting_problems(lsp_config: &RumdlLspConfig, base: &Config, merged: &Config)
                 "Invalid severity {severity} for rule {rule}. Valid values: error, warning, info"
             ));
         }
+        let known: Vec<String> = registry.config_keys_for(&rule).into_iter().flatten().collect();
+        for (key, _) in options.iter().filter(|(_, value)| !value.is_null()) {
+            let option = camel_to_snake(key);
+            if !known.contains(&normalize_key(&option)) {
+                let suggestion = suggest_similar_key(&option, &known)
+                    .map_or_else(String::new, |known| format!(" (did you mean: {known}?)"));
+                problems.push(format!("Unknown option for rule {rule}: {key}{suggestion}"));
+            }
+        }
         rules.insert(rule);
     }
 
-    let registry = crate::config::validation_registry();
     for rule in rules {
         // The config can overrule the options in the settings, which then do nothing.
         let before = base.rules.get(&rule).map(|section| &section.values);
@@ -1089,6 +1098,43 @@ mod preference_tests {
             assert_eq!(global.enable, ["MD004", "MD060"], "{preference:?}");
             assert_eq!(global.extend_disable, ["MD035", "MD034"], "{preference:?}");
         }
+    }
+
+    /// An option is known in every spelling that sets it, and in no other.
+    #[test]
+    fn only_unknown_options_are_reported() {
+        let problems = |rule: &str, option: &str| {
+            let rules = [(rule.to_string(), serde_json::json!({ option: 1 }))].into();
+            let lsp_config = RumdlLspConfig {
+                settings: Some(LspRuleSettings {
+                    rules,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let mut problems = setting_problems(&lsp_config, &Config::default(), &Config::default());
+            problems.retain(|problem| problem.starts_with("Unknown option"));
+            problems
+        };
+        let mut options = 0;
+        for (rule, schema) in &crate::config::validation_registry().rule_schemas {
+            for option in schema.keys() {
+                let snake = option.replace('-', "_");
+                let mut words = snake.split('_');
+                let mut camel = words.next().unwrap().to_string();
+                for word in words {
+                    camel.push_str(&word[..1].to_uppercase());
+                    camel.push_str(&word[1..]);
+                }
+                for spelling in [&snake.replace('_', "-"), &snake, &camel] {
+                    assert_eq!(problems(rule, spelling), [""; 0], "{rule}");
+                }
+                options += 1;
+            }
+            let unknown = format!("Unknown option for rule {rule}: asdfqwerAsdfqwer");
+            assert_eq!(problems(rule, "asdfqwerAsdfqwer"), [unknown]);
+        }
+        assert!(options > 100, "{options}");
     }
 
     #[test]

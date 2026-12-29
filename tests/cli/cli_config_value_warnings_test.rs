@@ -1575,21 +1575,20 @@ fn the_server_tells_which_rules_in_changed_editor_settings_it_does_not_know() {
             vec![
                 "Unknown rule in 'enable' of the editor settings: asdfqwer-2",
                 "Unknown rule in 'disable' of the editor settings: asdfqwer-1",
-                "Unknown rule in the editor settings: asdfqwer-3",
+                "Unknown configuration key: asdfqwer-3",
             ],
         ),
-        // One key that is no rule, so each key is read by itself.
         (
             serde_json::json!({"MD013": {"lineLength": 100}, "MDASDFQWER": {"style": "dash"}}),
             vec!["Unknown rule in the editor settings: MDASDFQWER"],
         ),
-        // The same for a value of the wrong type, which has a message of its own.
+        // A value of the wrong type has a message of its own.
         (
             serde_json::json!({"disable": ["asdfqwer-4"], "enable": ["asdfqwer-5"], "lineLength": -1}),
             vec![
-                "rumdl: Invalid 'lineLength' value: expected number, got -1",
                 "Unknown rule in 'enable' of the editor settings: asdfqwer-5",
                 "Unknown rule in 'disable' of the editor settings: asdfqwer-4",
+                "Invalid 'lineLength' value: expected non-negative whole number, got -1",
             ],
         ),
         (
@@ -1624,7 +1623,7 @@ fn the_server_tells_which_rules_in_changed_editor_settings_it_does_not_know() {
     // the one that names an option as well. What is wrong with those is told when a
     // document is linted, which can be before the name is.
     server.send(&change(&serde_json::json!({
-        "ul-style": {"style": "asdfqwer"}, "line-length": {"severity": "asdfqwer"}, "mdasdfqwer": {},
+        "ul-style": {"style": "asdfqwer"}, "line-length": {"severity": "asdfqwer"}, "md9asdfqwer": {},
     })));
     let mut warnings = server.warnings(3);
     warnings.sort();
@@ -1634,9 +1633,70 @@ fn the_server_tells_which_rules_in_changed_editor_settings_it_does_not_know() {
             "Invalid configuration for rule MD004: unknown variant `asdfqwer`, expected one of `asterisk`, \
              `plus`, `dash`, `consistent`, `sublist` in `style`. Using default values for rule MD004.",
             "Invalid severity \"asdfqwer\" for rule MD013. Valid values: error, warning, info",
-            "Unknown rule in the editor settings: mdasdfqwer",
+            "Unknown rule in the editor settings: md9asdfqwer",
         ]
     );
+}
+
+/// A setting that cannot be used is told by its name, at the start as after a change,
+/// also if nothing else in the message can be used.
+#[test]
+fn the_server_tells_which_editor_settings_it_cannot_use() {
+    let dir = tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let cases = [
+        (
+            serde_json::json!({
+                "enableLinting": "no",
+                "disableRules": "MD018",
+                "configurationPreference": "asdfqwer",
+                "settings": {"lineLength": "wide", "enable": "MD013"},
+                "disable": [18],
+                "asdfqwer-1": true,
+                "asdfqwer-2": null,
+                "enableRules": ["asdfqwer-3"],
+            }),
+            vec![
+                "Unknown rule in 'enableRules' of the editor settings: asdfqwer-3",
+                "Invalid 'lineLength' value: expected non-negative whole number, got \"wide\"",
+                "Invalid 'enable' value: expected array of strings, got \"MD013\"",
+                "Invalid 'enableLinting' value: invalid type: string \"no\", expected a boolean",
+                "Invalid 'disableRules' value: invalid type: string \"MD018\", expected a sequence",
+                "Invalid 'configurationPreference' value: unknown variant `asdfqwer`, expected one of \
+                 `editorFirst`, `filesystemFirst`, `editorOnly`",
+                "Invalid 'disable' value: expected array of strings, got [18]",
+                "Unknown configuration key: asdfqwer-1",
+            ],
+        ),
+        (
+            serde_json::json!({"settings": ["MD018"]}),
+            vec!["Invalid 'settings' value: expected a table, got [\"MD018\"]"],
+        ),
+        (
+            serde_json::json!({"lineLength": 80.5}),
+            vec!["Invalid 'lineLength' value: expected non-negative whole number, got 80.5"],
+        ),
+        (
+            serde_json::json!("MD018"),
+            vec!["Expected a table of editor settings, got \"MD018\""],
+        ),
+        (serde_json::json!({}), vec![]),
+        (serde_json::json!(null), vec![]),
+    ];
+    for (settings, expected) in cases {
+        for settings in [settings.clone(), serde_json::json!({ "rumdl": settings })] {
+            let mut server = Server::start(&root, settings.clone());
+            assert_eq!(server.warnings(expected.len()), expected, "at the start: {settings}");
+
+            let mut server = Server::start(&root, serde_json::Value::Null);
+            server.send(
+                &serde_json::json!({"jsonrpc": "2.0", "method": "workspace/didChangeConfiguration", "params": {
+                    "settings": settings,
+                }}),
+            );
+            assert_eq!(server.warnings(expected.len()), expected, "changed: {settings}");
+        }
+    }
 }
 
 /// The user reads about the text in their own settings, and an unusable value that
