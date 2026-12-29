@@ -583,7 +583,7 @@ impl Config {
     /// The invariant lets every consumer (`rules::filter_rules`, the LSP,
     /// WASM, fix coordinator, per-file-ignore lookups) match against
     /// `Rule::name()` with simple string equality. Mutation boundaries
-    /// (`From<SourcedConfig> for Config`, LSP `apply_lsp_settings_*`, WASM
+    /// (`From<SourcedConfig> for Config`, LSP `merge_lsp_settings`, WASM
     /// `to_config_with_warnings`) call this before handing the `Config` to
     /// the linting pipeline.
     ///

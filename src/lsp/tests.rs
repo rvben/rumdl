@@ -13118,7 +13118,7 @@ line_length = 40
 /// The fix establishes an invariant — every `Config` returned from a
 /// mutation boundary has canonical rule IDs in its rule lists — enforced
 /// by `Config::canonicalize_rule_lists` in `From<SourcedConfig> for Config`,
-/// LSP `apply_lsp_settings_*`, and WASM `to_config_with_warnings`.
+/// LSP `merge_lsp_settings`, and WASM `to_config_with_warnings`.
 ///
 /// This test asserts both halves of the parity contract:
 /// 1. `MD033` is filtered out of the LSP's enabled rule set.
@@ -18422,9 +18422,9 @@ async fn test_editor_only_keeps_a_given_config() {
                 crate::config::MarkdownFlavor::MkDocs,
                 "{case}"
             );
-            if settings.is_some() {
-                assert!(effective.global.disable.contains(&"MD041".to_string()), "{case}");
-            }
+            let rules = crate::rules::enabled_rules(&effective, &effective.global);
+            let runs = rules.iter().any(|rule| rule.name() == "MD041");
+            assert_eq!(runs, settings.is_none(), "{case}");
         }
     }
 }

@@ -306,8 +306,15 @@ top-level keys in camelCase, following Ruff's LSP convention:
 | `enableSymbols`                | `true`   | Document outline (`documentSymbol`) and workspace heading search (`workspace/symbol`). Set to `false` to avoid duplicate headings when another LSP provides the outline.                             |
 | `linkCompletionContentRoots`   | `[]`     | Roots for absolute-style link completion (e.g. `/img/01.webp`); defaults to the workspace roots.                                                                                                     |
 | `configPath`                   | (auto)   | Explicit path to a rumdl config file                                                                                                                                                                 |
-| `disableRules` / `enableRules` | (config) | Override which rules run                                                                                                                                                                             |
+| `disableRules` / `enableRules` | (config) | Rules not to run / the only rules to run. Both take rule IDs, aliases, and `"all"` for every rule.                                                                                                   |
 | `settings`                     | (config) | Rule overrides. `lineLength` sets the global line length; a rule key such as `MD013` sets per-rule options (e.g. `settings = { lineLength = 100 }` or `settings = { MD013 = { lineLength = 120 } }`) |
+
+The rule lists work like [those of a config file](global-settings.md#rule-selection-model).
+`enableRules` replaces the rules that the config file selects, and can name an
+[opt-in rule](global-settings.md#opt-in-rules). A rule that `disableRules` or the
+config file disables by name does not run. `disableRules = ["all"]` turns off every
+rule except those named in `enableRules`, or without it, in `enable` of the config
+file.
 
 The same options reach the server two ways, with slightly different nesting:
 
