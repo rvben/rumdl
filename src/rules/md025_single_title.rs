@@ -256,6 +256,7 @@ impl MD025SingleTitle {
                 ctx.heading_on_line(idx + 1).is_some_and(|parsed| {
                     parsed.heading.level as usize <= target_level
                         && !parsed.line_info.in_code_block
+                        && !parsed.line_info.in_pymdown_block
                         && !Self::heading_is_in_literal_code(ctx, idx, parsed.heading)
                 })
             })
@@ -280,6 +281,7 @@ impl MD025SingleTitle {
             };
             let child = parsed.heading;
             parsed.line_info.in_code_block
+                || parsed.line_info.in_pymdown_block
                 || child.level >= 6
                 || Self::heading_is_in_literal_code(ctx, idx, child)
                 || ctx.inline_config().is_rule_disabled("MD025", parsed.first_line_num())
@@ -379,10 +381,13 @@ impl Rule for MD025SingleTitle {
         for parsed in ctx.headings() {
             let line_num = parsed.line_num - 1;
             if parsed.heading.level as usize == self.config.level.as_usize() {
-                // Ignore a heading inside a fenced code block. The parser has already
-                // rejected indented code, counting the indent from the enclosing
-                // container's content column.
-                if parsed.line_info.in_code_block || Self::heading_is_in_literal_code(ctx, line_num, parsed.heading) {
+                // Ignore a heading inside a fenced code block or PyMdown block. The
+                // parser has already rejected indented code, counting the indent
+                // from the enclosing container's content column.
+                if parsed.line_info.in_code_block
+                    || parsed.line_info.in_pymdown_block
+                    || Self::heading_is_in_literal_code(ctx, line_num, parsed.heading)
+                {
                     continue;
                 }
                 target_level_headings.push(line_num);
@@ -547,7 +552,10 @@ impl Rule for MD025SingleTitle {
                     continue;
                 };
                 let (line_info, heading) = (parsed.line_info, parsed.heading);
-                if line_info.in_code_block || Self::heading_is_in_literal_code(ctx, line_num, heading) {
+                if line_info.in_code_block
+                    || line_info.in_pymdown_block
+                    || Self::heading_is_in_literal_code(ctx, line_num, heading)
+                {
                     continue;
                 }
 
@@ -1514,6 +1522,22 @@ mod tests {
         assert!(warnings.iter().all(|warning| warning.fix.is_some()));
         assert_eq!(rule.fix(&ctx).unwrap(), expected);
     }
+    #[test]
+    fn test_duplicate_heading_with_hidden_heading_in_pymdown_block() {
+        let content = "# Visible\n\n# Duplicate\n\n/// caption\n# Hidden\n///\n";
+        let ctx = LintContext::new(content, crate::config::MarkdownFlavor::MkDocs, None);
+        let rule = MD025SingleTitle::default();
+
+        assert!(!rule.should_skip(&ctx));
+
+        let warnings = rule.check(&ctx).unwrap();
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0].line, 3);
+
+        let fixed = rule.fix(&ctx).unwrap();
+        assert!(fixed.lines().any(|line| line == "# Hidden"), "{fixed}");
+    }
+
     #[test]
     fn setext_demotion_preserves_parent_and_child_literal_hashes() {
         let rule = MD025SingleTitle::new(1, "title");
