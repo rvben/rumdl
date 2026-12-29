@@ -554,7 +554,7 @@ call `rumdl` directly.
 ```yaml
 - uses: rvben/rumdl@v0
   with:
-    version: "0.1.71"
+    version: "0.4.4"
     path: docs/
 ```
 
