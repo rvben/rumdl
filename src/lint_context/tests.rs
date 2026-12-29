@@ -7116,6 +7116,120 @@ fn test_indented_code_in_a_quoted_footnote_holds_no_rule() {
     assert_eq!(rule_line_of("> [^a]: o\n>\n>     ***\n\nref[^a]\n"), Some(3));
 }
 
+/// The body of a footnote is indented four columns, so its text looks like code and
+/// its indented code stands four columns further in. The MDX tree has no indented code.
+#[test]
+fn code_in_a_footnote_is_code_and_its_text_is_not() {
+    let every = [
+        MarkdownFlavor::Standard,
+        MarkdownFlavor::MkDocs,
+        MarkdownFlavor::MDX,
+        MarkdownFlavor::Pandoc,
+        MarkdownFlavor::Quarto,
+        MarkdownFlavor::Obsidian,
+        MarkdownFlavor::Kramdown,
+        MarkdownFlavor::AzureDevOps,
+        MarkdownFlavor::MyST,
+        MarkdownFlavor::Hugo,
+        MarkdownFlavor::MDG,
+        MarkdownFlavor::GhAw,
+    ];
+    // Each case: the document, and its lines that are code, from 0.
+    let cases: [(&str, &[usize]); 9] = [
+        ("ref[^a]\n\n[^a]: o\n\n        code\n\n    text\n", &[4]),
+        (
+            "ref[^a]\n\n[^a]: o\n\n    text\n\n        code\n\n        code\n",
+            &[6, 7, 8],
+        ),
+        ("ref[^a]\n\n[^a]: o\n\n\tcode or text\n\n\t\tcode\n\n\ttext\n", &[6]),
+        // Code that opens the footnote, and code that ends the document.
+        ("ref[^a]\n\n[^a]:\n\n        code", &[4]),
+        ("> ref[^a]\n>\n> [^a]: o\n>\n>         code\n>\n>     text\n", &[4]),
+        (
+            "ref[^a]\n\n[^a]: o\n\n    > q\n    >\n    >     code\n    > text\n",
+            &[6],
+        ),
+        ("ref[^a]\n\n[^a]: o\n\n    - i\n\n          code\n\n      text\n", &[6]),
+        // A paragraph goes on over any indentation.
+        ("ref[^a]\n\n[^a]: o\n        text\n", &[]),
+        // After the footnote.
+        ("ref[^a]\n\n[^a]: o\n\n        code\n\ntext\n\n    code\n", &[4, 8]),
+    ];
+    let code_lines = |content: &str, flavor| -> Vec<usize> {
+        let ctx = LintContext::new(content, flavor, None);
+        let marked: Vec<_> = (0..ctx.lines.len())
+            .filter(|&line| ctx.lines[line].in_code_block)
+            .collect();
+        // The ranges say the same as the lines.
+        for (line, info) in ctx.lines.iter().enumerate() {
+            let text = info.content(content).trim_end();
+            if text.trim_start_matches(['>', ' ']).is_empty() {
+                continue;
+            }
+            let last = info.byte_offset + text.len() - 1;
+            let in_range = ctx.code_blocks.iter().any(|&(start, end)| (start..end).contains(&last));
+            assert_eq!(in_range, info.in_code_block, "{flavor:?} line {line}: {content:?}");
+        }
+        marked
+    };
+    for flavor in every {
+        for (content, expected) in cases {
+            let expected = if flavor == MarkdownFlavor::MDX { &[] } else { expected };
+            assert_eq!(code_lines(content, flavor), expected, "{flavor:?}: {content:?}");
+            let below_front_matter = format!("---\ntitle: A\n---\n{content}");
+            let expected: Vec<_> = expected.iter().map(|line| line + 3).collect();
+            assert_eq!(
+                code_lines(&below_front_matter, flavor),
+                expected,
+                "{flavor:?}: {below_front_matter:?}"
+            );
+        }
+        // A fence says that it is code in every flavor.
+        let fenced = "ref[^a]\n\n[^a]: o\n\n    ```sh\n    code\n    ```\n\n    text\n";
+        assert_eq!(code_lines(fenced, flavor), [4, 5, 6], "{flavor:?}");
+    }
+    // The text of an admonition in a footnote is as far in as the code of the footnote.
+    let admonition = "ref[^a]\n\n[^a]: o\n\n    !!! note\n        text\n\n            code\n";
+    assert_eq!(code_lines(admonition, MarkdownFlavor::MkDocs), [7]);
+    // MDX has no indented code either where its own parser cannot read the document.
+    let braces = "ref[^a]\n\n[^a]: o\n\n        text\n\ntext {#}\n";
+    assert_eq!(code_lines(braces, MarkdownFlavor::MDX), [0; 0]);
+}
+
+/// A footnote whose first line holds code is defined on that line all the same, for the
+/// rules that compare the definitions with the references.
+#[test]
+fn a_footnote_that_starts_with_code_is_defined() {
+    use crate::rule::Rule;
+    use crate::rules::{MD066FootnoteValidation, MD067FootnoteDefinitionOrder};
+
+    for code in [">     code", "-     code", "```\n    code\n    ```"] {
+        let content = format!("[^b] and [^a].\n\n[^a]: {code}\n\n[^b]: {code}\n");
+        let ctx = LintContext::new(&content, MarkdownFlavor::Standard, None);
+        assert!(ctx.lines[2].in_code_block, "{content}");
+        let missing = MD066FootnoteValidation::new().check(&ctx).unwrap();
+        assert!(missing.is_empty(), "{content}: {missing:?}");
+        let order = MD067FootnoteDefinitionOrder::new().check(&ctx).unwrap();
+        assert_eq!(order.len(), 1, "{content}: {order:?}");
+    }
+    // One that a sample shows is no definition, whatever the front matter holds.
+    for (flavor, content) in [
+        (MarkdownFlavor::Standard, "Text[^a].\n\n```\n[^a]: Note\n```\n"),
+        (
+            MarkdownFlavor::Standard,
+            "---\nnotes: |\n  ~~~\n---\nText[^a].\n\n~~~\n[^a]: ```text\n    code\n    ```\n~~~\n",
+        ),
+        (
+            MarkdownFlavor::AzureDevOps,
+            "Text[^a].\n\n:::text\n\n[^a]: Note\n\n:::\n",
+        ),
+    ] {
+        let ctx = LintContext::new(content, flavor, None);
+        let missing = MD066FootnoteValidation::new().check(&ctx).unwrap();
+        assert_eq!(missing.len(), 1, "{content}: {missing:?}");
+    }
+}
+
 #[test]
 fn indented_code_in_a_quote_opened_on_a_list_item_line_is_code() {
     // CommonMark: the quote holds the code, so the line is a code block line

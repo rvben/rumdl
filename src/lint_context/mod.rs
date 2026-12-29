@@ -396,6 +396,8 @@ pub struct LintContext<'a> {
     unresolved_images: Vec<ParsedImage<'a>>,            // Image reference candidates with no definition (literal text)
     broken_links: Vec<BrokenLinkInfo>,                  // Broken/undefined references
     footnote_definition_labels: Vec<String>,
+    /// The zero-based line that each definition in `footnote_definition_labels` starts on.
+    footnote_definition_starts: Vec<usize>,
     /// Disjoint outer definitions, in zero-based line coordinates.
     pub(crate) footnote_lines: Vec<std::ops::Range<usize>>,
     resolved_footnote_labels: OnceLock<HashSet<String>>,
@@ -613,9 +615,10 @@ impl<'a> LintContext<'a> {
             && !self.highlight_neighbors().has_footnote_reference(reference.byte_offset)
     }
 
-    /// Whether the line at `index` is code, and no footnote definition starts on it.
+    /// Whether the line at `index` is code, and no footnote definition starts on it. A
+    /// definition can hold code from its first line on.
     pub(crate) fn is_code_without_footnote_definition(&self, index: usize) -> bool {
-        self.lines[index].in_code_block && !self.highlight_neighbors().has_footnote_definition(index + 1)
+        self.lines[index].in_code_block && self.footnote_definition_starts.binary_search(&index).is_err()
     }
 
     /// Whether a row of `table` holds a `highlight` shortcode whose body spans
@@ -1249,15 +1252,18 @@ impl<'a> LintContext<'a> {
         // footnote continuation lines as indented code blocks.
 
         let mut footnote_definition_labels = Vec::new();
+        let mut footnote_definition_starts = Vec::new();
         let mut footnote_lines = Vec::new();
-        let footnote_code_blocks = profile_section!(
+        profile_section!(
             "Footnote definitions",
             profile,
             detect_footnote_definitions(
-                &footnote_input,
+                crate::utils::parser_options::MarkdownBody::new(&footnote_input, &line_offsets, front_matter_end),
+                flavor,
                 &mut lines,
                 &line_offsets,
                 &mut footnote_definition_labels,
+                &mut footnote_definition_starts,
                 &mut footnote_lines
             )
         );
@@ -1419,6 +1425,7 @@ impl<'a> LintContext<'a> {
             code_blocks.sort_by_key(|&(start, _)| start);
             // The parser reads the body as Markdown. A block it found there is text
             // of the colon fence, not a block that a rule can report or rewrite.
+            footnote_definition_starts.retain(|&index| !in_details(&colon_fence_details, line_offsets[index]));
             (colon_fence_body_details, code_block_details) = code_block_details
                 .into_iter()
                 .partition(|block| in_details(&colon_fence_details, block.start));
@@ -1432,6 +1439,20 @@ impl<'a> LintContext<'a> {
             profile,
             flavor_detection::detect_myst_colon_directives(scanned, &mut lines, flavor, &mut myst_target_exclusions)
         );
+        // A sample in one of these directives defines no footnote.
+        if !footnote_definition_starts.is_empty() && !myst_target_exclusions.is_empty() {
+            let mut opaque = myst_target_exclusions.clone();
+            opaque.sort_unstable();
+            let mut opaque = opaque.into_iter().peekable();
+            let mut opaque_end = 0;
+            footnote_definition_starts.retain(|&index| {
+                let offset = line_offsets[index];
+                while let Some((_, end)) = opaque.next_if(|&(start, _)| start <= offset) {
+                    opaque_end = opaque_end.max(end);
+                }
+                offset >= opaque_end
+            });
+        }
 
         // Detect MyST % comments
         let myst_comment_ranges = profile_section!(
@@ -1451,9 +1472,11 @@ impl<'a> LintContext<'a> {
                 flavor,
                 &code_block_details,
                 &line_offsets,
-                &mut myst_target_exclusions
+                &mut myst_target_exclusions,
+                &mut footnote_definition_starts
             )
         );
+        footnote_definition_starts.sort_unstable();
 
         // Filter code_blocks to remove false positives from MyST content-bearing directives.
         // Same pattern as MkDocs admonition filtering.
@@ -1712,19 +1735,12 @@ impl<'a> LintContext<'a> {
         // The parser's HTML blocks are raw HTML wherever they sit. One opened after a
         // container marker (`> <div>`, `- <div>`) is not marked `in_html_block`, so
         // that the marker's line stays visible to the rules, and its lines are
-        // cleared here. The indented code of a footnote definition is cleared the
-        // same way, since the line flags no longer say it is code.
+        // cleared here.
         for range in &html_block_lines {
             for line in &mut lines[range.clone()] {
                 if !line.in_mkdocs_html_markdown {
                     line.is_horizontal_rule = false;
                 }
-            }
-        }
-        for &(start, end) in &footnote_code_blocks {
-            let spanned = line_computation::spanned_lines(&lines, start, end);
-            for line in &mut lines[spanned] {
-                line.is_horizontal_rule = false;
             }
         }
         // The MDX tree has no indented code, so a break it reads stands wherever
@@ -2354,6 +2370,7 @@ impl<'a> LintContext<'a> {
                 footnote_refs,
                 reference_defs,
                 footnote_definition_labels,
+                footnote_definition_starts,
                 footnote_lines,
                 resolved_footnote_labels: OnceLock::new(),
                 reference_defs_map: OnceLock::new(),
@@ -4470,34 +4487,33 @@ fn mark_code_lines(lines: &mut [LineInfo], line_offsets: &[usize], ranges: &[(us
 
 /// Detect footnote definitions and mark their continuation lines.
 ///
-/// Uses pulldown-cmark to find footnote definition ranges and fenced code
-/// blocks within them, then:
-/// 1. Sets `in_footnote_definition = true` on all lines within
-/// 2. Clears `in_code_block = false` on continuation lines that were
-///    misidentified as indented code blocks (but preserves real fenced
-///    code blocks within footnotes)
+/// Uses pulldown-cmark to find footnote definition ranges and the code blocks
+/// within them, then sets `in_footnote_definition` on all lines of a definition
+/// and leaves `in_code_block` only on those of its code blocks. A parse that knows
+/// no footnotes takes every indented continuation line for code.
 ///
-/// Returns the byte ranges of the indented code blocks the parser finds inside
-/// footnote definitions. Their lines lose `in_code_block` with the continuation
-/// lines above, so the ranges are what still says they are code.
+/// An indented line that is not marked as code before this is the text of another
+/// container, such as an admonition of MkDocs, and stays that. MDX has no indented code.
 fn detect_footnote_definitions(
-    content: &str,
+    body: crate::utils::parser_options::MarkdownBody<'_>,
+    flavor: MarkdownFlavor,
     lines: &mut [types::LineInfo],
     line_offsets: &[usize],
     labels: &mut Vec<String>,
+    starts: &mut Vec<usize>,
     definitions: &mut Vec<std::ops::Range<usize>>,
-) -> Vec<(usize, usize)> {
+) {
     use pulldown_cmark::{CodeBlockKind, Event, Tag, TagEnd};
 
     // A footnote definition must begin with this literal prefix.
-    if !content.contains("[^") {
-        return Vec::new();
+    if !body.text().contains("[^") {
+        return;
     }
 
-    let options = crate::utils::parser_options::rumdl_parser_options_for(content);
-    let parser = crate::utils::parser_options::document_events(content, options);
+    let options = crate::utils::parser_options::rumdl_parser_options_for(body.text());
+    let parser = body.events(options);
 
-    // Collect footnote ranges and fenced code block ranges within them
+    // Collect footnote ranges and the ranges of the code blocks within them
     let mut footnote_ranges: Vec<(usize, usize)> = Vec::new();
     let mut fenced_code_ranges: Vec<(usize, usize)> = Vec::new();
     let mut indented_code_ranges: Vec<(usize, usize)> = Vec::new();
@@ -4516,7 +4532,7 @@ fn detect_footnote_definitions(
             Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(_))) if in_footnote => {
                 fenced_code_ranges.push((range.start, range.end));
             }
-            Event::Start(Tag::CodeBlock(CodeBlockKind::Indented)) if in_footnote => {
+            Event::Start(Tag::CodeBlock(CodeBlockKind::Indented)) if in_footnote && !flavor.supports_jsx() => {
                 indented_code_ranges.push((range.start, range.end));
             }
             _ => {}
@@ -4529,10 +4545,21 @@ fn detect_footnote_definitions(
             .saturating_sub(1)
     };
 
+    let line_count = lines.len();
+    let lines_of = |&(start, end): &(usize, usize)| {
+        byte_to_line(start)..line_offsets.partition_point(|&offset| offset < end).min(line_count)
+    };
+    let mut code_lines: Vec<usize> = indented_code_ranges.iter().flat_map(lines_of).collect();
+    code_lines.retain(|&line| lines[line].in_code_block);
+    code_lines.extend(fenced_code_ranges.iter().flat_map(lines_of));
+
     // Mark footnote definition lines
-    for &(start, end) in &footnote_ranges {
-        let start_line = byte_to_line(start);
-        let end_line = line_offsets.partition_point(|&offset| offset < end).min(lines.len());
+    for range in &footnote_ranges {
+        let std::ops::Range {
+            start: start_line,
+            end: end_line,
+        } = lines_of(range);
+        starts.push(start_line);
 
         // The end of a parsed definition can include the indentation
         // before the next marker. Keep both parts of a shared line in
@@ -4550,14 +4577,7 @@ fn detect_footnote_definitions(
         }
     }
 
-    // Restore in_code_block for fenced code blocks within footnotes
-    for &(start, end) in &fenced_code_ranges {
-        let start_line = byte_to_line(start);
-        let end_line = line_offsets.partition_point(|&offset| offset < end).min(lines.len());
-
-        for line in &mut lines[start_line..end_line] {
-            line.in_code_block = true;
-        }
+    for line in code_lines {
+        lines[line].in_code_block = true;
     }
-    indented_code_ranges
 }

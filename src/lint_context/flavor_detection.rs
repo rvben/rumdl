@@ -2287,7 +2287,8 @@ fn holds_sample(name: &str) -> bool {
 ///
 /// Code-bearing directives ({code-cell}, {code-block}, {raw}, etc.) keep `in_code_block = true`.
 ///
-/// Returns each body that is markdown, without the code in it.
+/// Returns each body that is markdown, without the code in it. Adds the lines of code in
+/// them on which a footnote definition starts.
 pub(super) fn detect_myst_backtick_directives(
     content: &str,
     lines: &mut [LineInfo],
@@ -2295,6 +2296,7 @@ pub(super) fn detect_myst_backtick_directives(
     code_block_details: &[crate::utils::code_block_utils::CodeBlockDetail],
     line_offsets: &[usize],
     target_exclusions: &mut ByteRanges,
+    footnote_definition_starts: &mut Vec<usize>,
 ) -> Vec<ContainerText> {
     let mut bodies = Vec::new();
     if !flavor.supports_myst_directives() {
@@ -2348,7 +2350,8 @@ pub(super) fn detect_myst_backtick_directives(
                 text.blank(at);
             }
             let body = &mut lines[start + options..body_end];
-            read_directive_body(&mut text, &placed[options..], body);
+            let footnotes = read_directive_body(&mut text, &placed[options..], body);
+            footnote_definition_starts.extend(footnotes.iter().map(|index| start + options + index));
             bodies.push(text);
         } else {
             // Code-bearing directive (e.g. `{eval-rst}`, `{code-block}`): the body is
@@ -2496,9 +2499,15 @@ fn nested_directives(
 /// directives, nor of the options of the other ones, and takes the indentation of these
 /// off their bodies. The lines that open and close them turn into headings, or into blank
 /// ones below HTML, which end what stands above them as such a line does.
-fn read_directive_body(text: &mut ContainerText, placed: &[std::ops::Range<usize>], lines: &mut [LineInfo]) {
+///
+/// Returns the lines of code on which a footnote definition starts.
+fn read_directive_body(
+    text: &mut ContainerText,
+    placed: &[std::ops::Range<usize>],
+    lines: &mut [LineInfo],
+) -> Vec<usize> {
     use super::document_parser::blocks::BlockFacts;
-    use crate::utils::code_block_utils::strip_enclosure;
+    use crate::utils::code_block_utils::{footnote_label_end, strip_enclosure};
     use crate::utils::parser_options::MarkdownBody;
     use crate::utils::pymdown_blocks::FenceSyntax;
     use crate::utils::skip_context::{is_in_html_comment_ranges, scan_html_comments};
@@ -2511,14 +2520,25 @@ fn read_directive_body(text: &mut ContainerText, placed: &[std::ops::Range<usize
     let mut known = NestedDirectives::default();
     // The lines that close a directive below HTML, where a heading is more HTML.
     let mut ends_html = vec![false; placed.len()];
+    let mut footnotes = Vec::new();
     for _ in 0..MAX_READINGS {
         let parsed = parse_body(&text.text);
         for line in lines.iter_mut() {
             line.in_code_block = false;
             line.is_container_marker = false;
         }
+        footnotes.clear();
         for &(from, to) in &parsed.code_blocks {
-            for line in &mut lines[lines_of((from, to), placed)] {
+            let block = lines_of((from, to), placed);
+            // Only a label that opens a footnote can stand before a block.
+            let before = &text.text[placed[block.start].start..from];
+            if before
+                .find("[^")
+                .is_some_and(|label| footnote_label_end(&before[label..]).is_some())
+            {
+                footnotes.push(block.start);
+            }
+            for line in &mut lines[block] {
                 line.in_code_block = true;
             }
         }
@@ -2591,6 +2611,7 @@ fn read_directive_body(text: &mut ContainerText, placed: &[std::ops::Range<usize
         }
         known = read;
     }
+    footnotes
 }
 
 /// The `lines` of the body of the fenced directive `block`, without the prefix that the

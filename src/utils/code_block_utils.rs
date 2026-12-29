@@ -278,6 +278,19 @@ pub fn strip_enclosure(line: &str, enclosing: &[Enclosure]) -> Option<StrippedLi
         .then_some(at)
 }
 
+/// Remove `depth` quote markers from `line`, or `None` when it has fewer, which ends
+/// the quotes. The container around them indents the first marker by up to `margin`
+/// columns.
+pub(crate) fn strip_quotes(line: &str, depth: usize, margin: usize) -> Option<StrippedLine> {
+    let mut at = StrippedLine::default();
+    if depth > 0 {
+        at.take_whitespace(line, margin);
+    }
+    (0..depth)
+        .all(|_| at.take_container(line, Enclosure::Quote { end: line.len() }))
+        .then_some(at)
+}
+
 /// How many of the containers in `enclosing` (outermost first) `line`
 /// continues: the longest prefix of `enclosing` that `strip_enclosure` accepts.
 ///
@@ -1201,7 +1214,7 @@ pub(crate) fn continuation_of_footnote_labels(
 }
 
 /// The length of the `[^label]:` that `text` starts with.
-fn footnote_label_end(text: &str) -> Option<usize> {
+pub(crate) fn footnote_label_end(text: &str) -> Option<usize> {
     let mut escaped = false;
     for (i, c) in text.char_indices().skip(2) {
         match c {

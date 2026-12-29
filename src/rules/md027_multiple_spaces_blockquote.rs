@@ -463,6 +463,13 @@ impl Rule for MD027MultipleSpacesBlockquote {
         } else {
             Self::previous_blockquote_lines_had_list(ctx)
         };
+        let mut indented_blocks: Vec<usize> = ctx
+            .code_block_details
+            .iter()
+            .filter(|block| !block.is_fenced)
+            .map(|block| block.start)
+            .collect();
+        indented_blocks.sort_unstable();
         for (line_idx, line_info) in ctx.lines.iter().enumerate() {
             let line_num = line_idx + 1;
             let marker_byte = line_info.byte_offset + line_info.indent;
@@ -478,11 +485,8 @@ impl Rule for MD027MultipleSpacesBlockquote {
                     // An indented block can begin on the line of a list marker, past
                     // the marker's padding: the marker still opens its item.
                     let line_end = line_info.byte_offset + line_info.content(ctx.content).len();
-                    let opens_on_line = ctx
-                        .code_block_details
-                        .iter()
-                        .any(|block| !block.is_fenced && (line_info.byte_offset..line_end).contains(&block.start));
-                    if opens_on_line {
+                    let next = indented_blocks.partition_point(|&start| start < line_info.byte_offset);
+                    if indented_blocks.get(next).is_some_and(|&start| start < line_end) {
                         quoted_items.enters(line_info.content(ctx.content), blockquote.nesting_level);
                         quoted_items.paragraph = false;
                     } else {
