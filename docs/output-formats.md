@@ -118,7 +118,7 @@ emitted as `file:` URIs. `$schema` names the immutable official OASIS schema.
       "tool": {
         "driver": {
           "name": "rumdl",
-          "version": "0.4.4",
+          "version": "0.4.5",
           "informationUri": "https://github.com/rvben/rumdl",
           "rules": [{ "id": "MD009", "name": "MD009" }]
         }
