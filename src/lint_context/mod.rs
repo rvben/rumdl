@@ -1312,19 +1312,28 @@ impl<'a> LintContext<'a> {
         let mut footnote_definition_labels = Vec::new();
         let mut footnote_definition_starts = Vec::new();
         let mut footnote_lines = Vec::new();
-        profile_section!(
-            "Footnote definitions",
-            profile,
-            detect_footnote_definitions(
-                crate::utils::parser_options::MarkdownBody::new(&footnote_input, &line_offsets, front_matter_end),
-                flavor,
-                &mut lines,
-                &line_offsets,
-                &mut footnote_definition_labels,
-                &mut footnote_definition_starts,
-                &mut footnote_lines
-            )
-        );
+        // A literal footnote example can contain the marker without defining
+        // anything. Obsidian fence repair can give the block parser a different
+        // view of the body, so its absence check cannot be shared in that case.
+        if obsidian_fence_input.is_some()
+            || parser_blocks
+                .as_ref()
+                .is_none_or(|blocks| blocks.has_footnote_definition)
+        {
+            profile_section!(
+                "Footnote definitions",
+                profile,
+                detect_footnote_definitions(
+                    crate::utils::parser_options::MarkdownBody::new(&footnote_input, &line_offsets, front_matter_end),
+                    flavor,
+                    &mut lines,
+                    &line_offsets,
+                    &mut footnote_definition_labels,
+                    &mut footnote_definition_starts,
+                    &mut footnote_lines
+                )
+            );
+        }
 
         // The passes above take indented text in a container for prose. What a
         // `highlight` shortcode holds there is still code.
