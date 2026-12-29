@@ -1698,20 +1698,17 @@ pub fn process_file_with_index(
     let restore_encoding_guard =
         lossy && rumdl_lib::encoding::guard_missing_from_document_rules(&rule_sets.selected, &rule_sets.document);
 
-    // Validation screens the file as read. Override lookup also needs the
-    // analysis text, where removing a BOM can expose a leading blockquote.
-    let validate_inline = rumdl_lib::inline_config::has_inline_config_markers(content);
-    let inline = (validate_inline || content.contains("configure-file")).then(|| {
-        rumdl_lib::lint_context::InlineDocument::new(
-            strip_bom(content),
-            config.get_flavor_for_file(Path::new(file_path)),
-        )
+    // A BOM can hide the blockquote prefix of a multiline directive.
+    // Screen the same text that validation and override lookup read.
+    let analysis = strip_bom(content);
+    let inline = rumdl_lib::inline_config::has_inline_config_markers(analysis).then(|| {
+        rumdl_lib::lint_context::InlineDocument::new(analysis, config.get_flavor_for_file(Path::new(file_path)))
     });
     // Detect unknown rule names in inline disable comments. The result feeds the
     // exit code under --deny-config-warnings, so it is computed even when
     // --silent suppresses the printed notices.
     let inline_config_warning = rumdl_lib::time_section!("file: validate inline config", {
-        inline.as_ref().filter(|_| validate_inline).is_some_and(|document| {
+        inline.as_ref().is_some_and(|document| {
             // Inline enables may affect configured fenced Markdown as well
             // as the outer document. Validate both against one source reading.
             let mut active_rules = rule_sets.configuration_relevant_rule_names(config);

@@ -66,6 +66,31 @@ fn fmt(config: &str, doc: &str) -> String {
 }
 
 #[test]
+fn deny_config_warnings_checks_quoted_directives_after_a_bom() {
+    let dir = tempdir().unwrap();
+    for (key, expected) in [("fix", 0), ("invalid-key", 2)] {
+        let doc = format!("\u{feff}> <!--\r\n> rumdl-configure-file {{ \"MD033\": {{ \"{key}\": true }} }} -->\r\n");
+        fs::write(dir.path().join("doc.md"), doc).unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_rumdl"))
+            .current_dir(dir.path())
+            .args([
+                "check",
+                "--no-cache",
+                "--no-config",
+                "--enable",
+                "MD033",
+                "--deny-config-warnings",
+                "doc.md",
+            ])
+            .output()
+            .unwrap();
+        let log = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(output.status.code(), Some(expected), "{key}: {log}");
+        assert_eq!(log.contains("invalid-key"), expected == 2, "{log}");
+    }
+}
+
+#[test]
 fn inline_validation_and_lint_share_one_parse() {
     let dir = tempdir().unwrap();
     let directive = r#"rumdl-configure-file { "MD033": { "fix": true } } -->"#;
