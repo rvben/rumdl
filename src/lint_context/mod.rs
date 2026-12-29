@@ -424,6 +424,8 @@ pub struct LintContext<'a> {
     /// The byte range between the tags of each other `highlight` shortcode, sorted
     /// and without those inside another.
     highlight_spans: Vec<(usize, usize)>,
+    /// The template literals in the JavaScript of an MDX document, sorted.
+    template_literals: Vec<(usize, usize)>,
     code_spans_without_math_cache: OnceLock<Vec<(usize, usize)>>, // Lazy-loaded, empty unless the readings can differ
     pub list_blocks: Vec<ListBlock>,                              // Pre-parsed list blocks
     pub char_frequency: CharFrequency,                            // Character frequency analysis
@@ -509,11 +511,12 @@ fn directive_spans<'s>(
     spans: &'s [(usize, usize)],
     comments: &'s [(usize, usize)],
     highlights: &'s [(usize, usize)],
+    template_literals: &'s [(usize, usize)],
 ) -> std::borrow::Cow<'s, [(usize, usize)]> {
-    if comments.is_empty() && highlights.is_empty() {
+    if comments.is_empty() && highlights.is_empty() && template_literals.is_empty() {
         std::borrow::Cow::Borrowed(spans)
     } else {
-        std::borrow::Cow::Owned([spans, comments, highlights].concat())
+        std::borrow::Cow::Owned([spans, comments, highlights, template_literals].concat())
     }
 }
 
@@ -521,6 +524,7 @@ pub(crate) fn directive_ranges(content: &str, flavor: MarkdownFlavor) -> CodeRan
     let (mut structure, _) = LintContext::prepare_native_structure(content, flavor, None, None, None);
     structure.inline_code_ranges.extend(structure.obsidian.comments);
     structure.inline_code_ranges.extend(structure.highlight_spans);
+    structure.inline_code_ranges.extend(structure.template_literals);
     CodeRanges {
         blocks: structure.code_blocks,
         spans: structure.inline_code_ranges,
@@ -1809,10 +1813,18 @@ impl<'a> LintContext<'a> {
                     .is_some_and(|line| line.in_kramdown_extension_block)
             })
             .collect();
+        let template_literals = mdx_context
+            .as_ref()
+            .map_or_else(Vec::new, |mdx| mdx.template_literals(content));
         let inline_config = InlineConfig::from_content_with_code_blocks(
             content,
             &code_blocks,
-            &directive_spans(&inline_code_ranges, &obsidian_comment_ranges, &highlight_spans),
+            &directive_spans(
+                &inline_code_ranges,
+                &obsidian_comment_ranges,
+                &highlight_spans,
+                &template_literals,
+            ),
         );
         let code_spans_without_math_cache = OnceLock::new();
         let structure = NativePreparedStructure {
@@ -1829,6 +1841,7 @@ impl<'a> LintContext<'a> {
             code_span_ranges,
             inline_config,
             highlight_spans,
+            template_literals,
             obsidian: ObsidianFenceInput {
                 masked: obsidian_fence_input,
                 comments: obsidian_comment_ranges,
@@ -1856,6 +1869,7 @@ impl<'a> LintContext<'a> {
                 code_span_ranges,
                 inline_config,
                 highlight_spans,
+                template_literals,
                 obsidian:
                     ObsidianFenceInput {
                         comments: obsidian_comment_ranges,
@@ -2329,6 +2343,7 @@ impl<'a> LintContext<'a> {
                 highlight_breaks,
                 highlight_neighbors: OnceLock::new(),
                 highlight_spans,
+                template_literals,
                 native_list_spacing_plan: OnceLock::new(),
 
                 list_guard_parse: OnceLock::new(),
@@ -2550,6 +2565,7 @@ impl<'a> LintContext<'a> {
             self.inline_code_ranges(),
             &self.obsidian_comment_ranges,
             &self.highlight_spans,
+            &self.template_literals,
         )
     }
 

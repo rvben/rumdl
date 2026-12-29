@@ -243,6 +243,44 @@ struct JsxTag<'a> {
     in_expression: bool,
 }
 
+/// The byte after the JavaScript string, comment, regular expression or escaped
+/// character that starts at `pos`, if one does. A quote without a partner on its line is an
+/// apostrophe in JSX text. `last_comment_end` is where the last `*/` ends.
+pub(super) fn js_literal_end(content: &str, last_comment_end: usize, pos: usize) -> Option<usize> {
+    let bytes = content.as_bytes();
+    let line_end = || {
+        pos + bytes[pos..]
+            .iter()
+            .position(|&byte| byte == b'\n')
+            .unwrap_or(bytes.len() - pos)
+    };
+    match &bytes[pos..] {
+        [b'\\', ..] => Some(pos + 2),
+        [b'/', b'*', ..] if pos + 4 <= last_comment_end => content[pos + 2..].find("*/").map(|end| pos + 4 + end),
+        // The slashes of a URL in JSX text follow a colon.
+        [b'/', b'/', ..] if pos == 0 || bytes[pos - 1] != b':' => Some(line_end()),
+        &[quote @ (b'"' | b'\'' | b'`'), ..] => {
+            let mut end = pos + 1;
+            while end < bytes.len() && bytes[end] != quote && (quote == b'`' || bytes[end] != b'\n') {
+                end += 1 + usize::from(bytes[end] == b'\\');
+            }
+            (bytes.get(end) == Some(&quote)).then_some(end + 1)
+        }
+        // A slash after an operand divides. One in a character class ends the
+        // expression here too, which leaves the rest of the class as code.
+        [b'/', next, ..] if *next != b'/' => {
+            let before = bytes[..pos].trim_ascii_end();
+            let starts = before.ends_with(b"=>") || before.last().is_some_and(|c| b"{([=,:;!&|?".contains(c));
+            let mut end = pos + 1;
+            while starts && end < bytes.len() && !matches!(bytes[end], b'/' | b'\n') {
+                end += 1 + usize::from(bytes[end] == b'\\');
+            }
+            (starts && bytes.get(end) == Some(&b'/')).then_some(end + 1)
+        }
+        _ => None,
+    }
+}
+
 /// Finds JSX tags without an MDX parse, for lines that are asked for in order.
 /// Tags in attribute values, in code spans and in the strings and comments of an
 /// expression do not count.
@@ -276,7 +314,7 @@ impl<'a> JsxScanner<'a> {
         let mut pos = 0;
         while pos < bytes.len() {
             if !open.is_empty()
-                && let Some(end) = scanner.js_literal_end(pos)
+                && let Some(end) = js_literal_end(content, scanner.last_comment_end, pos)
             {
                 pos = end;
                 continue;
@@ -309,46 +347,6 @@ impl<'a> JsxScanner<'a> {
 
     fn in_code_span(&self, pos: usize) -> bool {
         super::LintContext::binary_search_ranges(self.code_spans, pos)
-    }
-
-    /// The byte after the JavaScript string, comment, regular expression or escaped
-    /// character that starts at `pos`, if one does. A quote without a partner on its line is an
-    /// apostrophe in JSX text.
-    fn js_literal_end(&self, pos: usize) -> Option<usize> {
-        let bytes = self.content.as_bytes();
-        let line_end = || {
-            pos + bytes[pos..]
-                .iter()
-                .position(|&byte| byte == b'\n')
-                .unwrap_or(bytes.len() - pos)
-        };
-        match &bytes[pos..] {
-            [b'\\', ..] => Some(pos + 2),
-            [b'/', b'*', ..] if pos + 4 <= self.last_comment_end => {
-                self.content[pos + 2..].find("*/").map(|end| pos + 4 + end)
-            }
-            // The slashes of a URL in JSX text follow a colon.
-            [b'/', b'/', ..] if pos == 0 || bytes[pos - 1] != b':' => Some(line_end()),
-            &[quote @ (b'"' | b'\'' | b'`'), ..] => {
-                let mut end = pos + 1;
-                while end < bytes.len() && bytes[end] != quote && (quote == b'`' || bytes[end] != b'\n') {
-                    end += 1 + usize::from(bytes[end] == b'\\');
-                }
-                (bytes.get(end) == Some(&quote)).then_some(end + 1)
-            }
-            // A slash after an operand divides. One in a character class ends the
-            // expression here too, which leaves the rest of the class as code.
-            [b'/', next, ..] if *next != b'/' => {
-                let before = bytes[..pos].trim_ascii_end();
-                let starts = before.ends_with(b"=>") || before.last().is_some_and(|c| b"{([=,:;!&|?".contains(c));
-                let mut end = pos + 1;
-                while starts && end < bytes.len() && !matches!(bytes[end], b'/' | b'\n') {
-                    end += 1 + usize::from(bytes[end] == b'\\');
-                }
-                (starts && bytes.get(end) == Some(&b'/')).then_some(end + 1)
-            }
-            _ => None,
-        }
     }
 
     /// The byte after the `>` that ends the tag whose name ends at `pos`, or `None`
@@ -385,7 +383,7 @@ impl<'a> JsxScanner<'a> {
         while pos < end {
             let in_expression = pos < self.expression_end;
             let byte = bytes[pos];
-            if in_expression && let Some(literal_end) = self.js_literal_end(pos) {
+            if in_expression && let Some(literal_end) = js_literal_end(self.content, self.last_comment_end, pos) {
                 pos = literal_end;
                 continue;
             }

@@ -396,7 +396,10 @@ impl InlineConfig {
         }
     }
 
-    /// Process all inline comments in the content and return the configuration state
+    /// Process all inline comments in the content and return the configuration state.
+    ///
+    /// This reads the content as plain CommonMark. A caller that knows the flavor
+    /// of the document uses `from_content_with_flavor`.
     pub fn from_content(content: &str) -> Self {
         if !has_inline_config_markers(content) {
             return Self::new();
@@ -408,14 +411,19 @@ impl InlineConfig {
         Self::from_content_with_code_blocks_internal(content, &parsed.code_blocks, &parsed.code_spans)
     }
 
-    /// Resolve hidden directives when the caller has no prepared context.
+    /// The inline configuration that the linter sees in the document, for a
+    /// caller that has no prepared context.
+    ///
+    /// Each flavor has its own blocks that show a comment as text and its own
+    /// containers whose indented text is not code. Only the linter's parse knows
+    /// them all, so this reads the comments through that parse.
     pub fn from_content_with_flavor(content: &str, flavor: MarkdownFlavor) -> Self {
-        if flavor == MarkdownFlavor::Obsidian && content.contains("%%") && has_inline_config_markers(content) {
-            let (structure, _) =
-                crate::lint_context::LintContext::prepare_native_structure(content, flavor, None, None, None);
-            return structure.inline_config;
+        if !has_inline_config_markers(content) {
+            return Self::new();
         }
-        Self::from_content(content)
+        let (structure, _) =
+            crate::lint_context::LintContext::prepare_native_structure(content, flavor, None, None, None);
+        structure.inline_config
     }
 
     /// Process all inline comments in the content with precomputed code ranges.
@@ -437,7 +445,7 @@ impl InlineConfig {
         code_spans: &[(usize, usize)],
     ) -> Self {
         let mut config = Self::new();
-        let in_code = CommentCodeTest::new(content, code_blocks, code_spans);
+        let in_code = CommentCodeTest::new(code_blocks, code_spans);
         // Lines measured over `split('\n')`, whose pieces keep any `\r`, so the
         // offsets below match the code ranges for a CRLF document too.
 
@@ -446,7 +454,7 @@ impl InlineConfig {
         // applies before any enable/disable directive regardless of where it
         // sits. Comments inside fenced code blocks are skipped.
         for (offset, json_config) in scan_configure_file_comments(content) {
-            if in_code.code_blocks.contains(offset) || in_code.code_spans.contains(offset) {
+            if in_code.contains(offset) {
                 continue;
             }
             let Some(obj) = json_config.as_object() else {
@@ -519,17 +527,9 @@ impl InlineConfig {
                 prev_enabled.clone_from(&currently_enabled);
             }
 
-            // A line inside a code block holds no single-line directive
-            let in_code_block = line_in_code_block(line_position, line, &in_code.code_blocks);
-
             // Parse all directives on this line once via the unified parser.
             // Directives come back in left-to-right order with correct disambiguation.
             let ending_here = multiline_by_end_line.remove(&line_num).unwrap_or_default();
-            let single_line = if in_code_block {
-                Vec::new()
-            } else {
-                directives_outside_code_spans(line, line_position, &in_code.code_spans)
-            };
             let directives: Vec<InlineDirective<'_>> = ending_here
                 .into_iter()
                 .map(|multiline| InlineDirective {
@@ -537,15 +537,14 @@ impl InlineConfig {
                     rules: multiline.rules,
                     span: 0..0,
                 })
-                .chain(single_line)
+                .chain(directives_outside_code(line, line_position, &in_code))
                 .collect();
 
             // Also check for prettier-ignore (not part of the rumdl/markdownlint format)
-            let has_prettier_ignore = !in_code_block
-                && line.match_indices(COMMENT_OPEN).any(|(offset, _)| {
-                    let body = comment_body(&line[offset + COMMENT_OPEN.len()..], 0);
-                    prettier_ignore_len(body).is_some() && !in_code.code_spans.contains(line_position + offset)
-                });
+            let has_prettier_ignore = line.match_indices(COMMENT_OPEN).any(|(offset, _)| {
+                let body = comment_body(&line[offset + COMMENT_OPEN.len()..], 0);
+                prettier_ignore_len(body).is_some() && !in_code.contains(line_position + offset)
+            });
 
             // Pass 1: file-wide directives (affect the entire file, not state-tracked)
             for directive in &directives {
@@ -989,45 +988,27 @@ fn scan_multiline_directives(text: &str, in_code: impl Fn(usize) -> bool) -> Vec
     found
 }
 
-/// Decides whether a comment opening at a byte offset is code: inside a code block,
-/// inside a code span, or on a line an indented code block holds.
+/// Decides whether a comment opening at a byte offset is code: inside a code block
+/// or a code span.
 ///
-/// The line answer is kept for the line last asked about, so many openers on one
-/// long line cost one look at it between them.
+/// The offset is the comment's own. The start of its line does not tell, since the
+/// first line of an indented code block can start with the marker of the quote or
+/// the list item around the block.
 struct CommentCodeTest<'a> {
-    content: &'a str,
     code_blocks: CodeRangeIndex<'a>,
     code_spans: CodeRangeIndex<'a>,
-    /// (start, end, in code) of the line last asked about
-    line: std::cell::Cell<Option<(usize, usize, bool)>>,
 }
 
 impl<'a> CommentCodeTest<'a> {
-    fn new(content: &'a str, code_blocks: &'a [(usize, usize)], code_spans: &'a [(usize, usize)]) -> Self {
+    fn new(code_blocks: &'a [(usize, usize)], code_spans: &'a [(usize, usize)]) -> Self {
         Self {
-            content,
             code_blocks: CodeRangeIndex::new(code_blocks),
             code_spans: CodeRangeIndex::new(code_spans),
-            line: std::cell::Cell::new(None),
         }
     }
 
     fn contains(&self, open: usize) -> bool {
-        if self.code_blocks.contains(open) || self.code_spans.contains(open) {
-            return true;
-        }
-        if let Some((start, end, in_code)) = self.line.get()
-            && (start..end).contains(&open)
-        {
-            return in_code;
-        }
-        let line_start = self.content[..open].rfind('\n').map_or(0, |newline| newline + 1);
-        let line_end = self.content[line_start..]
-            .find('\n')
-            .map_or(self.content.len(), |newline| line_start + newline);
-        let in_code = line_in_code_block(line_start, &self.content[line_start..line_end], &self.code_blocks);
-        self.line.set(Some((line_start, line_end.max(line_start + 1), in_code)));
-        in_code
+        self.code_blocks.contains(open) || self.code_spans.contains(open)
     }
 }
 
@@ -1078,41 +1059,25 @@ impl<'a> CodeRangeIndex<'a> {
     }
 }
 
-/// The directives on a line that are not inside an inline code span.
+/// The directives on a line that are not code.
 ///
 /// `line_start` is the line's byte offset in the document, which is what makes a
-/// directive's span comparable with the document-wide code span ranges. Check
-/// each directive's own offset: a live directive beside a code span still applies.
-fn directives_outside_code_spans<'a>(
+/// directive's span comparable with the document-wide code ranges. Each directive
+/// is judged at its own offset: a live one beside a code span still applies.
+fn directives_outside_code<'a>(
     line: &'a str,
     line_start: usize,
-    code_spans: &CodeRangeIndex<'_>,
-) -> Vec<InlineDirective<'a>> {
-    let mut directives = parse_inline_directives(line);
-    if !code_spans.0.is_empty() {
-        directives.retain(|directive| !code_spans.contains(line_start + directive.span.start));
-    }
-    directives
-}
-
-/// Whether a directive written on this line sits inside a code block.
-///
-/// The line is probed at its first non-whitespace byte, because an indented code
-/// block's range starts at the indented content rather than at the start of the
-/// line. Asking whether the whole line span is contained would answer "no" for
-/// every indented block and let a directive written in a code sample configure
-/// the document.
-fn line_in_code_block(line_start: usize, line: &str, code_blocks: &CodeRangeIndex<'_>) -> bool {
-    let probe = line
-        .find(|c: char| !c.is_whitespace())
-        .map_or(line_start, |indent| line_start + indent);
-    code_blocks.contains(probe)
+    in_code: &CommentCodeTest<'_>,
+) -> impl Iterator<Item = InlineDirective<'a>> {
+    parse_inline_directives(line)
+        .into_iter()
+        .filter(move |directive| !in_code.contains(line_start + directive.span.start))
 }
 
 /// A warning together with the byte offset of the directive that raised it.
 ///
-/// The offset is what lets a warning be tested against inline code spans, which
-/// a line number cannot answer: a span covers part of a line.
+/// The offset is what lets a warning be tested against the code ranges, which a
+/// line number cannot answer: code can cover part of a line.
 type LocatedWarning = (InlineConfigWarning, usize);
 
 /// Drop warnings raised by a directive that code covers, and shed the offsets.
@@ -1132,33 +1097,8 @@ fn drop_warnings_inside_code(
         return Vec::new();
     }
     let code = crate::lint_context::directive_ranges(content, flavor);
-    if !code.blocks.is_empty() {
-        let blocks = CodeRangeIndex::new(&code.blocks);
-        // Lines measured over `split('\n')`, whose pieces keep any `\r`, so a
-        // CRLF document's offsets match the ranges above. A code block is judged
-        // by the line, since an indented block's range starts at the indented
-        // content rather than at the start of the line.
-        let line_spans: Vec<(usize, &str)> = {
-            let mut spans = Vec::new();
-            let mut start = 0;
-            for line in content.split('\n') {
-                spans.push((start, line));
-                start += line.len() + 1;
-            }
-            spans
-        };
-
-        warnings.retain(|(warning, _)| {
-            let Some(&(line_start, line)) = line_spans.get(warning.line_number.saturating_sub(1)) else {
-                return true;
-            };
-            !line_in_code_block(line_start, line, &blocks)
-        });
-    }
-    if !code.spans.is_empty() {
-        let spans = CodeRangeIndex::new(&code.spans);
-        warnings.retain(|&(_, offset)| !spans.contains(offset));
-    }
+    let in_code = CommentCodeTest::new(&code.blocks, &code.spans);
+    warnings.retain(|&(_, offset)| !in_code.contains(offset));
 
     warnings.into_iter().map(|(warning, _)| warning).collect()
 }
@@ -1292,7 +1232,7 @@ pub fn collect_disable_sites(
         return Vec::new();
     }
 
-    let in_code = CommentCodeTest::new(content, code_blocks, code_spans);
+    let in_code = CommentCodeTest::new(code_blocks, code_spans);
     // Lines measured over `split('\n')`, whose pieces keep any `\r`, so a CRLF
     // document's offsets match the code block ranges.
     let line_spans: Vec<(usize, &str)> = {
@@ -1308,11 +1248,8 @@ pub fn collect_disable_sites(
     let mut sites = Vec::new();
 
     for (idx, &(line_start, line)) in line_spans.iter().enumerate() {
-        if line_in_code_block(line_start, line, &in_code.code_blocks) {
-            continue;
-        }
         let line_num = idx + 1;
-        for directive in directives_outside_code_spans(line, line_start, &in_code.code_spans) {
+        for directive in directives_outside_code(line, line_start, &in_code) {
             let (kind, scope) = match directive.kind {
                 DirectiveKind::Disable => ("disable", DisableScope::Block(line_num)),
                 DirectiveKind::DisableLine => ("disable-line", DisableScope::Line(line_num)),
@@ -1362,7 +1299,7 @@ pub fn collect_disable_sites(
     // exactly as disable-file does. The comment may span lines, so it is scanned
     // over the document and its span is clipped to the line it opens on.
     for (offset, json_config) in scan_configure_file_comments(content) {
-        if in_code.code_blocks.contains(offset) || in_code.code_spans.contains(offset) {
+        if in_code.contains(offset) {
             continue;
         }
         let Some(obj) = json_config.as_object() else {
@@ -1835,7 +1772,7 @@ fn collect_inline_config_warnings(
         code_test
             .get_or_init(|| {
                 let ranges = code.get_or_init(|| crate::lint_context::directive_ranges(content, flavor));
-                CommentCodeTest::new(content, &ranges.blocks, &ranges.spans)
+                CommentCodeTest::new(&ranges.blocks, &ranges.spans)
             })
             .contains(open)
     };
@@ -3963,5 +3900,195 @@ Line 9\n";
         assert!(validate_inline_config_rules(&shown, MarkdownFlavor::Standard).is_empty());
         let live = format!("# T\n\nWrite {directive} here.\n");
         assert_eq!(validate_inline_config_rules(&live, MarkdownFlavor::Standard).len(), 1);
+    }
+
+    /// Text around a disable comment, and whether the comment is live in the
+    /// flavor. The document's last line is outside of the construct.
+    const COMMENT_PLACES: &[(MarkdownFlavor, &str, bool)] = &[
+        (MarkdownFlavor::Standard, "@\n", true),
+        (MarkdownFlavor::Standard, "```html\n@\n```\n", false),
+        (MarkdownFlavor::Standard, "    @\n", false),
+        // Code whose first line starts with the marker of a container.
+        (MarkdownFlavor::Standard, "> x\n>\n>     @\n", false),
+        (MarkdownFlavor::Standard, ">     x\n>     @\n", false),
+        (MarkdownFlavor::Standard, "> \t\t@\n", false),
+        (MarkdownFlavor::Standard, "-     @\n", false),
+        (MarkdownFlavor::Standard, "1.     x\n       @\n", false),
+        (MarkdownFlavor::Standard, "> -     @\n", false),
+        (MarkdownFlavor::Standard, "> @\n", true),
+        (MarkdownFlavor::Standard, "- @\n", true),
+        (MarkdownFlavor::Standard, "> x\n>     @\n", true),
+        (MarkdownFlavor::Standard, "::: mermaid\n@\n:::\n", true),
+        (MarkdownFlavor::Standard, "!!! note\n\n    @\n", false),
+        (MarkdownFlavor::Standard, "%%\n@\n%%\n", true),
+        (MarkdownFlavor::Standard, "x[^a]\n\n[^a]: Note\n\n    @\n", true),
+        (
+            MarkdownFlavor::Standard,
+            "x[^a]\n\n[^a]: Note\n\n        x\n        @\n",
+            false,
+        ),
+        (
+            MarkdownFlavor::Standard,
+            "x[^a]\n\n[^a]: Note\n\n    !!! note\n\n        @\n",
+            false,
+        ),
+        (
+            MarkdownFlavor::Standard,
+            "x[^a]\n\n[^a]: Note\n\n    ```html\n    @\n    ```\n",
+            false,
+        ),
+        (
+            MarkdownFlavor::Standard,
+            "> x[^a]\n>\n> [^a]: Note\n>\n>         @\n",
+            false,
+        ),
+        (
+            MarkdownFlavor::Standard,
+            "Write {{< highlight html >}}@{{< /highlight >}} here.\n",
+            false,
+        ),
+        (MarkdownFlavor::AzureDevOps, "::: mermaid\n@\n:::\n", false),
+        (MarkdownFlavor::AzureDevOps, "::: mermaid\r\n@\r\n:::\r\n", false),
+        (MarkdownFlavor::AzureDevOps, "::: mermaid\n@\n", false),
+        (MarkdownFlavor::AzureDevOps, "::: mermaid\nx\n:::\n\n@\n", true),
+        (
+            MarkdownFlavor::Hugo,
+            "{{< highlight html >}}\n@\n{{< /highlight >}}\n",
+            false,
+        ),
+        (MarkdownFlavor::MkDocs, "!!! note\n\n    @\n", true),
+        (
+            MarkdownFlavor::MkDocs,
+            "!!! note\n\n    ```html\n    @\n    ```\n",
+            false,
+        ),
+        (MarkdownFlavor::MkDocs, "=== \"Tab\"\n\n    @\n", true),
+        (
+            MarkdownFlavor::MkDocs,
+            "x[^a]\n\n[^a]: Note\n\n    !!! note\n\n        @\n",
+            true,
+        ),
+        (
+            MarkdownFlavor::MkDocs,
+            "x[^a]\n\n[^a]: Note\n\n    !!! note\n        x\n\n        @\n",
+            true,
+        ),
+        (
+            MarkdownFlavor::MkDocs,
+            "x[^a]\n\n[^a]: Note\n\n    === \"Tab\"\n\n        @\n",
+            true,
+        ),
+        (
+            MarkdownFlavor::MkDocs,
+            "x[^a]\n\n[^a]: Note\n\n    !!! note\n\n    x\n\n        @\n",
+            false,
+        ),
+        (MarkdownFlavor::MkDocs, "x[^a]\n\n[^a]: Note\n\n        @\n", false),
+        // Code in the admonition of a footnote.
+        (
+            MarkdownFlavor::MkDocs,
+            "x[^a]\n\n[^a]: Note\n\n    !!! note\n\n            @\n",
+            false,
+        ),
+        (
+            MarkdownFlavor::MkDocs,
+            "x[^a]\n\n[^a]: Note\n\n    !!! note\n\n        x\n\n            @\n",
+            false,
+        ),
+        (
+            MarkdownFlavor::MkDocs,
+            "x[^a]\n\n[^a]: Note\n\n    !!! note\n\n        ```html\n        @\n        ```\n",
+            false,
+        ),
+        (
+            MarkdownFlavor::MkDocs,
+            "x[^a]\n\n[^a]: Note\n\n    !!! note\n\n        - x\n\n            @\n",
+            true,
+        ),
+        (
+            MarkdownFlavor::MkDocs,
+            "x[^a]\n\n[^a]: Note\n\n    !!! note\n\n        !!! tip\n\n            @\n",
+            true,
+        ),
+        // The admonition here is code itself.
+        (
+            MarkdownFlavor::MkDocs,
+            "x[^a]\n\n[^a]: Note\n\n        !!! note\n\n            @\n",
+            false,
+        ),
+        (MarkdownFlavor::MyST, "```{note}\n@\n```\n", true),
+        (MarkdownFlavor::Obsidian, "%%\n@\n%%\n", false),
+        (MarkdownFlavor::Obsidian, "@\n", true),
+        (MarkdownFlavor::MDX, "{/* @ */}\n", true),
+        (MarkdownFlavor::MDX, "{/* `@` */}\n", true),
+        // A template literal holds the source of a sample.
+        (MarkdownFlavor::MDX, "export const sample = `@`\n", false),
+        (MarkdownFlavor::MDX, "export const sample = `\n@\n`\n", false),
+        (MarkdownFlavor::MDX, "<Code>{`@`}</Code>\n", false),
+        (MarkdownFlavor::MDX, "<Code code={`@`} />\n", false),
+        (
+            MarkdownFlavor::MDX,
+            "<Code code={`a`} /> {/* @ */} <Code code={`b`} />\n",
+            true,
+        ),
+        (MarkdownFlavor::MDX, "export const sample = `a` /* @ */ + `b`\n", true),
+        // An apostrophe in the text of an element opens no string.
+        (
+            MarkdownFlavor::MDX,
+            "{ok && <p>{`a`} Don't {/* @ */} or won't</p>}\n",
+            true,
+        ),
+        (MarkdownFlavor::MDX, "export const sample = 1 /* `@` */\n", true),
+    ];
+
+    #[test]
+    fn a_comment_is_live_exactly_where_the_flavor_shows_it() {
+        for &(flavor, place, live) in COMMENT_PLACES {
+            for directive in [
+                "<!-- rumdl-disable MD013 -->",
+                "<!-- rumdl-disable-file MD013 -->",
+                "<!-- rumdl-configure-file {\"MD013\": false} -->",
+            ] {
+                let content = format!("{}\ntext", place.replace('@', directive));
+                let config = InlineConfig::from_content_with_flavor(&content, flavor);
+                let last = content.lines().count();
+                assert_eq!(config.is_rule_disabled("MD013", last), live, "{flavor:?}: {content:?}");
+                // The linter's own reading of the same document.
+                let ctx = crate::lint_context::LintContext::new(&content, flavor, None);
+                assert_eq!(
+                    ctx.inline_config().is_rule_disabled("MD013", last),
+                    live,
+                    "{flavor:?}: {content:?}"
+                );
+            }
+        }
+    }
+
+    /// MD087 and MD098 report on disable comments, and the validation reports the
+    /// names in them that are no rule.
+    #[test]
+    fn reports_on_comments_leave_the_hidden_ones_alone() {
+        for &(flavor, place, live) in COMMENT_PLACES {
+            let content = place.replace('@', "<!-- rumdl-disable nonexistent-rule -->");
+            let ctx = crate::lint_context::LintContext::new(&content, flavor, None);
+            let sites = collect_disable_sites(&content, &ctx.code_blocks, &ctx.directive_spans());
+            assert_eq!(sites.len(), usize::from(live), "{flavor:?}: {content:?}");
+            let unknown = validate_inline_config_rules(&content, flavor);
+            assert_eq!(unknown.len(), usize::from(live), "{flavor:?}: {content:?}");
+        }
+    }
+
+    #[test]
+    fn hidden_settings_configure_nothing() {
+        let settings = "<!-- rumdl-configure-file {\"MD013\": {\"line_length\": 20}} -->";
+        for &(flavor, place, live) in COMMENT_PLACES {
+            let content = format!("{}\ntext", place.replace('@', settings));
+            let config = InlineConfig::from_content_with_flavor(&content, flavor);
+            assert_eq!(
+                config.get_rule_config("MD013").is_some(),
+                live,
+                "{flavor:?}: {content:?}"
+            );
+        }
     }
 }

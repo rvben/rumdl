@@ -315,7 +315,8 @@ pub fn build_file_index_only_with_config(
     source_file: Option<std::path::PathBuf>,
     config: &crate::config::Config,
 ) -> crate::workspace_index::FileIndex {
-    let conflicted = crate::merge_conflict::detect_configured(content, config, source_file.as_deref()).is_some();
+    let conflicted =
+        crate::merge_conflict::detect_configured_in(content, config, source_file.as_deref(), Some(flavor)).is_some();
     build_index(content, rules, flavor, source_file, conflicted)
 }
 
@@ -330,8 +331,9 @@ pub fn build_file_index_only_for_selection(
     source_file: Option<std::path::PathBuf>,
     config: &crate::config::Config,
 ) -> crate::workspace_index::FileIndex {
-    let conflicted =
-        crate::merge_conflict::detect_for_rules(content, selection, config, source_file.as_deref()).is_some();
+    let conflicted = crate::merge_conflict::ConflictScan::new(content)
+        .detect_for_rules_in(selection, config, source_file.as_deref(), Some(flavor))
+        .is_some();
     build_index(content, selection, flavor, source_file, conflicted)
 }
 
@@ -622,8 +624,15 @@ pub(crate) fn analyze_scanned_document(
     let file_index = crate::workspace_index::FileIndex::for_content(content_hash, flavor);
 
     let conflict = config.map_or_else(
-        || scan.detect_for_rules(rules, &crate::config::Config::default(), paths.config_path),
-        |config| scan.detect_for_rules(rules, config, paths.config_path),
+        || {
+            scan.detect_for_rules_in(
+                rules,
+                &crate::config::Config::default(),
+                paths.config_path,
+                Some(flavor),
+            )
+        },
+        |config| scan.detect_for_rules_in(rules, config, paths.config_path, Some(flavor)),
     );
     if let Some(conflict) = conflict {
         return (
