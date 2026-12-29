@@ -464,6 +464,63 @@ fn cache_hit_respects_inline_disable_for_cross_file_rule() {
     );
 }
 
+/// The severity a document gives a cross-file rule holds without a cache, when the
+/// index is built, when it is rebuilt after a lint-cache hit, and when it is read back.
+#[test]
+fn an_inline_severity_applies_to_a_cross_file_rule_with_and_without_cache() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    write_target(dir);
+    let severities = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_rumdl"))
+            .current_dir(dir)
+            .env("RUMDL_CACHE_DIR", dir.join(".rumdl_cache"))
+            .args(["check", ".", "--output-format", "json"])
+            .args(args)
+            .output()
+            .unwrap();
+        let findings: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let mut found: Vec<_> = findings
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|finding| {
+                [&finding["file"], &finding["rule"], &finding["severity"]].map(|v| v.as_str().unwrap().to_string())
+            })
+            .collect();
+        found.sort_unstable();
+        found
+    };
+    let source = |comment: &str| format!("# Source\n\n{comment}[fragment](b.md#nonexistent), [file](missing.md)\n");
+    let comment = r#"<!-- rumdl-configure-file { "MD051": { "severity": "info" }, "existing-relative-links": { "severity": "WARNING" } } -->
+
+"#;
+    fs::write(dir.join("a.md"), source(comment)).unwrap();
+    fs::write(dir.join("c.md"), source("")).unwrap();
+    // A finding of MD057 counts on files that only the index knows, so the lint cache
+    // does not answer for a document without an index. Without MD057, it does.
+    for (config, elsewhere) in [
+        ("", vec![["MD051", "error"], ["MD057", "error"]]),
+        (
+            "[MD051]\nseverity = \"warning\"\n",
+            vec![["MD051", "warning"], ["MD057", "error"]],
+        ),
+        ("disable = [\"MD057\"]\n", vec![["MD051", "error"]]),
+    ] {
+        fs::write(dir.join(".rumdl.toml"), config).unwrap();
+        let own = [["MD051", "info"], ["MD057", "warning"]];
+        let expected: Vec<_> = [("a.md", &own[..elsewhere.len()]), ("c.md", &elsewhere)]
+            .into_iter()
+            .flat_map(|(file, findings)| findings.iter().map(move |[rule, severity]| [file, rule, severity]))
+            .collect();
+        assert_eq!(severities(&["--no-cache"]), expected, "without a cache: {config}");
+        assert_eq!(severities(&[]), expected, "filling the cache: {config}");
+        assert_eq!(severities(&[]), expected, "reading the index: {config}");
+        delete_workspace_index(dir);
+        assert_eq!(severities(&[]), expected, "rebuilding the index: {config}");
+    }
+}
+
 /// The fragment of a reference definition, used or not, is checked against the
 /// file it names, and the warning sits on the definition's destination.
 #[test]

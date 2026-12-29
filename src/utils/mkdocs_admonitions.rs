@@ -91,9 +91,24 @@ pub fn get_admonition_indent(line: &str) -> Option<usize> {
         .then(|| indent_columns(line))
 }
 
+/// Which lines open an admonition.
+pub(crate) fn opener_lines(lines: &[&str], in_fence: &[bool]) -> Vec<bool> {
+    header_lines(lines, in_fence, is_admonition_start)
+}
+
+/// Which lines open an admonition or a content tab.
+pub(crate) fn container_opener_lines(lines: &[&str], in_fence: &[bool]) -> Vec<bool> {
+    use super::mkdocs_tabs::{is_tab_marker, opens_tab};
+    header_lines(lines, in_fence, |line| {
+        is_admonition_start(line) || is_tab_marker(line) || opens_tab(line)
+    })
+}
+
+/// Which of the lines that look like a header are one.
+///
 /// An indented header is structural only at the margin of a Markdown container.
 /// Defer the block model until the first candidate with indentation.
-pub(crate) fn opener_lines(lines: &[&str], in_fence: &[bool]) -> Vec<bool> {
+fn header_lines(lines: &[&str], in_fence: &[bool], is_header: impl Fn(&str) -> bool) -> Vec<bool> {
     let fences = LazyCell::new(|| {
         let mut openers = BTreeSet::new();
         let mut inside = BTreeSet::new();
@@ -133,10 +148,10 @@ pub(crate) fn opener_lines(lines: &[&str], in_fence: &[bool]) -> Vec<bool> {
         .iter()
         .enumerate()
         .map(|(i, &line)| {
-            is_admonition_start(line)
+            is_header(line)
                 && !html.as_ref().is_some_and(|html| html.raw[i])
                 && !fences.1.contains(&i)
-                && (line.starts_with(['!', '?']) || nested.as_ref().is_some_and(|open| open[i]))
+                && (line.starts_with(['!', '?', '=']) || nested.as_ref().is_some_and(|open| open[i]))
         })
         .collect()
 }
@@ -177,6 +192,60 @@ mod tests {
             let content = format!("{above}- Item\n\n    !!! note\n        Text\n");
             let lines: Vec<&str> = content.lines().collect();
             let expected: Vec<bool> = lines.iter().map(|line| line.contains("!!!")).collect();
+            assert_eq!(opener_lines(&lines, &vec![false; lines.len()]), expected, "{content:?}");
+        }
+    }
+
+    /// The text of a footnote is a container with a margin of its own.
+    #[test]
+    fn a_footnote_holds_an_admonition() {
+        let cases = [
+            ("[^a]: Note\n\n    !!! note\n        Text\n", true),
+            ("[^a]:\n    !!! note\n        Text\n", true),
+            ("[^a]: Note\n\n    - Item\n\n        !!! note\n            Text\n", true),
+            ("[^a]: Note\n\n        !!! note\n            Text\n", false),
+            ("Text\n\n    !!! note\n        Text\n", false),
+        ];
+        for (content, opens) in cases {
+            let lines: Vec<&str> = content.lines().collect();
+            let expected: Vec<bool> = lines.iter().map(|line| opens && line.contains("!!!")).collect();
+            assert_eq!(opener_lines(&lines, &vec![false; lines.len()]), expected, "{content:?}");
+        }
+    }
+
+    /// The text of a container goes on in its last item or definition as far as it is
+    /// indented, and a list in a definition is looked for as well.
+    #[test]
+    fn an_item_at_the_end_of_a_container_holds_an_admonition() {
+        let cases = [
+            ("!!! a\n\n    - Item\n\n        !!! note\n            Text\n", true),
+            (
+                "!!! a\n\n    - Item\n\n        Term\n        :   Text\n\n            !!! note\n                Text\n",
+                true,
+            ),
+            (
+                "!!! a\n\n    Term\n    :   Text\n\n        - Item\n\n            !!! note\n                Text\n",
+                true,
+            ),
+            (
+                "!!! a\n\n    1. Item\n\n        - Item\n\n            !!! note\n                Text\n",
+                true,
+            ),
+            (
+                "!!! a\n\n    - Item\n\n            !!! note\n                Text\n",
+                false,
+            ),
+            (
+                "!!! a\n\n    - Item\n\n        Text\n\n                !!! note\n                    Text\n",
+                false,
+            ),
+        ];
+        for (content, opens) in cases {
+            let lines: Vec<&str> = content.lines().collect();
+            let expected: Vec<bool> = lines
+                .iter()
+                .map(|line| line.starts_with("!!!") || opens && line.contains("!!! note"))
+                .collect();
             assert_eq!(opener_lines(&lines, &vec![false; lines.len()]), expected, "{content:?}");
         }
     }

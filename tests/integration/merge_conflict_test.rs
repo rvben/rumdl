@@ -1,16 +1,19 @@
 use std::fs;
 use std::io::Write;
+use std::path::Path;
 use std::process::{Command, Output, Stdio};
 use tempfile::TempDir;
 
 const CONFLICT: &str = "# Test\r\n\n<<<<<<< HEAD\r\nThis is a test.  \n=======\r\nHello, world!\n>>>>>>> master";
 
 fn run(dir: &TempDir, args: &[&str], stdin: Option<&str>) -> Output {
+    run_in(dir.path(), &[args, &["--isolated"]].concat(), stdin)
+}
+
+/// The same with the config files of `dir`.
+fn run_in(dir: &Path, args: &[&str], stdin: Option<&str>) -> Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_rumdl"));
-    command
-        .current_dir(dir.path())
-        .args(args)
-        .args(["--isolated", "--no-cache"]);
+    command.current_dir(dir).args(args).arg("--no-cache");
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
     if stdin.is_some() {
         command.stdin(Stdio::piped());
@@ -459,6 +462,26 @@ fn merge_conflict_obeys_global_per_file_and_inline_configuration() {
     }
 }
 
+/// The JavaScript of an MDX file shows a comment in a template literal, and holds a live one
+/// in a comment of its own.
+#[test]
+fn merge_conflict_directive_in_a_template_literal_does_not_disable_safety() {
+    let dir = TempDir::new().unwrap();
+    let disable = "<!-- rumdl-disable MD092 -->";
+    for (place, conflicted) in [
+        (format!("export const sample = `{disable}`"), true),
+        (format!("<Code code={{`{disable}`}} />"), true),
+        (format!("{{/* {disable} */}}"), false),
+    ] {
+        let content = format!("# Title\n\n{place}\n\n```text\n<<<<<<< HEAD\n```\n\nText   ");
+        let output = run(&dir, &["fmt", "--flavor", "mdx", "-"], Some(&content));
+        let report = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(report.contains("[MD092]"), conflicted, "{place}: {report}");
+        let changed = String::from_utf8_lossy(&output.stdout) != content;
+        assert_eq!(changed, !conflicted, "{place}: {output:?}");
+    }
+}
+
 #[test]
 fn merge_conflict_directive_inside_nested_code_example_does_not_disable_safety() {
     let dir = TempDir::new().unwrap();
@@ -466,4 +489,150 @@ fn merge_conflict_directive_inside_nested_code_example_does_not_disable_safety()
     let output = run(&dir, &["fmt", "-"], Some(content));
     assert_eq!(output.stdout, content.as_bytes());
     assert!(String::from_utf8_lossy(&output.stderr).contains("MD092"));
+}
+
+/// The guard and the linter read a disable comment the same way, whatever the
+/// flavor hides or shows. Otherwise a run reports the conflict, says that it
+/// skipped the file, and rewrites it.
+#[test]
+fn a_comment_hidden_by_the_flavor_does_not_release_a_conflicted_file() {
+    let conflict = "<<<<<<< HEAD\ntext  \n=======\nother\n>>>>>>> side\n\n#Bad\n";
+    let disable = "<!-- rumdl-disable -->";
+    let cases = [
+        ("azure_devops", format!("::: mermaid\n{disable}\n:::"), true),
+        (
+            "azure_devops",
+            "::: mermaid\n<!-- rumdl-configure-file {\"MD092\": false} -->\n:::".to_string(),
+            true,
+        ),
+        (
+            "hugo",
+            format!("{{{{< highlight html >}}}}\n{disable}\n{{{{< /highlight >}}}}"),
+            true,
+        ),
+        ("obsidian", format!("%%\n{disable}\n%%"), true),
+        ("standard", format!("::: mermaid\n{disable}\n:::"), false),
+        ("azure_devops", disable.to_string(), false),
+        ("mkdocs", format!("!!! note\n\n    {disable}"), false),
+        ("standard", format!("Text[^a]\n\n[^a]: Note\n\n        {disable}"), true),
+        ("standard", format!("Text[^a]\n\n[^a]: Note\n\n    {disable}"), false),
+        (
+            "mkdocs",
+            format!("Text[^a]\n\n[^a]: Note\n\n    !!! note\n\n        {disable}"),
+            false,
+        ),
+        (
+            "mkdocs",
+            format!("Text[^a]\n\n[^a]: Note\n\n    !!! note\n\n            {disable}"),
+            true,
+        ),
+        // Inline code shows a comment, in a nested container as elsewhere.
+        (
+            "mkdocs",
+            format!("!!! note\n\n    !!! tip\n\n        Write `{disable}`\n\n    Text"),
+            true,
+        ),
+        (
+            "mkdocs",
+            format!("!!! note\n\n    !!! tip\n\n        {disable}\n\n    Text"),
+            false,
+        ),
+        ("myst", format!("```{{note}}\nWrite `{disable}`\n```"), true),
+        ("mkdocs", format!("!!! note\n\n\tText\n\n     Write `{disable}`"), true),
+        ("myst", format!("```{{note}}\n{disable}\n```"), false),
+        // The code in a directive shows a comment too.
+        ("myst", format!("```{{note}}\nText\n\n    {disable}\n```"), true),
+        ("myst", format!("```{{note}}\n>     {disable}\n```"), true),
+        (
+            "myst",
+            format!("```{{note}}\n:::{{code-block}} html\n{disable}\n:::\n```"),
+            true,
+        ),
+        (
+            "myst",
+            format!("> ```{{note}}\n> :::{{code-block}} html\n> {disable}\n> :::\n> ```"),
+            true,
+        ),
+        (
+            "myst",
+            format!("```{{note}}\n::::{{code-block}} html\n:::{{tip}} {disable}\n:::\n::::\n```"),
+            true,
+        ),
+        (
+            "myst",
+            format!("> ```{{note}}\n> ---\n> class: tip # {disable}\n> ---\n> Text\n> ```"),
+            true,
+        ),
+        ("myst", format!("```{{note}}\n:::{{tip}}\n{disable}\n:::\n```"), false),
+        (
+            "myst",
+            format!("> ```{{note}}\n> :::{{tip}}\n> {disable}\n> :::\n> ```"),
+            false,
+        ),
+    ];
+    for (flavor, place, conflicted) in cases {
+        for ending in ["\n", "\r\n"] {
+            let content = format!("# Title\n\n{place}\n\n{conflict}").replace('\n', ending);
+            let dir = TempDir::new().unwrap();
+            let path = dir.path().join("conflict.md");
+            fs::write(&path, &content).unwrap();
+            let case = format!("{flavor} {place:?} {ending:?}");
+
+            let check = run(&dir, &["check", "--flavor", flavor, "conflict.md"], None);
+            let report = String::from_utf8_lossy(&check.stdout).into_owned();
+            let findings = report.lines().filter(|line| line.contains("[MD")).count();
+            assert_eq!(findings, usize::from(conflicted), "{case}: {report}");
+            assert_eq!(report.contains("[MD092]"), conflicted, "{case}: {report}");
+
+            let fmt = run(&dir, &["fmt", "--flavor", flavor, "conflict.md"], None);
+            let report = String::from_utf8_lossy(&fmt.stdout).into_owned();
+            assert_eq!(fs::read_to_string(&path).unwrap(), content, "{case}: {report}");
+            assert_eq!(report.contains("[MD092]"), conflicted, "{case}: {report}");
+            assert!(!report.contains("[fixed]"), "{case}: {report}");
+
+            let piped = run(&dir, &["fmt", "--flavor", flavor, "-"], Some(&content));
+            assert_eq!(String::from_utf8_lossy(&piped.stdout), content, "{case}: {piped:?}");
+            let report = String::from_utf8_lossy(&piped.stderr);
+            assert_eq!(report.contains("[MD092]"), conflicted, "{case}: {report}");
+        }
+    }
+}
+
+/// Text on stdin has the settings of the file that it is named after, also if rumdl
+/// runs in a subdirectory of the project.
+#[test]
+fn a_conflict_on_stdin_has_the_settings_of_its_file() {
+    let text = format!("::: mermaid\n<!-- rumdl-disable MD092 -->\n:::\n\n{CONFLICT}\n");
+    let configs = [
+        "[global]\nflavor = \"azure_devops\"\n\n[per-file-flavor]\n\"docs/*.md\" = \"standard\"\n",
+        "[global]\nflavor = \"azure_devops\"\n\n[per-file-ignores]\n\"docs/*.md\" = [\"MD092\"]\n",
+    ];
+    for config in configs {
+        let dir = TempDir::new().unwrap();
+        fs::write(dir.path().join(".rumdl.toml"), config).unwrap();
+        for (place, reported) in [("docs", false), ("other", true)] {
+            let place = dir.path().join(place);
+            fs::create_dir(&place).unwrap();
+            fs::write(place.join("page.md"), &text).unwrap();
+            let batch = format!("page.md\0{text}\0");
+            let runs = [
+                (vec!["check", "page.md"], None),
+                (
+                    vec!["check", "--stdin", "--stdin-filename", "page.md"],
+                    Some(text.as_str()),
+                ),
+                (vec!["check", "--stdin-batch"], Some(batch.as_str())),
+            ];
+            for (args, stdin) in runs {
+                let output = run_in(&place, &args, stdin);
+                let report = String::from_utf8_lossy(&output.stdout);
+                assert!(!report.is_empty(), "{args:?} in {place:?}: {output:?}");
+                assert_eq!(
+                    report.contains("MD092"),
+                    reported,
+                    "{args:?} in {place:?}, {config}: {report}"
+                );
+            }
+        }
+    }
 }

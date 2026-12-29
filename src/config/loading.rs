@@ -15,7 +15,7 @@ use super::source_tracking::{
     SourcedRuleConfig, SourcedValue,
 };
 use super::types::{
-    Config, ConfigError, ConfigOrigin, DiscoveredConfigError, GlobalConfig, MARKDOWNLINT_CONFIG_FILES,
+    Config, ConfigError, ConfigFileKind, ConfigOrigin, DiscoveredConfigError, GlobalConfig, MARKDOWNLINT_CONFIG_FILES,
     RUMDL_CONFIG_FILES, RuleConfig, WITHHELD,
 };
 use super::user_paths::{self, Platform, UserCandidate};
@@ -1230,27 +1230,15 @@ impl SourcedConfig<ConfigLoaded> {
             sourced_config.project_root = Some(project_root);
         }
 
-        if filename == "pyproject.toml" || filename == ".rumdl.toml" || filename == "rumdl.toml" {
-            // Use extends-aware loading for rumdl TOML configs
-            let mut chain = ExtendsChain::default();
-            let chain_source = source_from_filename(filename);
-            load_config_with_extends(
-                sourced_config,
-                path_obj,
-                &mut chain,
-                chain_source,
-                ConfigOrigin::Direct,
-                &FsConfigFiles,
-            )?;
-        } else if MARKDOWNLINT_CONFIG_FILES.contains(&filename)
-            || ([".json", ".jsonc", ".yaml", ".yml"]
-                .iter()
-                .any(|extension| path.ends_with(extension))
-                && !is_rumdl_json(path))
-        {
+        let holds_markdownlint_settings = match ConfigFileKind::of(path_obj) {
+            ConfigFileKind::Toml => false,
+            ConfigFileKind::Json => !is_rumdl_json(path),
+            ConfigFileKind::Markdownlint => true,
+        };
+        if holds_markdownlint_settings {
             // Parse as markdownlint config (JSON/YAML) - no extends support. An explicit
             // config is standalone, so it inherits nothing from parent directories.
-            if MARKDOWNLINT_CLI2_CONFIG_FILES.contains(&filename)
+            if MARKDOWNLINT_CLI2_CONFIG_FILES.contains(&&*filename.to_ascii_lowercase())
                 && let Some(patterns) =
                     crate::markdownlint_config::read_cli2_ignores(&path_str).map_err(ConfigError::ParseError)?
             {
@@ -1879,19 +1867,8 @@ impl SourcedConfig<ConfigLoaded> {
         };
 
         let filename = config_path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        let path_str = config_path.display().to_string();
 
-        // Determine if this is a markdownlint config or rumdl config
-        let is_markdownlint = MARKDOWNLINT_CONFIG_FILES.contains(&filename)
-            || (filename != "pyproject.toml"
-                && filename != ".rumdl.toml"
-                && filename != "rumdl.toml"
-                && (path_str.ends_with(".json")
-                    || path_str.ends_with(".jsonc")
-                    || path_str.ends_with(".yaml")
-                    || path_str.ends_with(".yml")));
-
-        if is_markdownlint {
+        if ConfigFileKind::of(config_path) != ConfigFileKind::Toml {
             // Per-directory markdownlint discovery keeps the same rumdl-specific
             // user defaults as initial CLI and LSP discovery.
             Self::load_user_config(&mut sourced_config, None, None)?;

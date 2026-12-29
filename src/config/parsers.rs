@@ -1,11 +1,12 @@
 use indexmap::IndexMap;
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 use toml_edit::DocumentMut;
 
 use super::flavor::{MarkdownFlavor, comma_without_brace_warning, normalize_key};
 use super::source_tracking::{ConfigSource, SourcedConfigFragment, SourcedValue};
-use super::types::{ConfigError, ConfigOrigin, ConfigRef, WITHHELD};
+use super::types::{ConfigError, ConfigFileKind, ConfigOrigin, ConfigRef, WITHHELD};
 use super::validation::to_relative_display_path;
 
 /// Describe a TOML parse failure for a config file.
@@ -873,7 +874,7 @@ fn parse_global_key(
 /// The `global` table tells such a file from a markdownlint config, which has no use for
 /// that key. The result is `None` for a markdownlint config and for anything else.
 pub(super) fn rumdl_json(path: &str, content: &str) -> Option<serde_json::Value> {
-    if !path.ends_with(".json") && !path.ends_with(".jsonc") {
+    if ConfigFileKind::of(Path::new(path)) != ConfigFileKind::Json {
         return None;
     }
     let json: serde_json::Value =

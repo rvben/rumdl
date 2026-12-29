@@ -4,6 +4,7 @@
 //! bearing on whether those children are Markdown. Parse MDX once and use its
 //! source positions, including for expressions and attributes on mixed lines.
 
+use super::flavor_detection::js_literal_end;
 use super::line_computation::spanned_lines;
 use super::{
     FootnoteRef, HtmlTag, JsxElement, JsxListItem, LineInfo, ParsedImage, ParsedLink, ReferenceDef, SourcePositions,
@@ -459,6 +460,31 @@ impl MdxContext {
 
     pub(super) fn javascript_ranges(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
         self.expressions.iter().chain(&self.comments).chain(&self.esm).copied()
+    }
+
+    /// The template literals in the JavaScript, sorted. One within another splits it.
+    pub(super) fn template_literals(&self, content: &str) -> Vec<(usize, usize)> {
+        let mut literals = Vec::new();
+        for &(start, end) in self.expressions.iter().chain(&self.esm) {
+            let code = &content[start..end];
+            if !code.contains('`') {
+                continue;
+            }
+            let last_comment_end = code.rfind("*/").map_or(0, |start| start + 2);
+            let mut pos = 0;
+            while pos < code.len() {
+                let Some(literal_end) = js_literal_end(code, last_comment_end, pos) else {
+                    pos += 1;
+                    continue;
+                };
+                if code.as_bytes()[pos] == b'`' {
+                    literals.push((start + pos, start + literal_end));
+                }
+                pos = literal_end;
+            }
+        }
+        literals.sort_unstable();
+        literals
     }
 
     pub(super) fn take_code_block_details(

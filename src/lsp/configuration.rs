@@ -10,11 +10,12 @@ use tower_lsp::lsp_types::*;
 
 use crate::config::editorconfig::{self, EditorConfigWarning};
 use crate::config::{
-    Config, ConfigLoaded, ConfigValidated, DiscoveredConfigError, MARKDOWNLINT_CONFIG_FILES, RUMDL_CONFIG_FILES,
-    SourcedConfig,
+    Config, ConfigLoaded, ConfigValidated, DiscoveredConfigError, GlobalConfig, MARKDOWNLINT_CONFIG_FILES,
+    RULE_ALIAS_MAP, RUMDL_CONFIG_FILES, SourcedConfig, is_valid_rule_name, normalize_key, resolve_rule_name_alias,
+    suggest_similar_key, toml_type_name, unknown_table_array_keys,
 };
 use crate::inline_config::normalize_rule_name;
-use crate::rule::Rule;
+use crate::rule_config_serde::json_to_toml_value;
 
 use super::config_info::{CONFIG_CHANGED_NOTIFICATION, ConfigInfo, ConfigInfoParams};
 use super::server::{ConfigCacheEntry, ConfigResolver, RumdlLanguageServer};
@@ -117,73 +118,93 @@ enum ResolvedProjectConfig {
 /// client's `configPath`, which is an editor setting itself) is no discovered
 /// one: `file_config` is that config, and editor settings apply over it.
 /// `explicit_config` says whether one was given.
-fn merge_lsp_settings(mut file_config: Config, lsp_config: &RumdlLspConfig, explicit_config: bool) -> Config {
-    match (lsp_config.configuration_preference, &lsp_config.settings) {
-        (ConfigurationPreference::EditorOnly, settings) => {
-            let mut base = if explicit_config {
-                file_config
-            } else {
-                Config::default()
-            };
-            if let Some(settings) = settings {
-                apply_lsp_settings_to_config(&mut base, settings);
+pub(super) fn merge_lsp_settings(file_config: Config, lsp_config: &RumdlLspConfig, explicit_config: bool) -> Config {
+    let preference = lsp_config.configuration_preference;
+    let mut config = if preference == ConfigurationPreference::EditorOnly && !explicit_config {
+        Config::default()
+    } else {
+        file_config
+    };
+    let mut editor = editor_config(lsp_config);
+    let config_first = preference == ConfigurationPreference::FilesystemFirst;
+    if config_first {
+        // What the config says about a rule stands.
+        for (rule, section) in &mut editor.rules {
+            if let Some(own) = config.rules.get(rule) {
+                if own.severity.is_some() {
+                    section.severity = None;
+                }
+                if !own.values.is_empty() {
+                    section.values.clear();
+                }
             }
-            base
-        }
-        (_, None) => file_config,
-        (ConfigurationPreference::EditorFirst, Some(settings)) => {
-            apply_lsp_settings_to_config(&mut file_config, settings);
-            file_config
-        }
-        (ConfigurationPreference::FilesystemFirst, Some(settings)) => {
-            apply_lsp_settings_if_absent(&mut file_config, settings);
-            file_config
         }
     }
-}
+    editor.apply_per_rule_enabled();
+    apply_rule_lists(&mut config, editor.global);
 
-fn apply_lsp_settings_to_config(config: &mut Config, settings: &LspRuleSettings) {
-    if let Some(line_length) = settings.line_length {
+    let line_length = lsp_config.settings.as_ref().and_then(|settings| settings.line_length);
+    if let Some(line_length) = line_length.filter(|_| !config_first || config.global.line_length.get() == 80) {
         config.global.line_length = crate::types::LineLength::new(line_length);
-    }
-    if let Some(disable) = &settings.disable {
-        config.global.disable.extend(disable.iter().cloned());
-    }
-    if let Some(enable) = &settings.enable {
-        config.global.enable.extend(enable.iter().cloned());
-    }
-    for (rule_name, rule_config) in rule_settings(settings) {
-        apply_rule_config(config, rule_name, rule_config);
-    }
-    config.canonicalize_rule_lists();
-}
-
-pub(super) fn apply_lsp_settings_if_absent(config: &mut Config, settings: &LspRuleSettings) {
-    if config.global.line_length.get() == 80
-        && let Some(line_length) = settings.line_length
-    {
-        config.global.line_length = crate::types::LineLength::new(line_length);
-    }
-    if let Some(disable) = &settings.disable {
-        config.global.disable.extend(disable.iter().cloned());
-    }
-    if let Some(enable) = &settings.enable {
-        config.global.enable.extend(enable.iter().cloned());
-    }
-    // What the config says about a rule stands. The settings can name a rule more
-    // than once, and are put together before they are compared with it.
-    let mut editor = Config::default();
-    for (rule_name, rule_config) in rule_settings(settings) {
-        apply_rule_config(&mut editor, rule_name, rule_config);
     }
     for (rule, section) in editor.rules {
-        let existing = config.rules.entry(rule.clone()).or_default();
-        existing.severity = existing.severity.or(section.severity);
-        if existing.values.is_empty() {
-            config.set_own_options(&rule, section.values);
-        }
+        let severity = &mut config.rules.entry(rule.clone()).or_default().severity;
+        *severity = section.severity.or(*severity);
+        config.set_own_options(&rule, section.values);
     }
     config.canonicalize_rule_lists();
+    config
+}
+
+/// The rules that the editor selects and the options that it gives them, as a config of
+/// their own. It can send the lists of rules as `enableRules` and `disableRules` and
+/// inside `settings`.
+fn editor_config(lsp_config: &RumdlLspConfig) -> Config {
+    let joined =
+        |lists: [Option<&Vec<String>>; 2]| -> Vec<String> { lists.into_iter().flatten().flatten().cloned().collect() };
+    let settings = lsp_config.settings.as_ref();
+    let mut editor = Config::default();
+    editor.global.enable = joined([
+        lsp_config.enable_rules.as_ref(),
+        settings.and_then(|settings| settings.enable.as_ref()),
+    ]);
+    editor.global.disable = joined([
+        lsp_config.disable_rules.as_ref(),
+        settings.and_then(|settings| settings.disable.as_ref()),
+    ]);
+    for (rule_name, rule_config) in settings.into_iter().flat_map(rule_settings) {
+        // "all" stands for every rule in a list, but it has no options.
+        if resolve_rule_name_alias(rule_name).is_some() {
+            apply_rule_config(&mut editor, rule_name, rule_config);
+        }
+    }
+    editor.canonicalize_rule_lists();
+    editor
+}
+
+/// Select rules by the lists of the editor. They count under every
+/// `configurationPreference`.
+///
+/// An `enable` list replaces what the config selects, and an empty list counts as
+/// none. `extend_enable` holds the rules that the editor turns on in their own options,
+/// and adds them. A rule that the config or the editor disables by name does not run.
+/// "all" in a `disable` list spares the rules that an `enable` list names, as it does in
+/// a config file.
+fn apply_rule_lists(config: &mut Config, editor: GlobalConfig) {
+    if !editor.enable.is_empty() {
+        config.global.enable = editor.enable;
+        config.global.extend_enable.clear();
+    }
+    config.global.extend_enable.extend(editor.extend_enable);
+    let is_all = |name: &String| name == "all";
+    let (all, named): (Vec<_>, Vec<_>) = editor.disable.into_iter().partition(is_all);
+    config.global.extend_disable.extend(named);
+    if !all.is_empty() && !config.global.disable.iter().any(is_all) {
+        // Next to "all", the names in `disable` have no effect. Those of the config
+        // move to the list where they keep it.
+        config.global.extend_disable.append(&mut config.global.disable);
+        config.global.disable = all;
+    }
 }
 
 /// The editor's settings for rules, each before those that overrule it. A setting
@@ -208,7 +229,7 @@ pub(super) fn apply_rule_config(config: &mut Config, rule_name: &str, rule_confi
                 severity = editor_severity(value);
                 return None;
             }
-            Some((config_key, json_to_toml(value)?))
+            Some((config_key, json_to_toml_value(value)?))
         }),
     );
     if severity.is_some() {
@@ -222,13 +243,49 @@ fn editor_severity(value: &serde_json::Value) -> Option<crate::rule::Severity> {
     serde::Deserialize::deserialize(value).ok()
 }
 
+/// The rules that the editor's settings name and that do not exist. In a list, "all"
+/// stands for every rule. As a key it stands for none, and one that is `null` counts
+/// as not set.
+fn unknown_rules(lsp_config: &RumdlLspConfig) -> Vec<String> {
+    let settings = lsp_config.settings.as_ref();
+    let lists = [
+        ("enableRules", lsp_config.enable_rules.as_ref()),
+        ("disableRules", lsp_config.disable_rules.as_ref()),
+        ("enable", settings.and_then(|settings| settings.enable.as_ref())),
+        ("disable", settings.and_then(|settings| settings.disable.as_ref())),
+    ];
+    let listed = lists.into_iter().flat_map(|(key, names)| {
+        let unknown = names.into_iter().flatten().filter(|name| !is_valid_rule_name(name));
+        unknown.map(move |name| (format!("'{key}' of the editor settings"), name))
+    });
+    let configured = settings
+        .into_iter()
+        .flat_map(rule_settings)
+        .filter(|(name, value)| !value.is_null() && resolve_rule_name_alias(name).is_none())
+        .map(|(name, _)| ("the editor settings".to_string(), name));
+
+    let known: Vec<String> = RULE_ALIAS_MAP.keys().map(ToString::to_string).collect();
+    listed
+        .chain(configured)
+        .map(|(place, name)| {
+            let suggestion = match suggest_similar_key(name, &known) {
+                Some(id) if id.starts_with("MD") => format!(" (did you mean: {id}?)"),
+                Some(alias) => format!(" (did you mean: {}?)", alias.to_lowercase()),
+                None => String::new(),
+            };
+            format!("Unknown rule in {place}: {name}{suggestion}")
+        })
+        .collect()
+}
+
 /// What the editor's settings ask of a rule in vain. `merged` is `base` with those
 /// settings. Anything in them that is `null` counts as not set.
 fn setting_problems(lsp_config: &RumdlLspConfig, base: &Config, merged: &Config) -> Vec<String> {
+    let registry = crate::config::validation_registry();
     let mut problems = Vec::new();
     let mut rules = std::collections::BTreeSet::new();
     for (name, value) in lsp_config.settings.iter().flat_map(rule_settings) {
-        if value.is_null() || !crate::config::is_valid_rule_name(name) {
+        if value.is_null() || resolve_rule_name_alias(name).is_none() {
             continue;
         }
         let rule = normalize_rule_name(name);
@@ -248,10 +305,30 @@ fn setting_problems(lsp_config: &RumdlLspConfig, base: &Config, merged: &Config)
                 "Invalid severity {severity} for rule {rule}. Valid values: error, warning, info"
             ));
         }
+        for (_, enabled) in options.iter().filter(|(key, _)| camel_to_snake(key) == "enabled") {
+            if let Some(enabled) = json_to_toml_value(enabled).filter(|enabled| !enabled.is_bool()) {
+                problems.push(format!(
+                    "Type mismatch for {rule}.enabled: expected boolean, got {}",
+                    toml_type_name(&enabled)
+                ));
+            }
+        }
+        let known: Vec<String> = registry.config_keys_for(&rule).into_iter().flatten().collect();
+        for (key, value) in options.iter().filter(|(_, value)| !value.is_null()) {
+            let option = camel_to_snake(key);
+            if known.contains(&normalize_key(&option)) {
+                let nested = json_to_toml_value(value)
+                    .map(|value| unknown_table_array_keys(&rule, &normalize_key(&option), &value, registry));
+                problems.extend(nested.into_iter().flatten().map(|warning| warning.message));
+            } else {
+                let suggestion = suggest_similar_key(&option, &known)
+                    .map_or_else(String::new, |known| format!(" (did you mean: {known}?)"));
+                problems.push(format!("Unknown option for rule {rule}: {key}{suggestion}"));
+            }
+        }
         rules.insert(rule);
     }
 
-    let registry = crate::config::validation_registry();
     for rule in rules {
         // The config can overrule the options in the settings, which then do nothing.
         let before = base.rules.get(&rule).map(|section| &section.values);
@@ -276,76 +353,7 @@ fn camel_to_snake(s: &str) -> String {
     result
 }
 
-fn json_to_toml(json: &serde_json::Value) -> Option<toml::Value> {
-    match json {
-        serde_json::Value::Bool(value) => Some(toml::Value::Boolean(*value)),
-        serde_json::Value::Number(value) => value
-            .as_i64()
-            .map(toml::Value::Integer)
-            .or_else(|| value.as_f64().map(toml::Value::Float)),
-        serde_json::Value::String(value) => Some(toml::Value::String(value.clone())),
-        serde_json::Value::Array(values) => Some(toml::Value::Array(values.iter().filter_map(json_to_toml).collect())),
-        serde_json::Value::Object(values) => Some(toml::Value::Table(
-            values
-                .iter()
-                .filter_map(|(key, value)| Some((camel_to_snake(key), json_to_toml(value)?)))
-                .collect(),
-        )),
-        serde_json::Value::Null => None,
-    }
-}
-
 impl RumdlLanguageServer {
-    /// Apply enable_rules/disable_rules overrides from LSP config
-    pub(super) fn apply_lsp_config_overrides(
-        &self,
-        mut filtered_rules: Vec<Box<dyn Rule>>,
-        lsp_config: &RumdlLspConfig,
-    ) -> Vec<Box<dyn Rule>> {
-        // Collect enable rules from both top-level and settings
-        let mut enable_rules: Vec<String> = Vec::new();
-        if let Some(enable) = &lsp_config.enable_rules {
-            enable_rules.extend(enable.iter().cloned());
-        }
-        if let Some(settings) = &lsp_config.settings
-            && let Some(enable) = &settings.enable
-        {
-            enable_rules.extend(enable.iter().cloned());
-        }
-
-        // Apply enable_rules override (if specified, only these rules are active)
-        if !enable_rules.is_empty() {
-            // Canonicalise so editor input (`"no-inline-html"`) matches `Rule::name()` (`"MD033"`).
-            let enable_set: std::collections::HashSet<String> = enable_rules
-                .into_iter()
-                .map(|s| crate::config::resolve_rule_name(&s))
-                .collect();
-            filtered_rules.retain(|rule| enable_set.contains(rule.name()));
-        }
-
-        // Collect disable rules from both top-level and settings
-        let mut disable_rules: Vec<String> = Vec::new();
-        if let Some(disable) = &lsp_config.disable_rules {
-            disable_rules.extend(disable.iter().cloned());
-        }
-        if let Some(settings) = &lsp_config.settings
-            && let Some(disable) = &settings.disable
-        {
-            disable_rules.extend(disable.iter().cloned());
-        }
-
-        // Apply disable_rules override
-        if !disable_rules.is_empty() {
-            let disable_set: std::collections::HashSet<String> = disable_rules
-                .into_iter()
-                .map(|s| crate::config::resolve_rule_name(&s))
-                .collect();
-            filtered_rules.retain(|rule| !disable_set.contains(rule.name()));
-        }
-
-        filtered_rules
-    }
-
     /// Merge LSP settings into a Config based on configuration preference
     ///
     /// This follows Ruff's pattern where editors can pass per-rule configuration
@@ -400,6 +408,9 @@ impl RumdlLanguageServer {
     ) {
         let problems = &self.config_resolver.problems;
         problems.clear();
+        for problem in unknown_rules(&*self.config.read().await) {
+            problems.add(problem);
+        }
         if self.config_resolver.reads_no_config_file().await {
             log::info!("Using the built-in defaults (--no-config or editorOnly): no config file is read");
             self.set_server_config(ResolvedConfig::defaults(ConfigInfo::none()))
@@ -1061,6 +1072,68 @@ mod preference_tests {
         let merged = merge_lsp_settings(file_config(), &lsp_config, false);
         assert_eq!(merged.global.line_length.get(), 100);
         assert!(merged.global.disable.is_empty(), "{:?}", merged.global.disable);
+    }
+
+    /// The consumers of a `Config` compare the names in it with rule IDs.
+    #[test]
+    fn aliases_in_the_rule_lists_become_ids() {
+        for preference in [
+            ConfigurationPreference::EditorFirst,
+            ConfigurationPreference::FilesystemFirst,
+            ConfigurationPreference::EditorOnly,
+        ] {
+            let lsp_config = RumdlLspConfig {
+                configuration_preference: preference,
+                enable_rules: Some(vec!["ul-style".to_string()]),
+                disable_rules: Some(vec!["hr-style".to_string()]),
+                settings: Some(LspRuleSettings {
+                    enable: Some(vec!["Table-Format".to_string()]),
+                    disable: Some(vec!["no-bare-urls".to_string()]),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let global = merge_lsp_settings(Config::default(), &lsp_config, false).global;
+            assert_eq!(global.enable, ["MD004", "MD060"], "{preference:?}");
+            assert_eq!(global.extend_disable, ["MD035", "MD034"], "{preference:?}");
+        }
+    }
+
+    /// An option is known in every spelling that sets it, and in no other.
+    #[test]
+    fn only_unknown_options_are_reported() {
+        let problems = |rule: &str, option: &str| {
+            let rules = [(rule.to_string(), serde_json::json!({ option: 1 }))].into();
+            let lsp_config = RumdlLspConfig {
+                settings: Some(LspRuleSettings {
+                    rules,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let mut problems = setting_problems(&lsp_config, &Config::default(), &Config::default());
+            problems.retain(|problem| problem.starts_with("Unknown option"));
+            problems
+        };
+        let mut options = 0;
+        for (rule, schema) in &crate::config::validation_registry().rule_schemas {
+            for option in schema.keys() {
+                let snake = option.replace('-', "_");
+                let mut words = snake.split('_');
+                let mut camel = words.next().unwrap().to_string();
+                for word in words {
+                    camel.push_str(&word[..1].to_uppercase());
+                    camel.push_str(&word[1..]);
+                }
+                for spelling in [&snake.replace('_', "-"), &snake, &camel] {
+                    assert_eq!(problems(rule, spelling), [""; 0], "{rule}");
+                }
+                options += 1;
+            }
+            let unknown = format!("Unknown option for rule {rule}: asdfqwerAsdfqwer");
+            assert_eq!(problems(rule, "asdfqwerAsdfqwer"), [unknown]);
+        }
+        assert!(options > 100, "{options}");
     }
 
     #[test]
