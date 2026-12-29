@@ -21,11 +21,15 @@
 //! `configure-file` differs from every other directive in two ways: its comment
 //! may span multiple lines, and a rule may be given a boolean instead of an
 //! options object to turn it off (`false`) or on (`true`) for the whole file.
+//! Among the options, `enabled` does the same and `severity` sets how the rule reports.
 //! Directives inside fenced code blocks are ignored.
 
 use crate::config::{Config, MarkdownFlavor};
+use crate::lint_context::InlineDocument;
 use crate::markdownlint_config::markdownlint_to_rumdl_rule_key;
+use crate::rule::Severity;
 use crate::utils::code_block_utils::CodeBlockUtils;
+use serde::Deserialize;
 use serde_json::Value as JsonValue;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -393,7 +397,10 @@ impl InlineConfig {
         }
     }
 
-    /// Process all inline comments in the content and return the configuration state
+    /// Process all inline comments in the content and return the configuration state.
+    ///
+    /// This reads the content as plain CommonMark. A caller that knows the flavor
+    /// of the document uses `from_content_with_flavor`.
     pub fn from_content(content: &str) -> Self {
         if !has_inline_config_markers(content) {
             return Self::new();
@@ -405,14 +412,19 @@ impl InlineConfig {
         Self::from_content_with_code_blocks_internal(content, &parsed.code_blocks, &parsed.code_spans)
     }
 
-    /// Resolve hidden directives when the caller has no prepared context.
+    /// The inline configuration that the linter sees in the document, for a
+    /// caller that has no prepared context.
+    ///
+    /// Each flavor has its own blocks that show a comment as text and its own
+    /// containers whose indented text is not code. Only the linter's parse knows
+    /// them all, so this reads the comments through that parse.
     pub fn from_content_with_flavor(content: &str, flavor: MarkdownFlavor) -> Self {
-        if flavor == MarkdownFlavor::Obsidian && content.contains("%%") && has_inline_config_markers(content) {
-            let (structure, _) =
-                crate::lint_context::LintContext::prepare_native_structure(content, flavor, None, None, None);
-            return structure.inline_config;
+        if !has_inline_config_markers(content) {
+            return Self::new();
         }
-        Self::from_content(content)
+        let (structure, _) =
+            crate::lint_context::LintContext::prepare_native_structure(content, flavor, None, None, None);
+        structure.inline_config
     }
 
     /// Process all inline comments in the content with precomputed code ranges.
@@ -434,7 +446,7 @@ impl InlineConfig {
         code_spans: &[(usize, usize)],
     ) -> Self {
         let mut config = Self::new();
-        let in_code = CommentCodeTest::new(content, code_blocks, code_spans);
+        let in_code = CommentCodeTest::new(code_blocks, code_spans);
         // Lines measured over `split('\n')`, whose pieces keep any `\r`, so the
         // offsets below match the code ranges for a CRLF document too.
 
@@ -443,29 +455,27 @@ impl InlineConfig {
         // applies before any enable/disable directive regardless of where it
         // sits. Comments inside fenced code blocks are skipped.
         for (offset, json_config) in scan_configure_file_comments(content) {
-            if in_code.code_blocks.contains(offset) || in_code.code_spans.contains(offset) {
+            if in_code.contains(offset) {
                 continue;
             }
             let Some(obj) = json_config.as_object() else {
                 continue;
             };
             for (rule_name, rule_config) in obj {
-                // A boolean turns a rule off or back on, e.g.
-                // `{ "no-trailing-spaces": false }`, so route those to the
-                // disable set instead of storing them as rule options.
                 let normalized = normalize_rule_name(rule_name);
-                if let Some(enabled) = rule_config.as_bool() {
-                    if enabled {
+                match entry_enabled(rule_config) {
+                    Some(true) => {
                         config.file_disabled_rules.remove(&normalized);
-                    } else {
-                        config.file_disabled_rules.insert(normalized);
                     }
-                    continue;
+                    Some(false) => {
+                        config.file_disabled_rules.insert(normalized.clone());
+                    }
+                    None => {}
                 }
                 // Store under the canonical rule id so lookups by `MDxxx` also
                 // find configs written with an alias, e.g.
                 // `{ "line-length": { "line_length": 70 } }`. Anything but options
-                // is reported and changes nothing.
+                // or a boolean is reported and changes nothing.
                 if rule_config.is_object() {
                     config.file_rule_config.insert(normalized, rule_config.clone());
                 }
@@ -518,17 +528,9 @@ impl InlineConfig {
                 prev_enabled.clone_from(&currently_enabled);
             }
 
-            // A line inside a code block holds no single-line directive
-            let in_code_block = line_in_code_block(line_position, line, &in_code.code_blocks);
-
             // Parse all directives on this line once via the unified parser.
             // Directives come back in left-to-right order with correct disambiguation.
             let ending_here = multiline_by_end_line.remove(&line_num).unwrap_or_default();
-            let single_line = if in_code_block {
-                Vec::new()
-            } else {
-                directives_outside_code_spans(line, line_position, &in_code.code_spans)
-            };
             let directives: Vec<InlineDirective<'_>> = ending_here
                 .into_iter()
                 .map(|multiline| InlineDirective {
@@ -536,15 +538,14 @@ impl InlineConfig {
                     rules: multiline.rules,
                     span: 0..0,
                 })
-                .chain(single_line)
+                .chain(directives_outside_code(line, line_position, &in_code))
                 .collect();
 
             // Also check for prettier-ignore (not part of the rumdl/markdownlint format)
-            let has_prettier_ignore = !in_code_block
-                && line.match_indices(COMMENT_OPEN).any(|(offset, _)| {
-                    let body = comment_body(&line[offset + COMMENT_OPEN.len()..], 0);
-                    prettier_ignore_len(body).is_some() && !in_code.code_spans.contains(line_position + offset)
-                });
+            let has_prettier_ignore = line.match_indices(COMMENT_OPEN).any(|(offset, _)| {
+                let body = comment_body(&line[offset + COMMENT_OPEN.len()..], 0);
+                prettier_ignore_len(body).is_some() && !in_code.contains(line_position + offset)
+            });
 
             // Pass 1: file-wide directives (affect the entire file, not state-tracked)
             for directive in &directives {
@@ -729,6 +730,19 @@ impl InlineConfig {
     /// Get all configuration overrides from configure-file comments
     pub fn get_all_rule_configs(&self) -> &HashMap<String, JsonValue> {
         &self.file_rule_config
+    }
+
+    /// The severity that a configure-file comment gives a rule.
+    pub fn rule_severity(&self, rule_name: &str) -> Option<Severity> {
+        self.get_rule_config(rule_name).and_then(entry_severity)
+    }
+
+    /// Every rule that a configure-file comment gives a severity.
+    pub fn rule_severities(&self) -> HashMap<String, Severity> {
+        self.file_rule_config
+            .iter()
+            .filter_map(|(rule, options)| Some((rule.clone(), entry_severity(options)?)))
+            .collect()
     }
 
     /// Export the disabled rules data for storage in FileIndex.
@@ -975,45 +989,27 @@ fn scan_multiline_directives(text: &str, in_code: impl Fn(usize) -> bool) -> Vec
     found
 }
 
-/// Decides whether a comment opening at a byte offset is code: inside a code block,
-/// inside a code span, or on a line an indented code block holds.
+/// Decides whether a comment opening at a byte offset is code: inside a code block
+/// or a code span.
 ///
-/// The line answer is kept for the line last asked about, so many openers on one
-/// long line cost one look at it between them.
+/// The offset is the comment's own. The start of its line does not tell, since the
+/// first line of an indented code block can start with the marker of the quote or
+/// the list item around the block.
 struct CommentCodeTest<'a> {
-    content: &'a str,
     code_blocks: CodeRangeIndex<'a>,
     code_spans: CodeRangeIndex<'a>,
-    /// (start, end, in code) of the line last asked about
-    line: std::cell::Cell<Option<(usize, usize, bool)>>,
 }
 
 impl<'a> CommentCodeTest<'a> {
-    fn new(content: &'a str, code_blocks: &'a [(usize, usize)], code_spans: &'a [(usize, usize)]) -> Self {
+    fn new(code_blocks: &'a [(usize, usize)], code_spans: &'a [(usize, usize)]) -> Self {
         Self {
-            content,
             code_blocks: CodeRangeIndex::new(code_blocks),
             code_spans: CodeRangeIndex::new(code_spans),
-            line: std::cell::Cell::new(None),
         }
     }
 
     fn contains(&self, open: usize) -> bool {
-        if self.code_blocks.contains(open) || self.code_spans.contains(open) {
-            return true;
-        }
-        if let Some((start, end, in_code)) = self.line.get()
-            && (start..end).contains(&open)
-        {
-            return in_code;
-        }
-        let line_start = self.content[..open].rfind('\n').map_or(0, |newline| newline + 1);
-        let line_end = self.content[line_start..]
-            .find('\n')
-            .map_or(self.content.len(), |newline| line_start + newline);
-        let in_code = line_in_code_block(line_start, &self.content[line_start..line_end], &self.code_blocks);
-        self.line.set(Some((line_start, line_end.max(line_start + 1), in_code)));
-        in_code
+        self.code_blocks.contains(open) || self.code_spans.contains(open)
     }
 }
 
@@ -1064,90 +1060,26 @@ impl<'a> CodeRangeIndex<'a> {
     }
 }
 
-/// The directives on a line that are not inside an inline code span.
+/// The directives on a line that are not code.
 ///
 /// `line_start` is the line's byte offset in the document, which is what makes a
-/// directive's span comparable with the document-wide code span ranges. Check
-/// each directive's own offset: a live directive beside a code span still applies.
-fn directives_outside_code_spans<'a>(
+/// directive's span comparable with the document-wide code ranges. Each directive
+/// is judged at its own offset: a live one beside a code span still applies.
+fn directives_outside_code<'a>(
     line: &'a str,
     line_start: usize,
-    code_spans: &CodeRangeIndex<'_>,
-) -> Vec<InlineDirective<'a>> {
-    let mut directives = parse_inline_directives(line);
-    if !code_spans.0.is_empty() {
-        directives.retain(|directive| !code_spans.contains(line_start + directive.span.start));
-    }
-    directives
-}
-
-/// Whether a directive written on this line sits inside a code block.
-///
-/// The line is probed at its first non-whitespace byte, because an indented code
-/// block's range starts at the indented content rather than at the start of the
-/// line. Asking whether the whole line span is contained would answer "no" for
-/// every indented block and let a directive written in a code sample configure
-/// the document.
-fn line_in_code_block(line_start: usize, line: &str, code_blocks: &CodeRangeIndex<'_>) -> bool {
-    let probe = line
-        .find(|c: char| !c.is_whitespace())
-        .map_or(line_start, |indent| line_start + indent);
-    code_blocks.contains(probe)
+    in_code: &CommentCodeTest<'_>,
+) -> impl Iterator<Item = InlineDirective<'a>> {
+    parse_inline_directives(line)
+        .into_iter()
+        .filter(move |directive| !in_code.contains(line_start + directive.span.start))
 }
 
 /// A warning together with the byte offset of the directive that raised it.
 ///
-/// The offset is what lets a warning be tested against inline code spans, which
-/// a line number cannot answer: a span covers part of a line.
+/// The offset is what lets a warning be tested against the code ranges, which a
+/// line number cannot answer: code can cover part of a line.
 type LocatedWarning = (InlineConfigWarning, usize);
-
-/// Drop warnings raised by a directive that code covers, and shed the offsets.
-///
-/// `InlineConfig` skips directives inside code blocks and inline code spans, so
-/// a fenced example or a backticked mention documents a directive rather than
-/// writing one, and there is nothing to report about it. The ranges are the
-/// flavor's own, so an indented container body a directive does configure keeps
-/// its warning. They cost a parse of the document, so they are computed only
-/// once there is a warning to filter.
-fn drop_warnings_inside_code(
-    content: &str,
-    flavor: MarkdownFlavor,
-    mut warnings: Vec<LocatedWarning>,
-) -> Vec<InlineConfigWarning> {
-    if warnings.is_empty() {
-        return Vec::new();
-    }
-    let code = crate::lint_context::directive_ranges(content, flavor);
-    if !code.blocks.is_empty() {
-        let blocks = CodeRangeIndex::new(&code.blocks);
-        // Lines measured over `split('\n')`, whose pieces keep any `\r`, so a
-        // CRLF document's offsets match the ranges above. A code block is judged
-        // by the line, since an indented block's range starts at the indented
-        // content rather than at the start of the line.
-        let line_spans: Vec<(usize, &str)> = {
-            let mut spans = Vec::new();
-            let mut start = 0;
-            for line in content.split('\n') {
-                spans.push((start, line));
-                start += line.len() + 1;
-            }
-            spans
-        };
-
-        warnings.retain(|(warning, _)| {
-            let Some(&(line_start, line)) = line_spans.get(warning.line_number.saturating_sub(1)) else {
-                return true;
-            };
-            !line_in_code_block(line_start, line, &blocks)
-        });
-    }
-    if !code.spans.is_empty() {
-        let spans = CodeRangeIndex::new(&code.spans);
-        warnings.retain(|&(_, offset)| !spans.contains(offset));
-    }
-
-    warnings.into_iter().map(|(warning, _)| warning).collect()
-}
 
 /// Find every configure-file comment in `text`, returning each JSON payload
 /// with the byte offset of its opening `<!--`.
@@ -1278,7 +1210,7 @@ pub fn collect_disable_sites(
         return Vec::new();
     }
 
-    let in_code = CommentCodeTest::new(content, code_blocks, code_spans);
+    let in_code = CommentCodeTest::new(code_blocks, code_spans);
     // Lines measured over `split('\n')`, whose pieces keep any `\r`, so a CRLF
     // document's offsets match the code block ranges.
     let line_spans: Vec<(usize, &str)> = {
@@ -1294,11 +1226,8 @@ pub fn collect_disable_sites(
     let mut sites = Vec::new();
 
     for (idx, &(line_start, line)) in line_spans.iter().enumerate() {
-        if line_in_code_block(line_start, line, &in_code.code_blocks) {
-            continue;
-        }
         let line_num = idx + 1;
-        for directive in directives_outside_code_spans(line, line_start, &in_code.code_spans) {
+        for directive in directives_outside_code(line, line_start, &in_code) {
             let (kind, scope) = match directive.kind {
                 DirectiveKind::Disable => ("disable", DisableScope::Block(line_num)),
                 DirectiveKind::DisableLine => ("disable-line", DisableScope::Line(line_num)),
@@ -1344,11 +1273,11 @@ pub fn collect_disable_sites(
         });
     }
 
-    // A configure-file entry given `false` turns its rule off for the whole file,
+    // A configure-file entry can turn its rule off for the whole file,
     // exactly as disable-file does. The comment may span lines, so it is scanned
     // over the document and its span is clipped to the line it opens on.
     for (offset, json_config) in scan_configure_file_comments(content) {
-        if in_code.code_blocks.contains(offset) || in_code.code_spans.contains(offset) {
+        if in_code.contains(offset) {
             continue;
         }
         let Some(obj) = json_config.as_object() else {
@@ -1356,7 +1285,7 @@ pub fn collect_disable_sites(
         };
         let rules: Vec<String> = obj
             .iter()
-            .filter(|(_, value)| value.as_bool() == Some(false))
+            .filter(|(_, value)| entry_enabled(value) == Some(false))
             .map(|(name, _)| name.clone())
             .collect();
         if rules.is_empty() {
@@ -1524,8 +1453,7 @@ pub const INLINE_CONFIG_DIAGNOSTIC_NAME: &str = "inline-config";
 /// read by themselves; [`validate_inline_configuration`] reads them together with
 /// the config they change.
 pub fn validate_inline_config_rules(content: &str, flavor: MarkdownFlavor) -> Vec<InlineConfigWarning> {
-    let (warnings, _) = collect_inline_config_warnings(content, flavor, Some(&Config::default()), None);
-    drop_warnings_inside_code(content, flavor, warnings)
+    collect_inline_config_warnings(&InlineDocument::new(content, flavor), Some(&Config::default()), None)
 }
 
 /// Warn when an inline enable names a valid rule excluded by the active rule
@@ -1538,8 +1466,11 @@ pub fn validate_inline_enables_against_active_rules(
     active_rules: &HashSet<String>,
     ignored_for_file: &HashSet<String>,
 ) -> Vec<InlineConfigWarning> {
-    let (_, warnings) = collect_inline_config_warnings(content, flavor, None, Some((active_rules, ignored_for_file)));
-    drop_warnings_inside_code(content, flavor, warnings)
+    collect_inline_config_warnings(
+        &InlineDocument::new(content, flavor),
+        None,
+        Some((active_rules, ignored_for_file)),
+    )
 }
 
 /// Validate names, options, and ineffective enables in one source scan and one
@@ -1554,10 +1485,19 @@ pub fn validate_inline_configuration(
     active_rules: &HashSet<String>,
     ignored_for_file: &HashSet<String>,
 ) -> Vec<InlineConfigWarning> {
-    let (mut warnings, enables) =
-        collect_inline_config_warnings(content, flavor, Some(config), Some((active_rules, ignored_for_file)));
-    warnings.extend(enables);
-    drop_warnings_inside_code(content, flavor, warnings)
+    InlineDocument::new(content, flavor).validate(config, active_rules, ignored_for_file)
+}
+
+impl InlineDocument<'_> {
+    /// Retain the parse if validation needs to distinguish code examples.
+    pub fn validate(
+        &self,
+        config: &Config,
+        active_rules: &HashSet<String>,
+        ignored_for_file: &HashSet<String>,
+    ) -> Vec<InlineConfigWarning> {
+        collect_inline_config_warnings(self, Some(config), Some((active_rules, ignored_for_file)))
+    }
 }
 
 /// What the options that one configure-file comment sets for `rule` get wrong
@@ -1582,6 +1522,18 @@ fn inline_option_problems(
     })
 }
 
+/// Whether a configure-file entry turns its rule on or off, with a boolean in the
+/// place of the options, as in `{ "no-trailing-spaces": false }`, or as `enabled`
+/// among them.
+fn entry_enabled(entry: &JsonValue) -> Option<bool> {
+    entry.as_bool().or_else(|| entry.get("enabled")?.as_bool())
+}
+
+/// The severity among the options of a configure-file entry.
+fn entry_severity(entry: &JsonValue) -> Option<Severity> {
+    Severity::deserialize(entry.get("severity")?).ok()
+}
+
 /// Whether `value` is `null` or an array or table with one, which no option takes.
 fn holds_null(value: &JsonValue) -> bool {
     match value {
@@ -1596,18 +1548,19 @@ fn holds_null(value: &JsonValue) -> bool {
 /// Each directive and multiline JSON payload is parsed only once. Names and
 /// options are validated when there is a `config` to read them with.
 fn collect_inline_config_warnings(
-    content: &str,
-    flavor: MarkdownFlavor,
+    document: &InlineDocument<'_>,
     config: Option<&Config>,
     active: Option<(&HashSet<String>, &HashSet<String>)>,
-) -> (Vec<LocatedWarning>, Vec<LocatedWarning>) {
+) -> Vec<InlineConfigWarning> {
     use crate::config::{RULE_ALIAS_MAP, is_valid_rule_name, suggest_similar_key};
 
+    let content = document.content;
+    let flavor = document.flavor;
     if !has_inline_config_markers(content) {
-        return (Vec::new(), Vec::new());
+        return Vec::new();
     }
-    let mut warnings = Vec::new();
-    let mut enables = Vec::new();
+    let mut warnings: Vec<LocatedWarning> = Vec::new();
+    let mut enables: Vec<LocatedWarning> = Vec::new();
     // Most directives name valid rules and need no spelling suggestions.
     let all_rule_names = std::cell::OnceCell::<Vec<String>>::new();
     let suggest = |name: &str| {
@@ -1735,6 +1688,24 @@ fn collect_inline_config_warnings(
                     for (key, _) in options.iter().filter(|(_, value)| holds_null(value)) {
                         warnings.push(ignored(format!("Ignoring null in option '{key}' for rule {canonical}")));
                     }
+                    if let Some(value) = options
+                        .get("enabled")
+                        .filter(|value| !value.is_null() && !value.is_boolean())
+                    {
+                        warnings.push(ignored(format!(
+                            "Expected true or false in option 'enabled' for rule {canonical}, found {}. It is ignored",
+                            crate::markdownlint_config::describe(value)
+                        )));
+                    }
+                    if let Some(value) = options.get("severity")
+                        && !value.is_null()
+                        && entry_severity(rule_config).is_none()
+                    {
+                        warnings.push(ignored(format!(
+                            "Invalid severity {} for rule {canonical}. Valid values: error, warning, info",
+                            crate::markdownlint_config::describe(value)
+                        )));
+                    }
                     let base = base.get_or_init(|| {
                         let mut base = config.clone();
                         base.global.flavor = flavor;
@@ -1760,7 +1731,7 @@ fn collect_inline_config_warnings(
                     )));
                 }
             }
-            if rule_config.as_bool() == Some(true) {
+            if entry_enabled(rule_config) == Some(true) {
                 flag_enable(rule_name, "configure-file", line_number, offset);
             }
         }
@@ -1785,16 +1756,9 @@ fn collect_inline_config_warnings(
     }
     // The document's code ranges cost a parse, so they are read only once a
     // comment needs them.
-    let code = std::cell::OnceCell::new();
-    let code_test = std::cell::OnceCell::new();
-    let in_code = |open: usize| {
-        code_test
-            .get_or_init(|| {
-                let ranges = code.get_or_init(|| crate::lint_context::directive_ranges(content, flavor));
-                CommentCodeTest::new(content, &ranges.blocks, &ranges.spans)
-            })
-            .contains(open)
-    };
+    let spans = std::cell::LazyCell::new(|| document.structure().directive_spans());
+    let code = std::cell::LazyCell::new(|| CommentCodeTest::new(&document.structure().code_blocks, &spans));
+    let in_code = |open: usize| code.contains(open);
     // Options that a comment gives a rule replace those it was given before, which
     // then cannot put the rule back on its defaults.
     let mut found = 0;
@@ -1832,7 +1796,11 @@ fn collect_inline_config_warnings(
     }
     warnings.sort_by_key(|(warning, _)| warning.line_number);
     enables.sort_by_key(|(warning, _)| warning.line_number);
-    (warnings, enables)
+    warnings.extend(enables);
+    warnings
+        .into_iter()
+        .filter_map(|(warning, offset)| (!in_code(offset)).then_some(warning))
+        .collect()
 }
 
 #[cfg(test)]
@@ -1925,7 +1893,7 @@ mod tests {
         let source = concat!(
             "<!-- rumdl-enable MD009 -->\n",
             "<!-- rumdl-disable MD999 -->\n",
-            "<!-- rumdl-configure-file {\"MD011\":true,\"MD013\":{\"line-lenght\":40}} -->\n",
+            "<!-- rumdl-configure-file {\"MD010\":{\"enabled\":true},\"MD011\":true,\"MD013\":{\"line-lenght\":40}} -->\n",
             "<!-- rumdl-enable MD013 -->\n",
             "```markdown\n",
             "<!-- rumdl-enable MD010 -->\n",
@@ -1962,7 +1930,14 @@ mod tests {
                         .iter()
                         .map(|warning| (warning.rule_name.as_str(), warning.line_number))
                         .collect::<Vec<_>>(),
-                    vec![("MD999", 2), ("MD013", 3), ("MD009", 1), ("MD011", 3), ("MD013", 4)],
+                    vec![
+                        ("MD999", 2),
+                        ("MD013", 3),
+                        ("MD009", 1),
+                        ("MD010", 3),
+                        ("MD011", 3),
+                        ("MD013", 4)
+                    ],
                     "{flavor:?}",
                 );
             }
@@ -3114,6 +3089,37 @@ This is a test line."#;
     }
 
     #[test]
+    fn configure_file_options_can_hold_enabled_and_a_severity() {
+        let inline_config = InlineConfig::from_content(concat!(
+            "<!-- rumdl-configure-file { \"MD012\": false, \"MD009\": { \"enabled\": false } } -->\n",
+            "<!-- rumdl-configure-file { \"MD012\": { \"enabled\": true, \"maximum\": 2 } } -->\n",
+            "<!-- rumdl-configure-file { \"line-length\": { \"severity\": \"Info\", \"line-length\": 90 } } -->\n",
+            "<!-- rumdl-configure-file { \"MD010\": { \"severity\": \"loud\", \"enabled\": 0 } } -->\n",
+        ));
+
+        assert!(inline_config.is_rule_disabled("MD009", 1));
+        for rule in ["MD010", "MD012", "MD013"] {
+            assert!(!inline_config.is_rule_disabled(rule, 1), "{rule}");
+        }
+        for (rule, severity) in [("MD012", None), ("MD013", Some(Severity::Info)), ("MD010", None)] {
+            assert!(inline_config.get_rule_config(rule).is_some(), "{rule}");
+            assert_eq!(inline_config.rule_severity(rule), severity, "{rule}");
+        }
+        assert_eq!(
+            inline_config.rule_severities(),
+            HashMap::from([("MD013".to_string(), Severity::Info)])
+        );
+
+        // Neither one reaches the rule as an option of its own.
+        let merged = Config::default().merge_with_inline_config(&inline_config);
+        let keys = |rule: &str| merged.rules[rule].values.keys().map(String::as_str).collect::<Vec<_>>();
+        assert_eq!(keys("MD012"), ["maximum"]);
+        assert_eq!(keys("MD013"), ["line-length"]);
+        assert_eq!(merged.get_rule_severity("MD013"), Some(Severity::Info));
+        assert_eq!(merged.get_rule_severity("MD010"), None);
+    }
+
+    #[test]
     fn test_get_rule_config_from_configure_file_alias_key() {
         // A config written with the rule's alias must be reachable by its id.
         let content = r#"<!-- markdownlint-configure-file {"line-length": {"line_length": 50}} -->"#;
@@ -3881,5 +3887,195 @@ Line 9\n";
         assert!(validate_inline_config_rules(&shown, MarkdownFlavor::Standard).is_empty());
         let live = format!("# T\n\nWrite {directive} here.\n");
         assert_eq!(validate_inline_config_rules(&live, MarkdownFlavor::Standard).len(), 1);
+    }
+
+    /// Text around a disable comment, and whether the comment is live in the
+    /// flavor. The document's last line is outside of the construct.
+    const COMMENT_PLACES: &[(MarkdownFlavor, &str, bool)] = &[
+        (MarkdownFlavor::Standard, "@\n", true),
+        (MarkdownFlavor::Standard, "```html\n@\n```\n", false),
+        (MarkdownFlavor::Standard, "    @\n", false),
+        // Code whose first line starts with the marker of a container.
+        (MarkdownFlavor::Standard, "> x\n>\n>     @\n", false),
+        (MarkdownFlavor::Standard, ">     x\n>     @\n", false),
+        (MarkdownFlavor::Standard, "> \t\t@\n", false),
+        (MarkdownFlavor::Standard, "-     @\n", false),
+        (MarkdownFlavor::Standard, "1.     x\n       @\n", false),
+        (MarkdownFlavor::Standard, "> -     @\n", false),
+        (MarkdownFlavor::Standard, "> @\n", true),
+        (MarkdownFlavor::Standard, "- @\n", true),
+        (MarkdownFlavor::Standard, "> x\n>     @\n", true),
+        (MarkdownFlavor::Standard, "::: mermaid\n@\n:::\n", true),
+        (MarkdownFlavor::Standard, "!!! note\n\n    @\n", false),
+        (MarkdownFlavor::Standard, "%%\n@\n%%\n", true),
+        (MarkdownFlavor::Standard, "x[^a]\n\n[^a]: Note\n\n    @\n", true),
+        (
+            MarkdownFlavor::Standard,
+            "x[^a]\n\n[^a]: Note\n\n        x\n        @\n",
+            false,
+        ),
+        (
+            MarkdownFlavor::Standard,
+            "x[^a]\n\n[^a]: Note\n\n    !!! note\n\n        @\n",
+            false,
+        ),
+        (
+            MarkdownFlavor::Standard,
+            "x[^a]\n\n[^a]: Note\n\n    ```html\n    @\n    ```\n",
+            false,
+        ),
+        (
+            MarkdownFlavor::Standard,
+            "> x[^a]\n>\n> [^a]: Note\n>\n>         @\n",
+            false,
+        ),
+        (
+            MarkdownFlavor::Standard,
+            "Write {{< highlight html >}}@{{< /highlight >}} here.\n",
+            false,
+        ),
+        (MarkdownFlavor::AzureDevOps, "::: mermaid\n@\n:::\n", false),
+        (MarkdownFlavor::AzureDevOps, "::: mermaid\r\n@\r\n:::\r\n", false),
+        (MarkdownFlavor::AzureDevOps, "::: mermaid\n@\n", false),
+        (MarkdownFlavor::AzureDevOps, "::: mermaid\nx\n:::\n\n@\n", true),
+        (
+            MarkdownFlavor::Hugo,
+            "{{< highlight html >}}\n@\n{{< /highlight >}}\n",
+            false,
+        ),
+        (MarkdownFlavor::MkDocs, "!!! note\n\n    @\n", true),
+        (
+            MarkdownFlavor::MkDocs,
+            "!!! note\n\n    ```html\n    @\n    ```\n",
+            false,
+        ),
+        (MarkdownFlavor::MkDocs, "=== \"Tab\"\n\n    @\n", true),
+        (
+            MarkdownFlavor::MkDocs,
+            "x[^a]\n\n[^a]: Note\n\n    !!! note\n\n        @\n",
+            true,
+        ),
+        (
+            MarkdownFlavor::MkDocs,
+            "x[^a]\n\n[^a]: Note\n\n    !!! note\n        x\n\n        @\n",
+            true,
+        ),
+        (
+            MarkdownFlavor::MkDocs,
+            "x[^a]\n\n[^a]: Note\n\n    === \"Tab\"\n\n        @\n",
+            true,
+        ),
+        (
+            MarkdownFlavor::MkDocs,
+            "x[^a]\n\n[^a]: Note\n\n    !!! note\n\n    x\n\n        @\n",
+            false,
+        ),
+        (MarkdownFlavor::MkDocs, "x[^a]\n\n[^a]: Note\n\n        @\n", false),
+        // Code in the admonition of a footnote.
+        (
+            MarkdownFlavor::MkDocs,
+            "x[^a]\n\n[^a]: Note\n\n    !!! note\n\n            @\n",
+            false,
+        ),
+        (
+            MarkdownFlavor::MkDocs,
+            "x[^a]\n\n[^a]: Note\n\n    !!! note\n\n        x\n\n            @\n",
+            false,
+        ),
+        (
+            MarkdownFlavor::MkDocs,
+            "x[^a]\n\n[^a]: Note\n\n    !!! note\n\n        ```html\n        @\n        ```\n",
+            false,
+        ),
+        (
+            MarkdownFlavor::MkDocs,
+            "x[^a]\n\n[^a]: Note\n\n    !!! note\n\n        - x\n\n            @\n",
+            true,
+        ),
+        (
+            MarkdownFlavor::MkDocs,
+            "x[^a]\n\n[^a]: Note\n\n    !!! note\n\n        !!! tip\n\n            @\n",
+            true,
+        ),
+        // The admonition here is code itself.
+        (
+            MarkdownFlavor::MkDocs,
+            "x[^a]\n\n[^a]: Note\n\n        !!! note\n\n            @\n",
+            false,
+        ),
+        (MarkdownFlavor::MyST, "```{note}\n@\n```\n", true),
+        (MarkdownFlavor::Obsidian, "%%\n@\n%%\n", false),
+        (MarkdownFlavor::Obsidian, "@\n", true),
+        (MarkdownFlavor::MDX, "{/* @ */}\n", true),
+        (MarkdownFlavor::MDX, "{/* `@` */}\n", true),
+        // A template literal holds the source of a sample.
+        (MarkdownFlavor::MDX, "export const sample = `@`\n", false),
+        (MarkdownFlavor::MDX, "export const sample = `\n@\n`\n", false),
+        (MarkdownFlavor::MDX, "<Code>{`@`}</Code>\n", false),
+        (MarkdownFlavor::MDX, "<Code code={`@`} />\n", false),
+        (
+            MarkdownFlavor::MDX,
+            "<Code code={`a`} /> {/* @ */} <Code code={`b`} />\n",
+            true,
+        ),
+        (MarkdownFlavor::MDX, "export const sample = `a` /* @ */ + `b`\n", true),
+        // An apostrophe in the text of an element opens no string.
+        (
+            MarkdownFlavor::MDX,
+            "{ok && <p>{`a`} Don't {/* @ */} or won't</p>}\n",
+            true,
+        ),
+        (MarkdownFlavor::MDX, "export const sample = 1 /* `@` */\n", true),
+    ];
+
+    #[test]
+    fn a_comment_is_live_exactly_where_the_flavor_shows_it() {
+        for &(flavor, place, live) in COMMENT_PLACES {
+            for directive in [
+                "<!-- rumdl-disable MD013 -->",
+                "<!-- rumdl-disable-file MD013 -->",
+                "<!-- rumdl-configure-file {\"MD013\": false} -->",
+            ] {
+                let content = format!("{}\ntext", place.replace('@', directive));
+                let config = InlineConfig::from_content_with_flavor(&content, flavor);
+                let last = content.lines().count();
+                assert_eq!(config.is_rule_disabled("MD013", last), live, "{flavor:?}: {content:?}");
+                // The linter's own reading of the same document.
+                let ctx = crate::lint_context::LintContext::new(&content, flavor, None);
+                assert_eq!(
+                    ctx.inline_config().is_rule_disabled("MD013", last),
+                    live,
+                    "{flavor:?}: {content:?}"
+                );
+            }
+        }
+    }
+
+    /// MD087 and MD098 report on disable comments, and the validation reports the
+    /// names in them that are no rule.
+    #[test]
+    fn reports_on_comments_leave_the_hidden_ones_alone() {
+        for &(flavor, place, live) in COMMENT_PLACES {
+            let content = place.replace('@', "<!-- rumdl-disable nonexistent-rule -->");
+            let ctx = crate::lint_context::LintContext::new(&content, flavor, None);
+            let sites = collect_disable_sites(&content, &ctx.code_blocks, &ctx.directive_spans());
+            assert_eq!(sites.len(), usize::from(live), "{flavor:?}: {content:?}");
+            let unknown = validate_inline_config_rules(&content, flavor);
+            assert_eq!(unknown.len(), usize::from(live), "{flavor:?}: {content:?}");
+        }
+    }
+
+    #[test]
+    fn hidden_settings_configure_nothing() {
+        let settings = "<!-- rumdl-configure-file {\"MD013\": {\"line_length\": 20}} -->";
+        for &(flavor, place, live) in COMMENT_PLACES {
+            let content = format!("{}\ntext", place.replace('@', settings));
+            let config = InlineConfig::from_content_with_flavor(&content, flavor);
+            assert_eq!(
+                config.get_rule_config("MD013").is_some(),
+                live,
+                "{flavor:?}: {content:?}"
+            );
+        }
     }
 }

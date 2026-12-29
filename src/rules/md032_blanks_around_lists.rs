@@ -644,6 +644,21 @@ impl MD032BlanksAroundLists {
                 continue;
             }
 
+            // A blank line would turn this paragraph continuation into code,
+            // not a list. Containers can make indentation relative to their
+            // content; MDX and MDG do not support indented code.
+            if !matches!(
+                ctx.flavor,
+                crate::config::MarkdownFlavor::MDX | crate::config::MarkdownFlavor::MDG
+            ) && ctx.line_info(line_num).is_some_and(|info| {
+                info.visual_indent >= 4
+                    && !info.in_mkdocs_container()
+                    && !info.in_footnote_definition
+                    && !info.in_definition_list
+            }) {
+                continue;
+            }
+
             // Check if this line starts with a number other than 1
             if ORDERED_LIST_NON_ONE_RE.is_match(line) {
                 // Check if there's a blank line before this
@@ -3974,6 +3989,57 @@ Root level lazy continuation.
             warnings.is_empty(),
             "MD032 should not require blank lines around lists inside HTML comments: {warnings:?}"
         );
+    }
+
+    #[test]
+    fn test_indented_numbered_paragraph_continuation_is_not_a_list() {
+        let rule = MD032BlanksAroundLists::default();
+        for indent in ["    ", "        ", "\t", " \t"] {
+            for ending in ["\n", "\r\n"] {
+                let content = format!("- Existing item{ending}{ending}Steps.{ending}{indent}2. Install.{ending}");
+                let ctx = LintContext::new(&content, crate::config::MarkdownFlavor::Standard, None);
+                let mut html = String::new();
+                pulldown_cmark::html::push_html(&mut html, pulldown_cmark::Parser::new(&content));
+                assert!(html.contains("<p>Steps.\n2. Install.</p>"), "{html}");
+                let warnings = rule.check(&ctx).unwrap();
+                assert!(warnings.is_empty(), "paragraph text must not be flagged: {warnings:?}");
+                assert_eq!(rule.fix(&ctx).unwrap(), content);
+            }
+        }
+    }
+
+    #[test]
+    fn test_indented_non1_markers_in_footnotes_and_non_code_flavors_still_need_blanks() {
+        use crate::config::MarkdownFlavor;
+        let rule = MD032BlanksAroundLists::default();
+        for (content, flavor) in [
+            (
+                "- Existing item\n\nSee [^x].\n\n[^x]: Intro.\n    2. Install.\n",
+                MarkdownFlavor::Standard,
+            ),
+            ("- Existing item\n\nSteps.\n    2. Install.\n", MarkdownFlavor::MDX),
+            ("- Existing item\n\nSteps.\n    2. Install.\n", MarkdownFlavor::MDG),
+        ] {
+            let ctx = LintContext::new(content, flavor, None);
+            assert_eq!(rule.check(&ctx).unwrap().len(), 1, "{flavor}: {content}");
+            assert!(rule.fix(&ctx).unwrap().contains("\n\n    2. Install."));
+        }
+    }
+
+    #[test]
+    fn test_non1_marker_with_up_to_three_spaces_still_needs_a_blank() {
+        let rule = MD032BlanksAroundLists::default();
+        for indent in ["", " ", "  ", "   "] {
+            let content = format!("- Existing item\n\nSteps.\n{indent}2. Install.\n");
+            let ctx = LintContext::new(&content, crate::config::MarkdownFlavor::Standard, None);
+            let warnings = rule.check(&ctx).unwrap();
+            assert_eq!(warnings.len(), 1, "{warnings:?}");
+            assert_eq!(warnings[0].line, 4);
+            let fixed = rule.fix(&ctx).unwrap();
+            let mut html = String::new();
+            pulldown_cmark::html::push_html(&mut html, pulldown_cmark::Parser::new(&fixed));
+            assert!(html.contains("<ol start=\"2\">"), "{html}");
+        }
     }
 
     #[test]

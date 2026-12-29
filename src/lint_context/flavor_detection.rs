@@ -2,6 +2,7 @@ use crate::config::MarkdownFlavor;
 use crate::utils::mkdocs_html_markdown::{MarkdownHtmlTracker, closes_markdown_element};
 
 use super::ByteRanges;
+use super::element_parsers::{ContainerText, indented_line};
 use super::types::*;
 use std::collections::HashMap;
 
@@ -242,6 +243,44 @@ struct JsxTag<'a> {
     in_expression: bool,
 }
 
+/// The byte after the JavaScript string, comment, regular expression or escaped
+/// character that starts at `pos`, if one does. A quote without a partner on its line is an
+/// apostrophe in JSX text. `last_comment_end` is where the last `*/` ends.
+pub(super) fn js_literal_end(content: &str, last_comment_end: usize, pos: usize) -> Option<usize> {
+    let bytes = content.as_bytes();
+    let line_end = || {
+        pos + bytes[pos..]
+            .iter()
+            .position(|&byte| byte == b'\n')
+            .unwrap_or(bytes.len() - pos)
+    };
+    match &bytes[pos..] {
+        [b'\\', ..] => Some(pos + 2),
+        [b'/', b'*', ..] if pos + 4 <= last_comment_end => content[pos + 2..].find("*/").map(|end| pos + 4 + end),
+        // The slashes of a URL in JSX text follow a colon.
+        [b'/', b'/', ..] if pos == 0 || bytes[pos - 1] != b':' => Some(line_end()),
+        &[quote @ (b'"' | b'\'' | b'`'), ..] => {
+            let mut end = pos + 1;
+            while end < bytes.len() && bytes[end] != quote && (quote == b'`' || bytes[end] != b'\n') {
+                end += 1 + usize::from(bytes[end] == b'\\');
+            }
+            (bytes.get(end) == Some(&quote)).then_some(end + 1)
+        }
+        // A slash after an operand divides. One in a character class ends the
+        // expression here too, which leaves the rest of the class as code.
+        [b'/', next, ..] if *next != b'/' => {
+            let before = bytes[..pos].trim_ascii_end();
+            let starts = before.ends_with(b"=>") || before.last().is_some_and(|c| b"{([=,:;!&|?".contains(c));
+            let mut end = pos + 1;
+            while starts && end < bytes.len() && !matches!(bytes[end], b'/' | b'\n') {
+                end += 1 + usize::from(bytes[end] == b'\\');
+            }
+            (starts && bytes.get(end) == Some(&b'/')).then_some(end + 1)
+        }
+        _ => None,
+    }
+}
+
 /// Finds JSX tags without an MDX parse, for lines that are asked for in order.
 /// Tags in attribute values, in code spans and in the strings and comments of an
 /// expression do not count.
@@ -275,7 +314,7 @@ impl<'a> JsxScanner<'a> {
         let mut pos = 0;
         while pos < bytes.len() {
             if !open.is_empty()
-                && let Some(end) = scanner.js_literal_end(pos)
+                && let Some(end) = js_literal_end(content, scanner.last_comment_end, pos)
             {
                 pos = end;
                 continue;
@@ -308,46 +347,6 @@ impl<'a> JsxScanner<'a> {
 
     fn in_code_span(&self, pos: usize) -> bool {
         super::LintContext::binary_search_ranges(self.code_spans, pos)
-    }
-
-    /// The byte after the JavaScript string, comment, regular expression or escaped
-    /// character that starts at `pos`, if one does. A quote without a partner on its line is an
-    /// apostrophe in JSX text.
-    fn js_literal_end(&self, pos: usize) -> Option<usize> {
-        let bytes = self.content.as_bytes();
-        let line_end = || {
-            pos + bytes[pos..]
-                .iter()
-                .position(|&byte| byte == b'\n')
-                .unwrap_or(bytes.len() - pos)
-        };
-        match &bytes[pos..] {
-            [b'\\', ..] => Some(pos + 2),
-            [b'/', b'*', ..] if pos + 4 <= self.last_comment_end => {
-                self.content[pos + 2..].find("*/").map(|end| pos + 4 + end)
-            }
-            // The slashes of a URL in JSX text follow a colon.
-            [b'/', b'/', ..] if pos == 0 || bytes[pos - 1] != b':' => Some(line_end()),
-            &[quote @ (b'"' | b'\'' | b'`'), ..] => {
-                let mut end = pos + 1;
-                while end < bytes.len() && bytes[end] != quote && (quote == b'`' || bytes[end] != b'\n') {
-                    end += 1 + usize::from(bytes[end] == b'\\');
-                }
-                (bytes.get(end) == Some(&quote)).then_some(end + 1)
-            }
-            // A slash after an operand divides. One in a character class ends the
-            // expression here too, which leaves the rest of the class as code.
-            [b'/', next, ..] if *next != b'/' => {
-                let before = bytes[..pos].trim_ascii_end();
-                let starts = before.ends_with(b"=>") || before.last().is_some_and(|c| b"{([=,:;!&|?".contains(c));
-                let mut end = pos + 1;
-                while starts && end < bytes.len() && !matches!(bytes[end], b'/' | b'\n') {
-                    end += 1 + usize::from(bytes[end] == b'\\');
-                }
-                (starts && bytes.get(end) == Some(&b'/')).then_some(end + 1)
-            }
-            _ => None,
-        }
     }
 
     /// The byte after the `>` that ends the tag whose name ends at `pos`, or `None`
@@ -384,7 +383,7 @@ impl<'a> JsxScanner<'a> {
         while pos < end {
             let in_expression = pos < self.expression_end;
             let byte = bytes[pos];
-            if in_expression && let Some(literal_end) = self.js_literal_end(pos) {
+            if in_expression && let Some(literal_end) = js_literal_end(self.content, self.last_comment_end, pos) {
                 pos = literal_end;
                 continue;
             }
@@ -591,13 +590,10 @@ pub(super) struct ContainerLines {
     /// Line opens a container, so it owns the body below it rather than
     /// belonging to the body above it.
     opens_container: Vec<bool>,
-    /// Indent of the container that owns this line, or `usize::MAX` for a line
-    /// no container owns. An opener owns itself.
-    owner_indent: Vec<usize>,
-    /// Indent of the innermost admonition or content tab holding this line, so
-    /// its body sits four columns further in. Meaningless for a line no such
-    /// container holds.
-    body_indent: Vec<usize>,
+    /// Indent of the innermost admonition or content tab that holds this line, so its
+    /// body sits four columns further in. An opener holds itself, and a line that no
+    /// such container holds has `usize::MAX`.
+    container_indent: Vec<usize>,
 }
 
 impl ContainerLines {
@@ -617,14 +613,14 @@ impl ContainerLines {
     }
 
     pub(super) fn into_mkdocs_body_columns(mut self) -> Vec<usize> {
-        for index in 0..self.body_indent.len() {
-            self.body_indent[index] = if self.has_body_indent(index) && !self.opens_container[index] {
-                self.body_indent[index] + 4
+        for index in 0..self.container_indent.len() {
+            self.container_indent[index] = if self.has_body_indent(index) && !self.opens_container[index] {
+                self.container_indent[index] + 4
             } else {
                 0
             };
         }
-        self.body_indent
+        self.container_indent
     }
 
     /// The parts of a parser-reported code block that really are code.
@@ -655,21 +651,19 @@ impl ContainerLines {
     /// The last line of the container body that starts at `line_index`.
     ///
     /// The body ends where the container ends, or where a sibling container
-    /// takes over: an opener at the same or smaller indent belongs to the
-    /// container above this one, not to its body. A fenced code block inside
+    /// takes over: an opener at the same indent belongs to the container around
+    /// this one, not to its body. A fenced code block inside
     /// the container does not end it, matching what an unclosed comment hides
     /// at the top level.
     pub(super) fn body_end_line(&self, line_index: usize) -> Option<usize> {
         if !self.is_container_body(line_index) {
             return None;
         }
-        let owner = self.owner_indent[line_index];
+        let owner = self.container_indent[line_index];
         let mut end = line_index;
         for i in line_index + 1..self.is_container_body.len() {
-            if !self.in_container(i) {
-                break;
-            }
-            if self.opens_container[i] && self.owner_indent[i] <= owner {
+            let holder = self.container_indent[i];
+            if !self.in_container(i) || holder < owner || (holder == owner && self.opens_container[i]) {
                 break;
             }
             end = i;
@@ -705,9 +699,6 @@ pub(super) fn detect_container_lines(
     tag_hidden: &TagHiding,
     flavor: MarkdownFlavor,
 ) -> ContainerLines {
-    use crate::utils::mkdocs_admonitions;
-    use crate::utils::mkdocs_tabs;
-
     let count = content_lines.len();
     let mut containers = ContainerLines {
         in_admonition: vec![false; count],
@@ -717,25 +708,19 @@ pub(super) fn detect_container_lines(
         closes_markdown_element: vec![false; count],
         is_container_body: vec![false; count],
         opens_container: vec![false; count],
-        owner_indent: vec![usize::MAX; count],
-        body_indent: vec![0; count],
+        container_indent: vec![usize::MAX; count],
     };
 
     let mut markdown_html_tracker = MarkdownHtmlTracker::new();
     let mut html_markdown_fence = FencedCodeTracker::new();
 
-    let admonition_openers =
-        std::cell::LazyCell::new(|| mkdocs_admonitions::opener_lines(content_lines, in_fenced_code));
+    let openers = std::cell::LazyCell::new(|| {
+        crate::utils::mkdocs_admonitions::container_opener_lines(content_lines, in_fenced_code)
+    });
 
-    // Admonition context
-    let mut in_admonition = false;
-    let mut admonition_indents = Vec::new();
-    let mut admonition_fence = FencedCodeTracker::new();
-
-    // Content tab context
-    let mut in_tab = false;
-    let mut tab_indent = 0;
-    let mut tab_fence = FencedCodeTracker::new();
+    // The admonitions and content tabs around the current line, innermost last: the
+    // indent of each, and whether it is a tab.
+    let mut open: Vec<(usize, bool)> = Vec::new();
 
     // A comment with no `-->` after it hides nothing: the parser ends it where the
     // element does.
@@ -762,8 +747,7 @@ pub(super) fn detect_container_lines(
             || in_local_fence
             || (tag_hidden.outside_elements.get(i).copied().unwrap_or(false)
                 && !markdown_html_tracker.is_open()
-                && !in_admonition
-                && !in_tab);
+                && open.is_empty());
         // Only the commented part of a line is text: a tag after the `-->` is real.
         let mut visible = match text_resume {
             Some(column) => line.get(column..).filter(|rest| !rest.trim().is_empty()),
@@ -771,7 +755,7 @@ pub(super) fn detect_container_lines(
         };
         // A comment written at the indent of an element's body was read as code, so
         // the scan above did not see it; follow it here.
-        let indent_is_structure = markdown_html_tracker.is_open() || in_admonition || in_tab;
+        let indent_is_structure = markdown_html_tracker.is_open() || !open.is_empty();
         let comment_at = if in_fenced_code.get(i).copied().unwrap_or(false) || in_local_fence {
             None
         } else if indented_comment_open {
@@ -832,60 +816,30 @@ pub(super) fn detect_container_lines(
             continue;
         }
 
-        // Admonition markers are recognized even on lines the parser called code:
-        // a nested admonition sits at a 4-space indent, which is exactly what the
-        // parser mistook for an indented code block.
+        // Markers are recognized even on lines the parser called code: a nested
+        // container sits at a 4-space indent, which is exactly what the parser
+        // mistook for an indented code block.
         let indent = leading_columns(line).0;
-        if !line.trim().is_empty() {
-            while admonition_indents.last().is_some_and(|&parent| indent < parent + 4) {
-                admonition_indents.pop();
-                admonition_fence.reset();
-            }
+        let is_blank = line.trim().is_empty();
+        while open.pop_if(|(outer, _)| !is_blank && indent < *outer + 4).is_some() {}
+        if openers[i] {
+            open.push((indent, line.trim_start().starts_with('=')));
         }
-        let inside_fence = admonition_fence.in_fenced_code
-            || (tab_fence.in_fenced_code && mkdocs_tabs::is_tab_content(line, tab_indent));
-        if !inside_fence && admonition_openers[i] {
-            admonition_indents.push(indent);
-            containers.in_admonition[i] = true;
+        let Some(&(innermost, _)) = open.last() else {
+            continue;
+        };
+        containers.in_admonition[i] = open.iter().any(|&(_, is_tab)| !is_tab);
+        containers.in_content_tab[i] = open.iter().any(|&(_, is_tab)| is_tab);
+        containers.opens_container[i] = openers[i];
+        containers.container_indent[i] = innermost;
+        // The code in a body is found when the body is parsed. An element with Markdown
+        // in it has had its fences told apart above.
+        if !containers.in_html_markdown[i] {
             containers.is_container_body[i] = true;
-            containers.opens_container[i] = true;
-            containers.owner_indent[i] = indent;
-            admonition_fence.reset();
-        } else if let Some(&parent) = admonition_indents.last() {
-            containers.in_admonition[i] = true;
-            containers.owner_indent[i] = parent;
-            containers.body_indent[i] = containers.body_indent[i].max(parent);
-            if !admonition_fence.process_line(line.trim()) {
-                containers.is_container_body[i] = true;
-            }
-        }
-        in_admonition = !admonition_indents.is_empty();
-
-        if !inside_fence && mkdocs_tabs::is_tab_marker(line) {
-            in_tab = true;
-            tab_indent = mkdocs_tabs::get_tab_indent(line).unwrap_or(0);
-            containers.in_content_tab[i] = true;
-            containers.opens_container[i] = true;
-            containers.owner_indent[i] = containers.owner_indent[i].min(tab_indent);
-            tab_fence.reset();
-        } else if in_tab {
-            let in_fenced = tab_fence.process_line(line.trim());
-
-            if line.trim().is_empty() || mkdocs_tabs::is_tab_content(line, tab_indent) {
-                containers.in_content_tab[i] = true;
-                containers.owner_indent[i] = containers.owner_indent[i].min(tab_indent);
-                containers.body_indent[i] = containers.body_indent[i].max(tab_indent);
-                if !in_fenced {
-                    containers.is_container_body[i] = true;
-                }
-            } else {
-                in_tab = false;
-                tab_fence.reset();
-            }
         }
     }
 
-    restore_indented_code_in_bodies(content_lines, &mut containers);
+    restore_code_in_bodies(content_lines, &mut containers);
 
     containers
 }
@@ -894,7 +848,7 @@ pub(super) fn detect_container_lines(
 ///
 /// A tab advances to the next four-column stop, which is how the parser counts
 /// one.
-fn leading_columns(line: &str) -> (usize, usize) {
+pub(super) fn leading_columns(line: &str) -> (usize, usize) {
     let mut columns = 0;
     let mut width = 0;
     for byte in line.bytes() {
@@ -908,70 +862,210 @@ fn leading_columns(line: &str) -> (usize, usize) {
     (columns, width)
 }
 
-/// Give back the container-body lines that really are indented code.
+/// Give back the container-body lines that really are code.
 ///
 /// A container holds its content four columns in, so a body line four columns
-/// further still opens an indented code block of its own. Deciding that from the
-/// line text would mean re-deriving the list and quote nesting the indent is
-/// measured against, so the body is instead pulled back to the column the
-/// container gives it and read by the same parser the rest of the document goes
-/// through. Only a line the parser calls code loses its body flag, so this can
+/// further still opens an indented code block of its own, and a fence opens one
+/// where the lists and quotes in the body allow it. Deciding that from the line text
+/// would mean re-deriving this nesting, so each body is instead pulled back to the
+/// column its container gives it and read by the same parser the rest of the document
+/// goes through. Only a line the parser calls code loses its body flag, so this can
 /// shrink the correction and never grow it.
-fn restore_indented_code_in_bodies(content_lines: &[&str], containers: &mut ContainerLines) {
-    // Every line the container holds moves to the column the container gives it,
-    // since that is the coordinate the rest of the body is measured against.
-    let dedentable: Vec<bool> = (0..content_lines.len())
-        .map(|i| containers.has_body_indent(i) && !containers.opens_container[i])
-        .collect();
-    // Of those, the lines this pass decides. A `markdown` attribute says the
-    // element's whole body is markdown however far in the author indented it, so
-    // those lines keep the reading the container gave them.
-    let judged: Vec<bool> = (0..content_lines.len())
-        .map(|i| dedentable[i] && containers.is_container_body[i] && !containers.in_html_markdown[i])
-        .collect();
-
-    // The parse costs a pass over the document, so it is worth making only for a
-    // container that holds something.
-    if !(0..content_lines.len()).any(|i| judged[i] && !content_lines[i].trim().is_empty()) {
-        return;
-    }
-
-    let mut dedented = String::with_capacity(content_lines.iter().map(|line| line.len() + 1).sum());
-    let mut line_starts = Vec::with_capacity(content_lines.len());
+fn restore_code_in_bodies(content_lines: &[&str], containers: &mut ContainerLines) {
+    // The bodies around the current line, innermost last.
+    let mut open: Vec<ContainerBody> = Vec::new();
+    let mut code = Vec::new();
     for (i, line) in content_lines.iter().enumerate() {
-        line_starts.push(dedented.len());
         if containers.opens_container[i] {
-            // An opener is structure rather than content, and blanking it keeps
-            // the body below it from being read as part of what came before.
-        } else if dedentable[i] {
-            // Indentation is measured in columns, so a tab is worth what it takes
-            // to reach the next stop and the whitespace is rewritten as the spaces
-            // the parser would have counted.
-            let (columns, width) = leading_columns(line);
-            dedented.extend(std::iter::repeat_n(
-                ' ',
-                columns.saturating_sub(containers.body_indent[i] + 4),
-            ));
-            dedented.push_str(&line[width..]);
-        } else {
-            dedented.push_str(line);
-        }
-        dedented.push('\n');
-    }
-
-    let code = crate::utils::code_block_utils::CodeBlockUtils::detect_code_blocks(&dedented);
-    for i in 0..content_lines.len() {
-        if !judged[i] {
+            let indent = leading_columns(line).0;
+            close_bodies(&mut open, |body| body.indent >= indent, &mut code);
+            // In the body around it the marker is a block of its own: it ends a list that
+            // it is not part of, and the text after the container does not continue it.
+            if let Some(body) = open.last_mut() {
+                body.push(line);
+                body.push("");
+            }
+            open.push(ContainerBody::new(indent));
             continue;
         }
-        // An indented block starts at the first character of its content rather
-        // than at the start of the line, so the line is tested as a range.
-        let start = line_starts[i];
-        let end = line_starts.get(i + 1).copied().unwrap_or(dedented.len());
-        if code.iter().any(|&(from, to)| from < end && start < to) {
-            containers.is_container_body[i] = false;
+        let indent = containers.has_body_indent(i).then_some(containers.container_indent[i]);
+        close_bodies(&mut open, |body| Some(body.indent) > indent, &mut code);
+        let Some(body) = open.last_mut().filter(|body| Some(body.indent) == indent) else {
+            continue;
+        };
+        let at = body.push(line);
+        // A `markdown` attribute says the element's whole body is markdown however
+        // far in the author indented it, so its lines keep the reading the container
+        // gave them.
+        if containers.is_container_body[i] && !containers.in_html_markdown[i] {
+            body.judged.push((i, at));
         }
     }
+    close_bodies(&mut open, |_| true, &mut code);
+    for line in code {
+        containers.is_container_body[line] = false;
+    }
+}
+
+/// The body of an admonition or a content tab, without what other containers in it hold.
+struct ContainerBody {
+    /// The column of the marker that opens the container.
+    indent: usize,
+    /// The lines of the body, at the column that the container gives them.
+    text: String,
+    /// Where each line stands in `text`.
+    placed: Vec<std::ops::Range<usize>>,
+    /// The lines that can be code, by their number in the document and in the body.
+    judged: Vec<(usize, usize)>,
+}
+
+impl ContainerBody {
+    fn new(indent: usize) -> Self {
+        Self {
+            indent,
+            text: String::new(),
+            placed: Vec::new(),
+            judged: Vec::new(),
+        }
+    }
+
+    /// Add a line to the body, and return its number there.
+    ///
+    /// Indentation is measured in columns, so a tab is worth what it takes to reach
+    /// the next stop and the whitespace is rewritten as the spaces the parser would
+    /// have counted.
+    fn push(&mut self, line: &str) -> usize {
+        let (columns, width) = leading_columns(line);
+        let start = self.text.len();
+        self.text
+            .extend(std::iter::repeat_n(' ', columns.saturating_sub(self.indent + 4)));
+        self.text.push_str(&line[width..]);
+        self.text.push('\n');
+        self.placed.push(start..self.text.len());
+        self.placed.len() - 1
+    }
+}
+
+/// Take the innermost of the `open` bodies off as long as they are `closed`, and add
+/// the lines in them that are code to `code`.
+fn close_bodies(open: &mut Vec<ContainerBody>, closed: impl Fn(&ContainerBody) -> bool, code: &mut Vec<usize>) {
+    while let Some(body) = open.pop_if(|body| closed(body)) {
+        // The parse is worth making only for a container that holds something.
+        let is_blank = |&(_, at): &(usize, usize)| body.text[body.placed[at].clone()].trim().is_empty();
+        if body.judged.iter().all(is_blank) {
+            continue;
+        }
+        let is_code = code_in_body(&body.text, &body.placed);
+        code.extend(
+            body.judged
+                .iter()
+                .filter(|&&(_, at)| is_code[at])
+                .map(|&(line, _)| line),
+        );
+    }
+}
+
+/// How often the body of a container is read again without the samples that were found in
+/// it. The limit is for a text made to need many readings.
+const MAX_READINGS: usize = 16;
+
+/// Whether each line of `text`, the body of a container with a line at each of the
+/// `placed` ranges, is code.
+fn code_in_body(text: &str, placed: &[std::ops::Range<usize>]) -> Vec<bool> {
+    use crate::utils::pymdown_blocks::{FenceSyntax, nested_fences};
+
+    let lines = body_lines(text, placed);
+    // The title in a header can hold a backtick, and CommonMark takes that line for text.
+    let quoting: Vec<bool> = lines
+        .iter()
+        .map(|line| {
+            let header = line.trim_start_matches([' ', '\t', '>']);
+            header.starts_with("```") && header.trim_start_matches('`').contains('`')
+        })
+        .collect();
+    let any_quoting = quoting.contains(&true);
+    let mut samples = Vec::new();
+    if any_quoting {
+        samples = nested_fences(&lines, |_| false);
+        samples.retain(|&(first, _)| quoting[first]);
+    }
+    let mut is_code = vec![false; placed.len()];
+    for _ in 0..MAX_READINGS {
+        // The parser pairs the end of a sample that it doesn't see with a later fence.
+        let mut shown = text.to_owned();
+        for &(first, last) in &samples {
+            for at in &placed[first..=last] {
+                shown.replace_range(at.start..at.end - 1, &" ".repeat(at.len() - 1));
+            }
+        }
+        let parsed = parse_body(&shown);
+        let found = if any_quoting || !parsed.html_blocks.is_empty() {
+            unseen_fences(&lines, placed, &parsed, FenceSyntax::SuperFences, |index| {
+                quoting[index]
+            })
+        } else {
+            Vec::new()
+        };
+        is_code.fill(false);
+        for &block in &parsed.code_blocks {
+            is_code[lines_of(block, placed)].fill(true);
+        }
+        for &(first, last) in &found {
+            is_code[first..=last].fill(true);
+        }
+        if found == samples {
+            break;
+        }
+        samples = found;
+    }
+    is_code
+}
+
+/// The lines at the `placed` ranges of `text`, without their ends.
+fn body_lines<'a>(text: &'a str, placed: &[std::ops::Range<usize>]) -> Vec<&'a str> {
+    placed.iter().map(|at| &text[at.start..at.end - 1]).collect()
+}
+
+/// The lines that `block` is on, in a text with a line at each of the `placed` ranges. An
+/// indented block starts at its text, not where the line starts.
+fn lines_of((from, to): (usize, usize), placed: &[std::ops::Range<usize>]) -> std::ops::Range<usize> {
+    placed.partition_point(|at| at.end <= from)..placed.partition_point(|at| at.start < to)
+}
+
+/// Parse `text`, the body of a container, which has no front matter.
+fn parse_body(text: &str) -> crate::utils::code_block_utils::ParseResult {
+    use crate::utils::code_block_utils::CodeBlockUtils;
+    use crate::utils::parser_options::{MarkdownBody, rumdl_parser_options_for};
+
+    let line_starts: Vec<usize> = std::iter::once(0)
+        .chain(memchr::memchr_iter(b'\n', text.as_bytes()).map(|end| end + 1))
+        .collect();
+    let body = MarkdownBody::new(text, &line_starts, 0);
+    let options = rumdl_parser_options_for(text);
+    CodeBlockUtils::collect_code_blocks_and_spans(body, &line_starts, options, body.events(options))
+}
+
+/// The first and last line of each closed fence that the parser, which read `lines` as
+/// `parsed`, did not see: one directly below a line of HTML, or with a header that
+/// `is_text` for it. Each line stands at its range in `placed`.
+///
+/// CommonMark takes a fence below HTML for more HTML, up to a blank line. Python-Markdown
+/// looks for fences first, and in any flavor it is meant as a sample.
+fn unseen_fences(
+    lines: &[&str],
+    placed: &[std::ops::Range<usize>],
+    parsed: &crate::utils::code_block_utils::ParseResult,
+    syntax: crate::utils::pymdown_blocks::FenceSyntax,
+    is_text: impl Fn(usize) -> bool,
+) -> Vec<(usize, usize)> {
+    let holds = |blocks: &[(usize, usize)], at: &std::ops::Range<usize>| {
+        let next = blocks.partition_point(|&(_, to)| to <= at.start);
+        blocks.get(next).is_some_and(|&(from, _)| from < at.end)
+    };
+    crate::utils::pymdown_blocks::closed_fences(lines, syntax, |index| {
+        let below_html = index > 0 && holds(&parsed.html_blocks, &placed[index - 1]);
+        !(below_html || is_text(index)) || holds(&parsed.code_blocks, &placed[index])
+    })
 }
 
 /// Apply `<div markdown>`-style HTML block structure to the line info.
@@ -1346,6 +1440,260 @@ mod colon_fence_tests {
         LintContext::new(content, MarkdownFlavor::Standard, None)
     }
 
+    /// Each line says whether MkDocs shows it as "code" or as "text".
+    #[test]
+    fn test_mkdocs_containers_tell_indented_code_from_text() {
+        let pages = [
+            ("one container", "!!! note\n\n    text\n\n        code\n\n    text\n"),
+            (
+                "a list around it",
+                "- item\n\n    !!! note\n\n        text\n\n            code\n\n        text\n",
+            ),
+            (
+                "a numbered list around it",
+                "1. item\n\n    !!! note\n\n            code\n",
+            ),
+            (
+                "a list in it",
+                "!!! note\n\n    - item\n\n        text\n\n            code\n",
+            ),
+            (
+                "an admonition in a list in it",
+                "!!! note\n\n    - item\n\n        !!! tip\n\n            text\n\n                code\n\n        text\n\n            code\n",
+            ),
+            (
+                "an empty admonition in a list in it",
+                "!!! note\n\n    - item\n\n        !!! tip\n\n        text\n",
+            ),
+            (
+                "a tab in a list in it",
+                "!!! note\n\n    - item\n\n        === \"Tab\"\n\n            text\n\n        text\n",
+            ),
+            (
+                "code after an admonition in it",
+                "!!! note\n\n    !!! tip\n\n        text\n\n    text\n\n        code\n",
+            ),
+            (
+                "code before an admonition in it",
+                "!!! note\n\n        code\n    !!! tip\n\n        text\n",
+            ),
+            (
+                "a tab in a tab",
+                "=== \"A\"\n\n    === \"B\"\n\n        text\n\n            code\n\n    text\n\n        code\n\n    text\n",
+            ),
+            (
+                "a tab after a tab in a tab",
+                "=== \"A\"\n\n    === \"B\"\n\n        text\n\n    === \"C\"\n\n            code\n\n        text\n\n    text\n",
+            ),
+            (
+                "a fence that is not closed in one before it",
+                "!!! note\n\n    ```\n    fence\n\n!!! note\n\n    text\n\n        code\n",
+            ),
+            (
+                "a fence that is not closed in a tab in it",
+                "=== \"A\"\n\n    === \"B\"\n\n        ```\n        fence\n\n    text\n\n        code\n",
+            ),
+            (
+                "a fence that is not closed in a tab in an admonition",
+                "!!! note\n\n    === \"A\"\n\n        ```\n        code\n\n    text\n\n        code\n\n    !!! tip\n\n        text\n",
+            ),
+            (
+                "a fence that is not closed in an admonition in a tab",
+                "=== \"A\"\n\n    !!! note\n\n        ```\n        code\n\n    text\n\n        code\n\n    === \"B\"\n\n        text\n",
+            ),
+            (
+                "a fence, and a line that only looks like one",
+                "!!! note\n\n    ```\n    code\n\n    code\n    ```\n    text\n\n    ```sample``` is inline\n\n    text\n",
+            ),
+            (
+                "a fence in a list in it",
+                "!!! note\n\n    - ```\n      code\n      ```\n\n    text\n",
+            ),
+            (
+                "a header shown in a fence in it",
+                "=== \"A\"\n\n    ```\n    !!! note\n        code\n    === \"B\"\n        code\n    code\n    ```\n\n    text\n",
+            ),
+            (
+                "two containers that end together",
+                "!!! note\n\n    === \"A\"\n\n        text\n\ntext\n\n    code\n",
+            ),
+            (
+                "text that is indented too little for it",
+                "!!! note\n\n    text\n\n   text\n\n    code\n",
+            ),
+            (
+                "an admonition after one that is deeper in it",
+                "!!! note\n\n    - item\n\n        !!! tip\n\n            text\n\n    !!! tip\n\n        text\n\n      text\n\n        code\n",
+            ),
+            (
+                "tabs without quotes at the margin",
+                "=== A\n\n    text\n\n        code\n\n    === B\n\n        code\n",
+            ),
+            (
+                "a tab in the header of one",
+                "===+\t\"A\"\t\n\n    text\n\n    ===\t\"B\"\n\n        text\n\n            code\n",
+            ),
+            (
+                "a list before an admonition in it",
+                "!!! note\n\n    - item\n\n    !!! tip\n\n        text\n\n      text\n\n        code\n",
+            ),
+            (
+                "a list with an admonition in it, and text after the list",
+                "!!! note\n\n    1. item\n\n        !!! tip\n\n            text\n\n    text\n\n        code\n",
+            ),
+            (
+                "a list before a tab in it",
+                "!!! note\n\n    1. item\n\n    === \"A\"\n\n        text\n\n     text\n\n        code\n",
+            ),
+            (
+                "tabs with modifiers",
+                "===! \"A\"\n\n    text\n\n    ===+ \"B\"\n\n        text\n\n            code\n\n===+! \"C\"\n\n    text\n",
+            ),
+            (
+                "a tab shown in a fence",
+                "```markdown\n=== \"A\"\n    code\n```\n\ntext\n\n    code\n",
+            ),
+            (
+                "a tab in a tab shown in a fence",
+                "```markdown\n=== \"A\"\n    === \"B\"\n        code\n    code\n```\n\ntext\n",
+            ),
+            (
+                "a tab shown in indented code",
+                "text\n\n    === \"A\"\n\n        code\n\ntext\n",
+            ),
+            (
+                "a tab indented with a space and a tab",
+                "=== \"A\"\n\n \t=== \"B\"\n\n        text\n\n             code\n\n \ttext\n",
+            ),
+            (
+                "tabs for the indent",
+                "!!! note\n\n\ttext\n\n\t\tcode\n\n\t!!! tip\n\n\t\ttext\n\n\t\t\tcode\n\n\ttext\n",
+            ),
+            (
+                "an admonition in a definition",
+                "Term\n\n:   Text\n\n    !!! note\n\n        text\n\n            code\n\n    text\n\n        code\n",
+            ),
+            (
+                "an admonition right below the text of a definition",
+                "Term\n:   Text\n    !!! note\n\n        text\n\n            code\n",
+            ),
+            (
+                "admonitions right below text in a definition",
+                "Term\n:   Text\n    !!! note\n        text\n    !!! note\n        text\n\n        text\n\n            code\n",
+            ),
+            (
+                "an admonition right below the text of a definition in an admonition",
+                "!!! note\n\n    Term\n    :   Text\n        !!! tip\n            Text\n\n            code\n",
+            ),
+            (
+                "a tab in a definition",
+                "Term\n:   Text\n\n    === \"A\"\n\n        text\n\n            code\n\n    === \"B\"\n\n        text\n",
+            ),
+            (
+                "an admonition in the second definition of a term",
+                "Term\n:   Text\n\n:   Text\n\n    ??? note\n\n        text\n",
+            ),
+            (
+                "a definition in an admonition",
+                "!!! note\n\n    Term\n\n    :   Text\n\n        !!! tip\n\n            text\n\n                code\n\n        text\n",
+            ),
+            (
+                "a list in a definition",
+                "Term\n:   Text\n\n    - item\n\n        !!! note\n\n            text\n\n                code\n",
+            ),
+            (
+                "a definition in a list",
+                "- item\n\n    Term\n\n    :   Text\n\n        !!! note\n\n            code\n",
+            ),
+            (
+                "a definition below a heading",
+                "# Title\n\n:   Text\n\n    === \"A\"\n\n        text\n",
+            ),
+            (
+                "a definition below a comment",
+                "Text\n\n<!-- comment -->\n\n:   Text\n\n    === \"A\"\n\n        text\n",
+            ),
+            (
+                "a definition below a rule",
+                "Text\n\n---\n\n:   Text\n\n    !!! note\n\n        text\n",
+            ),
+            (
+                "an admonition shown below a list and a rule",
+                "- item\n***\n\n    !!! note\n\n        code\n",
+            ),
+            (
+                "a definition without a term",
+                ":   Text\n\n    !!! note\n\n        code\n",
+            ),
+            (
+                "an admonition shown in a definition",
+                "Term\n:   Text\n\n        !!! note\n\n            code\n",
+            ),
+            (
+                "a rule of plus signs on top",
+                "=== \"A\"\n    +++\n\n    ~~~\n    +++\n    code\n    ~~~\n\n    text\n",
+            ),
+            (
+                "a fence below HTML",
+                "!!! note\n\n    <hr>\n    ~~~\n    code\n\n    code\n    ~~~\n\n    text\n",
+            ),
+            (
+                "a fence in HTML",
+                "=== \"A\"\n\n    <div>\n    ```html\n    code\n    ```\n    </div>\n\n    text\n\n        code\n",
+            ),
+            (
+                "a fence below HTML in a list in it",
+                "!!! note\n\n    - item\n\n        <br>\n        ~~~\n        code\n        ~~~\n\n        text\n",
+            ),
+            (
+                "a fence below HTML in a fence",
+                "!!! note\n\n    <hr>\n    ~~~\n    code\n\n    <pre>\n    ~~~\n\n    text\n",
+            ),
+            (
+                "two fences below HTML",
+                "!!! note\n\n    <hr>\n    ~~~\n    code\n    ~~~\n    <hr>\n    ```\n    code\n    ```\n\n    text\n",
+            ),
+            (
+                "a fence with a backtick in its title",
+                "!!! note\n\n    ```sh title=\"With `curl`\"\n    code\n\n    code\n    ```\n\n    text\n\n    ```sh\n    code\n    ```\n    text\n",
+            ),
+            (
+                "a fence with a backtick in its title, in a list in it",
+                "!!! note\n\n    - item\n\n        ```sh title=\"With `curl`\"\n        code\n        ```\n\n        text\n",
+            ),
+            (
+                "a header with a backtick in it that a fence shows",
+                "!!! note\n\n    ~~~\n    ```sh title=\"With `curl`\"\n    ~~~\n\n    text\n",
+            ),
+            (
+                "a definition in a list in it",
+                "!!! note\n\n    - item\n\n        Term\n        :   Text\n\n            text\n\n            === \"A\"\n\n                text\n\n                    code\n\n            === \"B\"\n\n                text\n",
+            ),
+            (
+                "a fence below HTML that is not closed",
+                "!!! note\n\n    <hr>\n    ~~~\n\n    text\n\n    <hr>\n\n    text\n",
+            ),
+        ];
+        let titled = "    ```sh title=\"With `curl`\"\n    code\n    ```\n\n    text\n\n".repeat(40);
+        let many_titled = format!("!!! note\n\n{titled}");
+        for (name, page) in pages
+            .into_iter()
+            .chain([("many fences with a title", many_titled.as_str())])
+        {
+            let ctx = LintContext::new(page, MarkdownFlavor::MkDocs, None);
+            for (number, (line, info)) in page.lines().zip(&ctx.lines).enumerate() {
+                if matches!(line.trim(), "code" | "text") {
+                    assert_eq!(
+                        info.in_code_block,
+                        line.trim() == "code",
+                        "{name}, line {}:\n{page}",
+                        number + 1
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn test_colon_fence_basic_marks_content_as_code_block() {
         let content = "::: mermaid\nflowchart LR\n    A --> B\n:::\n";
@@ -1557,11 +1905,11 @@ impl super::LintContext<'_> {
                 continue;
             }
             let name = myst_colon_directive_opener(text).map(|(_, name)| name);
-            let has_content = name.is_some_and(|name| name != "csv-table" && is_myst_content_directive(name));
+            let has_content = name.is_some_and(holds_markdown);
             if has_content {
                 // YAML and indented option values can contain examples.
                 // Never scan the same option region again for nested fences.
-                options_end = myst_body_start(self.content, info.byte_offset, self.content.len());
+                options_end = info.byte_offset + myst_options_end(&self.content[info.byte_offset..]);
             }
             stack.push(Fence {
                 line: index,
@@ -1598,19 +1946,21 @@ pub(super) fn detect_myst_colon_directives(
     // option lines are structural metadata, not prose, so they are flagged
     // `in_code_block` to keep reflow (MD013) from joining them.
     let mut in_option_region = false;
+    // Where the options of the innermost directive end. A value in them can show an
+    // opener, but a closer ends the directive there too.
+    let mut options_end = 0;
 
-    let container_end = lines
-        .last()
-        .map_or(0, |line| (line.byte_offset + line.byte_len + 1).min(content.len()));
     for line in lines.iter_mut() {
         if line.in_front_matter || line.in_html_comment || line.in_code_block {
             continue;
         }
 
         let line_content = line.content(content);
+        let in_options = line.byte_offset < options_end;
 
-        if let Some((colon_count, name)) = myst_colon_directive_opener(line_content) {
+        if let Some((colon_count, name)) = myst_colon_directive_opener(line_content).filter(|_| !in_options) {
             stack.push((colon_count, line.byte_offset, name));
+            options_end = line.byte_offset + myst_options_end(&content[line.byte_offset..]);
             line.in_myst_directive = true;
             line.is_container_marker = true;
             in_option_region = true;
@@ -1619,11 +1969,10 @@ pub(super) fn detect_myst_colon_directives(
             // Closers match the innermost directive with <= colon count
             let spaces = count_leading_spaces(line_content);
             let rest = if spaces <= 3 { &line_content[spaces..] } else { "" };
-            let colon_count = rest.bytes().take_while(|&b| b == b':').count();
-            let is_bare_colons = colon_count >= 3 && rest[colon_count..].trim().is_empty();
 
-            if is_bare_colons {
+            if let Some(colon_count) = bare_colons(rest) {
                 in_option_region = false;
+                options_end = 0;
                 // Find the innermost directive this closer matches
                 // A closer with N colons closes the innermost directive with <= N colons
                 if let Some(pos) = stack.iter().rposition(|&(c, _, _)| c <= colon_count) {
@@ -1657,14 +2006,20 @@ pub(super) fn detect_myst_colon_directives(
         }
     }
 
-    // An unclosed directive ends with its enclosing body.
+    // An unclosed directive ends with the document.
     for (_, start, name) in stack {
-        target_exclusions.push(directive_target_exclusion(content, start, container_end, name));
-        ranges.push((start, container_end));
+        target_exclusions.push(directive_target_exclusion(content, start, content.len(), name));
+        ranges.push((start, content.len()));
     }
 
     ranges.sort_by_key(|&(s, _)| s);
     ranges
+}
+
+/// The number of colons in `text`, the rest of a line, when it can close a directive.
+fn bare_colons(text: &str) -> Option<usize> {
+    let count = text.bytes().take_while(|&byte| byte == b':').count();
+    (count >= 3 && text[count..].trim().is_empty()).then_some(count)
 }
 
 /// Detect MyST `%` comments and mark their lines.
@@ -1711,16 +2066,22 @@ fn myst_option_field(text: &str) -> bool {
 /// The opaque prefix of a directive, including its initial options. For a
 /// literal or unknown directive the whole body is opaque.
 fn directive_target_exclusion(source: &str, start: usize, end: usize, name: &str) -> (usize, usize) {
-    if !is_myst_content_directive(name) || name == "csv-table" {
+    if !holds_markdown(name) {
         return (start, end);
     }
-    (start, myst_body_start(source, start, end))
+    (start, start + myst_options_end(&source[start..end]))
 }
 
-fn myst_body_start(source: &str, start: usize, end: usize) -> usize {
-    let mut lines = source[start..end].split_inclusive('\n');
-    let mut offset = start + lines.next().map_or(0, str::len);
-    let mut lines = lines.peekable();
+/// Where the options of `directive`, a text that begins with its opener, end.
+fn myst_options_end(directive: &str) -> usize {
+    let opener = directive.find('\n').map_or(directive.len(), |newline| newline + 1);
+    opener + myst_options_len(&directive[opener..])
+}
+
+/// How much of `body`, the lines below the opener of a directive, its options take up.
+fn myst_options_len(body: &str) -> usize {
+    let mut offset = 0;
+    let mut lines = body.split_inclusive('\n').peekable();
     if lines.peek().is_some_and(|line| line.trim() == "---") {
         offset += lines.next().unwrap().len();
         for line in lines {
@@ -1730,17 +2091,10 @@ fn myst_body_start(source: &str, start: usize, end: usize) -> usize {
             }
         }
     } else {
-        let mut option_indent = None;
-        for line in lines {
-            let text = line.trim_start();
-            let indent = line.len() - text.len();
-            if myst_option_field(text) {
-                option_indent = Some(indent);
-            } else if !option_indent.is_some_and(|col| !text.is_empty() && indent > col) {
-                break;
-            }
-            offset += line.len();
-        }
+        offset += lines
+            .take_while(|line| myst_option_field(line.trim_start()))
+            .map(str::len)
+            .sum::<usize>();
     }
     offset
 }
@@ -1867,10 +2221,72 @@ fn is_myst_content_directive(name: &str) -> bool {
     MYST_CONTENT_DIRECTIVES.contains(&name)
 }
 
+/// Whether the body of a directive is Markdown as a whole. CSV cells are data even when
+/// the directive accepts a Markdown caption.
+fn holds_markdown(name: &str) -> bool {
+    is_myst_content_directive(name) && name != "csv-table"
+}
+
+/// Directives with code or data in the body, or the source of a chart.
+const MYST_LITERAL_DIRECTIVES: &[&str] = &[
+    "actdiag",
+    "altair-plot",
+    "anywidget",
+    "autosummary",
+    "bibliography",
+    "blockdiag",
+    "bokeh-plot",
+    "code",
+    "code-block",
+    "code-cell",
+    "csv-table",
+    "digraph",
+    "doctest",
+    "eval-rst",
+    "graph",
+    "graphviz",
+    "index",
+    "inheritance-diagram",
+    "ipython",
+    "jupyter-execute",
+    "literalinclude",
+    "math",
+    "mermaid",
+    "meta",
+    "myst",
+    "nwdiag",
+    "parsed-literal",
+    "plantuml",
+    "plot",
+    "productionlist",
+    "prompt",
+    "raw",
+    "raw-cell",
+    "seqdiag",
+    "sourcecode",
+    "testcleanup",
+    "testcode",
+    "testoutput",
+    "testsetup",
+    "tikz",
+    "toctree",
+    "uml",
+];
+
+/// Whether the body of a directive is known to be a sample or data. An extension can add
+/// a directive with any name, and most of these hold Markdown. A name can go on with the
+/// format of the body, as `raw:latex` does.
+fn holds_sample(name: &str) -> bool {
+    MYST_LITERAL_DIRECTIVES.contains(&name.split(':').next().unwrap_or(name))
+}
+
 /// Detect MyST backtick directives (` ```{name} `) and clear `in_code_block` for
 /// content-bearing directives so their body is linted as markdown.
 ///
 /// Code-bearing directives ({code-cell}, {code-block}, {raw}, etc.) keep `in_code_block = true`.
+///
+/// Returns each body that is markdown, without the code in it. Adds the lines of code in
+/// them on which a footnote definition starts.
 pub(super) fn detect_myst_backtick_directives(
     content: &str,
     lines: &mut [LineInfo],
@@ -1878,9 +2294,11 @@ pub(super) fn detect_myst_backtick_directives(
     code_block_details: &[crate::utils::code_block_utils::CodeBlockDetail],
     line_offsets: &[usize],
     target_exclusions: &mut ByteRanges,
-) {
+    footnote_definition_starts: &mut Vec<usize>,
+) -> Vec<ContainerText> {
+    let mut bodies = Vec::new();
     if !flavor.supports_myst_directives() {
-        return;
+        return bodies;
     }
 
     for block in code_block_details {
@@ -1914,33 +2332,25 @@ pub(super) fn detect_myst_backtick_directives(
 
         // For content-bearing directives, clear in_code_block for body lines.
         if is_myst_content_directive(name) {
-            let body_start = myst_body_start(content, block.start, block.end);
-            // CSV cells are data even when the directive accepts a Markdown caption.
-            if name == "csv-table" {
+            if !holds_markdown(name) {
                 target_exclusions.push((block.start, block.end));
             }
-            let mut fence_tracker = FencedCodeTracker::new();
             let body_end = end_line_idx.saturating_sub(usize::from(block.closed)).min(lines.len());
             let start = (start_line_idx + 1).min(body_end);
             // The closer and options retain the fenced block's code protection.
             for line in &mut lines[start..end_line_idx] {
                 line.in_myst_directive = true;
             }
-            let body = &mut lines[start..body_end];
-            for line in body.iter_mut() {
-                if line.byte_offset < body_start {
-                    continue;
-                }
-                let trimmed = line.content(content).trim();
-                // Track nested fenced code blocks within the directive body
-                let in_nested_fence = fence_tracker.process_line(trimmed);
-                if !in_nested_fence {
-                    line.in_code_block = false;
-                }
+            let (mut text, placed) = directive_text(content, &lines[start..body_end], block);
+            let options_end = myst_options_len(&text.text);
+            let options = placed.partition_point(|at| at.start < options_end);
+            for at in &placed[..options] {
+                text.blank(at);
             }
-            // Classify nested literal regions only within this fenced body.
-            // Its fence owns the outer spacing checked by MD031.
-            detect_myst_colon_directives(content, body, flavor, target_exclusions);
+            let body = &mut lines[start + options..body_end];
+            let footnotes = read_directive_body(&mut text, &placed[options..], body);
+            footnote_definition_starts.extend(footnotes.iter().map(|index| start + options + index));
+            bodies.push(text);
         } else {
             // Code-bearing directive (e.g. `{eval-rst}`, `{code-block}`): the body is
             // opaque code, so keep `in_code_block` set on the body lines. Mark every
@@ -1954,6 +2364,300 @@ pub(super) fn detect_myst_backtick_directives(
             }
         }
     }
+    bodies
+}
+
+/// The directives with colons in the body of a fenced directive.
+#[derive(Default, PartialEq)]
+struct NestedDirectives {
+    /// The lines of the options, and of the samples.
+    literal: Vec<usize>,
+    /// The lines that open or close a directive, and the column where each stands in the
+    /// text around the directive.
+    markers: Vec<(usize, usize)>,
+    /// How many columns of its indentation each line has from the directives around it.
+    margins: Vec<usize>,
+}
+
+/// Read the directives in `text`, the body of a fenced one with a line at each of the
+/// `placed` ranges. A line that `is_hidden` opens and closes nothing, where the second
+/// argument says that it would open a directive. The text of the list items around a line
+/// starts at its `item_column`.
+///
+/// A directive in a sample is part of the sample. The body of any other one is dedented by
+/// as much as its opener is indented.
+fn nested_directives(
+    text: &str,
+    placed: &[std::ops::Range<usize>],
+    is_hidden: impl Fn(usize, bool) -> bool,
+    item_column: impl Fn(usize) -> usize,
+) -> NestedDirectives {
+    struct Open {
+        colons: usize,
+        column: usize,
+        /// Where the text of the list items around the directive starts.
+        start: usize,
+        /// The largest `start` from the first open directive to this one.
+        largest_start: usize,
+        is_sample: bool,
+    }
+    /// The indentation of the directive at this place in the stack, behind the column where
+    /// the text of the list items around it starts.
+    struct Margin {
+        directive: usize,
+        start: usize,
+        columns: usize,
+    }
+
+    let mut found = NestedDirectives::default();
+    let mut stack: Vec<Open> = Vec::new();
+    // Only for the directives with an indentation.
+    let mut margins: Vec<Margin> = Vec::new();
+    let mut options_end = 0;
+    for (index, at) in placed.iter().enumerate() {
+        let line = &text[at.start..at.end - 1];
+        let spaces = count_leading_spaces(line);
+        let rest = &line[spaces..];
+        let dedented = |margins: &[Margin]| {
+            margins.iter().fold(spaces, |column, margin| {
+                column - margin.columns.min(column.saturating_sub(margin.start))
+            })
+        };
+        let column = dedented(&margins);
+        let closing = bare_colons(rest);
+        // Text to the left of a list item ends it, with the directives that are open in it.
+        if closing.is_none() && !rest.is_empty() {
+            let kept = stack.partition_point(|open| open.largest_start <= column);
+            if kept < stack.len() {
+                stack.truncate(kept);
+                margins.truncate(margins.partition_point(|margin| margin.directive < kept));
+                options_end = 0;
+            }
+        }
+        let is_literal = index < options_end || stack.last().is_some_and(|open| open.is_sample);
+
+        let opener = (!is_literal)
+            .then(|| myst_colon_directive_opener(rest))
+            .flatten()
+            .filter(|_| !is_hidden(index, true))
+            .map(|(colons, name)| {
+                let start = if column > 0 { item_column(index).min(column) } else { 0 };
+                (colons, name, start)
+            });
+        if let Some((colons, name, start)) = opener
+            && column <= start + 3
+        {
+            if column > start {
+                margins.push(Margin {
+                    directive: stack.len(),
+                    start,
+                    columns: column - start,
+                });
+            }
+            stack.push(Open {
+                colons,
+                column,
+                start,
+                largest_start: stack.last().map_or(start, |open| open.largest_start.max(start)),
+                is_sample: holds_sample(name),
+            });
+            let options = at.end + myst_options_len(&text[at.end..]);
+            options_end = placed.partition_point(|at| at.start < options);
+            found.markers.push((index, column));
+            found.margins.push(0);
+            continue;
+        }
+
+        if let Some(colons) = closing
+            && let Some(closed) = stack.iter().rposition(|open| open.colons <= colons)
+        {
+            let around = margins.partition_point(|margin| margin.directive < closed);
+            let column = dedented(&margins[..around]);
+            if column <= stack[closed].start + 3 && !is_hidden(index, false) {
+                // This line is not part of a list in the directive.
+                found.markers.push((index, column.min(stack[closed].column)));
+                found.margins.push(0);
+                stack.truncate(closed);
+                margins.truncate(around);
+                options_end = 0;
+                continue;
+            }
+        }
+
+        if is_literal {
+            found.literal.push(index);
+        }
+        found.margins.push(spaces - column);
+    }
+    found
+}
+
+/// Mark the code in `lines`, the body of a fenced directive, each of which stands in
+/// `text` where `placed` says. Leaves nothing in `text` of the samples in nested
+/// directives, nor of the options of the other ones, and takes the indentation of these
+/// off their bodies. The lines that open and close them turn into headings, or into blank
+/// ones below HTML, which end what stands above them as such a line does.
+///
+/// Returns the lines of code on which a footnote definition starts.
+fn read_directive_body(
+    text: &mut ContainerText,
+    placed: &[std::ops::Range<usize>],
+    lines: &mut [LineInfo],
+) -> Vec<usize> {
+    use super::document_parser::blocks::BlockFacts;
+    use crate::utils::code_block_utils::{footnote_label_end, strip_enclosure};
+    use crate::utils::parser_options::MarkdownBody;
+    use crate::utils::pymdown_blocks::FenceSyntax;
+    use crate::utils::skip_context::{is_in_html_comment_ranges, scan_html_comments};
+
+    // A sample can hold what opens a block over the text behind it, and a block can hide
+    // what looks like a directive. So the text is read again without the samples until
+    // that finds the same ones.
+    let whole = text.clone();
+    let source = body_lines(&whole.text, placed);
+    let mut known = NestedDirectives::default();
+    // The lines that close a directive below HTML, where a heading is more HTML.
+    let mut ends_html = vec![false; placed.len()];
+    let mut footnotes = Vec::new();
+    for _ in 0..MAX_READINGS {
+        let parsed = parse_body(&text.text);
+        for line in lines.iter_mut() {
+            line.in_code_block = false;
+            line.is_container_marker = false;
+        }
+        footnotes.clear();
+        for &(from, to) in &parsed.code_blocks {
+            let block = lines_of((from, to), placed);
+            // Only a label that opens a footnote can stand before a block.
+            let before = &text.text[placed[block.start].start..from];
+            if before
+                .find("[^")
+                .is_some_and(|label| footnote_label_end(&before[label..]).is_some())
+            {
+                footnotes.push(block.start);
+            }
+            for line in &mut lines[block] {
+                line.in_code_block = true;
+            }
+        }
+        let fences = if parsed.html_blocks.is_empty() {
+            Vec::new()
+        } else {
+            unseen_fences(&source, placed, &parsed, FenceSyntax::CommonMark, |_| false)
+        };
+        for &(first, last) in &fences {
+            for line in &mut lines[first..=last] {
+                line.in_code_block = true;
+            }
+        }
+        let comments = scan_html_comments(&text.text, &parsed.code_spans, &parsed.code_blocks, 0).ranges;
+
+        // Classify nested literal regions only within this fenced body.
+        // Its fence owns the outer spacing checked by MD031.
+        let in_html = |index: usize| {
+            let start = placed[index].start;
+            let next = parsed.html_blocks.partition_point(|&(from, _)| from <= start);
+            next > 0 && start < parsed.html_blocks[next - 1].1
+        };
+        let is_hidden = |index: usize, opens: bool| {
+            // No directive opens in HTML, but one around it can close there.
+            lines[index].in_code_block
+                || (opens && in_html(index))
+                || is_in_html_comment_ranges(&comments, placed[index].start)
+        };
+        let blocks = std::cell::OnceCell::new();
+        let item_column = |index: usize| {
+            let blocks = blocks.get_or_init(|| BlockFacts::parse(MarkdownBody::new(&text.text, &[0], 0)));
+            let line = &text.text[placed[index].clone()];
+            let enclosing = blocks.enclosing(&text.text, placed[index].start, line);
+            strip_enclosure(line, &enclosing).map_or(0, |at| at.col)
+        };
+        let mut read = nested_directives(&whole.text, placed, is_hidden, item_column);
+        read.literal
+            .extend(fences.iter().flat_map(|&(first, last)| first..=last));
+        read.literal.sort_unstable();
+        read.literal.dedup();
+        for &index in &read.literal {
+            lines[index].in_code_block = true;
+        }
+        for &(index, _) in &read.markers {
+            lines[index].is_container_marker = true;
+        }
+        let mut is_settled = read == known;
+        for marker in &read.markers {
+            let index = marker.0;
+            // Only a blank line ends HTML at the column of the heading.
+            if !ends_html[index] && in_html(index) && known.markers.binary_search(marker).is_ok() {
+                ends_html[index] = true;
+                is_settled = false;
+            }
+        }
+        if is_settled {
+            break;
+        }
+        text.clone_from(&whole);
+        text.dedent(placed, &read.margins);
+        for &index in &read.literal {
+            text.blank(&placed[index]);
+        }
+        for &(index, column) in &read.markers {
+            if ends_html[index] {
+                text.blank(&placed[index]);
+            } else {
+                text.colons_to_heading(&placed[index], column);
+            }
+        }
+        known = read;
+    }
+    footnotes
+}
+
+/// The `lines` of the body of the fenced directive `block`, without the prefix that the
+/// fence and the containers around it give them, and where each stands in that text.
+fn directive_text(
+    content: &str,
+    lines: &[LineInfo],
+    block: &crate::utils::code_block_utils::CodeBlockDetail,
+) -> (ContainerText, Vec<std::ops::Range<usize>>) {
+    use crate::utils::code_block_utils::{Enclosure, strip_enclosure, visual_column};
+
+    let line_start = content[..block.start].rfind(['\n', '\r']).map_or(0, |end| end + 1);
+    let prefix = &content[line_start..block.start];
+    let opaque = |enclosure: &Enclosure| matches!(enclosure, Enclosure::Opaque { .. });
+    let (enclosing, fence_indent) = if let Some(depth) = block.enclosing.iter().position(opaque) {
+        // How far a line has to be indented in this container is unknown, but no line of
+        // the body stands left of that, and the text that opens it is not wider.
+        let around = &block.enclosing[..depth];
+        let (around, opener) = strip_enclosure(prefix, around).map_or((&[][..], 0), |at| (around, at.col));
+        let columns = lines.iter().filter_map(|line| {
+            let line = line.content(content);
+            let (columns, text) = strip_enclosure(line, around).unwrap_or_default().indent(line);
+            text.map(|_| columns)
+        });
+        let width = visual_column(content, block.start) - opener;
+        (around, columns.min().unwrap_or(0).min(width))
+    } else {
+        let indent = strip_enclosure(prefix, &block.enclosing).map_or(0, |at| at.indent(prefix).0);
+        (&block.enclosing[..], indent)
+    };
+    let mut text = ContainerText::default();
+    let placed = lines
+        .iter()
+        .map(|line| {
+            let line_content = line.content(content);
+            let mut at = strip_enclosure(line_content, enclosing).unwrap_or_default();
+            at.take_whitespace(line_content, fence_indent);
+            let (columns, start) = at.indent(line_content);
+            let (columns, start) = start.map_or((0, line_content.len()), |start| (columns, start));
+            text.push(
+                &indented_line(line_content, start, columns),
+                line.byte_offset,
+                start,
+                columns,
+            )
+        })
+        .collect();
+    (text, placed)
 }
 
 /// Detect MyST role syntax (`{rolename}`content``) and return byte ranges.
@@ -2191,14 +2895,18 @@ mod myst_tests {
                 let input = format!("{fence}{{{name}}}\n(literal)=\n{fence}\n");
                 assert!(!target_flags(&input).contains(&true), "{input}");
             }
-            for metadata in ["---\ncaption: |\n  (metadata)=\n---", ":caption: value\n  (metadata)="] {
+            // Only a `---` block holds indented lines. An option is one line.
+            for (metadata, targets) in [
+                ("---\ncaption: |\n  (metadata)=\n---", &["(body)="][..]),
+                (":caption: value\n  (below)=", &["  (below)=", "(body)="]),
+            ] {
                 let input = format!("{fence}{{note}}\n{metadata}\n(body)=\n{fence}\n");
                 let flagged: Vec<_> = input
                     .lines()
                     .zip(target_flags(&input))
                     .filter_map(|(line, target)| target.then_some(line))
                     .collect();
-                assert_eq!(flagged, ["(body)="], "{input}");
+                assert_eq!(flagged, targets, "{input}");
             }
             let input = format!("{fence}{{note}}\n~~~\n(example)=\n~~~\n(body)=\n{fence}\n");
             let flags = target_flags(&input);
@@ -2207,6 +2915,9 @@ mod myst_tests {
         let mixed = "````{note}\n:::{raw}\n(literal)=\n:::\n(body)=\n````\n";
         let flags = target_flags(mixed);
         assert!(!flags[2] && flags[4], "{mixed}");
+        let in_sample = "````{note}\n::::{raw}\n:::{tip}\n(literal)=\n:::\n(literal)=\n::::\n(body)=\n````\n";
+        let flags = target_flags(in_sample);
+        assert!(!flags[3] && !flags[5] && flags[7], "{in_sample}");
         let inverted = ":::{note}\n::::{raw}\n(literal)=\n:::\n(outside)=\n";
         let flags = target_flags(inverted);
         assert!(!flags[2] && flags[4], "{inverted}");

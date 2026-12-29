@@ -315,7 +315,8 @@ pub fn build_file_index_only_with_config(
     source_file: Option<std::path::PathBuf>,
     config: &crate::config::Config,
 ) -> crate::workspace_index::FileIndex {
-    let conflicted = crate::merge_conflict::detect_configured(content, config, source_file.as_deref()).is_some();
+    let conflicted =
+        crate::merge_conflict::detect_configured_in(content, config, source_file.as_deref(), Some(flavor)).is_some();
     build_index(content, rules, flavor, source_file, conflicted)
 }
 
@@ -330,8 +331,9 @@ pub fn build_file_index_only_for_selection(
     source_file: Option<std::path::PathBuf>,
     config: &crate::config::Config,
 ) -> crate::workspace_index::FileIndex {
-    let conflicted =
-        crate::merge_conflict::detect_for_rules(content, selection, config, source_file.as_deref()).is_some();
+    let conflicted = crate::merge_conflict::ConflictScan::new(content)
+        .detect_for_rules_in(selection, config, source_file.as_deref(), Some(flavor))
+        .is_some();
     build_index(content, selection, flavor, source_file, conflicted)
 }
 
@@ -366,13 +368,10 @@ fn build_index(
         crate::lint_context::LintContext::new(content, flavor, source_file)
     );
 
-    // Export inline disable data to the FileIndex so cross-file checks honor
-    // `<!-- rumdl-disable -->` blocks on the lint-cache fast path, exactly as
+    // Record the inline comments in the FileIndex so cross-file checks honor
+    // them on the lint-cache fast path, exactly as
     // lint_and_index does on the normal path.
-    let (file_disabled, persistent_transitions, line_disabled) = lint_ctx.inline_config().export_for_file_index();
-    file_index.file_disabled_rules = file_disabled;
-    file_index.persistent_transitions = persistent_transitions;
-    file_index.line_disabled_rules = line_disabled;
+    file_index.record_inline_config(lint_ctx.inline_config());
 
     // Only call contribute_to_index for cross-file rules (no rule checking!)
     time_section!("index: contribute cross-file data", {
@@ -601,10 +600,12 @@ pub fn lint_and_index_with_paths(
         paths,
         config,
         None,
+        None,
     );
     (result.warnings, result.file_index)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn analyze_scanned_document(
     scan: &crate::merge_conflict::ConflictScan<'_>,
     rules: &[Box<dyn Rule>],
@@ -613,6 +614,7 @@ pub(crate) fn analyze_scanned_document(
     paths: DocumentPaths<'_>,
     config: Option<&crate::config::Config>,
     prepare_fixes: Option<usize>,
+    inline: Option<crate::lint_context::InlineDocument<'_>>,
 ) -> (
     document_run::DocumentFormatResult,
     Option<crate::workspace_index::FileIndex>,
@@ -625,8 +627,15 @@ pub(crate) fn analyze_scanned_document(
     let file_index = crate::workspace_index::FileIndex::for_content(content_hash, flavor);
 
     let conflict = config.map_or_else(
-        || scan.detect_for_rules(rules, &crate::config::Config::default(), paths.config_path),
-        |config| scan.detect_for_rules(rules, config, paths.config_path),
+        || {
+            scan.detect_for_rules_in(
+                rules,
+                &crate::config::Config::default(),
+                paths.config_path,
+                Some(flavor),
+            )
+        },
+        |config| scan.detect_for_rules_in(rules, config, paths.config_path, Some(flavor)),
     );
     if let Some(conflict) = conflict {
         return (
@@ -652,7 +661,13 @@ pub(crate) fn analyze_scanned_document(
     // Parse LintContext once (includes inline config parsing)
     let lint_ctx = time_function!(
         "lint: parse lint context",
-        crate::lint_context::LintContext::new(content, flavor, paths.source_file.map(std::path::Path::to_path_buf))
+        inline
+            .and_then(|doc| doc.into_context(content, flavor, paths.source_file))
+            .unwrap_or_else(|| crate::lint_context::LintContext::new(
+                content,
+                flavor,
+                paths.source_file.map(std::path::Path::to_path_buf)
+            ))
             .with_merge_conflicts(scan.markers())
     );
     let lint_ctx = match paths.link_target_policy {
@@ -786,10 +801,7 @@ fn check_document_context(
     let inline_config = lint_ctx.inline_config();
 
     // Export inline config data to FileIndex for cross-file rule filtering
-    let (file_disabled, persistent_transitions, line_disabled) = inline_config.export_for_file_index();
-    file_index.file_disabled_rules = file_disabled;
-    file_index.persistent_transitions = persistent_transitions;
-    file_index.line_disabled_rules = line_disabled;
+    file_index.record_inline_config(inline_config);
 
     // Analyze content characteristics for rule filtering
     let characteristics = time_function!(
@@ -904,7 +916,7 @@ fn check_document_context(
                         Some(&mut suppressed)
                     };
                     let filtered_warnings =
-                        retain_reportable_warnings(lint_ctx, config, rule.name(), rule_warnings, record);
+                        retain_reportable_warnings(lint_ctx, effective_config, rule.name(), rule_warnings, record);
                     warnings.extend(filtered_warnings);
                 }
                 Err(e) => {
@@ -948,9 +960,10 @@ fn check_document_context(
             paths.embedded_depth,
         );
         let record = (!suppression_observers.is_empty()).then_some(&mut suppressed);
+        // Each finding has the severity that applies in its own block already.
         warnings.extend(retain_reportable_warnings(
             lint_ctx,
-            Some(config),
+            None,
             "embedded-markdown",
             embedded,
             record,
@@ -980,7 +993,7 @@ fn check_document_context(
             match rule.check_suppressions(lint_ctx, &report) {
                 Ok(rule_warnings) => {
                     let filtered_warnings =
-                        retain_reportable_warnings(lint_ctx, config, rule.name(), rule_warnings, None);
+                        retain_reportable_warnings(lint_ctx, effective_config, rule.name(), rule_warnings, None);
                     warnings.extend(filtered_warnings);
                 }
                 Err(e) => {
@@ -1071,17 +1084,17 @@ pub fn run_cross_file_checks(
             rule.cross_file_check(file_path, file_index, workspace_index)
         ) {
             Ok(rule_warnings) => {
+                // The document's own severity replaces that of the config.
+                let severity = config.and_then(|cfg| {
+                    let inline = file_index.inline_severities.get(rule.name()).copied();
+                    inline.or_else(|| cfg.get_rule_severity(rule.name()))
+                });
                 // Filter cross-file warnings based on inline config stored in file_index
                 let filtered: Vec<_> = rule_warnings
                     .into_iter()
                     .filter(|w| !file_index.is_rule_disabled_at_line(rule.name(), w.line))
                     .map(|mut warning| {
-                        // Apply severity override from config if present
-                        if let Some(cfg) = config
-                            && let Some(override_severity) = cfg.get_rule_severity(rule.name())
-                        {
-                            warning.severity = override_severity;
-                        }
+                        warning.severity = severity.unwrap_or(warning.severity);
                         warning
                     })
                     .collect();

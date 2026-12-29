@@ -286,14 +286,14 @@ Multi-arch images (amd64, arm64) are published to the GitHub Container Registry 
 docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/data" ghcr.io/rvben/rumdl:latest check .
 
 # Pin a specific version
-docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/data" ghcr.io/rvben/rumdl:0.3.0 check .
+docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/data" ghcr.io/rvben/rumdl:0.4.4 check .
 ```
 
 The image runs as a non-root user by default, so it never writes root-owned files into your project.
 Passing `--user` runs rumdl as your own user, which lets the lint cache (`.rumdl_cache`) be written into the mounted project with your ownership; without it the cache is skipped gracefully.
 The image contains only the static rumdl binary, so there is no shell to enter; pass rumdl arguments directly.
 
-For environments that need a shell inside the image, such as GitLab CI job containers, an Alpine-based flavour is published as `ghcr.io/rvben/rumdl:alpine` (or pin `:<version>-alpine`).
+For environments that need a shell inside the image, such as GitLab CI job containers, use `ghcr.io/rvben/rumdl:alpine` or pin `ghcr.io/rvben/rumdl:0.4.4-alpine`.
 It has no rumdl entrypoint; invoke the binary by name:
 
 ```bash
@@ -554,7 +554,7 @@ call `rumdl` directly.
 ```yaml
 - uses: rvben/rumdl@v0
   with:
-    version: "0.1.71"
+    version: "0.4.4"
     path: docs/
 ```
 
@@ -687,10 +687,11 @@ Lint Markdown files and print warnings/errors (main subcommand)
 - `-w, --watch`: Run in watch mode by re-running whenever files change
 - `-d, --disable <rules>`: Disable specific rules (comma-separated)
 - `-e, --enable <rules>`: Enable only specific rules (comma-separated)
-- `--exclude <patterns>`: Exclude specific files or directories (comma-separated glob patterns)
+- `--exclude <patterns>` replaces configured exclusions with comma-separated glob patterns.
+- `--extend-exclude <patterns>` adds patterns to the configured exclusions or to `--exclude`.
 - `--include <patterns>`: Include only specific files or directories (comma-separated glob patterns)
 - `--respect-gitignore`: Respect .gitignore, .ignore and git exclude files when scanning directories (.markdownlintignore always applies; neither applies to explicitly named files)
-- `--no-exclude`: Disable all exclude patterns from config
+- `--no-exclude` disables both configured and command-line exclude patterns.
 - `-v, --verbose`: Show detailed output
 - `--profile`: Show profiling information
 - `--statistics`: Show rule violation statistics summary
@@ -733,7 +734,7 @@ All the same options as `check` are available (except `--fix` which is always en
 - `--only-code-block-tools`: Format configured fenced blocks without formatting the outer Markdown
 - `-d, --disable <rules>`: Disable specific rules during formatting
 - `-e, --enable <rules>`: Format using only specific rules
-- `--exclude/--include`: Control which files to format
+- `--include`, `--exclude`, `--extend-exclude` and `--no-exclude` control which files to format.
 - `-q, --quiet`: Print diagnostics, but suppress summary lines
 - `-s, --silent`: Suppress diagnostics and summaries for pure formatter output
 
@@ -881,7 +882,7 @@ rumdl init --pyproject
 rumdl import .markdownlint.json
 
 # Convert markdownlint config to JSON format
-rumdl import --format json .markdownlint.yaml --output rumdl-config.json
+rumdl import .markdownlint.yaml --output rumdl-config.json
 
 # Preview conversion without writing file
 rumdl import --dry-run .markdownlint.json
@@ -1091,7 +1092,7 @@ This means you can place a `.markdownlint.yaml` at your project root and run rum
 rumdl import .markdownlint.json
 
 # Convert to JSON format
-rumdl import --format json .markdownlint.yaml --output config.json
+rumdl import .markdownlint.yaml --output config.json
 
 # Preview conversion
 rumdl import --dry-run .markdownlint.json

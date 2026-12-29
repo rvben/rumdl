@@ -475,14 +475,12 @@ impl Rule for MD027MultipleSpacesBlockquote {
 
             if let Some(blockquote) = &line_info.blockquote {
                 if line_info.in_code_block {
-                    // An indented block can begin on the line of a list marker, past
-                    // the marker's padding: the marker still opens its item.
+                    // A code block can begin on the line of a list marker, which still
+                    // opens its item.
                     let line_end = line_info.byte_offset + line_info.content(ctx.content).len();
-                    let opens_on_line = ctx
-                        .code_block_details
-                        .iter()
-                        .any(|block| !block.is_fenced && (line_info.byte_offset..line_end).contains(&block.start));
-                    if opens_on_line {
+                    let blocks = &ctx.code_block_details;
+                    let next = blocks.partition_point(|block| block.start < line_info.byte_offset);
+                    if blocks.get(next).is_some_and(|block| block.start < line_end) {
                         quoted_items.enters(line_info.content(ctx.content), blockquote.nesting_level);
                         quoted_items.paragraph = false;
                     } else {
@@ -1306,6 +1304,15 @@ mod tests {
             ("> 1.\ta\n>\n>    b\n", vec![3]),
             ("> 1.\ta\n>\n>        b\n", vec![]),
             ("> - a\n>\t- b\n", vec![]),
+            // A marker opens its item in front of a fence too, but not in one, also when
+            // another block follows.
+            ("> - ```\n>   a\n>   ```\n>   b\n", vec![]),
+            (
+                "> 1. a\n>    - ~~~\n>      b\n>      ~~~\n>\n>      c\n>\n>     d\n",
+                vec![],
+            ),
+            ("> - ```\n>   a\n>   ```\n>\n>  b\n", vec![5]),
+            ("> ```\n> - a\n>   ```\n>\n>   b\n\nc\n\n    code\n", vec![5]),
         ] {
             let ctx = LintContext::new(content, crate::config::MarkdownFlavor::Standard, None);
             let lines: Vec<usize> = rule.check(&ctx).unwrap().iter().map(|w| w.line).collect();

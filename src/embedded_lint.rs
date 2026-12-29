@@ -86,7 +86,8 @@ pub fn check_embedded_markdown_blocks(
 ) -> Vec<LintWarning> {
     let warnings = check_embedded_markdown_blocks_raw(content, rules, config, 0);
     let ctx = LintContext::new(content, config.markdown_flavor(), None);
-    crate::retain_reportable_warnings(&ctx, Some(config), "embedded-markdown", warnings, None)
+    // Each finding has the severity that applies in its own block.
+    crate::retain_reportable_warnings(&ctx, None, "embedded-markdown", warnings, None)
 }
 
 /// Internal recursive implementation with depth tracking.
@@ -337,6 +338,22 @@ mod suppression_tests {
                     assert!(warnings.is_empty(), "{content:?}: {warnings:?}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn embedded_markdown_keeps_the_severity_of_its_own_comments() {
+        use crate::rule::Severity;
+
+        let rules: Vec<Box<dyn Rule>> = vec![Box::new(MD063HeadingCapitalization::new())];
+        let mut config = rumdl_config::Config::default();
+        config.rules.entry("MD063".to_string()).or_default().severity = Some(Severity::Error);
+        let comment = "<!-- rumdl-configure-file {\"MD063\": {\"severity\": \"info\"}} -->\n\n";
+        for (comment, severity) in [("", Severity::Error), (comment, Severity::Info)] {
+            let content = format!("```markdown\n{comment}# asdf\n```\n");
+            let warnings = check_embedded_markdown_blocks(&content, &rules, &config);
+            assert_eq!(warnings.len(), 1, "{content:?}: {warnings:?}");
+            assert_eq!(warnings[0].severity, severity, "{content:?}");
         }
     }
 }

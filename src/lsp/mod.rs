@@ -10,6 +10,7 @@ mod completion;
 pub mod config_info;
 mod config_problems;
 mod configuration;
+mod editor_settings;
 pub mod index_worker;
 mod line_endings;
 mod linting;

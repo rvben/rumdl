@@ -85,9 +85,13 @@ pub struct SharedCliArgs {
     #[arg(long, help = "Prevent these rules from being fixed (comma-separated)")]
     pub unfixable: Option<String>,
 
-    /// Exclude specific files or directories (comma-separated glob patterns)
-    #[arg(long, help = "Exclude specific files or directories (comma-separated glob patterns)")]
+    /// Replace configured exclusions with comma-separated glob patterns
+    #[arg(long)]
     pub exclude: Option<String>,
+
+    /// Add comma-separated glob patterns to the configured exclusions or --exclude
+    #[arg(long, value_name = "PATTERNS")]
+    pub extend_exclude: Option<String>,
 
     /// Disable all exclude patterns
     #[arg(long, help = "Disable all exclude patterns")]

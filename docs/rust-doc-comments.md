@@ -105,7 +105,7 @@ Rust files to them as well, override both `types` and `types_or`:
 ```yaml
 repos:
   - repo: https://github.com/rvben/rumdl-pre-commit
-    rev: vX.Y.Z
+    rev: v0.4.4
     hooks:
       - id: rumdl-check
         types: [file]

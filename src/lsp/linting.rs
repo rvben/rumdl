@@ -188,9 +188,6 @@ impl RumdlLanguageServer {
         let text = document.text.as_ref();
         let mut filtered_rules = rules::enabled_rules(&rumdl_config, &rumdl_config.global);
 
-        // Apply LSP config overrides (select_rules, ignore_rules from VSCode settings)
-        filtered_rules = self.apply_lsp_config_overrides(filtered_rules, &lsp_config);
-
         // The rule set configuration left enabled, which together with
         // per-file-ignores below decides whether an inline enable can take
         // effect. Taken here, before per-file-ignores, so the two are separable
@@ -370,7 +367,6 @@ impl RumdlLanguageServer {
         let (_, file_config) = self.document_config(uri).await;
         let config = self.merge_lsp_settings(file_config, &lsp_config);
         let selected = rules::enabled_rules(&config, &config.global);
-        let selected = self.apply_lsp_config_overrides(selected, &lsp_config);
         crate::merge_conflict::detect_for_rules(text, &selected, &config, super::match_path(uri).as_deref()).is_some()
     }
 
@@ -410,9 +406,6 @@ impl RumdlLanguageServer {
         let rumdl_config = self.merge_lsp_settings(file_config, &lsp_config);
 
         let mut filtered_rules = rules::enabled_rules(&rumdl_config, &rumdl_config.global);
-
-        // Apply LSP config overrides (select_rules, ignore_rules from VSCode settings)
-        filtered_rules = self.apply_lsp_config_overrides(filtered_rules, &lsp_config);
 
         if crate::merge_conflict::detect_for_rules(
             text,
@@ -680,9 +673,6 @@ impl RumdlLanguageServer {
         let rumdl_config = self.merge_lsp_settings(file_config, &lsp_config);
 
         let mut filtered_rules = rules::enabled_rules(&rumdl_config, &rumdl_config.global);
-
-        // Apply LSP config overrides (select_rules, ignore_rules from VSCode settings)
-        filtered_rules = self.apply_lsp_config_overrides(filtered_rules, &lsp_config);
 
         if crate::merge_conflict::detect_for_rules(
             text,

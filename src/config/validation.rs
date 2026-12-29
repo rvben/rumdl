@@ -477,7 +477,12 @@ fn validate_config_sourced_impl(
                             });
                         }
                     }
-                    warnings.extend(unknown_table_array_keys(rule, key, rule_cfg, registry));
+                    warnings.extend(unknown_table_array_keys(
+                        rule,
+                        key,
+                        &rule_cfg.values[key].value,
+                        registry,
+                    ));
                 }
             }
         }
@@ -568,17 +573,13 @@ fn validate_config_sourced_impl(
 ///
 /// The parser already removed such a key from a file reached through
 /// `extends`, and recorded its warning. The key is text out of that file.
-fn unknown_table_array_keys(
+pub(crate) fn unknown_table_array_keys(
     rule: &str,
     key: &str,
-    rule_cfg: &SourcedRuleConfig,
+    value: &toml::Value,
     registry: &RuleRegistry,
 ) -> Vec<ConfigValidationWarning> {
-    let Some(tables) = rule_cfg.values[key]
-        .value
-        .as_array()
-        .filter(|items| items.iter().any(toml::Value::is_table))
-    else {
+    let Some(tables) = value.as_array().filter(|items| items.iter().any(toml::Value::is_table)) else {
         return Vec::new();
     };
     let Some(valid_keys) = registry.table_array_keys_for(rule, key) else {
@@ -680,7 +681,7 @@ pub fn validate_config_sourced_validated(
     sourced.validation_warnings.clone()
 }
 
-fn toml_type_name(val: &toml::Value) -> &'static str {
+pub(crate) fn toml_type_name(val: &toml::Value) -> &'static str {
     match val {
         toml::Value::String(_) => "string",
         toml::Value::Integer(_) => "integer",

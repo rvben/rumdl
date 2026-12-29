@@ -158,3 +158,28 @@ fn a_code_sample_with_a_quote_marker_above_slashes_gains_no_blank_line() {
     assert_eq!(fix(&input), expected);
     assert_eq!(fix(&expected), expected);
 }
+
+#[test]
+fn a_footnote_in_an_admonition_is_reflowed() {
+    let input = "\
+# Example
+
+Text.
+
+!!! note
+
+    [^a]: The first sentence. The second sentence has the same line. It is followed by a third.
+";
+    let expected = "\
+# Example
+
+Text.
+
+!!! note
+
+    [^a]: The first sentence.
+    The second sentence has the same line.
+    It is followed by a third.
+";
+    assert_eq!(fix(input), expected);
+}

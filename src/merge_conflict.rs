@@ -5,9 +5,12 @@
 //! Separators alone are valid Setext headings, and diff3 base markers alone can
 //! be table content, so neither is evidence of a conflict on its own.
 
+use crate::config::{Config, MarkdownFlavor};
+use crate::inline_config::InlineConfig;
 use crate::rule::{FixCapability, LintError, LintResult, LintWarning, Rule, RuleCategory, Severity};
 use crate::utils::bom::strip_bom;
 use std::borrow::Cow;
+use std::path::Path;
 
 pub const RULE_NAME: &str = "MD092";
 
@@ -49,13 +52,25 @@ impl<'a> ConflictScan<'a> {
     pub fn detect_for_rules(
         &self,
         rules: &[Box<dyn Rule>],
-        config: &crate::config::Config,
-        path: Option<&std::path::Path>,
+        config: &Config,
+        path: Option<&Path>,
+    ) -> Option<LintWarning> {
+        self.detect_for_rules_in(rules, config, path, None)
+    }
+
+    /// Like `detect_for_rules`, with the flavor that the caller reads the document
+    /// in. `None` is the flavor that the configuration gives the path.
+    pub(crate) fn detect_for_rules_in(
+        &self,
+        rules: &[Box<dyn Rule>],
+        config: &Config,
+        path: Option<&Path>,
+        flavor: Option<MarkdownFlavor>,
     ) -> Option<LintWarning> {
         if self.markers.is_empty() || !rules.iter().any(|rule| rule.name() == RULE_NAME) {
             return None;
         }
-        detect_suppressed(strip_bom(self.content()), &self.markers, config, path)
+        detect_suppressed(strip_bom(self.content()), &self.markers, config, path, flavor)
     }
 
     pub(crate) fn markers(&self) -> &[Marker] {
@@ -111,7 +126,7 @@ impl Rule for MD092MergeConflict {
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }
-    fn from_config(_config: &crate::config::Config) -> Box<dyn Rule> {
+    fn from_config(_config: &Config) -> Box<dyn Rule> {
         Box::new(Self)
     }
 }
@@ -124,10 +139,17 @@ impl Rule for MD092MergeConflict {
 /// for callers with no rule list of their own, and for callers whose list is a
 /// role-scoped subset rather than an invocation's selection (the LSP indexes
 /// with its cross-file rules alone).
-pub fn detect_configured(
+pub fn detect_configured(content: &str, config: &Config, path: Option<&Path>) -> Option<LintWarning> {
+    detect_configured_in(content, config, path, None)
+}
+
+/// Like `detect_configured`, with the flavor that the caller reads the document
+/// in. `None` is the flavor that the configuration gives the path.
+pub(crate) fn detect_configured_in(
     content: &str,
-    config: &crate::config::Config,
-    path: Option<&std::path::Path>,
+    config: &Config,
+    path: Option<&Path>,
+    flavor: Option<MarkdownFlavor>,
 ) -> Option<LintWarning> {
     // Most documents contain no markers; avoid parsing directives in that case.
     let scan = ConflictScan::new(content);
@@ -139,7 +161,7 @@ pub fn detect_configured(
     if crate::rules::filter_rules(&rules, &config.global).is_empty() {
         return None;
     }
-    detect_suppressed(content, &scan.markers, config, path)
+    detect_suppressed(content, &scan.markers, config, path, flavor)
 }
 
 /// The finding for a conflicted document, if the invocation reports MD092 for it.
@@ -153,8 +175,8 @@ pub fn detect_configured(
 pub fn detect_for_rules(
     content: &str,
     rules: &[Box<dyn Rule>],
-    config: &crate::config::Config,
-    path: Option<&std::path::Path>,
+    config: &Config,
+    path: Option<&Path>,
 ) -> Option<LintWarning> {
     ConflictScan::new(content).detect_for_rules(rules, config, path)
 }
@@ -164,21 +186,40 @@ pub fn detect_for_rules(
 pub fn detect_for_analysis(
     analysis: &str,
     rules: &[Box<dyn Rule>],
-    config: &crate::config::Config,
-    path: Option<&std::path::Path>,
+    config: &Config,
+    path: Option<&Path>,
+) -> Option<LintWarning> {
+    detect_for_analysis_in(analysis, rules, config, path, None)
+}
+
+/// Like `detect_for_analysis`, with the flavor that the caller reads the document
+/// in. `None` is the flavor that the configuration gives the path.
+pub(crate) fn detect_for_analysis_in(
+    analysis: &str,
+    rules: &[Box<dyn Rule>],
+    config: &Config,
+    path: Option<&Path>,
+    flavor: Option<MarkdownFlavor>,
 ) -> Option<LintWarning> {
     if !rules.iter().any(|rule| rule.name() == RULE_NAME) {
         return None;
     }
     let markers: Vec<Marker> = scan_markers(analysis).collect();
-    detect_suppressed(analysis, &markers, config, path)
+    detect_suppressed(analysis, &markers, config, path, flavor)
 }
 
 /// Like `detect_configured` for text that is already analysis text.
-pub fn detect_configured_for_analysis(
+pub fn detect_configured_for_analysis(analysis: &str, config: &Config, path: Option<&Path>) -> Option<LintWarning> {
+    detect_configured_for_analysis_in(analysis, config, path, None)
+}
+
+/// Like `detect_configured_for_analysis`, with the flavor that the caller reads the
+/// document in. `None` is the flavor that the configuration gives the path.
+pub(crate) fn detect_configured_for_analysis_in(
     analysis: &str,
-    config: &crate::config::Config,
-    path: Option<&std::path::Path>,
+    config: &Config,
+    path: Option<&Path>,
+    flavor: Option<MarkdownFlavor>,
 ) -> Option<LintWarning> {
     let markers: Vec<Marker> = scan_markers(analysis).collect();
     if markers.is_empty() {
@@ -188,43 +229,61 @@ pub fn detect_configured_for_analysis(
     if crate::rules::filter_rules(&rules, &config.global).is_empty() {
         return None;
     }
-    detect_suppressed(analysis, &markers, config, path)
+    detect_suppressed(analysis, &markers, config, path, flavor)
 }
 
 pub(crate) fn detect_for_context(
     ctx: &crate::lint_context::LintContext<'_>,
     rules: &[Box<dyn Rule>],
-    config: &crate::config::Config,
-    path: Option<&std::path::Path>,
+    config: &Config,
+    path: Option<&Path>,
 ) -> Option<LintWarning> {
-    if !rules.iter().any(|rule| rule.name() == RULE_NAME) {
+    let markers = ctx.merge_conflicts();
+    if !rules.iter().any(|rule| rule.name() == RULE_NAME) || !may_report(markers, config, path) {
         return None;
     }
-    detect_suppressed(ctx.content, ctx.merge_conflicts(), config, path)
+    first_reported(markers, ctx.inline_config(), config)
 }
 
-/// The first marker this document's own suppressions leave standing, at the
-/// severity configuration gives the rule. The caller has already decided that
-/// the rule runs at all.
+/// The finding for text without a context, read in `flavor` or else in the flavor
+/// that the configuration gives the path. The caller has already decided that the
+/// rule runs at all.
 fn detect_suppressed(
     content: &str,
     markers: &[Marker],
-    config: &crate::config::Config,
-    path: Option<&std::path::Path>,
+    config: &Config,
+    path: Option<&Path>,
+    flavor: Option<MarkdownFlavor>,
 ) -> Option<LintWarning> {
-    if markers.is_empty() {
+    if !may_report(markers, config, path) {
         return None;
     }
-    if path.is_some_and(|path| config.get_ignored_rules_for_file(path).contains(RULE_NAME)) {
-        return None;
-    }
-    let flavor = path.map_or_else(|| config.markdown_flavor(), |path| config.get_flavor_for_file(path));
-    let inline = crate::inline_config::InlineConfig::from_content_with_flavor(content, flavor);
+    let flavor = flavor
+        .unwrap_or_else(|| path.map_or_else(|| config.markdown_flavor(), |path| config.get_flavor_for_file(path)));
+    first_reported(
+        markers,
+        &InlineConfig::from_content_with_flavor(content, flavor),
+        config,
+    )
+}
+
+/// Whether there is a marker and the path keeps the rule. Decided before the
+/// document's comments are parsed.
+fn may_report(markers: &[Marker], config: &Config, path: Option<&Path>) -> bool {
+    !markers.is_empty() && !path.is_some_and(|path| config.get_ignored_rules_for_file(path).contains(RULE_NAME))
+}
+
+/// The first marker this document's own suppressions leave standing, at the
+/// severity that the document or else the configuration gives the rule.
+fn first_reported(markers: &[Marker], inline: &InlineConfig, config: &Config) -> Option<LintWarning> {
     let mut warning = markers
         .iter()
         .find(|marker| !inline.is_rule_disabled(RULE_NAME, marker.line))?
         .warning();
-    if let Some(severity) = config.get_rule_severity(RULE_NAME) {
+    if let Some(severity) = inline
+        .rule_severity(RULE_NAME)
+        .or_else(|| config.get_rule_severity(RULE_NAME))
+    {
         warning.severity = severity;
     }
     Some(warning)
@@ -471,6 +530,96 @@ mod tests {
             "> > > > > > > quote",
         ] {
             assert!(detect(content).is_none(), "{content:?}");
+        }
+    }
+
+    /// A disable comment that Azure DevOps shows as part of a diagram, and a
+    /// conflict after it.
+    const HIDDEN_DISABLE: &str =
+        "# Title\n\n::: mermaid\n<!-- rumdl-disable -->\n:::\n\n<<<<<<< HEAD\ntext   \n>>>>>>> side\n";
+
+    #[test]
+    fn a_disable_comment_in_a_block_of_the_flavor_does_not_release_the_document() {
+        let mut config = crate::config::Config::default();
+        let rules = crate::rules::enabled_rules(&config, &config.global);
+        for (flavor, conflict) in [(MarkdownFlavor::Standard, false), (MarkdownFlavor::AzureDevOps, true)] {
+            config.global.flavor = flavor;
+            let found = |warning: Option<LintWarning>| warning.map(|warning| warning.line);
+            let expected = conflict.then_some(7);
+            assert_eq!(found(detect_configured(HIDDEN_DISABLE, &config, None)), expected);
+            assert_eq!(
+                found(detect_configured_for_analysis(HIDDEN_DISABLE, &config, None)),
+                expected
+            );
+            assert_eq!(found(detect_for_rules(HIDDEN_DISABLE, &rules, &config, None)), expected);
+            assert_eq!(
+                found(detect_for_analysis(HIDDEN_DISABLE, &rules, &config, None)),
+                expected
+            );
+
+            let run = crate::document_run::DocumentRun::new(HIDDEN_DISABLE, &rules, &config);
+            let warnings = run.analyze().unwrap().warnings;
+            assert_eq!(warnings.len(), usize::from(conflict), "{flavor:?}: {warnings:?}");
+            assert_eq!(run.fix(100).unwrap().0, HIDDEN_DISABLE, "{flavor:?}");
+            let mut fixed = HIDDEN_DISABLE.to_string();
+            crate::fix_coordinator::FixCoordinator::new()
+                .apply_fixes_iterative(&rules, &[], &mut fixed, &config, 100, None)
+                .unwrap();
+            assert_eq!(fixed, HIDDEN_DISABLE, "{flavor:?}");
+        }
+    }
+
+    #[test]
+    fn a_disable_comment_that_the_flavor_shows_as_text_releases_the_document() {
+        let content = "# Title\n\n!!! note\n\n    <!-- rumdl-disable MD092 -->\n\n<<<<<<< HEAD\ntext\n>>>>>>> side\n";
+        let mut config = crate::config::Config::default();
+        assert_eq!(detect_configured(content, &config, None).unwrap().line, 7);
+        config.global.flavor = MarkdownFlavor::MkDocs;
+        assert!(detect_configured(content, &config, None).is_none());
+    }
+
+    #[test]
+    fn the_flavor_a_caller_names_decides_over_the_configured_one() {
+        let config = crate::config::Config::default();
+        let rules = crate::rules::enabled_rules(&config, &config.global);
+        for (flavor, conflict) in [(MarkdownFlavor::Standard, false), (MarkdownFlavor::AzureDevOps, true)] {
+            for config in [None, Some(&config)] {
+                let warnings = crate::lint(HIDDEN_DISABLE, &rules, false, flavor, None, config).unwrap();
+                assert_eq!(warnings.len(), usize::from(conflict), "{flavor:?}: {warnings:?}");
+            }
+            for index in [
+                crate::build_file_index_only_with_config(HIDDEN_DISABLE, &rules, flavor, None, &config),
+                crate::build_file_index_only_for_selection(HIDDEN_DISABLE, &rules, flavor, None, &config),
+            ] {
+                assert_eq!(index.headings.is_empty(), conflict, "{flavor:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_context_is_judged_in_its_own_flavor() {
+        let config = crate::config::Config::default();
+        let rules = crate::rules::enabled_rules(&config, &config.global);
+        for (flavor, conflict) in [(MarkdownFlavor::Standard, false), (MarkdownFlavor::AzureDevOps, true)] {
+            let ctx = crate::lint_context::LintContext::new(HIDDEN_DISABLE, flavor, None);
+            assert_eq!(detect_for_context(&ctx, &rules, &config, None).is_some(), conflict);
+        }
+    }
+
+    #[test]
+    fn a_path_that_ignores_the_rule_has_no_conflict() {
+        let content = "<<<<<<< HEAD\ntext\n>>>>>>> side\n";
+        let mut config = Config::default();
+        let rules = crate::rules::enabled_rules(&config, &config.global);
+        config
+            .per_file_ignores
+            .insert("ignored.md".to_string(), vec![RULE_NAME.to_string()]);
+        let ctx = crate::lint_context::LintContext::new(content, MarkdownFlavor::Standard, None);
+        for (path, conflict) in [("ignored.md", false), ("other.md", true)] {
+            let path = Some(Path::new(path));
+            assert_eq!(detect_configured(content, &config, path).is_some(), conflict);
+            assert_eq!(detect_for_rules(content, &rules, &config, path).is_some(), conflict);
+            assert_eq!(detect_for_context(&ctx, &rules, &config, path).is_some(), conflict);
         }
     }
 }

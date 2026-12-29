@@ -517,6 +517,22 @@ fn binary_stdin_gets_one_finding_and_fmt_echoes_it() {
     assert_eq!(output.stdout, binary);
 }
 
+/// The name of the text is taken from the working directory, and the patterns of the
+/// config from the folder of the config.
+#[test]
+fn binary_stdin_has_the_per_file_ignores_of_its_file() {
+    let dir = project(b"", Some("[per-file-ignores]\n\"docs/*.md\" = [\"MD094\"]\n"));
+    for (place, findings) in [("docs", 0), ("other", 1)] {
+        let place = dir.path().join(place);
+        fs::create_dir(&place).unwrap();
+        let args = ["check", "--no-cache", "--stdin", "--stdin-filename", "page.md"];
+        let output = run_stdin(&place, b"#bad\n\x00\xff\n", &args);
+        let stdout = text(&output.stdout);
+        assert_eq!(lines_for(&stdout, "MD094").len(), findings, "{place:?}: {stdout}");
+        assert_eq!(output.status.code(), Some(findings as i32), "{place:?}: {stdout}");
+    }
+}
+
 #[test]
 fn valid_utf8_containing_nul_is_linted_as_before() {
     let dir = project(b"#bad\n\x00\n", None);

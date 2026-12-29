@@ -38,6 +38,36 @@ fn bench_md034_scaling(c: &mut Criterion) {
     group.finish();
 }
 
+/// A template may require a second Markdown parse. Exercise the paths
+/// where neither, one or both readings can contain an address.
+fn bench_md034_templates(c: &mut Criterion) {
+    let rule = MD034NoBareUrls::default();
+    let mut group = c.benchmark_group("md034_templates");
+    for (name, unit, expected) in [
+        ("no_address", "Reference: {{ page.title }}", 0),
+        ("destination", "[doc](https://example.org/{{ page.slug }})", 0),
+        (
+            "footnote_example",
+            "`[^id]: demo` {{ page.title }} https://example.org",
+            1,
+        ),
+        ("outside", "{{ page.title }} https://example.org", 1),
+        ("inside", "{{ include https://example.org }}", 1),
+        ("both", "{{ include https://example.org }} a@example.org", 2),
+    ] {
+        let content = format!("{unit}\n\n").repeat(256);
+        let ctx = make_ctx(&content);
+        assert_eq!(rule.check(&ctx).unwrap().len(), 256 * expected);
+        group.bench_function(name, |b| b.iter(|| rule.check(black_box(&ctx)).unwrap()));
+    }
+    let mut content = "[doc](https://example.org/{{ page.slug }})\n\n".repeat(256);
+    content.push_str("https://bare.example\n");
+    let ctx = make_ctx(&content);
+    assert_eq!(rule.check(&ctx).unwrap().len(), 1);
+    group.bench_function("bare_url_last", |b| b.iter(|| rule.check(black_box(&ctx)).unwrap()));
+    group.finish();
+}
+
 /// Benchmark MD013 rule on a large content with long lines
 fn bench_md013(c: &mut Criterion) {
     let mut content = String::with_capacity(50_000);
@@ -335,6 +365,7 @@ fn bench_md050_long_lines(c: &mut Criterion) {
 criterion_group!(
     benches,
     bench_md034_scaling,
+    bench_md034_templates,
     bench_md013,
     bench_md033,
     bench_md033_scaling,

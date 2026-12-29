@@ -95,12 +95,15 @@ enum Tag {
 }
 
 impl Tag {
-    fn is_item(self) -> bool {
-        matches!(self, Self::Li | Self::Dd)
+    /// Whether an indented block can go into this element, which `definitions` widens to a
+    /// definition.
+    fn is_item(self, definitions: bool) -> bool {
+        self == Self::Li || definitions && self == Self::Dd
     }
 
-    fn is_list(self) -> bool {
-        matches!(self, Self::List | Self::Dl)
+    /// Whether this element holds the items of [`Self::is_item`].
+    fn is_list(self, definitions: bool) -> bool {
+        self == Self::List || definitions && self == Self::Dl
     }
 }
 
@@ -544,16 +547,15 @@ fn split_blocks<'b, 'a>(lines: &'b [Ln<'a>]) -> Blocks<'b, 'a> {
     out
 }
 
-/// Remove one tab of indent from the leading lines that have it; blank lines
+/// Remove `columns` of indent from the leading lines that have it; blank lines
 /// pass; stop at the first other line. Returns (taken, rest).
-fn detab<'a, 'b>(block: &'b [Ln<'a>]) -> (Block<'a>, &'b [Ln<'a>]) {
-    let end = block
-        .iter()
-        .position(|line| !line.text.starts_with("    ") && !is_blank(line.text));
+fn detab<'a, 'b>(block: &'b [Ln<'a>], columns: usize) -> (Block<'a>, &'b [Ln<'a>]) {
+    let is_inside = |line: &Ln<'_>| leading_spaces(line.text) >= columns;
+    let end = block.iter().position(|line| !is_inside(line) && !is_blank(line.text));
     let (taken, rest) = block.split_at(end.unwrap_or(block.len()));
     let taken = taken.iter().map(|line| Ln {
         idx: line.idx,
-        text: line.text.strip_prefix("    ").unwrap_or_default(),
+        text: if is_inside(line) { &line.text[columns..] } else { "" },
     });
     (taken.collect(), rest)
 }
@@ -622,6 +624,12 @@ impl<'s> Parser<'s> {
         });
         self.nodes[parent].children.push(id);
         id
+    }
+
+    /// Only the callers that ask for block markers or directive openers expect
+    /// lines from footnotes.
+    fn reads_footnotes(&self) -> bool {
+        self.block_markers.is_some() || (self.directive_lines.is_some() && self.bodies.is_none())
     }
 
     /// A node and the nodes around it, innermost first.
@@ -788,13 +796,13 @@ impl<'s> Parser<'s> {
             self.run_code(parent, blocks);
         } else if let Some(at) = search(front, &mut searched.heading, |text| text.starts_with('#')) {
             self.run_header(parent, blocks, at, &mut searched.heading);
-        } else if self.bodies.is_some()
+        } else if self.directive_lines.is_some()
             && let Some(boundary) = body_boundary(front, &mut searched.rule)
         {
             self.run_boundaries(parent, blocks, boundary, &mut searched.rule);
         } else if olist_test(front) || ulist_test(front) {
             self.run_list(parent, blocks);
-        } else if self.bodies.is_some()
+        } else if self.directive_lines.is_some()
             && let Some(at) = front.iter().position(|l| definition_body(l.text).is_some())
             && (at > 0 || self.last_child(parent).is_some())
         {
@@ -803,7 +811,7 @@ impl<'s> Parser<'s> {
             && let Some(at) = front.iter().position(|l| quote_content(l.text).is_some())
         {
             self.run_quote(parent, blocks, at);
-        } else if self.block_markers.is_some()
+        } else if self.reads_footnotes()
             && let Some(at) = front.iter().position(|line| footnote_body(line.text).is_some())
         {
             self.run_footnote(parent, blocks, at);
@@ -890,7 +898,11 @@ impl<'s> Parser<'s> {
                 let indent = leading_spaces(l.text);
                 indent < TAB && l.text.as_bytes().get(indent).is_some_and(|&b| b != b':')
             });
-            let (body, rest) = if lazy { (tail.to_vec(), &[][..]) } else { detab(tail) };
+            let (body, rest) = if lazy {
+                (tail.to_vec(), &[][..])
+            } else {
+                detab(tail, TAB)
+            };
             let loose = at == 0 && self.last_child(parent).is_some_and(|c| self.tag(c) == Tag::P);
             if loose {
                 self.nodes[parent].children.pop();
@@ -1012,11 +1024,18 @@ impl<'s> Parser<'s> {
     /// Successive admonitions are read without copying the lines below each of them.
     fn run_admonition(&mut self, parent: usize, blocks: &mut Blocks<'_, '_>, mut at: usize, searched: &mut [usize; 2]) {
         let mut lines = blocks.pop_front().unwrap_or_default();
+        // In a definition whose list is in a container, what follows an admonition directly
+        // below text can be code, and so can the admonition once a blank line stands above
+        // it. So it is no opener there.
+        let definition = self.ancestors(parent).find(|&node| self.tag(node) == Tag::Dd);
+        let in_nested_definition = definition.is_some_and(|node| self.ancestors(node).nth(3).is_some());
+        let mut is_below_text = at > 0;
         loop {
             let header = lines[at].idx;
             if let Some(openers) = &mut self.directive_lines {
-                openers[header] = true;
+                openers[header] = !(in_nested_definition && is_below_text);
             }
+            is_below_text = true;
             self.parse_above(parent, split_blocks(&lines[..at]), header);
             let container = self.sub_element(parent, Tag::Admonition);
             lines = self.parse_admonition_body(container, &lines[at + 1..]);
@@ -1040,9 +1059,28 @@ impl<'s> Parser<'s> {
         })
     }
 
-    /// Parse the indented lines below a header and return the lines after them.
+    /// Parse the indented lines below a header and return the lines after them. Text that
+    /// is indented far enough goes on in the last item or definition of the body.
     fn parse_admonition_body<'b, 'a>(&mut self, container: usize, body: &'b [Ln<'a>]) -> &'b [Ln<'a>] {
-        let (inside, after) = detab(body);
+        let columns = body.first().map_or(0, |line| leading_spaces(line.text));
+        let mut container = container;
+        let mut margin = TAB;
+        while columns >= margin + TAB
+            && let Some(list) = self
+                .last_child(container)
+                .filter(|&child| self.tag(child).is_list(true))
+            && let Some(item) = self.last_child(list)
+        {
+            container = item;
+            margin += TAB;
+        }
+        let (inside, after) = detab(body, margin);
+        if self.tag(container).is_item(true)
+            && let Some(text) = self.nodes[container].text.take()
+        {
+            let paragraph = self.sub_element(container, Tag::P);
+            self.nodes[paragraph].text = Some(text);
+        }
         self.state.push(State::Container);
         self.parse_chunk(container, &inside);
         self.state.pop();
@@ -1064,10 +1102,10 @@ impl<'s> Parser<'s> {
         if !starts_with_tab(block) || self.is_state(State::Detabbed) {
             return false;
         }
-        let last = self.last_child(parent).map(|child| self.tag(child));
-        if self.tag(parent) == Tag::Li || last == Some(Tag::List) {
+        if self.continues_list(parent) {
             return true;
         }
+        let last = self.last_child(parent).map(|child| self.tag(child));
         (self.tag(parent) == Tag::Dd || last == Some(Tag::Dl)) && !self.in_literal_block()
     }
 
@@ -1112,14 +1150,22 @@ impl<'s> Parser<'s> {
             .is_some_and(|markers| markers.open.tracker.holds_text())
     }
 
-    fn get_level(&self, parent: usize, block: &[Ln<'_>]) -> (usize, usize) {
+    /// Whether an indented block in `parent` continues a list there. Such a block is taken in
+    /// before the definitions are looked at, by a step that knows only lists, so it doesn't reach
+    /// a definition inside an item.
+    fn continues_list(&self, parent: usize) -> bool {
+        let last = self.last_child(parent).map(|child| self.tag(child));
+        self.tag(parent) == Tag::Li || last == Some(Tag::List)
+    }
+
+    fn get_level(&self, parent: usize, block: &[Ln<'_>], definitions: bool) -> (usize, usize) {
         let indent_level = block.first().map_or(0, |l| leading_spaces(l.text) / TAB);
         let mut level = usize::from(self.is_state(State::List));
         let mut parent = parent;
         while indent_level > level {
             match self.last_child(parent) {
-                Some(child) if self.tag(child).is_list() || self.tag(child).is_item() => {
-                    if self.tag(child).is_list() {
+                Some(child) if self.tag(child).is_list(definitions) || self.tag(child).is_item(definitions) => {
+                    if self.tag(child).is_list(definitions) {
                         level += 1;
                     }
                     parent = child;
@@ -1132,17 +1178,18 @@ impl<'s> Parser<'s> {
 
     fn run_indent(&mut self, parent: usize, blocks: &mut Blocks<'_, '_>) {
         let block = blocks.pop_front().unwrap_or_default();
-        let (level, sibling) = self.get_level(parent, block);
+        let definitions = !self.continues_list(parent);
+        let (level, sibling) = self.get_level(parent, block, definitions);
         let block = loose_detab(block, level);
         self.state.push(State::Detabbed);
-        if self.tag(parent).is_item() {
+        if self.tag(parent).is_item(definitions) {
             match self.last_child(parent) {
-                Some(c) if self.tag(c).is_list() => self.parse_blocks(c, VecDeque::from([block.as_slice()])),
+                Some(c) if self.tag(c).is_list(definitions) => self.parse_blocks(c, VecDeque::from([block.as_slice()])),
                 _ => self.parse_blocks(parent, VecDeque::from([block.as_slice()])),
             }
-        } else if self.tag(sibling).is_item() {
+        } else if self.tag(sibling).is_item(definitions) {
             self.parse_blocks(sibling, VecDeque::from([block.as_slice()]));
-        } else if let Some(li) = self.last_child(sibling).filter(|&c| self.tag(c).is_item()) {
+        } else if let Some(li) = self.last_child(sibling).filter(|&c| self.tag(c).is_item(definitions)) {
             self.wrap_text(li);
             self.parse_chunk(li, &block);
         } else {
@@ -1176,7 +1223,7 @@ impl<'s> Parser<'s> {
             Some(s) if self.tag(s) == Tag::Pre => s,
             _ => self.sub_element(parent, Tag::Pre),
         };
-        let (taken, rest) = detab(block);
+        let (taken, rest) = detab(block, TAB);
         self.record(&taken, |l| (!is_blank(l.text)).then_some(Leaf::Code(pre)));
         for line in taken.iter().filter(|l| !is_blank(l.text)) {
             if let Some(lines) = &mut self.bodies {

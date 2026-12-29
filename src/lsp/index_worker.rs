@@ -1110,6 +1110,19 @@ More text with [link](./other.md#section).
     }
 
     #[test]
+    fn test_extracted_data_differs_reports_a_changed_inline_severity() {
+        // The findings about its links come from the index, so a severity that a
+        // comment gives them changes what this file itself reports.
+        let doc = |severity: &str| {
+            let comment = format!(r#"<!-- rumdl-configure-file {{ "MD051": {{ "severity": "{severity}" }} }} -->"#);
+            build_index(&format!("# Guide\n\n{comment}\n"), MarkdownFlavor::default())
+        };
+
+        assert!(doc("info").extracted_data_differs(&doc("error")));
+        assert!(!doc("info").extracted_data_differs(&doc("INFO")));
+    }
+
+    #[test]
     fn test_extracted_data_differs_reports_a_new_link() {
         // What the typed file itself reads: a link just written has no
         // diagnostic yet, and nothing but this update will ask for one.

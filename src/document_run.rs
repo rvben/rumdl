@@ -145,7 +145,7 @@ impl<'a> DocumentRun<'a> {
     }
 
     pub fn analyze_raw(&self) -> (Result<Vec<LintWarning>, LintError>, FileIndex) {
-        let (result, _, _) = self.analyze_scanned(None);
+        let (result, _, _) = self.analyze_scanned(None, None);
         (result.warnings, result.file_index)
     }
 
@@ -155,7 +155,7 @@ impl<'a> DocumentRun<'a> {
     pub(crate) fn analyze_for_actions(
         &self,
     ) -> Result<(DocumentAnalysis, Option<crate::lint_context::CodeRanges>), LintError> {
-        let (result, _, code) = self.analyze_scanned(None);
+        let (result, _, code) = self.analyze_scanned(None, None);
         result.warnings.map(|warnings| {
             (
                 DocumentAnalysis {
@@ -177,31 +177,37 @@ impl<'a> DocumentRun<'a> {
     /// Also return the index computed alongside `remaining_warnings`. It belongs
     /// to the prepared text only and expires on any further edit.
     pub fn analyze_and_fix_with_index(&self, max_iterations: usize) -> (DocumentFormatResult, Option<FileIndex>) {
+        self.analyze_with_inline(None, Some(max_iterations))
+    }
+
+    /// Reuse structural work from inline validation on the original source.
+    /// A caller requesting fixes supplies the iteration limit.
+    pub fn analyze_with_inline(
+        &self,
+        inline: Option<crate::lint_context::InlineDocument<'_>>,
+        prepare_fixes: Option<usize>,
+    ) -> (DocumentFormatResult, Option<FileIndex>) {
         // The fix engine works on LF input. Preserve the separate operations'
         // diagnostic offsets and line-ending restoration for other input.
         // Virtual link policies also belong to analysis, while `fix` uses the
         // filesystem context; keep that existing distinction for these runs.
-        if self.content.contains('\r') || self.link_target_policy.is_some() {
-            let (warnings, file_index) = self.analyze_raw();
-            let fixes = self.invalid_utf8.is_none() && warnings.as_ref().is_ok_and(|warnings| !warnings.is_empty());
-            let fixes = fixes.then(|| self.fix(max_iterations));
-            return (
-                DocumentFormatResult {
-                    warnings,
-                    file_index,
-                    fixes,
-                    remaining_warnings: None,
-                },
-                None,
-            );
+        if let Some(max_iterations) = prepare_fixes
+            && (self.content.contains('\r') || self.link_target_policy.is_some())
+        {
+            let (mut result, _, _) = self.analyze_scanned(None, inline);
+            if self.invalid_utf8.is_none() && result.warnings.as_ref().is_ok_and(|warnings| !warnings.is_empty()) {
+                result.fixes = Some(self.fix(max_iterations));
+            }
+            return (result, None);
         }
-        let (result, fixed_index, _) = self.analyze_scanned(Some(max_iterations));
+        let (result, fixed_index, _) = self.analyze_scanned(prepare_fixes, inline);
         (result, fixed_index)
     }
 
     fn analyze_scanned(
         &self,
         prepare_fixes: Option<usize>,
+        inline: Option<crate::lint_context::InlineDocument<'_>>,
     ) -> (
         DocumentFormatResult,
         Option<FileIndex>,
@@ -223,6 +229,7 @@ impl<'a> DocumentRun<'a> {
             self.paths(),
             Some(self.config),
             prepare_fixes,
+            inline,
         )
     }
 
