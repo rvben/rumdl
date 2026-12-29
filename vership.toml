@@ -24,6 +24,16 @@ search = "mise use rumdl@{prev}"
 replace = "mise use rumdl@{version}"
 
 [[version_files]]
+glob = "README.md"
+search = 'version: "{prev}"'
+replace = 'version: "{version}"'
+
+[[version_files]]
+glob = "README.md"
+search = "ghcr.io/rvben/rumdl:{prev}"
+replace = "ghcr.io/rvben/rumdl:{version}"
+
+[[version_files]]
 glob = "docs/global-settings.md"
 search = "rev: v{prev}"
 replace = "rev: v{version}"
