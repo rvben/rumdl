@@ -1516,6 +1516,129 @@ fn the_server_tells_which_editor_setting_is_no_table_of_options() {
     }
 }
 
+/// A rule that does not exist is told wherever the editor's settings name it, before
+/// a document is opened, and also by a server that reads no config file.
+#[test]
+fn the_server_tells_which_rules_in_the_editor_settings_it_does_not_know() {
+    let dir = tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    for preference in ["editorFirst", "filesystemFirst", "editorOnly"] {
+        // An alias names a rule, "all" in a list stands for every rule, and `null` is a
+        // setting that is not set.
+        let mut server = Server::start(
+            &root,
+            serde_json::json!({
+                "configurationPreference": preference,
+                "enableRules": ["MD013", "ul-indent", "all", "asdfqwer-1"],
+                "disableRules": ["no-inline-html", "asdfqwer-2"],
+                "settings": {
+                    "enable": ["md007", "MD013", "asdfqwer-3"],
+                    "disable": ["ALL", "no_bare_urls", "asdfqwer-4"],
+                    "lineLength": 100,
+                    "line-lenght": {"lineLength": 90},
+                    "ul-style": {"style": "dash"},
+                    "asdfqwer-5": {"style": "dash"},
+                    "asdfqwer-6": false,
+                    "asdfqwer-7": null,
+                    "all": false,
+                },
+            }),
+        );
+        let expected = [
+            "Unknown rule in 'enableRules' of the editor settings: asdfqwer-1",
+            "Unknown rule in 'disableRules' of the editor settings: asdfqwer-2",
+            "Unknown rule in 'enable' of the editor settings: asdfqwer-3",
+            "Unknown rule in 'disable' of the editor settings: asdfqwer-4",
+            "Unknown rule in the editor settings: all",
+            "Unknown rule in the editor settings: asdfqwer-5",
+            "Unknown rule in the editor settings: asdfqwer-6",
+            "Unknown rule in the editor settings: line-lenght (did you mean: line-length?)",
+        ];
+        assert_eq!(server.warnings(expected.len()), expected, "{preference}");
+
+        // Linting a document tells none of them again.
+        server.open(&root.join("a.md"));
+        assert_eq!(server.warnings(0), Vec::<String>::new(), "{preference}");
+    }
+}
+
+/// Settings that arrive later are told about in the same words, each name once, in
+/// every form in which an editor can send them.
+#[test]
+fn the_server_tells_which_rules_in_changed_editor_settings_it_does_not_know() {
+    let dir = tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let mut server = Server::start(&root, serde_json::json!({}));
+    let forms = [
+        (
+            serde_json::json!({"disable": ["asdfqwer-1"], "enable": ["MD013", "asdfqwer-2"], "asdfqwer-3": {}}),
+            vec![
+                "Unknown rule in 'enable' of the editor settings: asdfqwer-2",
+                "Unknown rule in 'disable' of the editor settings: asdfqwer-1",
+                "Unknown rule in the editor settings: asdfqwer-3",
+            ],
+        ),
+        // One key that is no rule, so each key is read by itself.
+        (
+            serde_json::json!({"MD013": {"lineLength": 100}, "MDASDFQWER": {"style": "dash"}}),
+            vec!["Unknown rule in the editor settings: MDASDFQWER"],
+        ),
+        // The same for a value of the wrong type, which has a message of its own.
+        (
+            serde_json::json!({"disable": ["asdfqwer-4"], "enable": ["asdfqwer-5"], "lineLength": -1}),
+            vec![
+                "rumdl: Invalid 'lineLength' value: expected number, got -1",
+                "Unknown rule in 'enable' of the editor settings: asdfqwer-5",
+                "Unknown rule in 'disable' of the editor settings: asdfqwer-4",
+            ],
+        ),
+        (
+            serde_json::json!({
+                "enableRules": ["asdfqwer-6"], "disableRules": ["asdfqwer-7"], "settings": {"asdfqwer-8": {}},
+            }),
+            vec![
+                "Unknown rule in 'enableRules' of the editor settings: asdfqwer-6",
+                "Unknown rule in 'disableRules' of the editor settings: asdfqwer-7",
+                "Unknown rule in the editor settings: asdfqwer-8",
+            ],
+        ),
+        (
+            serde_json::json!({"enableRules": null, "disableRules": ["MD013"], "settings": null}),
+            vec![],
+        ),
+    ];
+    let change = |settings: &serde_json::Value| {
+        serde_json::json!({"jsonrpc": "2.0", "method": "workspace/didChangeConfiguration", "params": {
+            "settings": {"rumdl": settings},
+        }})
+    };
+    for (settings, expected) in forms {
+        server.send(&change(&settings));
+        // No document is open, whose diagnostics would bring the warnings along.
+        assert_eq!(server.warnings(expected.len()), expected, "{settings}");
+    }
+    server.open(&root.join("a.md"));
+    assert_eq!(server.warnings(0), [""; 0]);
+
+    // Next to a name that is no rule, an alias still sets the options of its rule, also
+    // the one that names an option as well. What is wrong with those is told when a
+    // document is linted, which can be before the name is.
+    server.send(&change(&serde_json::json!({
+        "ul-style": {"style": "asdfqwer"}, "line-length": {"severity": "asdfqwer"}, "mdasdfqwer": {},
+    })));
+    let mut warnings = server.warnings(3);
+    warnings.sort();
+    assert_eq!(
+        warnings,
+        [
+            "Invalid configuration for rule MD004: unknown variant `asdfqwer`, expected one of `asterisk`, \
+             `plus`, `dash`, `consistent`, `sublist` in `style`. Using default values for rule MD004.",
+            "Invalid severity \"asdfqwer\" for rule MD013. Valid values: error, warning, info",
+            "Unknown rule in the editor settings: mdasdfqwer",
+        ]
+    );
+}
+
 /// The user reads about the text in their own settings, and an unusable value that
 /// the project's config took from another one does not stand in for it.
 #[test]

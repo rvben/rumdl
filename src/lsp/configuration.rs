@@ -10,8 +10,8 @@ use tower_lsp::lsp_types::*;
 
 use crate::config::editorconfig::{self, EditorConfigWarning};
 use crate::config::{
-    Config, ConfigLoaded, ConfigValidated, DiscoveredConfigError, MARKDOWNLINT_CONFIG_FILES, RUMDL_CONFIG_FILES,
-    SourcedConfig,
+    Config, ConfigLoaded, ConfigValidated, DiscoveredConfigError, MARKDOWNLINT_CONFIG_FILES, RULE_ALIAS_MAP,
+    RUMDL_CONFIG_FILES, SourcedConfig, is_valid_rule_name, resolve_rule_name_alias, suggest_similar_key,
 };
 use crate::inline_config::normalize_rule_name;
 use crate::rule::Rule;
@@ -222,13 +222,48 @@ fn editor_severity(value: &serde_json::Value) -> Option<crate::rule::Severity> {
     serde::Deserialize::deserialize(value).ok()
 }
 
+/// The rules that the editor's settings name and that do not exist. In a list, "all"
+/// stands for every rule. As a key it stands for none, and one that is `null` counts
+/// as not set.
+fn unknown_rules(lsp_config: &RumdlLspConfig) -> Vec<String> {
+    let settings = lsp_config.settings.as_ref();
+    let lists = [
+        ("enableRules", lsp_config.enable_rules.as_ref()),
+        ("disableRules", lsp_config.disable_rules.as_ref()),
+        ("enable", settings.and_then(|settings| settings.enable.as_ref())),
+        ("disable", settings.and_then(|settings| settings.disable.as_ref())),
+    ];
+    let listed = lists.into_iter().flat_map(|(key, names)| {
+        let unknown = names.into_iter().flatten().filter(|name| !is_valid_rule_name(name));
+        unknown.map(move |name| (format!("'{key}' of the editor settings"), name))
+    });
+    let configured = settings
+        .into_iter()
+        .flat_map(rule_settings)
+        .filter(|(name, value)| !value.is_null() && resolve_rule_name_alias(name).is_none())
+        .map(|(name, _)| ("the editor settings".to_string(), name));
+
+    let known: Vec<String> = RULE_ALIAS_MAP.keys().map(ToString::to_string).collect();
+    listed
+        .chain(configured)
+        .map(|(place, name)| {
+            let suggestion = match suggest_similar_key(name, &known) {
+                Some(id) if id.starts_with("MD") => format!(" (did you mean: {id}?)"),
+                Some(alias) => format!(" (did you mean: {}?)", alias.to_lowercase()),
+                None => String::new(),
+            };
+            format!("Unknown rule in {place}: {name}{suggestion}")
+        })
+        .collect()
+}
+
 /// What the editor's settings ask of a rule in vain. `merged` is `base` with those
 /// settings. Anything in them that is `null` counts as not set.
 fn setting_problems(lsp_config: &RumdlLspConfig, base: &Config, merged: &Config) -> Vec<String> {
     let mut problems = Vec::new();
     let mut rules = std::collections::BTreeSet::new();
     for (name, value) in lsp_config.settings.iter().flat_map(rule_settings) {
-        if value.is_null() || !crate::config::is_valid_rule_name(name) {
+        if value.is_null() || resolve_rule_name_alias(name).is_none() {
             continue;
         }
         let rule = normalize_rule_name(name);
@@ -400,6 +435,9 @@ impl RumdlLanguageServer {
     ) {
         let problems = &self.config_resolver.problems;
         problems.clear();
+        for problem in unknown_rules(&*self.config.read().await) {
+            problems.add(problem);
+        }
         if self.config_resolver.reads_no_config_file().await {
             log::info!("Using the built-in defaults (--no-config or editorOnly): no config file is read");
             self.set_server_config(ResolvedConfig::defaults(ConfigInfo::none()))

@@ -14,6 +14,7 @@ use tower_lsp::{Client, LanguageServer};
 
 use crate::config::{
     Config, ConfigValidated, MARKDOWNLINT_CONFIG_FILES, RUMDL_CONFIG_FILES, SourcedConfig, is_valid_rule_name,
+    resolve_rule_name_alias,
 };
 use crate::discovery::{ExcludeMatchers, is_markdown_extension};
 use crate::lsp::config_info::{ConfigInfo, EXPERIMENTAL_KEY};
@@ -887,59 +888,20 @@ impl LanguageServer for RumdlLanguageServer {
                 || rule_settings.line_length.is_some()
                 || (!rule_settings.rules.is_empty() && rule_settings.rules.keys().all(|k| is_valid_rule_name(k))))
         {
-            // Validate rule names in disable/enable lists
-            if let Some(ref disable) = rule_settings.disable {
-                for rule in disable {
-                    if !is_valid_rule_name(rule) {
-                        warnings.push(format!("Unknown rule in disable list: {rule}"));
-                    }
-                }
-            }
-            if let Some(ref enable) = rule_settings.enable {
-                for rule in enable {
-                    if !is_valid_rule_name(rule) {
-                        warnings.push(format!("Unknown rule in enable list: {rule}"));
-                    }
-                }
-            }
-            // Validate rule-specific settings
-            for rule_name in rule_settings.rules.keys() {
-                if !is_valid_rule_name(rule_name) {
-                    warnings.push(format!("Unknown rule in settings: {rule_name}"));
-                }
-            }
-
             log::info!("Applied rule settings from configuration (Neovim style)");
             let mut config = self.config.write().await;
             config.settings = Some(rule_settings);
             drop(config);
             config_applied = true;
         } else if names_lsp_config_field(&rumdl_settings)
-            && let Ok(full_config) = serde_json::from_value::<RumdlLspConfig>(rumdl_settings.clone())
+            && serde_json::from_value::<RumdlLspConfig>(rumdl_settings.clone()).is_ok()
         {
-            // Validate rule names
-            if let Some(ref rules) = full_config.enable_rules {
-                for rule in rules {
-                    if !is_valid_rule_name(rule) {
-                        warnings.push(format!("Unknown rule in enableRules: {rule}"));
-                    }
-                }
-            }
-            if let Some(ref rules) = full_config.disable_rules {
-                for rule in rules {
-                    if !is_valid_rule_name(rule) {
-                        warnings.push(format!("Unknown rule in disableRules: {rule}"));
-                    }
-                }
-            }
-
             // Merge only the keys the client sent onto the current config (see
             // `merge_lsp_config`), so a partial payload never clobbers previously-set
             // fields. The write lock is held across the merge so the read-modify-write
             // is atomic; the merge is synchronous and `.await`-free, so it cannot
-            // deadlock or stall the executor. `full_config` was already validated above
-            // and is no longer needed here (a merge failure leaves the config unchanged
-            // rather than falling back to a clobbering whole-struct replace).
+            // deadlock or stall the executor. A merge failure leaves the config unchanged
+            // rather than falling back to a clobbering whole-struct replace.
             {
                 let mut config = self.config.write().await;
                 if let Some(merged) = merge_lsp_config(&config, &rumdl_settings) {
@@ -978,11 +940,6 @@ impl LanguageServer for RumdlLanguageServer {
                                     MAX_RULE_LIST_SIZE
                                 ));
                             }
-                            for rule in d.iter().take(MAX_RULE_LIST_SIZE) {
-                                if !is_valid_rule_name(rule) {
-                                    warnings.push(format!("Unknown rule in disable: {rule}"));
-                                }
-                            }
                             disable = d.into_iter().take(MAX_RULE_LIST_SIZE).collect();
                             names_a_rule_setting = true;
                         }
@@ -1001,11 +958,6 @@ impl LanguageServer for RumdlLanguageServer {
                                     MAX_RULE_LIST_SIZE
                                 ));
                             }
-                            for rule in e.iter().take(MAX_RULE_LIST_SIZE) {
-                                if !is_valid_rule_name(rule) {
-                                    warnings.push(format!("Unknown rule in enable: {rule}"));
-                                }
-                            }
                             enable = e.into_iter().take(MAX_RULE_LIST_SIZE).collect();
                             names_a_rule_setting = true;
                         }
@@ -1015,7 +967,10 @@ impl LanguageServer for RumdlLanguageServer {
                             ));
                         }
                     },
-                    "lineLength" | "line_length" | "line-length" => {
+                    // The last two are aliases of a rule as well, whose options are a table.
+                    "lineLength" | "line_length" | "line-length"
+                        if !value.is_object() || resolve_rule_name_alias(&key).is_none() =>
+                    {
                         if let Some(l) = value.as_u64() {
                             match usize::try_from(l) {
                                 Ok(len) if len <= MAX_LINE_LENGTH => {
@@ -1031,13 +986,11 @@ impl LanguageServer for RumdlLanguageServer {
                             warnings.push(format!("Invalid 'lineLength' value: expected number, got {value}"));
                         }
                     }
-                    // Rule-specific settings (e.g., "MD013": { "lineLength": 80 })
-                    _ if key.starts_with("MD") || key.starts_with("md") => {
-                        let normalized = key.to_uppercase();
-                        if !is_valid_rule_name(&normalized) {
-                            warnings.push(format!("Unknown rule: {key}"));
-                        }
-                        rules.insert(normalized, value);
+                    // Rule-specific settings (e.g., "MD013": { "lineLength": 80 }), under the ID
+                    // of the rule or an alias. An ID that does not exist is kept, to be reported
+                    // with the other problems in the settings.
+                    _ if key.starts_with("MD") || key.starts_with("md") || resolve_rule_name_alias(&key).is_some() => {
+                        rules.insert(key, value);
                         names_a_rule_setting = true;
                     }
                     _ => {
