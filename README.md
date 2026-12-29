@@ -293,7 +293,7 @@ The image runs as a non-root user by default, so it never writes root-owned file
 Passing `--user` runs rumdl as your own user, which lets the lint cache (`.rumdl_cache`) be written into the mounted project with your ownership; without it the cache is skipped gracefully.
 The image contains only the static rumdl binary, so there is no shell to enter; pass rumdl arguments directly.
 
-For environments that need a shell inside the image, such as GitLab CI job containers, an Alpine-based flavour is published as `ghcr.io/rvben/rumdl:alpine` (or pin `:<version>-alpine`).
+For environments that need a shell inside the image, such as GitLab CI job containers, use `ghcr.io/rvben/rumdl:alpine` or pin `ghcr.io/rvben/rumdl:0.4.4-alpine`.
 It has no rumdl entrypoint; invoke the binary by name:
 
 ```bash

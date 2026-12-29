@@ -291,10 +291,12 @@ Run rumdl last to ensure consistent formatting:
 ```yaml
 repos:
   - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v6.0.0
     hooks:
       - id: trailing-whitespace
 
   - repo: https://github.com/rvben/rumdl-pre-commit
+    rev: v0.4.4
     hooks:
       - id: rumdl      # Run after other hooks
       - id: rumdl-fmt
