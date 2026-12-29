@@ -452,10 +452,12 @@ impl MD033Config {
             return true;
         }
 
-        // URLs without a scheme (relative paths like "path/to/file.html") are safe
-        // They don't contain ":" before any "/" which would indicate a scheme
-        if let Some(colon_pos) = trimmed.find(':') {
-            if let Some(slash_pos) = trimmed.find('/') {
+        // URLs without a scheme (relative paths like "path/to/file.html") are safe.
+        // A scheme colon can only appear before the first "/", "?" or "#", so a colon
+        // in the query or fragment is plain data and must not be read as a scheme.
+        let path_only = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
+        if let Some(colon_pos) = path_only.find(':') {
+            if let Some(slash_pos) = path_only.find('/') {
                 // If colon comes after slash, it's a relative path with a port or something else
                 if colon_pos > slash_pos {
                     return true;
@@ -542,6 +544,13 @@ mod tests {
                 "{tag}"
             );
         }
+    }
+
+    #[test]
+    fn a_colon_in_the_query_or_fragment_is_not_a_scheme_separator() {
+        assert!(MD033Config::is_safe_url("page.html?since=12:30"));
+        assert!(MD033Config::is_safe_url("page.html#t=12:30"));
+        assert!(MD033Config::is_safe_url("page.html?next=https://example.com"));
     }
 
     #[test]
