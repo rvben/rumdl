@@ -600,10 +600,12 @@ pub fn lint_and_index_with_paths(
         paths,
         config,
         None,
+        None,
     );
     (result.warnings, result.file_index)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn analyze_scanned_document(
     scan: &crate::merge_conflict::ConflictScan<'_>,
     rules: &[Box<dyn Rule>],
@@ -612,6 +614,7 @@ pub(crate) fn analyze_scanned_document(
     paths: DocumentPaths<'_>,
     config: Option<&crate::config::Config>,
     prepare_fixes: Option<usize>,
+    inline: Option<crate::lint_context::InlineDocument<'_>>,
 ) -> (
     document_run::DocumentFormatResult,
     Option<crate::workspace_index::FileIndex>,
@@ -658,7 +661,13 @@ pub(crate) fn analyze_scanned_document(
     // Parse LintContext once (includes inline config parsing)
     let lint_ctx = time_function!(
         "lint: parse lint context",
-        crate::lint_context::LintContext::new(content, flavor, paths.source_file.map(std::path::Path::to_path_buf))
+        inline
+            .and_then(|doc| doc.into_context(content, flavor, paths.source_file))
+            .unwrap_or_else(|| crate::lint_context::LintContext::new(
+                content,
+                flavor,
+                paths.source_file.map(std::path::Path::to_path_buf)
+            ))
             .with_merge_conflicts(scan.markers())
     );
     let lint_ctx = match paths.link_target_policy {

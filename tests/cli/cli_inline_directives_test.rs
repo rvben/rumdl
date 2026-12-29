@@ -65,6 +65,41 @@ fn fmt(config: &str, doc: &str) -> String {
     run(config, "fmt", doc).1
 }
 
+#[test]
+fn inline_validation_and_lint_share_one_parse() {
+    let dir = tempdir().unwrap();
+    let directive = r#"rumdl-configure-file { "MD033": { "fix": true } } -->"#;
+    for (prefix, fixable) in [
+        (format!("<!-- {directive}\r\n\r\n`<!-- rumdl-disable MD999 -->`"), true),
+        (format!("`<!-- {directive}`"), false),
+        (format!("> <!--\r\n> {directive}"), true),
+    ] {
+        let doc = format!("\u{feff}{prefix}\r\n\r\nSome <b>bold</b> text.\r\n");
+        fs::write(dir.path().join("doc.md"), doc).unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_rumdl"))
+            .current_dir(dir.path())
+            .env("RUMDL_PROFILE_QUADRATIC", "1")
+            .args([
+                "check",
+                "--no-cache",
+                "--no-config",
+                "--enable",
+                "MD033",
+                "--deny-config-warnings",
+                "doc.md",
+            ])
+            .output()
+            .unwrap();
+        let report = String::from_utf8(output.stdout).unwrap();
+        let log = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(output.status.code(), Some(1), "{report}\n{log}");
+        assert!(report.contains("[MD033]"), "{report}");
+        assert_eq!(report.contains("[*]"), fixable, "{report}");
+        assert!(!log.contains("MD999"), "{log}");
+        assert_eq!(log.matches("[PROFILE] Source lines & markers:").count(), 1);
+    }
+}
+
 // ── 19: a disabled region inside a list item ────────────────────────────────
 
 const ITEM: &str = "- aaaa bbbb cccc dddd eeee ffff gggg hhhh\n";

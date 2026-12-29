@@ -520,14 +520,68 @@ fn directive_spans<'s>(
     }
 }
 
-pub(crate) fn directive_ranges(content: &str, flavor: MarkdownFlavor) -> CodeRanges {
-    let (mut structure, _) = LintContext::prepare_native_structure(content, flavor, None, None, None);
-    structure.inline_code_ranges.extend(structure.obsidian.comments);
-    structure.inline_code_ranges.extend(structure.highlight_spans);
-    structure.inline_code_ranges.extend(structure.template_literals);
-    CodeRanges {
-        blocks: structure.code_blocks,
-        spans: structure.inline_code_ranges,
+/// A document whose directives may need a structural parse before linting.
+/// A cache hit can discard the unfinished parse. A miss completes it once.
+pub struct InlineDocument<'a> {
+    pub(crate) content: &'a str,
+    pub(crate) flavor: MarkdownFlavor,
+    prepared: std::cell::OnceCell<Box<InlinePreparation<'a>>>,
+}
+
+struct InlinePreparation<'a> {
+    structure: NativePreparedStructure<'a>,
+    finish: Box<dyn FnOnce(NativePreparedStructure<'a>) -> LintContext<'a> + 'a>,
+}
+
+impl<'a> InlineDocument<'a> {
+    /// Supply the analysis text, with the file's leading BOM already removed.
+    pub fn new(content: &'a str, flavor: MarkdownFlavor) -> Self {
+        Self {
+            content,
+            flavor,
+            prepared: std::cell::OnceCell::new(),
+        }
+    }
+
+    pub(crate) fn structure(&self) -> &NativePreparedStructure<'a> {
+        &self
+            .prepared
+            .get_or_init(|| {
+                let (structure, finish) =
+                    LintContext::prepare_native_structure(self.content, self.flavor, None, None, None);
+                Box::new(InlinePreparation {
+                    structure,
+                    finish: Box::new(finish),
+                })
+            })
+            .structure
+    }
+
+    pub(crate) fn into_context(
+        self,
+        content: &str,
+        flavor: MarkdownFlavor,
+        path: Option<&Path>,
+    ) -> Option<LintContext<'a>> {
+        // Only the exact slice used for validation can supply the lint pass.
+        let InlinePreparation { structure, finish } = *self.prepared.into_inner()?;
+        if structure.flavor != flavor || !std::ptr::eq(structure.content, content) {
+            return None;
+        }
+        let mut ctx = finish(structure);
+        ctx.source_file = path.map(Path::to_path_buf);
+        Some(ctx)
+    }
+}
+
+impl NativePreparedStructure<'_> {
+    pub(crate) fn directive_spans(&self) -> Cow<'_, [(usize, usize)]> {
+        directive_spans(
+            &self.inline_code_ranges,
+            &self.obsidian.comments,
+            &self.highlight_spans,
+            &self.template_literals,
+        )
     }
 }
 
