@@ -45,6 +45,12 @@ fn bench_md034_templates(c: &mut Criterion) {
     let mut group = c.benchmark_group("md034_templates");
     for (name, unit, expected) in [
         ("no_address", "Reference: {{ page.title }}", 0),
+        ("destination", "[doc](https://example.org/{{ page.slug }})", 0),
+        (
+            "footnote_example",
+            "`[^id]: demo` {{ page.title }} https://example.org",
+            1,
+        ),
         ("outside", "{{ page.title }} https://example.org", 1),
         ("inside", "{{ include https://example.org }}", 1),
         ("both", "{{ include https://example.org }} a@example.org", 2),
@@ -54,6 +60,11 @@ fn bench_md034_templates(c: &mut Criterion) {
         assert_eq!(rule.check(&ctx).unwrap().len(), 256 * expected);
         group.bench_function(name, |b| b.iter(|| rule.check(black_box(&ctx)).unwrap()));
     }
+    let mut content = "[doc](https://example.org/{{ page.slug }})\n\n".repeat(256);
+    content.push_str("https://bare.example\n");
+    let ctx = make_ctx(&content);
+    assert_eq!(rule.check(&ctx).unwrap().len(), 1);
+    group.bench_function("bare_url_last", |b| b.iter(|| rule.check(black_box(&ctx)).unwrap()));
     group.finish();
 }
 

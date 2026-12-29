@@ -1165,6 +1165,24 @@ impl<'a> PositionCursor<'a> {
 }
 
 impl MD034NoBareUrls {
+    /// The line checker excludes both kinds of link before consulting parser
+    /// facts. Their delimiters cannot split a scheme, www. prefix or email,
+    /// so only the gaps can contain a reportable address. Match each pattern
+    /// against the whole line, just as in `check_line`.
+    /// Return the first candidate in masked line numbers (one-based).
+    fn first_unprotected_line(&self, masked: &str) -> Option<usize> {
+        let index = masked.lines().position(|line| {
+            if self.should_skip_content(line) {
+                return false;
+            }
+            if line.contains('[') && MARKDOWN_LINK_REGEX.split(line).all(|gap| self.should_skip_content(gap)) {
+                return false;
+            }
+            !line.contains('<') || ANGLE_LINK_REGEX.split(line).any(|gap| !self.should_skip_content(gap))
+        })?;
+        Some(index + 1)
+    }
+
     /// Hugo, Quarto and Jinja expand their template regions before the Markdown
     /// is parsed, so a region inside a link destination does not end the link,
     /// and a URL that runs into a region continues through it. The document is
@@ -1183,7 +1201,7 @@ impl MD034NoBareUrls {
         }
         let regions = ctx.jinja_ranges().iter().chain(ctx.shortcode_ranges());
         if ctx.flavor.supports_jsx() || regions.clone().next().is_none() {
-            return self.check_context(ctx);
+            return self.check_context_from(ctx, 1);
         }
         let mut masked = ctx.parser_input().as_bytes().to_vec();
         let mut in_template = vec![false; masked.len()];
@@ -1200,7 +1218,7 @@ impl MD034NoBareUrls {
         let mut warnings = Vec::new();
         let mut source_positions = PositionCursor::new(ctx);
         let source_warnings = if check_source {
-            self.check_context(ctx)
+            self.check_context_from(ctx, 1)
         } else {
             Vec::new()
         };
@@ -1226,11 +1244,16 @@ impl MD034NoBareUrls {
         if self.should_skip_content(&masked) {
             return warnings;
         }
+        let Some(first_line) = self.first_unprotected_line(&masked) else {
+            return warnings;
+        };
+        // Earlier lines can open a fence or define a reference. Parse them
+        // with the rest of the document, but only check addresses from here.
         let masked_ctx = LintContext::new(&masked, ctx.flavor, None);
 
         let mut masked_positions = PositionCursor::new(&masked_ctx);
         let mut source_positions = PositionCursor::new(ctx);
-        for mut warning in sorted_by_position(self.check_context(&masked_ctx)) {
+        for mut warning in sorted_by_position(self.check_context_from(&masked_ctx, first_line)) {
             let range = masked_positions.byte_at(warning.line, warning.column)
                 ..masked_positions.byte_at(warning.end_line, warning.end_column);
             // A region may span lines or hold multi-byte characters, so the
@@ -1264,7 +1287,7 @@ impl MD034NoBareUrls {
     }
 
     /// Check a document whose template regions are already masked or absent.
-    fn check_context(&self, ctx: &LintContext) -> Vec<LintWarning> {
+    fn check_context_from(&self, ctx: &LintContext, first_line: usize) -> Vec<LintWarning> {
         let mut warnings = Vec::new();
 
         // Reference-definition lines are detected by rumdl's shared parser (which
@@ -1291,6 +1314,7 @@ impl MD034NoBareUrls {
             .skip_esm_blocks()
             .skip_obsidian_comments()
             .candidates(crate::lint_context::LineCandidateKind::Url)
+            .skip_while(|line| line.line_num < first_line)
         {
             // A gh-aw control directive is template syntax, not Markdown prose.
             // In particular, wrapping a runtime-import URL would corrupt the
@@ -2645,6 +2669,25 @@ Parens https://ex.com/a(b and https://en.wikipedia.org/wiki/Foo_(bar).
             .into_iter()
             .map(|w| (w.line, w.message, w.fix.is_some()))
             .collect()
+    }
+
+    #[test]
+    fn masked_scan_resumes_at_the_first_unprotected_line() {
+        let prefix = "[Doc](https://example.org/{{ page\n.slug }})\n\n";
+        let bare = "https://bare.example";
+        let source = format!("{prefix}{bare}\n");
+        let rule = MD034NoBareUrls::default();
+        let ctx = LintContext::new(&source, MarkdownFlavor::Standard, None);
+        let warnings = rule.check(&ctx).unwrap();
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0].line, 4);
+        assert_eq!(
+            warnings[0].fix.as_ref().unwrap().range,
+            prefix.len()..prefix.len() + bare.len()
+        );
+
+        let fenced = format!("{prefix}~~~\n{bare}\n~~~\n");
+        assert!(template_findings(&fenced, MarkdownFlavor::Standard).is_empty());
     }
 
     const TEMPLATED_DESTINATIONS: &[&str] = &[
