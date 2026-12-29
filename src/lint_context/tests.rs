@@ -5039,6 +5039,28 @@ fn test_unclosed_comment_in_an_admonition_stops_at_the_next_admonition() {
 }
 
 #[test]
+fn test_unclosed_comment_in_a_nested_container_stops_where_that_container_does() {
+    for content in [
+        "!!! note\n\n    === \"A\"\n\n        <!-- open\n        hidden\n\n    shown\n",
+        "=== \"A\"\n\n    !!! note\n\n        <!-- open\n        hidden\n\n    shown\n",
+        "!!! note\n\n    === \"A\"\n\n        <!-- open\n        hidden\n\n    === \"B\"\n\n        shown\n",
+        "!!! note\n\n    === \"A\"\n\n        <!-- open\n        hidden\n\n!!! note\n\n    shown\n",
+        // The container that holds the comment holds the nested one too.
+        "!!! note\n\n    <!-- open\n    === \"A\"\n\n        hidden\n\n    hidden\n\nshown\n",
+        "=== \"A\"\n\n    <!-- open\n    !!! note\n\n        hidden\n\n    hidden\n\nshown\n",
+    ] {
+        let ctx = LintContext::new(content, MarkdownFlavor::MkDocs, None);
+        for (index, line) in ctx.lines.iter().enumerate() {
+            let text = line.content(content).trim();
+            if matches!(text, "hidden" | "shown") {
+                let in_comment = ctx.is_in_html_comment(line.byte_offset + line.indent);
+                assert_eq!(in_comment, text == "hidden", "line {index}: {content}");
+            }
+        }
+    }
+}
+
+#[test]
 fn test_unclosed_comment_in_a_markdown_html_block_hides_the_rest_of_it() {
     // The `markdown` attribute makes the body markdown in every flavor, so the
     // opener behaves the same as it does in an admonition.
