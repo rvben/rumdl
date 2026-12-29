@@ -245,8 +245,8 @@ A setting that is `null` counts as not set. Without a `global` table, or under o
 the names that markdownlint uses, the file is read as a markdownlint config. If you
 have no global settings, add an empty table: `"global": {}`.
 
-`rumdl import --format json` and `rumdl config --output json` write this layout.
-Adding `--no-defaults` to the latter leaves out an empty `global` table.
+`rumdl import --output rumdl-config.json` and `rumdl config --output json` write this
+layout. Adding `--no-defaults` to the latter leaves out an empty `global` table.
 
 rumdl does not find such a file on its own, and `extends` cannot name one.
 

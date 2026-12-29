@@ -292,7 +292,7 @@ rumdl import .markdownlint.json      # Import from markdownlint config
 rumdl import .markdownlint.jsonc     # JSONC comments are supported
 rumdl import .markdownlint.yaml      # YAML also works
 rumdl import --dry-run .markdownlint.json
-rumdl import --format json .markdownlint.yaml --output rumdl-config.json
+rumdl import .markdownlint.yaml --output rumdl-config.json
 ```
 
 A setting that cannot be converted is left out and reported as a `[config warning]`
@@ -304,11 +304,16 @@ rumdl does not look for a JSON file by itself. Name it with
 
 **Options:**
 
-| Option            | Description                               |
-| ----------------- | ----------------------------------------- |
-| `--dry-run`       | Show the converted config without writing |
-| `--format <FMT>`  | Output format: `toml` or `json`           |
-| `--output <PATH>` | Output file path (default: `.rumdl.toml`) |
+| Option            | Description                                                                             |
+| ----------------- | --------------------------------------------------------------------------------------- |
+| `--dry-run`       | Show the converted config without writing                                               |
+| `--format <FMT>`  | Output format: `toml` or `json` (default: the one that rumdl reads the output file as)  |
+| `--output <PATH>` | Output file path (default: `.rumdl.toml`, or `rumdl-config.json` with `--format json`)  |
+
+The name of the output file decides its format: JSON for `.json` and `.jsonc`, and TOML
+for anything else. An import stops with an error when rumdl could not read the file
+back. That is so for a `--format` that contradicts the name, for `.yaml` and `.yml`
+files, and for the names that markdownlint uses.
 
 ### `rule [<RULE>]`
 

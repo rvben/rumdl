@@ -881,7 +881,7 @@ rumdl init --pyproject
 rumdl import .markdownlint.json
 
 # Convert markdownlint config to JSON format
-rumdl import --format json .markdownlint.yaml --output rumdl-config.json
+rumdl import .markdownlint.yaml --output rumdl-config.json
 
 # Preview conversion without writing file
 rumdl import --dry-run .markdownlint.json
@@ -1091,7 +1091,7 @@ This means you can place a `.markdownlint.yaml` at your project root and run rum
 rumdl import .markdownlint.json
 
 # Convert to JSON format
-rumdl import --format json .markdownlint.yaml --output config.json
+rumdl import .markdownlint.yaml --output config.json
 
 # Preview conversion
 rumdl import --dry-run .markdownlint.json

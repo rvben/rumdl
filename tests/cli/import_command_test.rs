@@ -140,13 +140,17 @@ fn test_import_jsonc_with_comments() {
 /// as punctuation, MD026 (line 9).
 const DOC: &str = "# Title\n\nTrailing \n\n<b>x</b>\n\nA\ttab\n\n## Say \"x\"\n\nEnd.\n";
 
-fn rumdl(dir: &Path, args: &[&str]) -> Output {
-    let output = Command::new(env!("CARGO_BIN_EXE_rumdl"))
+fn run(dir: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_rumdl"))
         .current_dir(dir)
         .env_remove("RUST_LOG")
         .args(args)
         .output()
-        .unwrap();
+        .unwrap()
+}
+
+fn rumdl(dir: &Path, args: &[&str]) -> Output {
+    let output = run(dir, args);
     assert_ne!(output.status.code(), Some(2), "{args:?}: {output:?}");
     output
 }
@@ -270,5 +274,147 @@ fn an_import_as_json_always_has_a_global_table() {
         let written: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(written, expected, "{config}");
         assert_eq!(written.as_object().unwrap().keys().next().unwrap(), "global");
+    }
+}
+
+const TOML: &str = "[global]\ndisable = [\"MD009\"]\n";
+const PYPROJECT: &str = "[tool.rumdl.global]\ndisable = [\"MD009\"]\n";
+const JSON: &str = "{\n  \"global\": {\n    \"disable\": [\n      \"MD009\"\n    ]\n  }\n}\n";
+
+/// Imports a config that turns MD009 off.
+fn import_to(dir: &Path, output: &str, options: &[&str]) -> Output {
+    fs::write(dir.join("source.json"), r#"{"MD009": false}"#).unwrap();
+    let mut args = vec!["import", "source.json", "--output", output];
+    args.extend(options);
+    run(dir, &args)
+}
+
+/// The name of the output file says how rumdl reads it, so that is what an import writes.
+#[test]
+fn an_import_writes_what_rumdl_reads_under_that_name() {
+    let toml: &[&str] = &["--format", "toml"];
+    let json: &[&str] = &["--format", "json"];
+    for (output, format, expected) in [
+        ("config.toml", None, TOML),
+        ("config.toml", Some(toml), TOML),
+        ("rumdl.conf", None, TOML),
+        ("rumdl-config", None, TOML),
+        ("config.json", None, JSON),
+        ("config.json", Some(json), JSON),
+        ("config.jsonc", None, JSON),
+        ("CONFIG.JSON", None, JSON),
+        ("./sub.toml/config.json", None, JSON),
+        ("pyproject.toml", None, PYPROJECT),
+        ("./sub.toml/pyproject.toml", Some(toml), PYPROJECT),
+        ("my-pyproject.toml", None, TOML),
+    ] {
+        let dir = tempdir().unwrap();
+        fs::create_dir(dir.path().join("sub.toml")).unwrap();
+        let case = format!("{output} {format:?}");
+        let format = format.unwrap_or_default();
+
+        let shown = import_to(dir.path(), output, &[format, &["--dry-run"]].concat());
+        assert!(shown.status.success(), "{case}: {shown:?}");
+        assert_eq!(String::from_utf8(shown.stdout).unwrap(), expected, "{case}");
+        assert!(!dir.path().join(output).exists(), "{case}");
+
+        let written = import_to(dir.path(), output, format);
+        assert!(written.status.success(), "{case}: {written:?}");
+        assert_eq!(fs::read_to_string(dir.path().join(output)).unwrap(), expected, "{case}");
+        assert_eq!(
+            rules_that_report(dir.path(), &["--config", output]),
+            ["MD033", "MD010"],
+            "{case}"
+        );
+    }
+}
+
+/// A file that rumdl reads as something else is of no use, so an import does not write it.
+#[test]
+fn an_import_refuses_an_output_that_rumdl_could_not_read_back() {
+    let as_toml: &[&str] = &["reads", "as TOML, not as JSON", "'--format json'", ".json"];
+    let as_json: &[&str] = &["reads", "as JSON, not as TOML", "'--format toml'", ".toml"];
+    let as_markdownlint: &[&str] = &["reads", "as a markdownlint config", ".rumdl.toml", "rumdl-config.json"];
+    for (output, format, expected) in [
+        ("config.toml", Some("json"), as_toml),
+        ("pyproject.toml", Some("json"), as_toml),
+        ("rumdl-config", Some("json"), as_toml),
+        ("config.json", Some("toml"), as_json),
+        ("config.jsonc", Some("toml"), as_json),
+        ("config.yaml", None, as_markdownlint),
+        ("config.yml", Some("toml"), as_markdownlint),
+        ("config.yaml", Some("json"), as_markdownlint),
+        (".markdownlint.json", None, as_markdownlint),
+        (".markdownlint-cli2.jsonc", Some("json"), as_markdownlint),
+        // The same file as the one in small letters, on many systems.
+        (".MarkdownLint.JSON", None, as_markdownlint),
+    ] {
+        for dry_run in [false, true] {
+            let dir = tempdir().unwrap();
+            let case = format!("{output} {format:?} dry run: {dry_run}");
+            let mut options: Vec<&str> = format.into_iter().flat_map(|format| ["--format", format]).collect();
+            options.extend(dry_run.then_some("--dry-run"));
+
+            let refused = import_to(dir.path(), output, &options);
+            assert_eq!(refused.status.code(), Some(2), "{case}: {refused:?}");
+            assert!(refused.stdout.is_empty(), "{case}: {refused:?}");
+            let message = String::from_utf8(refused.stderr).unwrap();
+            for text in [&[output], expected].concat() {
+                assert!(message.contains(text), "{case}: no {text:?} in {message}");
+            }
+            assert!(!dir.path().join(output).exists(), "{case}");
+        }
+    }
+}
+
+/// Capitals in the name of a config change nothing in how it is read.
+#[test]
+fn a_config_is_read_the_same_under_a_name_in_capitals() {
+    for name in [".markdownlint-cli2.jsonc", ".MarkdownLint-CLI2.JSONC"] {
+        let dir = tempdir().unwrap();
+        fs::write(
+            dir.path().join(name),
+            r#"{"config": {"MD033": false}, "ignores": ["skip.md"]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            rules_that_report(dir.path(), &["--config", name]),
+            ["MD009", "MD010"],
+            "{name}"
+        );
+        fs::write(dir.path().join("skip.md"), "# Title\n\ttab\n").unwrap();
+        let ignored = run(dir.path(), &["check", "--no-cache", "--config", name, "skip.md"]);
+        assert!(ignored.status.success(), "{name}: {ignored:?}");
+    }
+    // As YAML, this would turn every rule off.
+    for name in ["config.json", "CONFIG.JSON", "config.jsonc", "Config.JsonC"] {
+        let dir = tempdir().unwrap();
+        fs::write(dir.path().join(name), "{default: false}").unwrap();
+        fs::write(dir.path().join("a.md"), "# Title\n").unwrap();
+        let refused = run(dir.path(), &["check", "--no-cache", "--config", name, "a.md"]);
+        assert_eq!(refused.status.code(), Some(2), "{name}: {refused:?}");
+        let message = String::from_utf8(refused.stderr).unwrap();
+        assert!(
+            message.contains(&format!("Failed to parse JSON {name}")),
+            "{name}: {message}"
+        );
+    }
+}
+
+#[test]
+fn an_import_without_an_output_goes_to_the_default_file_of_its_format() {
+    for (options, output, expected) in [
+        (&[][..], ".rumdl.toml", TOML),
+        (&["--format", "toml"], ".rumdl.toml", TOML),
+        (&["--format", "json"], "rumdl-config.json", JSON),
+    ] {
+        let dir = tempdir().unwrap();
+        fs::write(dir.path().join("source.json"), r#"{"MD009": false}"#).unwrap();
+        rumdl(dir.path(), &[&["import", "source.json"], options].concat());
+        assert_eq!(
+            fs::read_to_string(dir.path().join(output)).unwrap(),
+            expected,
+            "{options:?}"
+        );
     }
 }

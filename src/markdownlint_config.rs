@@ -180,9 +180,10 @@ pub(crate) fn strip_jsonc_comments(content: &str) -> String {
 /// spreading would change precedence when an existing property is overwritten.
 fn read_markdownlint_options(path: &str) -> Result<IndexMap<String, serde_json::Value>, String> {
     let content = fs::read_to_string(path).map_err(|e| format!("Failed to read config file {path}: {e}"))?;
-    if path.ends_with(".json") || path.ends_with(".jsonc") {
+    let name = path.to_ascii_lowercase();
+    if name.ends_with(".json") || name.ends_with(".jsonc") {
         serde_json::from_str(&strip_jsonc_comments(&content)).map_err(|e| format!("Failed to parse JSON {path}: {e}"))
-    } else if path.ends_with(".yaml") || path.ends_with(".yml") {
+    } else if name.ends_with(".yaml") || name.ends_with(".yml") {
         serde_saphyr::from_str_with_options(&content, crate::utils::yaml::options())
             .map_err(|e| format!("Failed to parse YAML {path}: {e}"))
     } else {

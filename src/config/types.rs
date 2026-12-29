@@ -1086,6 +1086,36 @@ pub const MARKDOWNLINT_CONFIG_FILES: &[&str] = &[
     "markdownlint.yml",
 ];
 
+/// What a config file holds, as far as its name tells.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfigFileKind {
+    /// rumdl's settings as TOML, which is what any name stands for that no other kind claims.
+    Toml,
+    /// JSON with rumdl's settings when it has a `global` table, else with markdownlint's.
+    Json,
+    /// The settings of markdownlint.
+    Markdownlint,
+}
+
+impl ConfigFileKind {
+    /// The kind of file that rumdl takes `path` for when it is named as its config.
+    pub fn of(path: &Path) -> Self {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let name = name.to_ascii_lowercase();
+        if MARKDOWNLINT_CONFIG_FILES.contains(&&*name) {
+            return Self::Markdownlint;
+        }
+        let has_extension = |extensions: &[&str]| extensions.iter().any(|extension| name.ends_with(extension));
+        if has_extension(&[".json", ".jsonc"]) {
+            Self::Json
+        } else if has_extension(&[".yaml", ".yml"]) {
+            Self::Markdownlint
+        } else {
+            Self::Toml
+        }
+    }
+}
+
 /// Create a default configuration file at the specified path
 pub fn create_default_config(path: &str) -> Result<(), ConfigError> {
     create_preset_config("default", path)

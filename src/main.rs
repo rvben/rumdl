@@ -205,12 +205,12 @@ enum Commands {
     Import {
         /// Path to markdownlint config file (JSON/JSONC/YAML)
         file: String,
-        /// Output file path (default: .rumdl.toml)
+        /// Output file path (default: .rumdl.toml, or rumdl-config.json with --format json)
         #[arg(short, long)]
         output: Option<String>,
-        /// Output format
-        #[arg(long, default_value_t, value_enum)]
-        format: commands::import::Format,
+        /// Output format (default: the one that rumdl reads the output file as)
+        #[arg(long, value_enum)]
+        format: Option<commands::import::Format>,
         /// Show converted config without writing to file
         #[arg(long)]
         dry_run: bool,
