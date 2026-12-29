@@ -253,12 +253,12 @@ docker-push: docker-builder
 	done
 
 # Propose the current Oxc releases together so downstream libraries can
-# share the same Oxc version. The rolling PR runs the usual CI checks.
+# share the same Oxc version, unless they need a newer Rust than the MSRV.
+# The rolling PR runs the usual CI checks.
 .PHONY: update-deps
 update-deps:
 	upd --apply --max-bump minor --min-age 7d --lock --no-color --format text Cargo.toml fuzz/Cargo.toml
-	upd --apply --only-bump major,minor,patch --strict-bump --package oxc_parser,oxc_allocator,oxc_span \
-		--min-age 0 --lock --no-color --format text Cargo.toml
+	python3 scripts/update_oxc.py
 	# The fuzz workspace resolves Oxc through its path dependency on rumdl.
 	cargo update --workspace --manifest-path fuzz/Cargo.toml
 
@@ -611,6 +611,7 @@ test-release-scripts:
 
 test-dependency-scripts:
 	python3 scripts/deps_branch_test.py
+	python3 scripts/update_oxc_test.py
 
 doc:
 	$(HEAVY) cargo doc --no-deps
