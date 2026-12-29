@@ -50,7 +50,7 @@ pub fn handle_import(file: String, output: Option<String>, format: Format, dry_r
     // Determine if we're outputting to pyproject.toml
     let is_pyproject = output
         .as_ref()
-        .is_some_and(|p| p.ends_with("pyproject.toml") || p == "pyproject.toml");
+        .is_some_and(|p| Path::new(p).file_name().is_some_and(|name| name == "pyproject.toml"));
 
     // Generate the output
     let output_content = match format {

@@ -225,6 +225,63 @@ fn an_import_into_pyproject_toml_keeps_the_meaning() {
     assert_import_keeps_the_meaning(&["--output", "pyproject.toml"], &[]);
 }
 
+/// A file name that merely ends in `pyproject.toml` is a standalone rumdl config,
+/// not a pyproject.toml, so it must not get `[tool.rumdl.*]` tables.
+#[test]
+fn an_output_path_ending_in_pyproject_toml_is_a_standalone_config() {
+    let dir = tempdir().unwrap();
+    fs::write(
+        dir.path().join("source.json"),
+        r#"{"default": false, "MD013": {"line_length": 100}}"#,
+    )
+    .unwrap();
+
+    let output = rumdl(
+        dir.path(),
+        &["import", "source.json", "--output", "my-pyproject.toml", "--dry-run"],
+    );
+    assert!(output.status.success());
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        stdout.contains("[global]"),
+        "expected a standalone [global] section, got: {stdout}"
+    );
+    assert!(
+        stdout.contains("[MD013]"),
+        "expected a standalone [MD013] section, got: {stdout}"
+    );
+    assert!(
+        !stdout.contains("[tool.rumdl"),
+        "a standalone config must not be nested under [tool.rumdl], got: {stdout}"
+    );
+}
+
+/// Absolute or relative paths whose file name is exactly `pyproject.toml` still get the prefix.
+#[test]
+fn an_output_path_to_pyproject_toml_is_detected_by_file_name() {
+    let dir = tempdir().unwrap();
+    fs::write(
+        dir.path().join("source.json"),
+        r#"{"default": false, "MD013": {"line_length": 100}}"#,
+    )
+    .unwrap();
+
+    let output = rumdl(
+        dir.path(),
+        &["import", "source.json", "--output", "dir/pyproject.toml", "--dry-run"],
+    );
+    assert!(output.status.success());
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        stdout.contains("[tool.rumdl.global]"),
+        "expected pyproject [tool.rumdl.global] section, got: {stdout}"
+    );
+    assert!(
+        stdout.contains("[tool.rumdl.MD013]"),
+        "expected pyproject [tool.rumdl.MD013] section, got: {stdout}"
+    );
+}
+
 #[test]
 fn an_import_as_json_keeps_the_meaning() {
     assert_import_keeps_the_meaning(&["--format", "json"], &["--config", "rumdl-config.json"]);
