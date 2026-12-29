@@ -527,13 +527,17 @@ fmt:
 fmt-check:
 	cargo fmt --check
 
+# Pinned because a new zizmor release can add findings, and `make lint` then
+# fails on main with no change in this repository. Bump it deliberately.
+ZIZMOR_VERSION := 1.34.0
+
 lint-actions:
 	bash scripts/lint-actions.sh
-	uvx zizmor --min-severity=medium .github/workflows/
+	uvx zizmor@$(ZIZMOR_VERSION) --min-severity=medium .github/workflows/
 
 lint-actions-all:
 	bash scripts/lint-actions.sh
-	uvx zizmor .github/workflows/
+	uvx zizmor@$(ZIZMOR_VERSION) .github/workflows/
 
 lint:
 	$(HEAVY) cargo clippy --workspace --lib --bins --tests -- -D warnings -D clippy::uninlined_format_args
