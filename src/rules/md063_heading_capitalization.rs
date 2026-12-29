@@ -187,8 +187,15 @@ const SELF_RENDERING_ELEMENTS: &[&str] = &[
     "button", "meter", "progress",
 ];
 
-// Regex to match custom header IDs {#id}
-static CUSTOM_ID_REGEX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\s*\{#[^}]+\}\s*$").unwrap());
+// Regex to match a trailing {#id} or attribute list like { #id } or {: .class key="val" }
+// A list other than {#...} holds no backtick, bracket, paren, <> or $, which could close code, a link, a tag or math
+static CUSTOM_ID_REGEX: LazyLock<Regex> = LazyLock::new(|| {
+    let item = r#"[^\s{}`=()\[\]<>$"']+"#;
+    Regex::new(&format!(
+        r#"(?:\s*\{{#[^}}]+\}}|(?:^|\s)\s*\{{:?[ \t]*(?:(?:[#.]{item}|{item}=(?:"[^"`()\[\]<>$]*"|'[^'`()\[\]<>$]*'|{item}))[ \t]*)+\}})\s*$"#
+    ))
+    .unwrap()
+});
 
 /// Represents a segment of heading text
 #[derive(Debug, Clone)]
@@ -2940,6 +2947,95 @@ mod tests {
         assert_eq!(result.len(), 1);
         // Custom ID should be preserved
         assert!(result[0].message.contains("{#intro}"));
+    }
+
+    #[test]
+    fn test_spaced_attribute_list_preserved() {
+        let rule = create_rule();
+        for (content, expected) in [
+            // An ID or a class spaced from the braces, as attr_list accepts it
+            (
+                "## other code on the same line { #other-code }\n",
+                "## Other Code on the Same Line { #other-code }\n",
+            ),
+            ("## styled heading { .my-class }\n", "## Styled Heading { .my-class }\n"),
+            ("## styled heading {.my-class}\n", "## Styled Heading {.my-class}\n"),
+            (
+                "## mixed list {: #my-id .my-class }\n",
+                "## Mixed List {: #my-id .my-class }\n",
+            ),
+            (
+                "## key and value { #my-id data-label=\"short label\" lang=en }\n",
+                "## Key and Value { #my-id data-label=\"short label\" lang=en }\n",
+            ),
+            (
+                "## namespaced id { #sec:my-part }\n",
+                "## Namespaced Id { #sec:my-part }\n",
+            ),
+            ("## closed heading { #my-id } ##\n", "## Closed Heading { #my-id } ##\n"),
+            ("setext heading { #my-id }\n---\n", "Setext Heading { #my-id }\n---\n"),
+            // The forms without a space are unchanged
+            ("## compact id {#my-id}\n", "## Compact Id {#my-id}\n"),
+            (
+                "## compact list {#my-id .my-class}\n",
+                "## Compact List {#my-id .my-class}\n",
+            ),
+            // Braces that hold no attribute list are heading text
+            ("## plain braces { some text }\n", "## Plain Braces { Some Text }\n"),
+            (
+                "## half a list { #my-id some text }\n",
+                "## Half a List { #My-Id Some Text }\n",
+            ),
+            (
+                "## compare braces { left==right }\n",
+                "## Compare Braces { Left==right }\n",
+            ),
+            // A list does not start in a code span or a link
+            ("## use `foo {.x` here {#my-id}\n", "## Use `foo {.x` Here {#my-id}\n"),
+            ("## use `foo {.x` }\n", "## Use `foo {.x` }\n"),
+            (
+                "## use `foo { title=\"` here\" }\n",
+                "## Use `foo { title=\"` Here\" }\n",
+            ),
+            ("## see [guide](docs/{.pdf) }\n", "## See [Guide](docs/{.pdf) }\n"),
+            // The word before the list is the last word of the heading
+            ("## what it is for { #my-id }\n", "## What It Is For { #my-id }\n"),
+        ] {
+            let ctx = LintContext::new(content, crate::config::MarkdownFlavor::MkDocs, None);
+            let fixed = rule.fix(&ctx).unwrap();
+            assert_eq!(fixed, expected, "{content:?}");
+            let ctx = LintContext::new(&fixed, crate::config::MarkdownFlavor::MkDocs, None);
+            assert!(rule.check(&ctx).unwrap().is_empty(), "{fixed:?} should need no fix");
+        }
+
+        // The other styles leave the list as written too
+        for (style, content, expected) in [
+            (
+                HeadingCapStyle::SentenceCase,
+                "## Styled Heading { .My-Class data-label=\"Short Label\" }\n",
+                "## Styled heading { .My-Class data-label=\"Short Label\" }\n",
+            ),
+            (
+                HeadingCapStyle::AllCaps,
+                "## styled heading { #my-id }\n",
+                "## STYLED HEADING { #my-id }\n",
+            ),
+            // A quoted value does not reach back into a link title or math
+            (
+                HeadingCapStyle::AllCaps,
+                "## see [guide](my-file \"title { key='value\") tail' }\n",
+                "## SEE [GUIDE](my-file \"title { key='value\") TAIL' }\n",
+            ),
+            (
+                HeadingCapStyle::AllCaps,
+                "## see $x { y=\"z }$ tail\" }\n",
+                "## SEE $x { y=\"z }$ TAIL\" }\n",
+            ),
+        ] {
+            let rule = create_rule_with_style(style);
+            let ctx = LintContext::new(content, crate::config::MarkdownFlavor::MkDocs, None);
+            assert_eq!(rule.fix(&ctx).unwrap(), expected, "{content:?}");
+        }
     }
 
     // Acronym preservation tests
