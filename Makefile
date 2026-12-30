@@ -634,6 +634,14 @@ dev-install:
 # Benchmark targets
 benchmark: benchmark-run benchmark-chart
 
+.PHONY: benchmark-check benchmark-check-test
+benchmark-check: benchmark-check-test
+	@test -n "$(BASELINE)" || { echo "Set BASELINE to a previous rumdl binary" >&2; exit 2; }
+	@$(HEAVY) python3 scripts/benchmark_check.py --baseline "$(BASELINE)" $(ARGS) $(CORPORA)
+
+benchmark-check-test:
+	@python3 scripts/benchmark_check_test.py
+
 benchmark-run:
 	@echo "Running cold start benchmarks..."
 	@python3 scripts/benchmark_cold_start.py
