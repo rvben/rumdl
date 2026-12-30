@@ -6,6 +6,11 @@ use crate::utils::skip_context::EmphasisContext;
 use regex::Regex;
 use std::sync::LazyLock;
 
+/// Strong emphasis nested deeper than this is reported without a fix. Checking a
+/// fix parses the text of the span again, so checking every level of deeply
+/// nested spans would take quadratic time.
+const MAX_FIX_NESTING: usize = 4;
+
 static UNICODE_PUNCTUATION: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[\p{P}\p{S}]$").unwrap());
 
 /// Unlike asterisks, underscores cannot delimit strong emphasis within a word.
@@ -134,7 +139,16 @@ impl Rule for MD050StrongStyle {
             _ => self.config.style,
         };
 
+        // The ends of the spans around the current one; spans are sorted by start.
+        let mut enclosing: Vec<usize> = Vec::new();
+
         for span in spans {
+            while enclosing.last().is_some_and(|&end| end <= span.start) {
+                enclosing.pop();
+            }
+            let nesting = enclosing.len();
+            enclosing.push(span.end);
+
             // Only flag spans that use the wrong style
             if span_style(span) == target_style {
                 continue;
@@ -171,10 +185,12 @@ impl Rule for MD050StrongStyle {
             } else {
                 '*'
             };
-            let restyled = format!("{marker}{marker}{inner_text}{marker}{marker}");
-            let keeps_strong = (marker == '*' || can_use_underscore_strong(content, span.start, span.end))
-                && restyling_keeps_emphasis(&content[span.start..span.end], &restyled, marker);
-            let fix = keeps_strong.then(|| Fix::new(span.start..span.end, restyled));
+            let can_restyle = nesting < MAX_FIX_NESTING
+                && (marker == '*' || can_use_underscore_strong(content, span.start, span.end));
+            let fix = can_restyle
+                .then(|| format!("{marker}{marker}{inner_text}{marker}{marker}"))
+                .filter(|restyled| restyling_keeps_emphasis(&content[span.start..span.end], restyled, marker))
+                .map(|restyled| Fix::new(span.start..span.end, restyled));
 
             warnings.push(LintWarning {
                 rule_name: Some(self.name().to_string()),
@@ -417,6 +433,17 @@ mod tests {
             let ctx = LintContext::new(content, crate::config::MarkdownFlavor::Standard, None);
             assert_eq!(rule.fix(&ctx).unwrap(), expected);
         }
+    }
+
+    #[test]
+    fn test_deeply_nested_strong_is_reported_without_a_fix() {
+        let rule = MD050StrongStyle::new(StrongStyle::Asterisk);
+        let nested = |text: &str| format!("{}{text}{}", "__a ".repeat(6), " b__".repeat(6));
+        // The second paragraph starts at the outermost level again.
+        let content = format!("{}\n\n{}\n", nested("x"), nested("x*y"));
+        let ctx = LintContext::new(&content, crate::config::MarkdownFlavor::Standard, None);
+        let has_fix: Vec<_> = rule.check(&ctx).unwrap().iter().map(|w| w.fix.is_some()).collect();
+        assert_eq!(has_fix, [true, true, true, true, false, false].repeat(2));
     }
 
     #[test]
