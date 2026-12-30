@@ -20,8 +20,8 @@ env:
   # Pinned by digest as well as by version, so a replaced or re-tagged release
   # fails the checksum instead of running an unreviewed binary against this
   # repo. Bump both together.
-  UPD_VERSION: v0.18.7
-  UPD_SHA256: c95e061a33c2961974812243366931700436f3aadf40ff210eb63aeb4b4dbe8b
+  UPD_VERSION: v0.19.2
+  UPD_SHA256: 2dca20e2ccc1ce92d70f0c4423ada84e1aca3b762ecb3b7fc4f4ddd61c9f8467
   UPD_BRANCH: deps/upd
   # The identity the proposal commits are made under. scripts/deps_branch.py
   # treats any commit on UPD_BRANCH by anyone else as hand-made.
