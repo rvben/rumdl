@@ -235,7 +235,9 @@ fn a_number_outside_the_range_of_an_md073_option_is_reported() {
             "required-over-lines = -1",
             "Invalid required-over-lines for MD073: -1 (expected 0 or more)",
         ),
-        ("indent = -1", "Invalid indent for MD073: -1 (expected 0 or more)"),
+        ("indent = -1", "Invalid indent for MD073: -1 (expected 1 to 8)"),
+        ("indent = 0", "Invalid indent for MD073: 0 (expected 1 to 8)"),
+        ("indent = 9", "Invalid indent for MD073: 9 (expected 1 to 8)"),
         ("min-level = 0", "Invalid min-level for MD073: 0 (expected 1 to 6)"),
         ("max-level = 9", "Invalid max-level for MD073: 9 (expected 1 to 6)"),
     ] {
@@ -250,8 +252,8 @@ fn a_number_outside_the_range_of_an_md073_option_is_reported() {
 #[test]
 fn numbers_at_the_ends_of_the_md073_ranges_report_nothing() {
     for config in [
-        "[MD073]\nrequired-over-lines = 0\nindent = 0\nmin-level = 1\nmax-level = 6\n",
-        "[MD073]\nrequired-over-lines = 100\nindent = 4\nmin-level = 6\nmax-level = 6\n",
+        "[MD073]\nrequired-over-lines = 0\nindent = 1\nmin-level = 1\nmax-level = 6\n",
+        "[MD073]\nrequired-over-lines = 100\nindent = 8\nmin-level = 6\nmax-level = 6\n",
     ] {
         let (output, _) = run("check", &["--deny-config-warnings"], ".rumdl.toml", config, "# Title\n");
         assert!(output.status.success(), "{}", stderr(&output));

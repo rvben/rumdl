@@ -128,6 +128,53 @@ fn an_inline_disable_on_the_stop_marker_accepts_a_late_toc() {
 }
 
 #[test]
+fn a_generated_link_cannot_be_split_by_a_shortcut_reference_or_a_trailing_backslash() {
+    let source = "# Ref\n\n<!-- toc -->\n<!-- tocstop -->\n\n## [1.0.0] release\n\n## Path C:\\\n\n[1.0.0]: https://example.com\n";
+    let dir = workspace("[MD073]\nenabled = true\n", source);
+    let (code, output) = check_in(&dir, &["--fix", "-e", "MD073"]);
+    let fixed = fs::read_to_string(dir.path().join("reference.md")).unwrap();
+    assert_eq!(code, Some(0), "{output}\n{fixed}");
+    let destinations: Vec<_> = pulldown_cmark::Parser::new(&fixed)
+        .filter_map(|event| match event {
+            pulldown_cmark::Event::Start(pulldown_cmark::Tag::Link { dest_url, .. }) => Some(dest_url.to_string()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        destinations,
+        ["#100-release", "#path-c", "https://example.com"],
+        "{fixed}"
+    );
+    let (code, output) = check_in(&dir, &["-e", "MD073"]);
+    assert_eq!(code, Some(0), "{output}");
+}
+
+#[test]
+fn a_generated_link_handles_literal_brackets_and_code() {
+    for markers in ["", "<!-- toc -->\n<!-- tocstop -->\n\n"] {
+        let content = format!(
+            "# Title\n\n{markers}## Type ] to finish\n\n## Options for `]`\n\n## Open [ here\n\n{}",
+            "Text.\n".repeat(22)
+        );
+        let dir = workspace("[MD073]\nenabled = true\nrequired-over-lines = 20\n", &content);
+        let read = || fs::read_to_string(dir.path().join("reference.md")).unwrap();
+        let (code, output) = check_in(&dir, &["--fix", "-e", "MD073"]);
+        let fixed = read();
+        assert_eq!(code, Some(0), "{output}\n{fixed}");
+        assert!(fixed.contains(r"- [Type \] to finish](#type--to-finish)"), "{fixed}");
+        assert!(fixed.contains("- [Options for `]`](#options-for-)"), "{fixed}");
+        assert!(fixed.contains(r"- [Open \[ here](#open--here)"), "{fixed}");
+        let links = pulldown_cmark::Parser::new(&fixed)
+            .filter(|event| matches!(event, pulldown_cmark::Event::Start(pulldown_cmark::Tag::Link { .. })))
+            .count();
+        assert_eq!(links, 3, "{fixed}");
+        let (code, output) = check_in(&dir, &["--fix", "-e", "MD073"]);
+        assert_eq!(code, Some(0), "{output}");
+        assert_eq!(read(), fixed);
+    }
+}
+
+#[test]
 fn the_inserted_toc_is_clean_and_stable() {
     let content = format!(
         "# Title\n\nText.\n\n## Usage\n\n### Setup\n\n## License\n\n{}",
