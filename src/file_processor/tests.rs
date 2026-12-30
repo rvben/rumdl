@@ -8,6 +8,30 @@ use std::fs;
 use std::path::Path;
 use tempfile::TempDir;
 
+#[test]
+fn extend_exclude_adds_to_the_selected_patterns() {
+    use clap::Parser;
+    let mut config = rumdl_config::Config::default();
+    config.global.exclude = vec!["docs/*".into()];
+    let crate::Commands::Check(mut args) =
+        crate::Cli::try_parse_from(["rumdl", "check", "--extend-exclude", " tests/*, ,build/* "])
+            .unwrap()
+            .command
+    else {
+        unreachable!()
+    };
+    let excluded = |args: &crate::CheckArgs| {
+        let matchers = run_exclude_matchers(args, &config);
+        ["docs/a.md", "tests/b.md", "build/c.md", "src/d.md"]
+            .map(|path| matchers.excludes_file(Some(path), Path::new(path)))
+    };
+    assert_eq!(excluded(&args), [true, true, true, false]);
+    args.exclude = Some("src/*".into());
+    assert_eq!(excluded(&args), [false, true, true, true]);
+    args.no_exclude = true;
+    assert_eq!(excluded(&args), [false; 4]);
+}
+
 /// Create a temporary directory structure for testing path display
 fn create_test_structure() -> TempDir {
     let temp_dir = TempDir::new().expect("Failed to create temp dir");

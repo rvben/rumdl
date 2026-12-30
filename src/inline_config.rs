@@ -25,6 +25,7 @@
 //! Directives inside fenced code blocks are ignored.
 
 use crate::config::{Config, MarkdownFlavor};
+use crate::lint_context::InlineDocument;
 use crate::markdownlint_config::markdownlint_to_rumdl_rule_key;
 use crate::rule::Severity;
 use crate::utils::code_block_utils::CodeBlockUtils;
@@ -1080,29 +1081,6 @@ fn directives_outside_code<'a>(
 /// line number cannot answer: code can cover part of a line.
 type LocatedWarning = (InlineConfigWarning, usize);
 
-/// Drop warnings raised by a directive that code covers, and shed the offsets.
-///
-/// `InlineConfig` skips directives inside code blocks and inline code spans, so
-/// a fenced example or a backticked mention documents a directive rather than
-/// writing one, and there is nothing to report about it. The ranges are the
-/// flavor's own, so an indented container body a directive does configure keeps
-/// its warning. They cost a parse of the document, so they are computed only
-/// once there is a warning to filter.
-fn drop_warnings_inside_code(
-    content: &str,
-    flavor: MarkdownFlavor,
-    mut warnings: Vec<LocatedWarning>,
-) -> Vec<InlineConfigWarning> {
-    if warnings.is_empty() {
-        return Vec::new();
-    }
-    let code = crate::lint_context::directive_ranges(content, flavor);
-    let in_code = CommentCodeTest::new(&code.blocks, &code.spans);
-    warnings.retain(|&(_, offset)| !in_code.contains(offset));
-
-    warnings.into_iter().map(|(warning, _)| warning).collect()
-}
-
 /// Find every configure-file comment in `text`, returning each JSON payload
 /// with the byte offset of its opening `<!--`.
 ///
@@ -1475,8 +1453,7 @@ pub const INLINE_CONFIG_DIAGNOSTIC_NAME: &str = "inline-config";
 /// read by themselves; [`validate_inline_configuration`] reads them together with
 /// the config they change.
 pub fn validate_inline_config_rules(content: &str, flavor: MarkdownFlavor) -> Vec<InlineConfigWarning> {
-    let (warnings, _) = collect_inline_config_warnings(content, flavor, Some(&Config::default()), None);
-    drop_warnings_inside_code(content, flavor, warnings)
+    collect_inline_config_warnings(&InlineDocument::new(content, flavor), Some(&Config::default()), None)
 }
 
 /// Warn when an inline enable names a valid rule excluded by the active rule
@@ -1489,8 +1466,11 @@ pub fn validate_inline_enables_against_active_rules(
     active_rules: &HashSet<String>,
     ignored_for_file: &HashSet<String>,
 ) -> Vec<InlineConfigWarning> {
-    let (_, warnings) = collect_inline_config_warnings(content, flavor, None, Some((active_rules, ignored_for_file)));
-    drop_warnings_inside_code(content, flavor, warnings)
+    collect_inline_config_warnings(
+        &InlineDocument::new(content, flavor),
+        None,
+        Some((active_rules, ignored_for_file)),
+    )
 }
 
 /// Validate names, options, and ineffective enables in one source scan and one
@@ -1505,10 +1485,19 @@ pub fn validate_inline_configuration(
     active_rules: &HashSet<String>,
     ignored_for_file: &HashSet<String>,
 ) -> Vec<InlineConfigWarning> {
-    let (mut warnings, enables) =
-        collect_inline_config_warnings(content, flavor, Some(config), Some((active_rules, ignored_for_file)));
-    warnings.extend(enables);
-    drop_warnings_inside_code(content, flavor, warnings)
+    InlineDocument::new(content, flavor).validate(config, active_rules, ignored_for_file)
+}
+
+impl InlineDocument<'_> {
+    /// Retain the parse if validation needs to distinguish code examples.
+    pub fn validate(
+        &self,
+        config: &Config,
+        active_rules: &HashSet<String>,
+        ignored_for_file: &HashSet<String>,
+    ) -> Vec<InlineConfigWarning> {
+        collect_inline_config_warnings(self, Some(config), Some((active_rules, ignored_for_file)))
+    }
 }
 
 /// What the options that one configure-file comment sets for `rule` get wrong
@@ -1559,18 +1548,19 @@ fn holds_null(value: &JsonValue) -> bool {
 /// Each directive and multiline JSON payload is parsed only once. Names and
 /// options are validated when there is a `config` to read them with.
 fn collect_inline_config_warnings(
-    content: &str,
-    flavor: MarkdownFlavor,
+    document: &InlineDocument<'_>,
     config: Option<&Config>,
     active: Option<(&HashSet<String>, &HashSet<String>)>,
-) -> (Vec<LocatedWarning>, Vec<LocatedWarning>) {
+) -> Vec<InlineConfigWarning> {
     use crate::config::{RULE_ALIAS_MAP, is_valid_rule_name, suggest_similar_key};
 
+    let content = document.content;
+    let flavor = document.flavor;
     if !has_inline_config_markers(content) {
-        return (Vec::new(), Vec::new());
+        return Vec::new();
     }
-    let mut warnings = Vec::new();
-    let mut enables = Vec::new();
+    let mut warnings: Vec<LocatedWarning> = Vec::new();
+    let mut enables: Vec<LocatedWarning> = Vec::new();
     // Most directives name valid rules and need no spelling suggestions.
     let all_rule_names = std::cell::OnceCell::<Vec<String>>::new();
     let suggest = |name: &str| {
@@ -1766,16 +1756,9 @@ fn collect_inline_config_warnings(
     }
     // The document's code ranges cost a parse, so they are read only once a
     // comment needs them.
-    let code = std::cell::OnceCell::new();
-    let code_test = std::cell::OnceCell::new();
-    let in_code = |open: usize| {
-        code_test
-            .get_or_init(|| {
-                let ranges = code.get_or_init(|| crate::lint_context::directive_ranges(content, flavor));
-                CommentCodeTest::new(&ranges.blocks, &ranges.spans)
-            })
-            .contains(open)
-    };
+    let spans = std::cell::LazyCell::new(|| document.structure().directive_spans());
+    let code = std::cell::LazyCell::new(|| CommentCodeTest::new(&document.structure().code_blocks, &spans));
+    let in_code = |open: usize| code.contains(open);
     // Options that a comment gives a rule replace those it was given before, which
     // then cannot put the rule back on its defaults.
     let mut found = 0;
@@ -1813,7 +1796,11 @@ fn collect_inline_config_warnings(
     }
     warnings.sort_by_key(|(warning, _)| warning.line_number);
     enables.sort_by_key(|(warning, _)| warning.line_number);
-    (warnings, enables)
+    warnings.extend(enables);
+    warnings
+        .into_iter()
+        .filter_map(|(warning, offset)| (!in_code(offset)).then_some(warning))
+        .collect()
 }
 
 #[cfg(test)]

@@ -520,14 +520,68 @@ fn directive_spans<'s>(
     }
 }
 
-pub(crate) fn directive_ranges(content: &str, flavor: MarkdownFlavor) -> CodeRanges {
-    let (mut structure, _) = LintContext::prepare_native_structure(content, flavor, None, None, None);
-    structure.inline_code_ranges.extend(structure.obsidian.comments);
-    structure.inline_code_ranges.extend(structure.highlight_spans);
-    structure.inline_code_ranges.extend(structure.template_literals);
-    CodeRanges {
-        blocks: structure.code_blocks,
-        spans: structure.inline_code_ranges,
+/// A document whose directives may need a structural parse before linting.
+/// A cache hit can discard the unfinished parse. A miss completes it once.
+pub struct InlineDocument<'a> {
+    pub(crate) content: &'a str,
+    pub(crate) flavor: MarkdownFlavor,
+    prepared: std::cell::OnceCell<Box<InlinePreparation<'a>>>,
+}
+
+struct InlinePreparation<'a> {
+    structure: NativePreparedStructure<'a>,
+    finish: Box<dyn FnOnce(NativePreparedStructure<'a>) -> LintContext<'a> + 'a>,
+}
+
+impl<'a> InlineDocument<'a> {
+    /// Supply the analysis text, with the file's leading BOM already removed.
+    pub fn new(content: &'a str, flavor: MarkdownFlavor) -> Self {
+        Self {
+            content,
+            flavor,
+            prepared: std::cell::OnceCell::new(),
+        }
+    }
+
+    pub(crate) fn structure(&self) -> &NativePreparedStructure<'a> {
+        &self
+            .prepared
+            .get_or_init(|| {
+                let (structure, finish) =
+                    LintContext::prepare_native_structure(self.content, self.flavor, None, None, None);
+                Box::new(InlinePreparation {
+                    structure,
+                    finish: Box::new(finish),
+                })
+            })
+            .structure
+    }
+
+    pub(crate) fn into_context(
+        self,
+        content: &str,
+        flavor: MarkdownFlavor,
+        path: Option<&Path>,
+    ) -> Option<LintContext<'a>> {
+        // Only the exact slice used for validation can supply the lint pass.
+        let InlinePreparation { structure, finish } = *self.prepared.into_inner()?;
+        if structure.flavor != flavor || !std::ptr::eq(structure.content, content) {
+            return None;
+        }
+        let mut ctx = finish(structure);
+        ctx.source_file = path.map(Path::to_path_buf);
+        Some(ctx)
+    }
+}
+
+impl NativePreparedStructure<'_> {
+    pub(crate) fn directive_spans(&self) -> Cow<'_, [(usize, usize)]> {
+        directive_spans(
+            &self.inline_code_ranges,
+            &self.obsidian.comments,
+            &self.highlight_spans,
+            &self.template_literals,
+        )
     }
 }
 
@@ -1258,19 +1312,28 @@ impl<'a> LintContext<'a> {
         let mut footnote_definition_labels = Vec::new();
         let mut footnote_definition_starts = Vec::new();
         let mut footnote_lines = Vec::new();
-        profile_section!(
-            "Footnote definitions",
-            profile,
-            detect_footnote_definitions(
-                crate::utils::parser_options::MarkdownBody::new(&footnote_input, &line_offsets, front_matter_end),
-                flavor,
-                &mut lines,
-                &line_offsets,
-                &mut footnote_definition_labels,
-                &mut footnote_definition_starts,
-                &mut footnote_lines
-            )
-        );
+        // A literal footnote example can contain the marker without defining
+        // anything. Obsidian fence repair can give the block parser a different
+        // view of the body, so its absence check cannot be shared in that case.
+        if obsidian_fence_input.is_some()
+            || parser_blocks
+                .as_ref()
+                .is_none_or(|blocks| blocks.has_footnote_definition)
+        {
+            profile_section!(
+                "Footnote definitions",
+                profile,
+                detect_footnote_definitions(
+                    crate::utils::parser_options::MarkdownBody::new(&footnote_input, &line_offsets, front_matter_end),
+                    flavor,
+                    &mut lines,
+                    &line_offsets,
+                    &mut footnote_definition_labels,
+                    &mut footnote_definition_starts,
+                    &mut footnote_lines
+                )
+            );
+        }
 
         // The passes above take indented text in a container for prose. What a
         // `highlight` shortcode holds there is still code.

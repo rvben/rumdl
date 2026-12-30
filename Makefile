@@ -253,12 +253,12 @@ docker-push: docker-builder
 	done
 
 # Propose the current Oxc releases together so downstream libraries can
-# share the same Oxc version. The rolling PR runs the usual CI checks.
+# share the same Oxc version, unless they need a newer Rust than the MSRV.
+# The rolling PR runs the usual CI checks.
 .PHONY: update-deps
 update-deps:
 	upd --apply --max-bump minor --min-age 7d --lock --no-color --format text Cargo.toml fuzz/Cargo.toml
-	upd --apply --only-bump major,minor,patch --strict-bump --package oxc_parser,oxc_allocator,oxc_span \
-		--min-age 0 --lock --no-color --format text Cargo.toml
+	python3 scripts/update_oxc.py
 	# The fuzz workspace resolves Oxc through its path dependency on rumdl.
 	cargo update --workspace --manifest-path fuzz/Cargo.toml
 
@@ -527,13 +527,17 @@ fmt:
 fmt-check:
 	cargo fmt --check
 
+# Pinned because a new zizmor release can add findings, and `make lint` then
+# fails on main with no change in this repository. Bump it deliberately.
+ZIZMOR_VERSION := 1.34.0
+
 lint-actions:
 	bash scripts/lint-actions.sh
-	uvx zizmor --min-severity=medium .github/workflows/
+	uvx zizmor@$(ZIZMOR_VERSION) --min-severity=medium .github/workflows/
 
 lint-actions-all:
 	bash scripts/lint-actions.sh
-	uvx zizmor .github/workflows/
+	uvx zizmor@$(ZIZMOR_VERSION) .github/workflows/
 
 lint:
 	$(HEAVY) cargo clippy --workspace --lib --bins --tests -- -D warnings -D clippy::uninlined_format_args
@@ -611,6 +615,7 @@ test-release-scripts:
 
 test-dependency-scripts:
 	python3 scripts/deps_branch_test.py
+	python3 scripts/update_oxc_test.py
 
 doc:
 	$(HEAVY) cargo doc --no-deps

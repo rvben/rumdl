@@ -1177,6 +1177,110 @@ echo again
     }
 
     #[test]
+    fn conflicting_case_variants_have_no_preferred_label() {
+        let config = MD040Config {
+            preferred_aliases: HashMap::from([
+                ("Shell".to_string(), "bash".to_string()),
+                ("shell".to_string(), "zsh".to_string()),
+            ]),
+            ..Default::default()
+        };
+        assert_eq!(config.preferred_label("Shell"), None);
+        let rule = MD040FencedCodeLanguage::with_config(config);
+        assert!(rule.validate_config().iter().any(|error| error.contains("conflicting")));
+    }
+
+    #[test]
+    fn conflicting_overrides_do_not_hide_invalid_labels() {
+        let rule = MD040FencedCodeLanguage::with_config(MD040Config {
+            preferred_aliases: HashMap::from([
+                ("Shell".to_string(), "bash".to_string()),
+                ("shell".to_string(), "invalid_alias".to_string()),
+                ("SHELL".to_string(), "zsh".to_string()),
+            ]),
+            ..Default::default()
+        });
+        let errors = rule.validate_config();
+        assert_eq!(errors.len(), 2);
+        assert!(errors.iter().any(|error| error.contains("conflicting")));
+        assert!(errors.iter().any(|error| error.contains("invalid_alias")));
+    }
+
+    #[test]
+    fn matching_case_variants_keep_the_override() {
+        let config = MD040Config {
+            preferred_aliases: HashMap::from([
+                ("Shell".to_string(), "zsh".to_string()),
+                ("SHELL".to_string(), "zsh".to_string()),
+            ]),
+            ..Default::default()
+        };
+        assert_eq!(config.preferred_label("shell"), Some("zsh"));
+        assert!(
+            MD040FencedCodeLanguage::with_config(config)
+                .validate_config()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn conflicting_custom_language_spellings_fall_back_to_prevalence() {
+        let rule = MD040FencedCodeLanguage::with_config(MD040Config {
+            style: LanguageStyle::Consistent,
+            custom_languages: vec!["CDDL".to_string()],
+            preferred_aliases: HashMap::from([
+                ("CDDL".to_string(), "cddl".to_string()),
+                ("cddl".to_string(), "Cddl".to_string()),
+            ]),
+            ..Default::default()
+        });
+        let ctx = LintContext::new(
+            "```CDDL\na\n```\n\n```CDDL\nb\n```\n\n```Cddl\nc\n```\n",
+            crate::config::MarkdownFlavor::Standard,
+            None,
+        );
+        assert_eq!(rule.validate_config().len(), 1);
+        assert_eq!(rule.fix(&ctx).unwrap().matches("```CDDL").count(), 3);
+    }
+
+    #[test]
+    fn test_preferred_alias_key_must_be_canonical() {
+        // `bash` is an alias of `Shell`, not a canonical name. Its value `zsh`
+        // is a valid Shell alias, so the entry looks usable, but preferred
+        // labels are looked up by canonical name and can never match this key:
+        // the override would be silently ignored.
+        let rule = MD040FencedCodeLanguage::with_config(MD040Config {
+            style: LanguageStyle::Consistent,
+            preferred_aliases: HashMap::from([("bash".to_string(), "zsh".to_string())]),
+            ..Default::default()
+        });
+        let errors = rule.validate_config();
+        assert_eq!(errors.len(), 1, "an alias-shaped key must be reported: {errors:?}");
+        assert!(
+            errors[0].contains("Shell"),
+            "the error names the canonical language: {errors:?}"
+        );
+
+        let ctx = LintContext::new(
+            "```bash\necho one\n```\n\n```sh\necho two\n```\n",
+            crate::config::MarkdownFlavor::Standard,
+            None,
+        );
+        assert!(
+            rule.check(&ctx)
+                .unwrap()
+                .iter()
+                .any(|w| w.message.contains("[config error]") && w.message.contains("Shell")),
+            "the unusable entry is reported as a config error"
+        );
+        let fixed = rule.fix(&ctx).unwrap();
+        assert!(
+            !fixed.contains("zsh"),
+            "the ignored override must not be written: {fixed}"
+        );
+    }
+
+    #[test]
     fn test_unknown_language_in_preferred_aliases_detected() {
         let mut preferred = HashMap::new();
         preferred.insert("NotARealLanguage".to_string(), "nope".to_string());

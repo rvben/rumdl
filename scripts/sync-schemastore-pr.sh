@@ -40,12 +40,7 @@ fi
 echo "✅ Schema validation passed"
 
 # Generate changelog
-OLD_FLAVORS=$(jq -r '.definitions.MarkdownFlavor.enum // [] | sort | join(", ")' "$ROOT/schemastore-current.json")
-NEW_FLAVORS=$(jq -r '.definitions.MarkdownFlavor.enum // [] | sort | join(", ")' src/schemas/json/rumdl.json)
-CHANGELOG="- Synced with upstream rumdl schema"
-if [ "$OLD_FLAVORS" != "$NEW_FLAVORS" ]; then
-  CHANGELOG="- Updated MarkdownFlavor enum: \`${NEW_FLAVORS}\`"
-fi
+CHANGELOG=$(python3 "$ROOT/scripts/schemastore_pr.py" changes "$ROOT/schemastore-current.json" src/schemas/json/rumdl.json)
 
 # Commit and push
 git add src/schemas/json/rumdl.json

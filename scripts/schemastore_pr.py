@@ -1,5 +1,6 @@
 """Create or refresh the SchemaStore PR after pushing the validated schema."""
 
+import json
 import os
 import shutil
 import subprocess
@@ -31,6 +32,22 @@ def select_source(dry_run, directory):
     (directory / "schemastore-tag.txt").write_text(tag, encoding="utf-8")
 
 
+def flavors(schema):
+    """Every flavor name in a SchemaStore-format schema, wherever the definition lists them."""
+    definition = schema["definitions"]["MarkdownFlavor"]
+    names = {name for part in [definition, *definition.get("anyOf", [])] for name in part.get("enum", [])}
+    if not names:
+        raise ValueError("MarkdownFlavor lists no flavor names")
+    return sorted(names)
+
+
+def describe_changes(old, new):
+    names = flavors(new)
+    if flavors(old) == names:
+        return "- Synced with upstream rumdl schema"
+    return f"- Updated MarkdownFlavor values: `{', '.join(names)}`"
+
+
 def sync_pr(tag, branch, changes):
     head = f"{OWNER}:{branch}"
     # The REST pulls endpoint accepts an owner-qualified head and an exact base.
@@ -59,5 +76,7 @@ def sync_pr(tag, branch, changes):
 if __name__ == "__main__":
     if sys.argv[1:] == ["source"]:
         select_source(os.environ.get("DRY_RUN") == "true", Path.cwd())
+    elif sys.argv[1:2] == ["changes"]:
+        print(describe_changes(*(json.loads(Path(path).read_text(encoding="utf-8")) for path in sys.argv[2:])))
     else:
         sync_pr(*sys.argv[1:])

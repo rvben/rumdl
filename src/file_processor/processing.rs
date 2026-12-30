@@ -390,6 +390,7 @@ fn process_file_with_formatter_inner(
         lossy,
         mut prepared_fix,
         mut prepared_analysis,
+        document_rules,
         format_stable,
         format_probe_changed,
     } = process_file_with_index(
@@ -441,12 +442,14 @@ fn process_file_with_formatter_inner(
 
     // The rules this document configures itself, which is what decides whether its
     // warnings carry a fix the CLI will apply.
-    let document_rules = rules_reconfigured_by_document_at_path(
-        &rule_sets.document,
-        config,
-        strip_bom(&content),
-        Some(Path::new(file_path)),
-    );
+    let document_rules = document_rules.unwrap_or_else(|| {
+        rules_reconfigured_by_document_at_path(
+            &rule_sets.document,
+            config,
+            strip_bom(&content),
+            Some(Path::new(file_path)),
+        )
+    });
 
     let strip_unavailable_fixes = |warnings: &mut [LintWarning]| {
         for warning in warnings {
@@ -1380,6 +1383,8 @@ pub struct ProcessFileResult {
     pub lossy: bool,
     prepared_fix: Option<Result<(String, rumdl_lib::fix_coordinator::FixResult), String>>,
     prepared_analysis: Option<Box<DocumentAnalysis>>,
+    /// The original document's overrides, also used to count fixable findings.
+    document_rules: Option<Vec<Box<dyn Rule>>>,
     format_stable: bool,
     /// A status-only formatter observed its first actual native rewrite. Its
     /// temporary output is never used as a complete formatting result or cache.
@@ -1596,6 +1601,7 @@ pub fn process_file_with_index(
         lossy: false,
         prepared_fix: None,
         prepared_analysis: None,
+        document_rules: None,
         format_stable: false,
         format_probe_changed: false,
     };
@@ -1692,29 +1698,24 @@ pub fn process_file_with_index(
     let restore_encoding_guard =
         lossy && rumdl_lib::encoding::guard_missing_from_document_rules(&rule_sets.selected, &rule_sets.document);
 
+    // A BOM can hide the blockquote prefix of a multiline directive.
+    // Screen the same text that validation and override lookup read.
+    let analysis = strip_bom(content);
+    let inline = rumdl_lib::inline_config::has_inline_config_markers(analysis).then(|| {
+        rumdl_lib::lint_context::InlineDocument::new(analysis, config.get_flavor_for_file(Path::new(file_path)))
+    });
     // Detect unknown rule names in inline disable comments. The result feeds the
     // exit code under --deny-config-warnings, so it is computed even when
     // --silent suppresses the printed notices.
     let inline_config_warning = rumdl_lib::time_section!("file: validate inline config", {
-        if !rumdl_lib::inline_config::has_inline_config_markers(content) {
-            false
-        } else {
-            // The document's own flavor decides what its indentation means, so a
-            // directive in a container body is judged as the configuration it is.
-            let flavor = config.get_flavor_for_file(Path::new(file_path));
+        inline.as_ref().is_some_and(|document| {
             // Inline enables may affect configured fenced Markdown as well
             // as the outer document. Validate both against one source reading.
             let mut active_rules = rule_sets.configuration_relevant_rule_names(config);
             if restore_encoding_guard {
                 active_rules.insert(rumdl_lib::encoding::RULE_NAME.to_string());
             }
-            let inline_warnings = rumdl_lib::inline_config::validate_inline_configuration(
-                strip_bom(content),
-                flavor,
-                config,
-                &active_rules,
-                &ignored_rules_for_file,
-            );
+            let inline_warnings = document.validate(config, &active_rules, &ignored_rules_for_file);
             let had_any = !inline_warnings.is_empty();
             if !silent {
                 // The same relative form the findings for this file carry, so both
@@ -1725,7 +1726,7 @@ pub fn process_file_with_index(
                 }
             }
             had_any
-        }
+        })
     });
 
     // Early content analysis for ultra-fast skip decisions
@@ -1748,6 +1749,7 @@ pub fn process_file_with_index(
             .supports_kramdown_syntax()
         && content.contains("{:");
     if format_only && prepare_fixes && !lossy && !preserve_report_gate {
+        drop(inline);
         // Excluded rules must leave the dependency graph too, matching the
         // normal formatter's ordering of the rules that remain.
         let filtered = rule_sets.for_file(&ignored_rules_for_file);
@@ -1850,12 +1852,9 @@ pub fn process_file_with_index(
 
     // The rules this document configures itself, which is what decides whether its
     // warnings carry a fix the CLI will apply.
-    let document_rules = rules_reconfigured_by_document_at_path(
-        &rule_sets.document,
-        config,
-        strip_bom(content),
-        Some(Path::new(file_path)),
-    );
+    let document_rules = inline
+        .as_ref()
+        .map_or_else(Vec::new, |doc| doc.reconfigured_rules(&rule_sets.document, config));
 
     // MD074 validates the project's navigation and directory contents once
     // per invocation. A per-page report cannot establish that project state.
@@ -1987,12 +1986,14 @@ pub fn process_file_with_index(
                     )
                 };
 
+                drop(inline);
                 let total_warnings = cached_warnings.len();
                 return ProcessFileResult {
                     warnings: cached_warnings,
                     content: conflict_scan.into_content().into_owned(),
                     total_warnings,
                     fixable_warnings,
+                    document_rules: Some(document_rules),
                     line_ending_map,
                     file_index,
                     file_index_reused,
@@ -2049,20 +2050,10 @@ pub fn process_file_with_index(
         run
     };
     let (result, fixed_index) = rumdl_lib::time_section!("file: lint and index", {
-        if prepare_fixes && !lossy && ignored_rules_for_file.is_empty() && !is_rust_source(Path::new(file_path)) {
-            run.analyze_and_fix_with_index(100)
-        } else {
-            let (warnings, file_index) = run.analyze_raw();
-            (
-                DocumentFormatResult {
-                    warnings,
-                    file_index,
-                    fixes: None,
-                    remaining_warnings: None,
-                },
-                None,
-            )
-        }
+        let iterations =
+            (prepare_fixes && !lossy && ignored_rules_for_file.is_empty() && !is_rust_source(Path::new(file_path)))
+                .then_some(100);
+        run.analyze_with_inline(inline, iterations)
     });
     let DocumentFormatResult {
         warnings: warnings_result,
@@ -2178,6 +2169,7 @@ pub fn process_file_with_index(
         lossy,
         prepared_fix,
         prepared_analysis,
+        document_rules: Some(document_rules),
         format_stable: false,
         format_probe_changed: false,
     }
@@ -2568,6 +2560,7 @@ fn process_rust_file_doc_comments(
         lossy: false,
         prepared_fix: None,
         prepared_analysis: None,
+        document_rules: None,
         format_stable: false,
         format_probe_changed: false,
     }

@@ -24,14 +24,29 @@ search = "mise use rumdl@{prev}"
 replace = "mise use rumdl@{version}"
 
 [[version_files]]
+glob = "README.md"
+search = "uses: rvben/rumdl@v0\n  with:\n    version: \"{prev}\""
+replace = "uses: rvben/rumdl@v0\n  with:\n    version: \"{version}\""
+
+[[version_files]]
+glob = "README.md"
+search = "ghcr.io/rvben/rumdl:{prev}"
+replace = "ghcr.io/rvben/rumdl:{version}"
+
+[[version_files]]
 glob = "docs/global-settings.md"
 search = "rev: v{prev}"
 replace = "rev: v{version}"
 
 [[version_files]]
-glob = "docs/usage/pre-commit.md"
+glob = "docs/rust-doc-comments.md"
 search = "rev: v{prev}"
 replace = "rev: v{version}"
+
+[[version_files]]
+glob = "docs/usage/pre-commit.md"
+search = "repo: https://github.com/rvben/rumdl-pre-commit\n    rev: v{prev}"
+replace = "repo: https://github.com/rvben/rumdl-pre-commit\n    rev: v{version}"
 
 [[version_files]]
 glob = "docs/getting-started/quickstart.md"
@@ -45,8 +60,23 @@ replace = "rev: v{version}"
 
 [[version_files]]
 glob = "docs/usage/ci-cd.md"
-search = 'version: "{prev}"'
-replace = 'version: "{version}"'
+search = "uses: rvben/rumdl@v0\n  with:\n    version: \"{prev}\""
+replace = "uses: rvben/rumdl@v0\n  with:\n    version: \"{version}\""
+
+[[version_files]]
+glob = "docs/output-formats.md"
+search = "\"name\": \"rumdl\",\n          \"version\": \"{prev}\""
+replace = "\"name\": \"rumdl\",\n          \"version\": \"{version}\""
+
+[[version_files]]
+glob = ".github/ISSUE_TEMPLATE/bug_report.yml"
+search = 'placeholder: "{prev}"'
+replace = 'placeholder: "{version}"'
+
+[[version_files]]
+glob = "scripts/generate-downloads-table.sh"
+search = "Example: $0 v{prev}"
+replace = "Example: $0 v{version}"
 
 [[version_files]]
 glob = "npm/cli-*/package.json"
