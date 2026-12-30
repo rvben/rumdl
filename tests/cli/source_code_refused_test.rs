@@ -365,6 +365,43 @@ fn a_named_source_file_is_refused_under_a_walk_that_also_matches_it() {
 }
 
 #[test]
+fn mixed_inputs_distinguish_named_sources_from_wildcard_only_matches() {
+    let temp = project(&[
+        ("docs/page.md", MARKDOWN),
+        ("docs/named.swift", SWIFT),
+        ("docs/other.kt", KOTLIN),
+        ("outside.swift", SWIFT),
+    ]);
+    let output = run(
+        temp.path(),
+        &[
+            "fmt",
+            "--no-config",
+            "--no-cache",
+            "--include",
+            "**",
+            "docs",
+            "outside.swift",
+            "docs/named.swift",
+            "outside.swift",
+        ],
+        b"",
+    );
+    assert_refused(&output, "named.swift");
+    assert_refused(&output, "outside.swift");
+    assert_eq!(
+        text(&output.stderr).matches(REFUSED).count(),
+        2,
+        "{}",
+        describe(&output)
+    );
+    let warnings = skipped_lines(&output);
+    assert_eq!(warnings.len(), 1, "{}", describe(&output));
+    assert!(warnings[0].contains("other.kt") && !warnings[0].contains("named.swift"));
+    assert_eq!(read(temp.path(), "docs/page.md"), MARKDOWN);
+}
+
+#[test]
 fn an_include_naming_one_source_file_is_refused_like_a_path_argument() {
     let temp = sweep_tree(CLEAN);
     let output = run(
