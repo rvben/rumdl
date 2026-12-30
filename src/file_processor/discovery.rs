@@ -1706,7 +1706,19 @@ pub fn find_markdown_files(
     }
     refused.sort();
     refused.dedup();
-    skipped.retain(|file| !refused.contains(file));
+    if !skipped.is_empty() && !refused.is_empty() {
+        // Named files under the cwd are relative, but a walk root can be
+        // absolute. Compare components without resolving symlink aliases,
+        // which can have different ignore rules.
+        fn source_name<'a>(file: &'a str, cwd: Option<&Path>) -> &'a Path {
+            let path = Path::new(file);
+            let path = path.strip_prefix(".").unwrap_or(path);
+            cwd.and_then(|base| path.strip_prefix(base).ok()).unwrap_or(path)
+        }
+        let cwd = std::env::current_dir().ok();
+        let named: HashSet<_> = refused.iter().map(|file| source_name(file, cwd.as_deref())).collect();
+        skipped.retain(|file| !named.contains(source_name(file, cwd.as_deref())));
+    }
 
     // Only an empty result pays for the diagnosis, and only it needs one.
     let empty_reason = (file_paths.is_empty() && refused.is_empty()).then(|| {

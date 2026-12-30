@@ -372,33 +372,48 @@ fn mixed_inputs_distinguish_named_sources_from_wildcard_only_matches() {
         ("docs/other.kt", KOTLIN),
         ("outside.swift", SWIFT),
     ]);
-    let output = run(
-        temp.path(),
-        &[
-            "fmt",
-            "--no-config",
-            "--no-cache",
-            "--include",
-            "**",
-            "docs",
-            "outside.swift",
-            "docs/named.swift",
-            "outside.swift",
-        ],
-        b"",
-    );
-    assert_refused(&output, "named.swift");
-    assert_refused(&output, "outside.swift");
-    assert_eq!(
-        text(&output.stderr).matches(REFUSED).count(),
-        2,
-        "{}",
-        describe(&output)
-    );
-    let warnings = skipped_lines(&output);
-    assert_eq!(warnings.len(), 1, "{}", describe(&output));
-    assert!(warnings[0].contains("other.kt") && !warnings[0].contains("named.swift"));
-    assert_eq!(read(temp.path(), "docs/page.md"), MARKDOWN);
+    let dir = rumdl_lib::discovery::canonicalize_for_matching(temp.path()).unwrap();
+    let docs = dir.join("docs");
+    let source = docs.join("named.swift");
+    for (root, named) in [
+        ("docs", "docs/named.swift"),
+        ("docs", "docs//named.swift"),
+        ("docs", "././docs/named.swift"),
+        (docs.to_str().unwrap(), "docs/named.swift"),
+        (docs.to_str().unwrap(), source.to_str().unwrap()),
+    ] {
+        let output = run(
+            &dir,
+            &[
+                "fmt",
+                "--no-config",
+                "--no-cache",
+                "--include",
+                "**",
+                root,
+                "outside.swift",
+                named,
+                "outside.swift",
+            ],
+            b"",
+        );
+        assert_refused(&output, "named.swift");
+        assert_refused(&output, "outside.swift");
+        assert_eq!(
+            text(&output.stderr).matches(REFUSED).count(),
+            2,
+            "{}",
+            describe(&output)
+        );
+        let warnings = skipped_lines(&output);
+        assert_eq!(warnings.len(), 1, "{}", describe(&output));
+        assert!(
+            warnings[0].contains("other.kt") && !warnings[0].contains("named.swift"),
+            "{named}: {}",
+            describe(&output)
+        );
+        assert_eq!(read(&dir, "docs/page.md"), MARKDOWN);
+    }
 }
 
 #[test]
