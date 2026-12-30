@@ -73,7 +73,7 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0.157", features = ["preserve_order"] }
 serde-saphyr = "2.2.0"
 toml = "1.2"
-thiserror = "2.0.21"
+thiserror = "2.0.23"
 globset = "0.4.22"
 indexmap = { version = "2", features = ["serde"] }
 log = "0.4.35"
@@ -104,7 +104,7 @@ tower-lsp = { version = "0.20", optional = true }
 # LSP needs async file/stdio/TCP I/O, tasks, synchronization, timers and macros.
 # Keep the existing parking_lot runtime locks; process and signal support are
 # unused. Avoid `full` so unrelated Tokio features do not enter native builds.
-tokio = { version = "1.54.2", features = ["fs", "io-std", "io-util", "macros", "net", "parking_lot", "rt-multi-thread", "sync", "time"], optional = true }
+tokio = { version = "1.55.0", features = ["fs", "io-std", "io-util", "macros", "net", "parking_lot", "rt-multi-thread", "sync", "time"], optional = true }
 # The default `humantime` feature pulls in jiff purely to render log timestamps,
 # which `main.rs` turns off with `.format_timestamp(None)`.
 env_logger = { version = "0.11", default-features = false, features = [
@@ -172,7 +172,7 @@ proptest = "1.12"
 # CodSpeed's criterion compatibility layer, imported as `criterion`: plain
 # `cargo bench` runs ordinary criterion, and `cargo codspeed` builds the same
 # benches with CodSpeed instrumentation (see `make bench-codspeed`).
-criterion = { package = "codspeed-criterion-compat", version = "6.1.0", features = ["html_reports"] }
+criterion = { package = "codspeed-criterion-compat", version = "6.2.0", features = ["html_reports"] }
 pretty_assertions = "1.4"
 quick-xml = "0.42"
 unicode-segmentation = "1.14"
