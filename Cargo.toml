@@ -51,6 +51,13 @@ opt-level = 2
 [profile.test.package.pulldown-cmark]
 opt-level = 2
 
+# The rendering oracles run for each generated Markdown case.
+[profile.test.package.comrak]
+opt-level = 2
+
+[profile.test.package.markdown]
+opt-level = 2
+
 # CodSpeed benchmarks (`make bench-codspeed`). Thin LTO keeps the eight bench
 # binaries buildable in CI; comparisons are between two builds of this same
 # profile, so the gap to the fat-LTO release profile does not skew them.
