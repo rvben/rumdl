@@ -231,7 +231,7 @@ mise ls-remote rumdl
 mise install rumdl
 
 # Use a specific version for the project
-mise use rumdl@0.4.5
+mise use rumdl@0.5.0
 ```
 
 ### Using Nix (macOS/Linux)
@@ -286,14 +286,14 @@ Multi-arch images (amd64, arm64) are published to the GitHub Container Registry 
 docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/data" ghcr.io/rvben/rumdl:latest check .
 
 # Pin a specific version
-docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/data" ghcr.io/rvben/rumdl:0.4.5 check .
+docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/data" ghcr.io/rvben/rumdl:0.5.0 check .
 ```
 
 The image runs as a non-root user by default, so it never writes root-owned files into your project.
 Passing `--user` runs rumdl as your own user, which lets the lint cache (`.rumdl_cache`) be written into the mounted project with your ownership; without it the cache is skipped gracefully.
 The image contains only the static rumdl binary, so there is no shell to enter; pass rumdl arguments directly.
 
-For environments that need a shell inside the image, such as GitLab CI job containers, use `ghcr.io/rvben/rumdl:alpine` or pin `ghcr.io/rvben/rumdl:0.4.5-alpine`.
+For environments that need a shell inside the image, such as GitLab CI job containers, use `ghcr.io/rvben/rumdl:alpine` or pin `ghcr.io/rvben/rumdl:0.5.0-alpine`.
 It has no rumdl entrypoint; invoke the binary by name:
 
 ```bash
@@ -463,7 +463,7 @@ Add the following to your `.pre-commit-config.yaml`:
 ```yaml
 repos:
   - repo: https://github.com/rvben/rumdl-pre-commit
-    rev: v0.4.5
+    rev: v0.5.0
     hooks:
       - id: rumdl      # Lint only; add args [--fix] to auto-fix
       - id: rumdl-fmt  # Applies fixes in place, exits 0 on violations
@@ -483,7 +483,7 @@ The hook split mirrors `ruff` + `ruff-format`: the linter hook reports by defaul
 ```yaml
 repos:
   - repo: https://github.com/rvben/rumdl-pre-commit
-    rev: v0.4.5
+    rev: v0.5.0
     hooks:
       - id: rumdl
         args: [--fix]  # Auto-fix violations in place
@@ -500,7 +500,7 @@ However, for pre-commit workflows where you want to include all files, even when
 ```yaml
 repos:
   - repo: https://github.com/rvben/rumdl-pre-commit
-    rev: v0.4.5
+    rev: v0.5.0
     hooks:
       - id: rumdl
         args: [--no-exclude]  # Disable all exclude patterns
@@ -554,7 +554,7 @@ call `rumdl` directly.
 ```yaml
 - uses: rvben/rumdl@v0
   with:
-    version: "0.4.5"
+    version: "0.5.0"
     path: docs/
 ```
 

@@ -2776,7 +2776,7 @@ dependencies = [
 
 [[package]]
 name = "rumdl"
-version = "0.4.5"
+version = "0.5.0"
 dependencies = [
  "aho-corasick",
  "assert_cmd",

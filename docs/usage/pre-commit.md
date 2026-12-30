@@ -20,7 +20,7 @@ Add to your `.pre-commit-config.yaml`:
 ```yaml title=".pre-commit-config.yaml"
 repos:
   - repo: https://github.com/rvben/rumdl-pre-commit
-    rev: v0.4.5  # Use latest version
+    rev: v0.5.0  # Use latest version
     hooks:
       - id: rumdl      # Lint only; add args [--fix] to auto-fix
       - id: rumdl-fmt  # Applies fixes in place, exits 0 on violations
@@ -300,7 +300,7 @@ repos:
       - id: trailing-whitespace
 
   - repo: https://github.com/rvben/rumdl-pre-commit
-    rev: v0.4.5
+    rev: v0.5.0
     hooks:
       - id: rumdl      # Run after other hooks
       - id: rumdl-fmt
