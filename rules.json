@@ -674,8 +674,8 @@
     "aliases": [],
     "summary": "Table of Contents should match document headings",
     "category": "other",
-    "fix": "Fix is always available.",
-    "fix_availability": "Always",
+    "fix": "Fix is sometimes available.",
+    "fix_availability": "Sometimes",
     "url": "https://rumdl.dev/md073/"
   },
   {

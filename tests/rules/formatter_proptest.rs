@@ -4,7 +4,7 @@
 // 2. Fixes are idempotent (applying twice gives same result)
 
 use proptest::prelude::*;
-use rumdl_lib::config::MarkdownFlavor;
+use rumdl_lib::config::{Config, MarkdownFlavor, RuleConfig};
 use rumdl_lib::lint_context::LintContext;
 use rumdl_lib::rule::{LintWarning, Rule};
 use rumdl_lib::rules::*;
@@ -30,6 +30,11 @@ fn apply_all_fixes(content: &str, warnings: &[LintWarning]) -> String {
 /// Strategy for generating markdown-like content
 fn markdown_content_strategy() -> impl Strategy<Value = String> {
     prop::collection::vec(markdown_line_strategy(), 0..20).prop_map(|lines| lines.join("\n"))
+}
+
+/// Strategy for generating markdown-like content of more than 20 lines
+fn long_markdown_content_strategy() -> impl Strategy<Value = String> {
+    prop::collection::vec(markdown_line_strategy(), 21..60).prop_map(|lines| lines.join("\n"))
 }
 
 /// Strategy for generating individual markdown lines
@@ -222,6 +227,19 @@ proptest! {
 // Rules with auto-fix capability are tested for idempotency:
 // apply fix twice -> result should be identical.
 // Rules without auto-fix (MD024, MD053, MD057, MD066, MD068, MD074) are skipped.
+
+fn md073_requiring_toc_over_20_lines() -> Box<dyn Rule> {
+    let mut config = Config::default();
+    let options = toml::from_str("enabled = true\nrequired-over-lines = 20").unwrap();
+    config.rules.insert(
+        "MD073".to_string(),
+        RuleConfig {
+            severity: None,
+            values: options,
+        },
+    );
+    MD073TocValidation::from_config(&config)
+}
 
 /// Generates a proptest verifying that applying all fixes from `rule.check()`
 /// is idempotent for the given flavor(s).
@@ -674,6 +692,12 @@ idempotent_rule!(
     MD073TocValidation::default(),
     markdown_content_strategy(),
     Standard => test_md073_idempotent_standard
+);
+idempotent_rule!(
+    md073_required_over_lines,
+    md073_requiring_toc_over_20_lines(),
+    long_markdown_content_strategy(),
+    Standard => test_md073_required_over_lines_idempotent_standard
 );
 idempotent_rule!(
     md075,

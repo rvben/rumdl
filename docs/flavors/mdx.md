@@ -113,14 +113,15 @@ export const metadata = { title: 'Page' }
 
 ## Rule Behavior Changes
 
-| Rule  | Standard Behavior      | MDX Behavior                            |
-| ----- | ---------------------- | --------------------------------------- |
-| MD013 | Check all line lengths | Allow longer ESM import/export lines    |
-| MD033 | Flag all inline HTML   | Allow JSX components and JSX attributes |
-| MD037 | Check emphasis spacing | Skip JSX expressions                    |
-| MD039 | Check link spacing     | Skip JSX expressions                    |
-| MD044 | Check proper names     | Skip inside JSX expressions             |
-| MD049 | Check emphasis style   | Skip JSX expressions                    |
+| Rule  | Standard Behavior                                      | MDX Behavior                            |
+| ----- | ------------------------------------------------------ | --------------------------------------- |
+| MD013 | Check all line lengths                                 | Allow longer ESM import/export lines    |
+| MD033 | Flag all inline HTML                                   | Allow JSX components and JSX attributes |
+| MD037 | Check emphasis spacing                                 | Skip JSX expressions                    |
+| MD039 | Check link spacing                                     | Skip JSX expressions                    |
+| MD044 | Check proper names                                     | Skip inside JSX expressions             |
+| MD049 | Check emphasis style                                   | Skip JSX expressions                    |
+| MD073 | Report a missing TOC when `required-over-lines` is set | Do not report or insert a missing TOC   |
 
 ## Limitations
 

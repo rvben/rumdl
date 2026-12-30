@@ -956,11 +956,20 @@ fn config_get_mkdocs_implicit_style_is_parent_dependent() {
 #[test]
 fn config_get_uses_the_values_parsed_by_non_serde_rules() {
     let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join(".rumdl.toml"), "[MD073]\nmin-level=0\nmax-level=12\n").unwrap();
+    std::fs::write(
+        dir.path().join(".rumdl.toml"),
+        "[MD073]\nmin-level=0\nmax-level=12\nrequired-over-lines=-5\n",
+    )
+    .unwrap();
     let get = |key| run_config(dir.path(), &["--output", "json", "get", key]);
     assert_eq!(get("MD073.min-level"), "1\n");
     assert_eq!(get("MD073.max-level"), "6\n");
-    for (key, value) in [("MD073.max-level", "'invalid'"), ("MD001.enabled", "'yes'")] {
+    assert_eq!(get("MD073.required-over-lines"), "0\n");
+    for (key, value) in [
+        ("MD073.max-level", "'invalid'"),
+        ("MD073.required-over-lines", "'invalid'"),
+        ("MD001.enabled", "'yes'"),
+    ] {
         let output = Command::new(env!("CARGO_BIN_EXE_rumdl"))
             .current_dir(dir.path())
             .args([
