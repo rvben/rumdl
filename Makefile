@@ -260,7 +260,7 @@ update-deps:
 	upd --apply --max-bump minor --min-age 7d --lock --no-color --format text Cargo.toml fuzz/Cargo.toml
 	python3 scripts/update_oxc.py
 	# The fuzz workspace resolves Oxc through its path dependency on rumdl.
-	cargo update --workspace --manifest-path fuzz/Cargo.toml
+	python3 scripts/update_fuzz_lock.py
 
 # Reports of the updates the weekly refresh leaves for a human. upd --dry-run
 # exits 1 when it found updates, which is what these reports exist to list,
@@ -616,6 +616,7 @@ test-release-scripts:
 test-dependency-scripts:
 	python3 scripts/deps_branch_test.py
 	python3 scripts/update_oxc_test.py
+	python3 scripts/update_fuzz_lock_test.py
 
 doc:
 	$(HEAVY) cargo doc --no-deps
