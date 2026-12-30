@@ -878,17 +878,27 @@ pub fn rules_reconfigured_by_document_at_path(
     }
 
     let flavor = path.map_or_else(|| config.markdown_flavor(), |path| config.get_flavor_for_file(path));
-    let inline_config = crate::inline_config::InlineConfig::from_content_with_flavor(content, flavor);
-    if inline_config.get_all_rule_configs().is_empty() {
-        return Vec::new();
-    }
+    crate::lint_context::InlineDocument::new(content, flavor).reconfigured_rules(rules, config)
+}
 
-    let merged = config.merge_with_inline_config(&inline_config);
-    rules
-        .iter()
-        .filter(|rule| inline_config.get_rule_config(rule.name()).is_some())
-        .filter_map(|rule| create_rule_by_name(rule.name(), &merged))
-        .collect()
+impl crate::lint_context::InlineDocument<'_> {
+    /// Rule overrides used for dependency checks and fix reporting on this source.
+    pub fn reconfigured_rules(&self, rules: &[Box<dyn Rule>], config: &crate::config::Config) -> Vec<Box<dyn Rule>> {
+        if !self.content.contains("configure-file") || !crate::inline_config::has_inline_config_markers(self.content) {
+            return Vec::new();
+        }
+        let inline_config = &self.structure().inline_config;
+        if inline_config.get_all_rule_configs().is_empty() {
+            return Vec::new();
+        }
+
+        let merged = config.merge_with_inline_config(inline_config);
+        rules
+            .iter()
+            .filter(|rule| inline_config.get_rule_config(rule.name()).is_some())
+            .filter_map(|rule| create_rule_by_name(rule.name(), &merged))
+            .collect()
+    }
 }
 
 // Filter rules based on config (moved from main.rs)

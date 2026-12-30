@@ -1,6 +1,6 @@
 [package]
 name = "rumdl"
-version = "0.4.4"
+version = "0.4.5"
 edition = "2024"
 rust-version = "1.98.0"
 description = "A fast Markdown linter and formatter written in Rust"
@@ -49,6 +49,13 @@ opt-level = 2
 opt-level = 2
 
 [profile.test.package.pulldown-cmark]
+opt-level = 2
+
+# The rendering oracles run for each generated Markdown case.
+[profile.test.package.comrak]
+opt-level = 2
+
+[profile.test.package.markdown]
 opt-level = 2
 
 # CodSpeed benchmarks (`make bench-codspeed`). Thin LTO keeps the eight bench

@@ -20,6 +20,12 @@ success-output = "final"
 # Status output level
 status-level = "pass"
 
+# This integration test creates 12,000 directories. Start it while the
+# other workers still have tests to run.
+[[profile.default.overrides]]
+filter = 'binary(=unused_assets) and test(=repeated_mentions_preserve_thousands_of_assets_with_shared_names)'
+priority = 10
+
 [profile.ci]
 
 # Keep timing/resource-sensitive tests out of parallel CI, but do not mistake

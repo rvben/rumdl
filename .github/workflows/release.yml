@@ -1070,7 +1070,7 @@ jobs:
           echo ""
           echo "To do an actual release:"
           echo "1. Uncheck 'Dry run mode' when running manually, OR"
-          echo "2. Create and push a version tag (e.g., v0.0.85)"
+          echo "2. Create and push a new version tag (vX.Y.Z)"
 
   # Fan out repository_dispatch notifications to the downstream repos in a
   # dedicated job. Kept out of `release` so the asset-propagation sleeps these

@@ -1,5 +1,27 @@
 use super::*;
 
+#[test]
+fn inline_preparation_is_lazy_and_bound_to_the_source_and_flavor() {
+    let text = String::from("<!-- rumdl-disable MD013 -->\n\n# Title\n");
+    let flavor = MarkdownFlavor::Standard;
+    let prepare = || {
+        let document = InlineDocument::new(&text, flavor);
+        document.structure();
+        document
+    };
+    assert!(
+        InlineDocument::new(&text, flavor)
+            .into_context(&text, flavor, None)
+            .is_none()
+    );
+    assert!(prepare().into_context(&text[1..], flavor, None).is_none());
+    assert!(prepare().into_context(&text, MarkdownFlavor::MkDocs, None).is_none());
+    let path = Path::new("docs/page.md");
+    let ctx = prepare().into_context(&text, flavor, Some(path)).unwrap();
+    assert_eq!(ctx.source_file(), Some(path));
+    assert!(ctx.inline_config().is_rule_disabled("MD013", 3));
+}
+
 mod secondary_parse_plan {
     use super::*;
 

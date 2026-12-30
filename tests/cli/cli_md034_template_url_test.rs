@@ -57,6 +57,43 @@ talk-slug: my-talk
 ";
 
 #[test]
+fn formatted_template_links_need_only_the_source_parse() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("links.md");
+    for (suffix, status, parses) in [
+        ("", 0, 1),
+        (" https://bare.example", 1, 2),
+        (" user@example.org", 1, 2),
+        (" www.example.org", 1, 2),
+    ] {
+        fs::write(
+            &path,
+            format!("{REPORTER_DOCUMENT}\n[Doc](https://example.org/{{{{ page }}}}){suffix}\n"),
+        )
+        .unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_rumdl"))
+            .env("RUMDL_PROFILE_QUADRATIC", "1")
+            .args(["check", "--isolated", "--no-cache", "--enable", "MD034"])
+            .arg(&path)
+            .output()
+            .unwrap();
+        let log = String::from_utf8(output.stderr).unwrap();
+        let report = String::from_utf8(output.stdout).unwrap();
+        assert_eq!(output.status.code(), Some(status), "{report}\n{log}");
+        assert_eq!(
+            report.matches("[MD034]").count(),
+            usize::from(!suffix.is_empty()),
+            "{report}"
+        );
+        assert_eq!(
+            log.matches("[PROFILE] Source lines & markers:").count(),
+            parses,
+            "{suffix}"
+        );
+    }
+}
+
+#[test]
 fn reporter_document_has_no_findings_and_is_not_rewritten() {
     for extension in ["qmd", "md"] {
         let run = run(extension, REPORTER_DOCUMENT);

@@ -384,6 +384,27 @@ fn test_md022_blanks_around_headings_consistency() {
     }
 }
 
+#[test]
+fn test_md073_missing_toc_consistency() {
+    let mut config = Config::default();
+    config.rules.insert(
+        "MD073".into(),
+        rumdl_lib::config::RuleConfig {
+            severity: None,
+            values: toml::from_str("enabled = true\nrequired-over-lines = 5").unwrap(),
+        },
+    );
+    let rule = MD073TocValidation::from_config(&config);
+    let content = "# Title\n\nText.\n\n## Usage\n\nText.\n";
+    let ctx = LintContext::new(content, rumdl_lib::config::MarkdownFlavor::Standard, None);
+
+    assert_eq!(
+        rule.fix(&ctx).unwrap(),
+        "# Title\n\nText.\n\n<!-- toc -->\n- [Usage](#usage)\n<!-- tocstop -->\n\n## Usage\n\nText.\n"
+    );
+    test_cli_lsp_consistency(rule.as_ref(), content, "MD073: missing TOC");
+}
+
 /// Create appropriate test content for each rule based on what it checks
 fn get_test_content_for_rule(rule_name: &str) -> Option<&'static str> {
     match rule_name {

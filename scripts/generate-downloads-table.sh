@@ -4,7 +4,7 @@
 VERSION="${1:-}"
 if [ -z "$VERSION" ]; then
     echo "Usage: $0 <version>"
-    echo "Example: $0 v0.0.111"
+    echo "Example: $0 v0.4.5"
     exit 1
 fi
 
