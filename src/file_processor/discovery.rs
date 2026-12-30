@@ -1172,21 +1172,28 @@ fn unmatched_include_lines(unmatched: &[&str], withheld_source: Option<&str>) ->
     }
 }
 
-/// The exclude patterns a run applies, as written: none under `--no-exclude`,
-/// the `--exclude` list when one is given (it replaces the configured patterns
-/// rather than adding to them), and the configured list otherwise.
+/// Select the base exclusions before applying additions, regardless of flag order.
 fn effective_exclude_patterns(args: &crate::CheckArgs, config: &rumdl_config::Config) -> Vec<String> {
     if args.no_exclude {
-        Vec::new()
-    } else if let Some(cli_exclude) = args.exclude.as_deref() {
-        cli_exclude
-            .split(',')
-            .map(|p| p.trim().to_string())
-            .filter(|p| !p.is_empty())
-            .collect()
-    } else {
-        config.global.exclude.clone()
+        return Vec::new();
     }
+
+    fn patterns(value: &str) -> impl Iterator<Item = String> + '_ {
+        value
+            .split(',')
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .map(str::to_owned)
+    }
+
+    let mut exclude = match args.exclude.as_deref() {
+        Some(value) => patterns(value).collect(),
+        None => config.global.exclude.clone(),
+    };
+    if let Some(extra) = args.extend_exclude.as_deref() {
+        exclude.extend(patterns(extra));
+    }
+    exclude
 }
 
 /// Compile exclude patterns, reporting each one that does not compile. Such a
@@ -1313,7 +1320,6 @@ pub fn find_markdown_files(
         .then_some(config.global.include_withheld.as_deref())
         .flatten();
 
-    // Exclude patterns: CLI > Config (but disabled if --no-exclude is set)
     // A negation is reported by `compile_exclude_matchers` and applied nowhere, so
     // the walker, the named-file matchers and the empty-run notice agree on it.
     let raw_exclude_patterns = effective_exclude_patterns(args, config);

@@ -472,12 +472,20 @@ fn config_listing_shows_effective_toc_indent() {
         "indent = 2 [from default]",
         "max-level = 4 [from default]",
         "min-level = 2 [from default]",
+        "required-over-lines = 0 [from default]",
     ];
     for (config, full, non_default) in [
         ("", &unset[..], &[][..]),
         (
             "[MD007]\nindent = 4\n",
-            &[unset[0], unset[1], "indent = 4 [from .rumdl.toml]", unset[3], unset[4]][..],
+            &[
+                unset[0],
+                unset[1],
+                "indent = 4 [from .rumdl.toml]",
+                unset[3],
+                unset[4],
+                unset[5],
+            ][..],
             &[][..],
         ),
         (

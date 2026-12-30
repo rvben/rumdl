@@ -1,15 +1,38 @@
 """Exercise two releases sharing an open SchemaStore pull request."""
 
+import json
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from schemastore_pr import select_source, sync_pr
+from schemastore_pr import describe_changes, flavors, select_source, sync_pr
+
+
+def schema(**flavor):
+    return {"definitions": {"MarkdownFlavor": {"type": "string", **flavor}}}
 
 
 class SchemaStorePrTest(unittest.TestCase):
+    def test_flavors_are_read_from_the_shipped_schema(self):
+        path = Path(__file__).resolve().parent.parent / "rumdl.schema.json"
+        shipped = json.loads(path.read_text(encoding="utf-8"))
+        names = flavors({"definitions": shipped["$defs"]})
+        self.assertLessEqual({"standard", "mkdocs", "gh-aw"}, set(names))
+
+    def test_moving_the_flavors_into_any_of_is_not_a_flavor_change(self):
+        plain = schema(enum=["standard", "gfm"])
+        nested = schema(anyOf=[{"enum": ["gfm", "standard"]}, {"pattern": "^x$"}])
+        self.assertEqual(describe_changes(plain, nested), "- Synced with upstream rumdl schema")
+
+        added = schema(anyOf=[{"enum": ["gfm", "standard", "hugo"]}, {"pattern": "^x$"}])
+        self.assertEqual(describe_changes(plain, added), "- Updated MarkdownFlavor values: `gfm, hugo, standard`")
+
+    def test_a_schema_without_flavor_names_is_an_error(self):
+        with self.assertRaises(ValueError):
+            flavors(schema(anyOf=[{"pattern": "^x$"}]))
+
     def test_release_uses_the_tagged_schema_even_when_main_is_ahead(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
