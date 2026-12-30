@@ -176,6 +176,11 @@ impl Rule for MD056TableColumnCount {
                 continue; // Skip invalid tables
             }
 
+            // The rule treats pipes in code spans as content. Some renderers
+            // split the header there, so resizing rows can destroy a valid table.
+            let ambiguous_width = header_content.contains('`')
+                && TableUtils::split_table_row_for_rendering(header_content, flavor).len() != expected_count;
+
             // Check each row and emit a per-row fix. Per-row fixes ensure that
             // inline-disabling one row does not cause the fix on another row to
             // overwrite the disabled row's content.
@@ -190,8 +195,10 @@ impl Rule for MD056TableColumnCount {
                     // Build a per-row fix so inline-disabled rows are not
                     // overwritten by fixes on other rows in the same table.
                     // A row with no lossless fix is reported without one.
-                    let fix = self
-                        .fix_table_row_content(
+                    let fix = if ambiguous_width {
+                        None
+                    } else {
+                        self.fix_table_row_content(
                             expected_count,
                             ctx,
                             table_block,
@@ -203,7 +210,8 @@ impl Rule for MD056TableColumnCount {
                             let row_range =
                                 ctx.line_column_byte_range_with_length(line_idx + 1, 1, line.chars().count());
                             Fix::new(row_range, fixed_line)
-                        });
+                        })
+                    };
 
                     warnings.push(LintWarning {
                         rule_name: Some(self.name().to_string()),
@@ -311,6 +319,30 @@ mod tests {
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].line, 2);
         assert!(result[0].message.contains("has 2 cells, but expected 3"));
+    }
+
+    #[test]
+    fn ambiguous_header_pipes_do_not_change_rendered_table_width() {
+        let rule = MD056TableColumnCount;
+        for content in [
+            "![`]()\n| ` | ` |\n| --- | --- |\n|  |  |\n| --- | --- |",
+            "| `a|b` |\n| --- | --- |\n| x | y |\n",
+        ] {
+            let ctx = LintContext::new(content, crate::config::MarkdownFlavor::Standard, None);
+            let warnings = rule.check(&ctx).unwrap();
+            assert!(!warnings.is_empty());
+            assert!(warnings.iter().all(|warning| warning.fix.is_none()));
+            assert_eq!(rule.fix(&ctx).unwrap(), content);
+        }
+
+        for (header, flavor) in [
+            ("| `a\\|b` |", crate::config::MarkdownFlavor::Standard),
+            ("| `a|b` |", crate::config::MarkdownFlavor::MkDocs),
+        ] {
+            let content = format!("{header}\n| --- | --- |\n| x |\n");
+            let ctx = LintContext::new(&content, flavor, None);
+            assert_eq!(rule.fix(&ctx).unwrap(), format!("{header}\n| --- |\n| x |\n"));
+        }
     }
 
     #[test]
