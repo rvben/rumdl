@@ -1,7 +1,7 @@
 use crate::lint_context::SourcePositions;
 use crate::rule::{Fix, LintError, LintResult, LintWarning, Rule, RuleCategory, Severity};
 use crate::rules::emphasis_style::EmphasisStyle;
-use crate::utils::emphasis_utils::find_single_emphasis_edges;
+use crate::utils::emphasis_utils::{find_single_emphasis_edges, restyling_keeps_emphasis};
 use crate::utils::skip_context::MarkupExclusions;
 
 mod md049_config;
@@ -37,6 +37,14 @@ impl MD049EmphasisStyle {
     /// Delegates to LintContext::is_in_link which uses O(log n) binary search.
     fn is_in_link(ctx: &crate::lint_context::LintContext, byte_pos: usize) -> bool {
         ctx.is_in_link(byte_pos) || ctx.is_in_unresolved_autoref_identifier(byte_pos)
+    }
+
+    /// The fix that gives the emphasis at `range` the wanted marker, or `None`
+    /// when the new marker would pair with one inside the emphasis.
+    fn style_fix(ctx: &crate::lint_context::LintContext, range: std::ops::Range<usize>, marker: char) -> Option<Fix> {
+        let original = &ctx.content[range.clone()];
+        let restyled = format!("{marker}{}{marker}", &original[1..original.len() - 1]);
+        restyling_keeps_emphasis(original, &restyled, marker).then(|| Fix::new(range, restyled))
     }
 
     fn collect_emphasis_from_line<'a>(
@@ -237,10 +245,7 @@ impl Rule for MD049EmphasisStyle {
                             end_line: *line_num,
                             end_column: char_col + content.chars().count() + 2,
                             message: format!("Emphasis should use {target_marker} instead of {marker}"),
-                            fix: Some(Fix::new(
-                                *abs_pos..*abs_pos + emphasis_len,
-                                format!("{target_marker}{content}{target_marker}"),
-                            )),
+                            fix: Self::style_fix(ctx, *abs_pos..*abs_pos + emphasis_len, target_marker),
                             severity: Severity::Warning,
                         });
                     }
@@ -272,10 +277,7 @@ impl Rule for MD049EmphasisStyle {
                             end_line: *line_num,
                             end_column: char_col + content.chars().count() + 2,
                             message: format!("Emphasis should use {correct_marker} instead of {wrong_marker}"),
-                            fix: Some(Fix::new(
-                                *abs_pos..*abs_pos + emphasis_len,
-                                format!("{correct_marker}{content}{correct_marker}"),
-                            )),
+                            fix: Self::style_fix(ctx, *abs_pos..*abs_pos + emphasis_len, correct_marker),
                             severity: Severity::Warning,
                         });
                     }
@@ -727,6 +729,46 @@ This should be _flagged_ since we're using asterisk style.
         // Idempotent: fixing the already-fixed content changes nothing.
         let ctx2 = crate::lint_context::LintContext::new(&fixed, crate::config::MarkdownFlavor::Standard, None);
         assert_eq!(rule.fix(&ctx2).unwrap(), fixed);
+    }
+
+    #[test]
+    fn test_literal_marker_inside_emphasis_is_reported_without_a_fix() {
+        for (style, emphasis) in [
+            (
+                EmphasisStyle::Asterisk,
+                "_Fields with an asterisk (*) are required (*)_",
+            ),
+            (EmphasisStyle::Asterisk, "_* required_"),
+            (EmphasisStyle::Asterisk, "_Hotels rated 4* and up_"),
+            (EmphasisStyle::Asterisk, "_src/*.js and lib/*.ts_"),
+            (EmphasisStyle::Asterisk, "_Pass *args and **kwargs on_"),
+            (EmphasisStyle::Underscore, "*file_name_*"),
+            (EmphasisStyle::Underscore, "*An underscore (_)*"),
+            (EmphasisStyle::Underscore, "*The area is 2 \\* 3 metres*"),
+        ] {
+            let rule = MD049EmphasisStyle::new(style);
+            let content = format!("{emphasis}\n");
+            let ctx = crate::lint_context::LintContext::new(&content, crate::config::MarkdownFlavor::Standard, None);
+            let warnings = rule.check(&ctx).unwrap();
+            assert_eq!(warnings.len(), 1, "the style mismatch remains visible: {content}");
+            assert!(warnings[0].fix.is_none(), "the inner marker would pair up: {content}");
+            assert_eq!(rule.fix(&ctx).unwrap(), content);
+        }
+    }
+
+    #[test]
+    fn test_inner_marker_that_cannot_pair_up_still_gets_fixed() {
+        for (style, content, expected) in [
+            (EmphasisStyle::Asterisk, "_see **bold** text_", "*see **bold** text*"),
+            (EmphasisStyle::Asterisk, "_run `*.js` files_", "*run `*.js` files*"),
+            (EmphasisStyle::Asterisk, "_2 \\* 3_", "*2 \\* 3*"),
+            (EmphasisStyle::Asterisk, "_2 * 3_", "*2 * 3*"),
+            (EmphasisStyle::Underscore, "*a snake_case name*", "_a snake_case name_"),
+        ] {
+            let rule = MD049EmphasisStyle::new(style);
+            let ctx = crate::lint_context::LintContext::new(content, crate::config::MarkdownFlavor::Standard, None);
+            assert_eq!(rule.fix(&ctx).unwrap(), expected);
+        }
     }
 
     #[test]

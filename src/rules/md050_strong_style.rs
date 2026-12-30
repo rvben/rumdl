@@ -1,6 +1,7 @@
 use crate::rule::{Fix, LintError, LintResult, LintWarning, Rule, RuleCategory, Severity};
 use crate::rules::strong_style::StrongStyle;
 use crate::utils::code_block_utils::StrongSpanDetail;
+use crate::utils::emphasis_utils::restyling_keeps_emphasis;
 use crate::utils::skip_context::EmphasisContext;
 use regex::Regex;
 use std::sync::LazyLock;
@@ -165,19 +166,15 @@ impl Rule for MD050StrongStyle {
 
             let (start_line, start_col, end_line, end_col) = context.single_line_range(span.start, span.end);
 
-            let fix = if target_style == StrongStyle::Underscore
-                && !can_use_underscore_strong(content, span.start, span.end)
-            {
-                None
+            let marker = if target_style == StrongStyle::Underscore {
+                '_'
             } else {
-                Some(Fix::new(
-                    span.start..span.end,
-                    match target_style {
-                        StrongStyle::Underscore => format!("__{inner_text}__"),
-                        _ => format!("**{inner_text}**"),
-                    },
-                ))
+                '*'
             };
+            let restyled = format!("{marker}{marker}{inner_text}{marker}{marker}");
+            let keeps_strong = (marker == '*' || can_use_underscore_strong(content, span.start, span.end))
+                && restyling_keeps_emphasis(&content[span.start..span.end], &restyled, marker);
+            let fix = keeps_strong.then(|| Fix::new(span.start..span.end, restyled));
 
             warnings.push(LintWarning {
                 rule_name: Some(self.name().to_string()),
@@ -381,6 +378,44 @@ mod tests {
                 pulldown_cmark::html::push_html(&mut original_html, pulldown_cmark::Parser::new(&content));
                 assert_eq!(original_html.matches("<strong>").count(), 3);
             }
+        }
+    }
+
+    #[test]
+    fn test_literal_marker_inside_strong_is_reported_without_a_fix() {
+        for (style, strong) in [
+            (StrongStyle::Asterisk, "__Hotel (4*)__"),
+            (StrongStyle::Asterisk, "__f(*args)__"),
+            (StrongStyle::Asterisk, "__2**8__"),
+            (StrongStyle::Asterisk, "__Rooms\n(4*)__"),
+            (StrongStyle::Asterisk, "> __Rooms\n> (4*)__"),
+            (StrongStyle::Underscore, "**__**"),
+        ] {
+            let rule = MD050StrongStyle::new(style);
+            let content = format!("{strong}\n");
+            let ctx = LintContext::new(&content, crate::config::MarkdownFlavor::Standard, None);
+            let warnings = rule.check(&ctx).unwrap();
+            assert_eq!(warnings.len(), 1, "the style mismatch remains visible: {content}");
+            assert!(warnings[0].fix.is_none(), "the inner marker would pair up: {content}");
+            assert_eq!(rule.fix(&ctx).unwrap(), content);
+        }
+    }
+
+    #[test]
+    fn test_inner_marker_that_cannot_pair_up_still_gets_fixed() {
+        let rule = MD050StrongStyle::new(StrongStyle::Asterisk);
+        for (content, expected) in [
+            ("__an *italic* word__", "**an *italic* word**"),
+            ("__run `*.js` files__", "**run `*.js` files**"),
+            ("__2 * 3__", "**2 * 3**"),
+            ("__*bold italic*__", "***bold italic***"),
+            (
+                "> __Run `make *`\n> before *every* commit__",
+                "> **Run `make *`\n> before *every* commit**",
+            ),
+        ] {
+            let ctx = LintContext::new(content, crate::config::MarkdownFlavor::Standard, None);
+            assert_eq!(rule.fix(&ctx).unwrap(), expected);
         }
     }
 
