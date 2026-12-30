@@ -195,10 +195,12 @@ impl Rule for MD012NoMultipleBlanks {
 
         // Also check for blanks at EOF (markdownlint behavior). Only the CLI
         // normalises to LF; a CRLF document's trailing blanks are `\r\n\r\n`,
-        // and the window check above already catches those.
-        let ends_with_multiple_newlines = content.ends_with("\n\n");
+        // and the final line may be unterminated whitespace, so inspect the raw
+        // lines instead of LF byte patterns.
+        let last_line_is_blank = lines.last().is_some_and(|l| is_blank_line(l));
+        let ends_with_blank_at_eof = lines.len() >= 2 && last_line_is_blank;
 
-        if !has_potential_blanks && !ends_with_multiple_newlines {
+        if !has_potential_blanks && !ends_with_blank_at_eof {
             return Ok(Vec::new());
         }
 
@@ -300,7 +302,6 @@ impl Rule for MD012NoMultipleBlanks {
         //
         // The blank_count at end of loop might include blanks BEFORE a code block at EOF,
         // which aren't truly "trailing blanks". We need to verify the actual last line is blank.
-        let last_line_is_blank = lines.last().is_some_and(|l| is_blank_line(l));
 
         // The filtered loop can stop before the last raw line, for example when a
         // fenced code block runs to EOF. Leftover blanks then belong to a run
@@ -549,6 +550,24 @@ mod tests {
         let result = rule.check(&ctx).unwrap();
         assert_eq!(result.len(), 1);
         assert!(result[0].message.contains("at end of file"));
+    }
+
+    #[test]
+    fn test_single_blank_at_eof_flagged_crlf() {
+        let rule = MD012NoMultipleBlanks::default();
+        let content = "Content\r\n\r\n";
+        let ctx = LintContext::new(content, crate::config::MarkdownFlavor::Standard, None);
+        assert_eq!(rule.check(&ctx).unwrap().len(), 1);
+        assert_eq!(rule.fix(&ctx).unwrap(), "Content\r\n");
+    }
+
+    #[test]
+    fn test_single_unterminated_blank_at_eof_flagged() {
+        let rule = MD012NoMultipleBlanks::default();
+        let content = "Content\n  ";
+        let ctx = LintContext::new(content, crate::config::MarkdownFlavor::Standard, None);
+        assert_eq!(rule.check(&ctx).unwrap().len(), 1);
+        assert_eq!(rule.fix(&ctx).unwrap(), "Content\n");
     }
 
     #[test]
