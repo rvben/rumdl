@@ -179,7 +179,7 @@ impl RumdlLanguageServer {
         let file_path = document_config.path.clone();
 
         // Merge LSP settings with file config based on configuration_preference
-        let rumdl_config = self.merge_lsp_settings(document_config.config.clone(), &lsp_config);
+        let mut rumdl_config = self.merge_lsp_settings(document_config.config.clone(), &lsp_config);
         if let Some(path) = &file_path {
             self.note_site_config_problem(&rumdl_config, path);
         }
@@ -204,6 +204,21 @@ impl RumdlLanguageServer {
         self.note_document_problems(document_config, &rumdl_config, &lsp_config, |rule| {
             active_rules.contains(rule) && !crate::config::ignores_rule(&ignored_for_file, rule)
         });
+        let tools = &mut rumdl_config.code_block_tools;
+        let requested = run_external_tools && tools.requests_external_tools(true, false);
+        tools.run_state = if requested && uri.scheme() == "file" && uri.host_str().is_none() {
+            self.tool_roots
+                .for_document(file_path.as_deref(), tools)
+                .map(std::sync::Arc::new)
+        } else {
+            None
+        };
+        let blocked = requested && tools.run_state.is_none();
+        if blocked {
+            self.config_resolver.problems.add(
+                "rumdl: External code-block tools skipped. Review the folder and its startup settings before using --allow-code-block-tools <ROOT>. Editor settings cannot grant permission.".into(),
+            );
+        }
         self.send_config_problems();
 
         if let Some(conflict) = crate::merge_conflict::detect_for_rules(
@@ -302,7 +317,13 @@ impl RumdlLanguageServer {
                 Some(path) => processor.for_path(path),
                 None => processor,
             };
-            match processor.lint_output(crate::utils::bom::strip_bom(text)) {
+            let content = crate::utils::bom::strip_bom(text);
+            let result = if blocked {
+                processor.lint_coverage(content)
+            } else {
+                processor.lint_output(content)
+            };
+            match result {
                 Ok(output) => {
                     for message in &output.warnings {
                         log::warn!("Code block tool could not run: {message}");

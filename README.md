@@ -697,6 +697,7 @@ Lint Markdown files and print warnings/errors (main subcommand)
 - `--statistics`: Show rule violation statistics summary
 - `-q, --quiet`: Print diagnostics, but suppress summary lines
 - `--output-format <format>`: Output format for diagnostics
+- `--allow-code-block-tools`: Permit external code-block commands for this run (trusted projects only)
 - `--no-code-block-tools`: Skip configured code-block tools while checking the outer Markdown
 - `--only-code-block-tools`: Run configured code-block tools without checking the outer Markdown
 - `--stdin`: Read from stdin instead of files
@@ -730,6 +731,7 @@ Format Markdown files and apply fixes. Unlike `check --fix`, `fmt` keeps formatt
 All the same options as `check` are available (except `--fix` which is always enabled), including:
 
 - `--stdin`: Format content from stdin and output to stdout
+- `--allow-code-block-tools`: Permit external code-block commands for this run (trusted projects only)
 - `--no-code-block-tools`: Format the outer Markdown without running configured code-block tools
 - `--only-code-block-tools`: Format configured fenced blocks without formatting the outer Markdown
 - `-d, --disable <rules>`: Disable specific rules during formatting
@@ -1156,7 +1158,7 @@ names = ["rumdl", "Markdown", "GitHub"]
 [MD048]
 code-fence-style = "backtick"
 
-# Code block tools (optional)
+# External code block tools also require --allow-code-block-tools on the command line
 [code-block-tools]
 enabled = true
 normalize-language = "linguist"

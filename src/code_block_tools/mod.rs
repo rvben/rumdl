@@ -11,7 +11,9 @@
 //!
 //! # Configuration
 //!
-//! Code block tools are disabled by default. Enable and configure in `.rumdl.toml`:
+//! Code block tools are disabled by default. For trusted projects, pass
+//! `--allow-code-block-tools` to permit commands selected by the configuration.
+//! Library callers grant permission through [`run_state::RunState::with_external_tools`].
 //!
 //! ```toml
 //! [code-block-tools]

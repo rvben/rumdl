@@ -118,6 +118,39 @@ fn schema_timeout(_gen: &mut schemars::SchemaGenerator) -> schemars::Schema {
 }
 
 impl CodeBlockToolsConfig {
+    /// Match the lowercase canonical name of a fence. Sorted map iteration
+    /// makes a lowercase key win over a mixed-case spelling of the same name.
+    pub(super) fn normalized_languages(&self) -> std::collections::HashMap<String, &LanguageToolConfig> {
+        self.languages.iter().map(|(k, v)| (k.to_lowercase(), v)).collect()
+    }
+
+    /// Inheritance changes which values diagnostics may quote. Compare the
+    /// settings without changing the redaction policy on either live config.
+    pub fn matches_approved_settings(&self, approved: &Self) -> bool {
+        if self.values_withheld == approved.values_withheld {
+            return self == approved;
+        }
+        let mut comparable = self.clone();
+        comparable.values_withheld = approved.values_withheld;
+        &comparable == approved
+    }
+
+    /// Whether an active slot can resolve to an external command.
+    pub fn requests_external_tools(&self, lint: bool, format: bool) -> bool {
+        use super::registry::{ToolRegistry, ToolSlot};
+
+        if !self.enabled {
+            return false;
+        }
+        let registry = ToolRegistry::new(self.tools.clone());
+        self.normalized_languages().into_iter().any(|(name, language)| {
+            let external = |id: &str, slot| registry.resolve_external(&name, id, slot).is_some();
+            language.enabled
+                && ((lint && language.lint.iter().any(|id| external(id, ToolSlot::Lint)))
+                    || (format && language.format.iter().any(|id| external(id, ToolSlot::Format))))
+        })
+    }
+
     /// An omitted unknown-tag policy preserves the existing missing-definition policy.
     pub fn unknown_language_policy(&self) -> OnMissing {
         self.on_unknown_language_tag
@@ -386,6 +419,25 @@ mod tests {
         assert!(config.languages.is_empty());
         assert!(config.language_aliases.is_empty());
         assert!(config.tools.is_empty());
+    }
+
+    #[test]
+    fn only_markdown_slots_treat_rumdl_as_an_internal_tool() {
+        let config: CodeBlockToolsConfig = toml::from_str(
+            r#"
+enabled = true
+[languages]
+markdown = { lint = ["rumdl:lint"], format = ["rumdl:format"] }
+md = { lint = ["rumdl"] }
+python = { format = ["rumdl"] }
+rust = { enabled = false, lint = ["rustfmt"] }
+[tools.rumdl]
+command = ["test-tool"]
+"#,
+        )
+        .unwrap();
+        assert!(!config.requests_external_tools(true, false));
+        assert!(config.requests_external_tools(true, true));
     }
 
     #[test]

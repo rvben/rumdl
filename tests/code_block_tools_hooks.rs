@@ -44,7 +44,13 @@ fn install(root: &Path, name: &str, version: &str) {
 fn run(root: &Path, command: &str) -> Output {
     Command::new(env!("CARGO_BIN_EXE_rumdl"))
         .current_dir(root)
-        .args([command, "--only-code-block-tools", "--no-cache", "doc.md"])
+        .args([
+            command,
+            "--only-code-block-tools",
+            "--allow-code-block-tools",
+            "--no-cache",
+            "doc.md",
+        ])
         .output()
         .unwrap()
 }

@@ -649,10 +649,20 @@ fn fmt_only_runs_the_same_tool_phases_as_plain_fmt() {
     let plain = phase_recording_project();
     let only = phase_recording_project();
 
-    let plain_output = run(plain.path(), &["fmt", "--no-cache", "--quiet", "doc.md"]);
+    let plain_output = run(
+        plain.path(),
+        &["fmt", "--allow-code-block-tools", "--no-cache", "--quiet", "doc.md"],
+    );
     let only_output = run(
         only.path(),
-        &["fmt", "--only-code-block-tools", "--no-cache", "--quiet", "doc.md"],
+        &[
+            "fmt",
+            "--allow-code-block-tools",
+            "--only-code-block-tools",
+            "--no-cache",
+            "--quiet",
+            "doc.md",
+        ],
     );
 
     assert!(plain_output.status.success(), "{}", output_text(&plain_output));
@@ -708,6 +718,7 @@ fn fmt_only_reports_a_tool_finding_the_formatter_cannot_fix() {
         dir.path(),
         &[
             "fmt",
+            "--allow-code-block-tools",
             "--only-code-block-tools",
             "--color",
             "never",
@@ -865,6 +876,7 @@ fn check_fix_only_runs_lint_format_relint() {
         dir.path(),
         &[
             "check",
+            "--allow-code-block-tools",
             "--fix",
             "--only-code-block-tools",
             "--no-cache",
@@ -919,7 +931,14 @@ fn disable_all_silences_the_built_in_tool_that_only_mode_keeps() {
     // No `--enable`: an enable list survives `--disable all` by design, so naming
     // MD009 explicitly would keep the outer finding and mask what is being compared.
     let text_for = |extra: &[&str]| {
-        let mut args = vec!["check", "--no-cache", "--quiet", "--color", "never"];
+        let mut args = vec![
+            "check",
+            "--allow-code-block-tools",
+            "--no-cache",
+            "--quiet",
+            "--color",
+            "never",
+        ];
         args.extend_from_slice(extra);
         args.push("doc.md");
         output_text(&run(dir.path(), &args))
@@ -1011,6 +1030,66 @@ fn explicit_rumdl_variants_activate_lint_and_format_independently() {
                     "{lint}/{format}, {args:?}: {output}"
                 );
             }
+        }
+    }
+}
+
+#[test]
+fn nested_formatters_require_permission_before_any_file_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir(root.join("sub")).unwrap();
+    fs::write(root.join(".rumdl.toml"), "[global]\nenable = [\"MD018\"]\n").unwrap();
+    fs::write(root.join("a.md"), "#Bad\n").unwrap();
+    fs::write(root.join("sub/doc.md"), "# Title\n\n```rust\nfn main(){}\n```\n").unwrap();
+    fs::write(
+        root.join("sub/.rumdl.toml"),
+        r#"
+[code-block-tools]
+enabled = true
+[code-block-tools.languages]
+rust = { format = ["rustfmt"] }
+python = { enabled = false, lint = ["ruff:check"] }
+"#,
+    )
+    .unwrap();
+    let check = run(root, &["check", "--no-cache", "sub/doc.md"]);
+    assert!(check.status.success(), "{check:?}");
+    for args in [
+        &["check", "--diff", "--no-cache", "."][..],
+        &["fmt", "--no-cache", "."],
+        &["fmt", "--check", "."],
+    ] {
+        let output = run(root, args);
+        assert_eq!(output.status.code(), Some(2), "{args:?} {output:?}");
+        assert!(output_text(&output).contains("--allow-code-block-tools"), "{output:?}");
+        assert_eq!(fs::read_to_string(root.join("a.md")).unwrap(), "#Bad\n");
+    }
+    fs::write(root.join("sub/lib.rs"), "/// # Title\npub fn f() {}\n").unwrap();
+    let rust = run(root, &["fmt", "--no-cache", "sub/lib.rs"]);
+    assert!(rust.status.success(), "{rust:?}");
+}
+
+#[test]
+fn invalid_and_shadowed_tools_do_not_require_permission() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("doc.md"), "# Title\n\n```rust\nfn main(){}\n```\n").unwrap();
+    for (languages, warning) in [
+        ("rust = { lint = [\"unknown-id\"] }", Some("Unknown tool")),
+        ("rust = { format = [\"ruff:check\"] }", Some("cannot format")),
+        ("Rust = { lint = [\"rustfmt\"] }\nrust = { enabled = false }", None),
+    ] {
+        fs::write(
+            root.join(".rumdl.toml"),
+            format!("[code-block-tools]\nenabled = true\n[code-block-tools.languages]\n{languages}\n"),
+        )
+        .unwrap();
+        let output = run(root, &["fmt", "--no-cache", "doc.md"]);
+        assert!(output.status.success(), "{languages}: {output:?}");
+        assert!(!output_text(&output).contains("--allow-code-block-tools"));
+        if let Some(message) = warning {
+            assert!(output_text(&output).contains(message), "{output:?}");
         }
     }
 }

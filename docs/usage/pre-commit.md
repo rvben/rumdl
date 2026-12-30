@@ -93,14 +93,17 @@ hooks:
     args: [--no-code-block-tools]
 ```
 
-To run only the configured tools and leave the outer Markdown alone:
+To run external tools, review the project and its commands first. Adding
+`--allow-code-block-tools` to a hook trusts configurations in every checkout
+where that hook runs. Omit it for untrusted changes. In a trusted project,
+these hooks check or format fenced code only.
 
 ```yaml
 hooks:
   - id: rumdl
-    args: [--only-code-block-tools, --deny-config-warnings]
+    args: [--allow-code-block-tools, --only-code-block-tools, --deny-config-warnings]
   - id: rumdl-fmt
-    args: [--only-code-block-tools, --deny-config-warnings]
+    args: [--allow-code-block-tools, --only-code-block-tools, --deny-config-warnings]
 ```
 
 Only mode has two ways to pass while checking nothing, and
@@ -147,6 +150,7 @@ setting inline instead (rumdl 0.2.66 and later):
 hooks:
   - id: rumdl
     args:
+      - --allow-code-block-tools
       - --only-code-block-tools
       - --config
       - 'code-block-tools.on-missing-tool-binary = "fail"'
@@ -214,7 +218,7 @@ hooks:
   - id: rumdl
     alias: rumdl-only-code-block-tools
     name: rumdl check (only code-block tools)
-    args: [--only-code-block-tools, --deny-config-warnings]
+    args: [--allow-code-block-tools, --only-code-block-tools, --deny-config-warnings]
 ```
 
 ### File Filtering

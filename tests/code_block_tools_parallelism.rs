@@ -45,6 +45,7 @@ fn run(root: &Path, threads: usize, command: &str, files: &[&str]) -> Output {
         .args([
             command,
             "--only-code-block-tools",
+            "--allow-code-block-tools",
             "--no-cache",
             "--output-format",
             "json",

@@ -25,21 +25,26 @@ pub fn project_root(path: &Path) -> PathBuf {
     std::fs::canonicalize(&directory).unwrap_or(directory)
 }
 
-pub(crate) fn project_directories(start: &Path) -> Vec<&Path> {
+pub(crate) fn project_directories<'a>(start: &'a Path, workspace: Option<&Path>) -> Vec<&'a Path> {
     use crate::config::file_source::{ConfigFileSource, FsConfigFiles};
 
     let home = FsConfigFiles
         .home_dir()
         .map(|path| std::fs::canonicalize(&path).unwrap_or(path));
-    project_directories_with_home(start, home.as_deref())
+    project_directories_with_home(start, home.as_deref(), workspace)
 }
 
-fn project_directories_with_home<'a>(start: &'a Path, home: Option<&Path>) -> Vec<&'a Path> {
-    let boundary = start
-        .ancestors()
+fn project_directories_with_home<'a>(start: &'a Path, home: Option<&Path>, workspace: Option<&Path>) -> Vec<&'a Path> {
+    // A folder approved at startup also bounds discovery of project markers.
+    let ancestors = || {
+        start
+            .ancestors()
+            .take_while(|dir| workspace.is_none_or(|root| dir.starts_with(root)))
+    };
+    let boundary = ancestors()
         .find(|directory| directory.join(".git").exists())
         .or_else(|| {
-            start.ancestors().find(|directory| {
+            ancestors().find(|directory| {
                 // A home configuration is user-wide, not a project boundary.
                 if Some(*directory) == home {
                     return false;
@@ -53,9 +58,8 @@ fn project_directories_with_home<'a>(start: &'a Path, home: Option<&Path>) -> Ve
                         .is_some_and(|value| value.get("tool").and_then(|tool| tool.get("rumdl")).is_some())
             })
         })
-        .unwrap_or(start);
-    start
-        .ancestors()
+        .unwrap_or_else(|| workspace.unwrap_or(start));
+    ancestors()
         .take_while(|directory| directory.starts_with(boundary))
         .collect()
 }
@@ -67,19 +71,30 @@ pub fn resolve(
     root: &Path,
     search_path: Option<&OsStr>,
 ) -> Option<PathBuf> {
-    // Explicit paths retain the existing cwd-relative semantics.
+    resolve_in_workspace(binary, preferences, root, search_path, None)
+}
+
+pub(super) fn resolve_in_workspace(
+    binary: &str,
+    preferences: &BTreeMap<String, BinaryPreference>,
+    root: &Path,
+    search_path: Option<&OsStr>,
+    workspace: Option<&Path>,
+) -> Option<PathBuf> {
+    // Relative commands must resolve against the same directory used at launch.
     if binary.contains('/') || binary.contains('\\') {
-        return lookup::resolve_program(OsStr::new(binary), search_path);
+        let path = workspace.map_or_else(|| PathBuf::from(binary), |base| base.join(binary));
+        return lookup::resolve_program(path.as_os_str(), search_path);
     }
     let preference = preferences.get(binary).copied().unwrap_or_default();
-    let system = || lookup::resolve_program(OsStr::new(binary), search_path);
+    let system = || lookup::resolve_program_in(OsStr::new(binary), search_path, workspace);
     let project = || {
         let locations = if cfg!(windows) {
             [".venv/Scripts", "venv/Scripts", "node_modules/.bin"]
         } else {
             [".venv/bin", "venv/bin", "node_modules/.bin"]
         };
-        project_directories(root).into_iter().find_map(|directory| {
+        project_directories(root, workspace).into_iter().find_map(|directory| {
             locations.iter().find_map(|location| {
                 let mut candidate = directory.join(location).join(binary);
                 // Windows PATH lookup does not select extensionless Unix shims.
@@ -111,6 +126,45 @@ mod tests {
         std::fs::write(path, "#!/bin/sh\ncat\n").unwrap();
         #[cfg(unix)]
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[test]
+    fn editor_resolution_uses_the_approved_directory_and_bounds_project_discovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().canonicalize().unwrap();
+        // The approved root bounds discovery even without a project marker.
+        let root = repo.join("workspace");
+        let docs = root.join("docs");
+        std::fs::create_dir_all(&docs).unwrap();
+        let binary = format!("fixture{}", std::env::consts::EXE_SUFFIX);
+        let path = root.join("tools").join(&binary);
+        executable(&path);
+        let preferences = BTreeMap::new();
+        for (command, search) in [
+            (format!("./tools/{binary}"), None),
+            (binary.clone(), Some(OsStr::new("tools"))),
+        ] {
+            let found = resolve_in_workspace(&command, &preferences, &docs, search, Some(&root)).unwrap();
+            assert_eq!(found.canonicalize().unwrap(), path.canonicalize().unwrap());
+        }
+        assert_eq!(
+            project_directories(&docs, Some(&root)),
+            vec![docs.as_path(), root.as_path()]
+        );
+        std::fs::create_dir(repo.join(".git")).unwrap();
+        assert!(project_directories(&docs, None).contains(&repo.as_path()));
+        assert_eq!(
+            project_directories(&docs, Some(&root)),
+            vec![docs.as_path(), root.as_path()]
+        );
+        let local = root.join(&binary);
+        executable(&local);
+        let empty = resolve_in_workspace(&binary, &preferences, &docs, Some(OsStr::new("")), Some(&root));
+        if cfg!(windows) {
+            assert!(empty.is_none(), "Windows ignores empty PATH components");
+        } else {
+            assert_eq!(empty, Some(local));
+        }
     }
 
     #[test]
@@ -218,12 +272,14 @@ mod tests {
         std::fs::create_dir_all(&nested).unwrap();
         std::fs::write(dir.path().join(".rumdl.toml"), "").unwrap();
         assert_eq!(
-            project_directories_with_home(&nested, Some(dir.path())),
+            project_directories_with_home(&nested, Some(dir.path()), None),
             vec![nested.as_path()]
         );
         std::fs::write(dir.path().join(".git"), "").unwrap();
         assert_eq!(
-            project_directories_with_home(&nested, Some(dir.path())).last().copied(),
+            project_directories_with_home(&nested, Some(dir.path()), None)
+                .last()
+                .copied(),
             Some(dir.path())
         );
     }

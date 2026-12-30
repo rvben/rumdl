@@ -174,6 +174,14 @@ impl ToolRegistry {
         None
     }
 
+    /// Only executable slots participate in permission checks and binary lookup.
+    pub(super) fn resolve_external(&self, language: &str, id: &str, slot: ToolSlot) -> Option<&ToolDefinition> {
+        if super::processor::is_embedded_tool(id, language) || self.definition_problem(id, slot).is_some() {
+            return None;
+        }
+        self.resolve(id, slot)
+    }
+
     /// The tool definition a configured tool id runs in `slot`, if any.
     pub fn resolve(&self, tool_id: &str, slot: ToolSlot) -> Option<&ToolDefinition> {
         self.resolve_id(tool_id, slot).and_then(|id| self.get(&id))

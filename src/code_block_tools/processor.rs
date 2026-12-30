@@ -30,6 +30,10 @@ fn is_markdown_language(lang: &str) -> bool {
     matches!(lang.to_lowercase().as_str(), "markdown" | "md")
 }
 
+pub(super) fn is_embedded_tool(id: &str, language: &str) -> bool {
+    is_rumdl_builtin(id) && is_markdown_language(language)
+}
+
 /// Strip ANSI escape sequences from tool output.
 ///
 /// Many tools output colored text (e.g. `\x1b[1;31mError\x1b[0m`), which prevents
@@ -391,7 +395,7 @@ pub struct CodeBlockToolProcessor<'a> {
     flavor: MarkdownFlavor,
     linguist: LinguistResolver,
     registry: ToolRegistry,
-    executor: ToolExecutor,
+    executor: Option<ToolExecutor>,
     run_state: std::sync::Arc<super::run_state::RunState>,
     builtin_checks: bool,
     user_aliases: std::collections::HashMap<String, String>,
@@ -401,17 +405,15 @@ pub struct CodeBlockToolProcessor<'a> {
 }
 
 impl<'a> CodeBlockToolProcessor<'a> {
-    /// Create a new processor with the given configuration and markdown flavor.
+    /// External commands require an explicit [`RunState::with_external_tools`](super::run_state::RunState::with_external_tools)
+    /// in [`CodeBlockToolsConfig::run_state`]. Deserializing a config never grants permission.
     pub fn new(config: &'a CodeBlockToolsConfig, flavor: MarkdownFlavor) -> Self {
         let user_aliases = config
             .language_aliases
             .iter()
             .map(|(k, v)| (k.to_lowercase(), v.to_lowercase()))
             .collect();
-        // A fence tag is resolved to a lowercase canonical name, so a `languages` key has
-        // to be lowercased to be reachable at all. `BTreeMap` iteration is sorted and
-        // uppercase sorts first, so an exact-lowercase key wins over a mixed-case one.
-        let languages = config.languages.iter().map(|(k, v)| (k.to_lowercase(), v)).collect();
+        let languages = config.normalized_languages();
         let run_state = config.run_state.clone().unwrap_or_default();
         Self {
             builtin_checks: true,
@@ -421,12 +423,14 @@ impl<'a> CodeBlockToolProcessor<'a> {
             flavor,
             linguist: LinguistResolver::new(),
             registry: ToolRegistry::new(config.tools.clone()),
-            executor: ToolExecutor::new(config.timeout)
-                .with_binary_resolution(
-                    config.binary_preferences.clone(),
-                    super::binary::project_root(&std::env::current_dir().unwrap_or_default()),
-                )
-                .with_run_state(run_state),
+            executor: run_state.permission().is_some().then(|| {
+                ToolExecutor::new(config.timeout)
+                    .with_binary_resolution(
+                        config.binary_preferences.clone(),
+                        super::binary::project_root(&std::env::current_dir().unwrap_or_default()),
+                    )
+                    .with_run_state(run_state)
+            }),
             user_aliases,
             languages,
         }
@@ -521,8 +525,16 @@ impl<'a> CodeBlockToolProcessor<'a> {
         }
     }
 
+    fn external_executor(&self, line: usize) -> Result<&ToolExecutor, ProcessorError> {
+        self.executor.as_ref().ok_or_else(|| ProcessorError::Policy {
+            message: "External code-block tools require explicit permission".into(),
+            line,
+        })
+    }
+
     fn version_diagnostic(
         &self,
+        executor: &ToolExecutor,
         tool: &super::config::ToolDefinition,
         line: usize,
     ) -> Result<Option<CodeBlockDiagnostic>, ProcessorError> {
@@ -535,7 +547,7 @@ impl<'a> CodeBlockToolProcessor<'a> {
         if let Err(failure) = self
             .run_state
             .versions
-            .verify(&self.executor, tool, source, self.config.timeout)
+            .verify(executor, tool, source, self.config.timeout)
         {
             let message = if self.config.values_withheld {
                 "Configured tool version verification failed (details withheld)".into()
@@ -596,13 +608,17 @@ impl<'a> CodeBlockToolProcessor<'a> {
                         if self.registry.definition_problem(id, slot).is_some() {
                             return false;
                         }
-                        if is_rumdl_builtin(id) && is_markdown_language(&canonical) {
+                        if is_embedded_tool(id, &canonical) {
                             return self.builtin_checks;
                         }
                         self.registry
                             .resolve(id, slot)
                             .and_then(|tool| tool.command.first())
-                            .is_some_and(|binary| self.executor.is_tool_available(binary))
+                            .is_some_and(|binary| {
+                                self.executor
+                                    .as_ref()
+                                    .is_some_and(|executor| executor.is_tool_available(binary))
+                            })
                     })
             })
         })
@@ -627,7 +643,7 @@ impl<'a> CodeBlockToolProcessor<'a> {
             self.language_config(&canonical).is_some_and(|language| {
                 language.enabled
                     && language.lint.iter().any(|id| {
-                        !(is_rumdl_builtin(id) && is_markdown_language(&canonical))
+                        !is_embedded_tool(id, &canonical)
                             && self.registry.definition_problem(id, ToolSlot::Lint).is_none()
                     })
             })
@@ -641,10 +657,12 @@ impl<'a> CodeBlockToolProcessor<'a> {
 
     /// Resolve project-local executables relative to this document's project.
     pub fn for_path(mut self, path: &std::path::Path) -> Self {
-        self.executor = self.executor.with_binary_resolution(
-            self.config.binary_preferences.clone(),
-            super::binary::project_root(path),
-        );
+        self.executor = self.executor.map(|executor| {
+            executor.with_binary_resolution(
+                self.config.binary_preferences.clone(),
+                super::binary::project_root(path),
+            )
+        });
         self
     }
 
@@ -656,7 +674,7 @@ impl<'a> CodeBlockToolProcessor<'a> {
     /// The same external formatter candidates are checked before execution and
     /// at runtime, including fallback stages that become necessary after failure.
     fn format_candidate(&self, id: &str, language: &str) -> Option<&super::config::ToolDefinition> {
-        if is_rumdl_builtin(id) && is_markdown_language(language)
+        if is_embedded_tool(id, language)
             || self.registry.definition_problem(id, ToolSlot::Format).is_some()
             || self.registry.fills_format_slot(id) == Some(false)
         {
@@ -906,7 +924,7 @@ impl<'a> CodeBlockToolProcessor<'a> {
 
     /// Lint all code blocks in the content, with the tool failures `warn` reports.
     ///
-    /// Returns `Err` only for `fail-fast` settings. A tool that cannot run under
+    /// Returns `Err` for denied execution or `fail-fast` settings. A tool that cannot run under
     /// `on-error = "fail"` stops the document and is reported as a finding at its
     /// block, beside the findings of the blocks checked before it.
     pub fn lint_output(&self, content: &str) -> Result<LintOutput, ProcessorError> {
@@ -943,7 +961,7 @@ impl<'a> CodeBlockToolProcessor<'a> {
                 .par_iter()
                 .map(|block| {
                     let mut messages = Vec::new();
-                    let output = self.lint_blocks(content, std::slice::from_ref(block), |s| messages.push(s));
+                    let output = self.lint_blocks(content, std::slice::from_ref(block), false, |s| messages.push(s));
                     (output, messages)
                 })
                 .collect();
@@ -959,7 +977,7 @@ impl<'a> CodeBlockToolProcessor<'a> {
             }
             return Ok(combined);
         }
-        self.lint_blocks(content, &blocks, |message| log::warn!("{message}"))
+        self.lint_blocks(content, &blocks, false, |message| log::warn!("{message}"))
     }
 
     #[cfg(feature = "parallel")]
@@ -977,10 +995,22 @@ impl<'a> CodeBlockToolProcessor<'a> {
             })
     }
 
+    /// Check language tags and slot coverage when the editor has already
+    /// reported that external commands are disabled.
+    #[cfg(feature = "native")]
+    pub(crate) fn lint_coverage(&self, content: &str) -> Result<LintOutput, ProcessorError> {
+        if !self.needs_coverage_scan() && self.config.on_missing_language_definition.skips_the_block() {
+            return Ok(LintOutput::default());
+        }
+        let blocks = self.extract_code_blocks(content);
+        self.lint_blocks(content, &blocks, true, |message| log::warn!("{message}"))
+    }
+
     fn lint_blocks(
         &self,
         content: &str,
         blocks: &[FencedCodeBlockInfo],
+        coverage_only: bool,
         mut warn: impl FnMut(String),
     ) -> Result<LintOutput, ProcessorError> {
         let mut incomplete = false;
@@ -1055,7 +1085,7 @@ impl<'a> CodeBlockToolProcessor<'a> {
             };
 
             // Extract code block content
-            if block.content_start >= block.content_end || block.content_end > content.len() {
+            if coverage_only || block.content_start >= block.content_end || block.content_end > content.len() {
                 continue;
             }
             let code_content = &block.code;
@@ -1063,7 +1093,7 @@ impl<'a> CodeBlockToolProcessor<'a> {
             // Run each lint tool
             for tool_id in lint_tools {
                 // Skip built-in "rumdl" tool for markdown - handled separately by embedded markdown linting
-                if is_rumdl_builtin(tool_id) && is_markdown_language(&canonical_lang) {
+                if is_embedded_tool(tool_id, &canonical_lang) {
                     if self.builtin_checks {
                         self.run_state.record_execution();
                     }
@@ -1084,7 +1114,8 @@ impl<'a> CodeBlockToolProcessor<'a> {
 
                 // Check if tool binary exists before running
                 let tool_name = tool_def.command.first().map_or("", String::as_str);
-                if !tool_name.is_empty() && !self.executor.is_tool_available(tool_name) {
+                let executor = self.external_executor(block.start_line + 1)?;
+                if !tool_name.is_empty() && !executor.is_tool_available(tool_name) {
                     match self.config.on_missing_tool_binary {
                         // `warn` is announced once for the whole run, beside the
                         // configuration that named the tool, rather than once per
@@ -1115,7 +1146,7 @@ impl<'a> CodeBlockToolProcessor<'a> {
                     }
                 }
 
-                if let Some(diagnostic) = self.version_diagnostic(tool_def, block.start_line + 1)? {
+                if let Some(diagnostic) = self.version_diagnostic(executor, tool_def, block.start_line + 1)? {
                     all_diagnostics.push(diagnostic);
                     continue;
                 }
@@ -1124,8 +1155,7 @@ impl<'a> CodeBlockToolProcessor<'a> {
                 let run = match self.registry.lint_mode(&resolved_id) {
                     // Explicit djLint and Shuck modes prefer verified native checks;
                     // all other formatters and unsupported versions compare output.
-                    Some(BuiltinLintMode::FormatCheck) => self
-                        .executor
+                    Some(BuiltinLintMode::FormatCheck) => executor
                         .format_check(
                             tool_def,
                             self.registry.native_format_check(&resolved_id).as_ref(),
@@ -1141,8 +1171,7 @@ impl<'a> CodeBlockToolProcessor<'a> {
                                 self.unformatted_diagnostic(tool_id, block.start_line + 1)
                             }
                         }),
-                    _ => self
-                        .executor
+                    _ => executor
                         .lint(tool_def, &tool_input, Some(self.config.timeout))
                         .map(|output| {
                             self.parse_tool_output(
@@ -1343,7 +1372,8 @@ impl<'a> CodeBlockToolProcessor<'a> {
                 let Some(binary) = tool.command.first() else {
                     continue;
                 };
-                if !self.executor.is_tool_available(binary) {
+                let executor = self.external_executor(block.start_line + 1)?;
+                if !executor.is_tool_available(binary) {
                     if self.config.on_missing_tool_binary == OnMissing::FailFast {
                         self.run_state.abort();
                         return Err(ProcessorError::ToolBinaryNotFound {
@@ -1355,7 +1385,7 @@ impl<'a> CodeBlockToolProcessor<'a> {
                     continue;
                 }
                 if self.config.version_fail_fast() {
-                    self.version_diagnostic(tool, block.start_line + 1)?;
+                    self.version_diagnostic(executor, tool, block.start_line + 1)?;
                 }
                 // Fallback stages after an available formatter are only known
                 // to be needed if it fails; runtime retains that check.
@@ -1527,7 +1557,7 @@ impl<'a> CodeBlockToolProcessor<'a> {
             let mut tool_ran = false;
             for tool_id in format_tools {
                 // Skip built-in "rumdl" tool for markdown - handled separately by embedded markdown formatting
-                if is_rumdl_builtin(tool_id) && is_markdown_language(&canonical_lang) {
+                if is_embedded_tool(tool_id, &canonical_lang) {
                     if self.builtin_checks {
                         self.run_state.record_execution();
                     }
@@ -1553,7 +1583,8 @@ impl<'a> CodeBlockToolProcessor<'a> {
 
                 // Check if tool binary exists before running
                 let tool_name = tool_def.command.first().map_or("", String::as_str);
-                if !tool_name.is_empty() && !self.executor.is_tool_available(tool_name) {
+                let executor = self.external_executor(block.start_line + 1)?;
+                if !tool_name.is_empty() && !executor.is_tool_available(tool_name) {
                     match self.config.on_missing_tool_binary {
                         // See the matching arm in `lint`.
                         OnMissing::Ignore | OnMissing::Warn => {
@@ -1586,14 +1617,14 @@ impl<'a> CodeBlockToolProcessor<'a> {
                     }
                 }
 
-                if let Some(diagnostic) = self.version_diagnostic(tool_def, block.start_line + 1)? {
+                if let Some(diagnostic) = self.version_diagnostic(executor, tool_def, block.start_line + 1)? {
                     error_messages.push((block.start_line, diagnostic.message.clone()));
                     failures.push(diagnostic);
                     continue;
                 }
 
                 let tool_input = ensure_trailing_newline(&formatted);
-                match self.executor.format(tool_def, &tool_input, Some(self.config.timeout)) {
+                match executor.format(tool_def, &tool_input, Some(self.config.timeout)) {
                     Ok(output) => {
                         // Ensure trailing newline matches original (unindented)
                         formatted = output;
@@ -2514,7 +2545,12 @@ mod tests {
     use super::*;
 
     fn default_config() -> CodeBlockToolsConfig {
-        CodeBlockToolsConfig::default()
+        CodeBlockToolsConfig {
+            run_state: Some(std::sync::Arc::new(
+                super::super::run_state::RunState::with_external_tools(),
+            )),
+            ..Default::default()
+        }
     }
 
     #[test]
@@ -2840,6 +2876,17 @@ fn main() {}
             },
         );
         config
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn deserialized_tools_have_no_execution_permission() {
+        let config = container_formatter_config();
+        let untrusted: CodeBlockToolsConfig = toml::from_str(&toml::to_string(&config).unwrap()).unwrap();
+        let processor = CodeBlockToolProcessor::new(&untrusted, MarkdownFlavor::default());
+        let content = "```m\nhello\n```\n";
+        assert!(matches!(processor.format(content), Err(ProcessorError::Policy { .. })));
+        assert!(!processor.run_state().checked_anything());
     }
 
     /// Formatted code that would end its block early is not written back: the
