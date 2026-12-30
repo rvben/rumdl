@@ -187,12 +187,17 @@ const SELF_RENDERING_ELEMENTS: &[&str] = &[
     "button", "meter", "progress",
 ];
 
-// Regex to match a trailing {#id} or attribute list like { #id } or {: .class key="val" }
-// A list other than {#...} holds no backtick, bracket, paren, <> or $, which could close code, a link, a tag or math
-static CUSTOM_ID_REGEX: LazyLock<Regex> = LazyLock::new(|| {
+// Compact IDs are recognized even in flavors without attribute lists.
+static CUSTOM_ID_REGEX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\s*\{#[^}]+\}\s*$").unwrap());
+
+// Python-Markdown also accepts bare attribute names. A quoted value can contain braces.
+static MKDOCS_ATTRIBUTES: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"[ \t]+\{:?(?:="[^"]*"|='[^']*'|[^{}\s]\{*|\s)+\}\s*$"#).unwrap());
+
+static HEADING_ATTRIBUTES: LazyLock<Regex> = LazyLock::new(|| {
     let item = r#"[^\s{}`=()\[\]<>$"']+"#;
     Regex::new(&format!(
-        r#"(?:\s*\{{#[^}}]+\}}|(?:^|\s)\s*\{{:?[ \t]*(?:(?:[#.]{item}|{item}=(?:"[^"`()\[\]<>$]*"|'[^'`()\[\]<>$]*'|{item}))[ \t]*)+\}})\s*$"#
+        r#"(?:^|\s)\s*\{{:?[ \t]*(?:(?:[#.]{item}|{item}=(?:"[^"]*"|'[^']*'|{item}))[ \t]*)+\}}\s*$"#
     ))
     .unwrap()
 });
@@ -1090,11 +1095,7 @@ impl MD063HeadingCapitalization {
         result
     }
 
-    /// Parse heading text into segments
-    fn parse_segments(&self, text: &str) -> Vec<HeadingSegment> {
-        let mut segments = Vec::new();
-        let mut last_end = 0;
-
+    fn special_regions(text: &str) -> Vec<(usize, usize, HeadingSegment)> {
         // Collect all special regions (code and links)
         let mut special_regions: Vec<(usize, usize, HeadingSegment)> = Vec::new();
 
@@ -1148,8 +1149,75 @@ impl MD063HeadingCapitalization {
             }
         }
 
-        // Build segments
-        for (start, end, segment) in filtered_regions {
+        filtered_regions
+    }
+
+    fn trailing_attributes(text: &str, ctx: &crate::lint_context::LintContext) -> Option<usize> {
+        if !text.trim_end().ends_with('}') || !text.contains('{') {
+            return None;
+        }
+        let mkdocs = ctx.flavor == crate::config::MarkdownFlavor::MkDocs;
+        let mut from = 0;
+        // Python-Markdown applies attributes to the final text node. Start the
+        // search after inline markup, which may itself contain a partial list.
+        if mkdocs && text.contains(['`', '[', '*', '_', '<']) {
+            use pulldown_cmark::{BrokenLink, CowStr, Event, Options, Parser, Tag};
+            let resolve = |link: BrokenLink<'_>| {
+                ctx.reference_definition(&link.reference)
+                    .map(|_| (CowStr::Borrowed(""), CowStr::Borrowed("")))
+            };
+            // A paragraph prefix keeps the heading text from opening its own block.
+            let source = format!("x {text}");
+            let parser = Parser::new_with_broken_link_callback(&source, Options::empty(), Some(resolve));
+            for (event, range) in parser.into_offset_iter() {
+                if matches!(
+                    event,
+                    Event::Code(_) | Event::Start(Tag::Emphasis | Tag::Strong | Tag::Link { .. } | Tag::Image { .. })
+                ) {
+                    from = from.max(range.end.saturating_sub(2));
+                }
+            }
+        }
+
+        let suffix = |from: usize| {
+            let list = match ctx.flavor {
+                crate::config::MarkdownFlavor::MkDocs => MKDOCS_ATTRIBUTES.find_at(text, from),
+                flavor if flavor.supports_attr_lists() || flavor.is_pandoc_compatible() => {
+                    HEADING_ATTRIBUTES.find_at(text, from)
+                }
+                _ => None,
+            };
+            if let Some(attrs) = list {
+                return Some(attrs.start());
+            }
+            // All flavors recognize explicit heading IDs, including spaced ones.
+            if let Some(compact) = CUSTOM_ID_REGEX.find_at(text, from) {
+                return Some(compact.start());
+            }
+            let attrs = MKDOCS_ATTRIBUTES.find_at(text, from)?;
+            crate::utils::header_id_utils::extract_standalone_attr_list_id(attrs.as_str()).map(|_| attrs.start())
+        };
+        let mut start = suffix(from)?;
+        // A brace inside a code span, link title, tag or formula cannot start a
+        // list. A real list can still follow that span.
+        if text[start..].contains(['`', ')', ']', '>', '$']) {
+            for (left, right, _) in Self::special_regions(text) {
+                if left >= start {
+                    break;
+                }
+                if start < right {
+                    start = suffix(right)?;
+                }
+            }
+        }
+        Some(start)
+    }
+
+    /// Parse heading text into segments
+    fn parse_segments(&self, text: &str) -> Vec<HeadingSegment> {
+        let mut segments = Vec::new();
+        let mut last_end = 0;
+        for (start, end, segment) in Self::special_regions(text) {
             // Add text before this special region
             if start > last_end {
                 let text_segment = &text[last_end..start];
@@ -1559,7 +1627,7 @@ impl MD063HeadingCapitalization {
         style: ResolvedStyle,
     ) -> String {
         if ctx.flavor != crate::config::MarkdownFlavor::MDX {
-            return self.apply_capitalization(&heading.raw_text, ctx.flavor, style);
+            return self.apply_capitalization(&heading.raw_text, ctx, style);
         }
         // Split before masking JSX, which can hide an anchor beside the ID.
         let raw = heading.raw_text.as_str();
@@ -1576,7 +1644,7 @@ impl MD063HeadingCapitalization {
             if ctx.overlaps_mdx_inline_code(start, end) || requires_source_map {
                 return heading.raw_text.clone();
             }
-            self.apply_capitalization_with_ranges(text, ctx.flavor, Vec::new(), style, suffix.is_empty())
+            self.apply_capitalization_with_ranges(text, ctx, Vec::new(), style, suffix.is_empty())
         } else {
             let line = line_info.content(ctx.content);
             let Some(relative_start) = line.find(raw) else {
@@ -1590,21 +1658,21 @@ impl MD063HeadingCapitalization {
                 .into_iter()
                 .map(|(range_start, range_end)| (range_start.max(start) - start, range_end.min(end) - start))
                 .collect();
-            self.apply_capitalization_with_ranges(text, ctx.flavor, ranges, style, suffix.is_empty())
+            self.apply_capitalization_with_ranges(text, ctx, ranges, style, suffix.is_empty())
         };
         result.push_str(suffix);
         result
     }
 
     /// Preserve template identifiers and string values while recasing prose.
-    fn apply_capitalization(&self, text: &str, flavor: crate::config::MarkdownFlavor, style: ResolvedStyle) -> String {
-        self.apply_capitalization_with_ranges(text, flavor, Vec::new(), style, true)
+    fn apply_capitalization(&self, text: &str, ctx: &crate::lint_context::LintContext, style: ResolvedStyle) -> String {
+        self.apply_capitalization_with_ranges(text, ctx, Vec::new(), style, true)
     }
 
     fn apply_capitalization_with_ranges(
         &self,
         text: &str,
-        flavor: crate::config::MarkdownFlavor,
+        ctx: &crate::lint_context::LintContext,
         mut ranges: Vec<(usize, usize)>,
         style: ResolvedStyle,
         check_attribute_id: bool,
@@ -1613,9 +1681,10 @@ impl MD063HeadingCapitalization {
         ranges.extend(crate::utils::shortcode_utils::inline_template_ranges(text));
         ranges.sort_unstable();
         if ranges.is_empty() {
-            return self.apply_capitalization_to_segments(text, flavor, style, check_attribute_id);
+            return self.apply_capitalization_to_segments(text, ctx, style, check_attribute_id);
         }
 
+        let flavor = ctx.flavor;
         // Recovery ranges for malformed markup can overlap. Protect their union
         // so every slice below remains ordered and each tag is copied intact.
         let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
@@ -1667,7 +1736,7 @@ impl MD063HeadingCapitalization {
         }
         masked.push_str(&text[last_end..]);
 
-        let capitalized = self.apply_capitalization_to_segments(&masked, flavor, style, check_attribute_id);
+        let capitalized = self.apply_capitalization_to_segments(&masked, ctx, style, check_attribute_id);
         let mut result = String::with_capacity(capitalized.len());
         let mut cursor = 0;
         // Casing preserves token order. Walk forward so restoration does not
@@ -1691,13 +1760,13 @@ impl MD063HeadingCapitalization {
     fn apply_capitalization_to_segments(
         &self,
         text: &str,
-        flavor: crate::config::MarkdownFlavor,
+        ctx: &crate::lint_context::LintContext,
         style: ResolvedStyle,
         check_attribute_id: bool,
     ) -> String {
         // Once an MDX marker is split off, any preceding braces are content.
-        let (main_text, custom_id) = if check_attribute_id && let Some(mat) = CUSTOM_ID_REGEX.find(text) {
-            (&text[..mat.start()], Some(mat.as_str()))
+        let (main_text, custom_id) = if check_attribute_id && let Some(start) = Self::trailing_attributes(text, ctx) {
+            (&text[..start], Some(&text[start..]))
         } else {
             (text, None)
         };
@@ -1708,7 +1777,7 @@ impl MD063HeadingCapitalization {
         // parsing so the keyword keeps its own spacing and never counts as the heading's
         // first or last word, and so a code span the split declines stays visible to the
         // parser below instead of having its contents recased.
-        let (keyword, main_text) = if flavor == crate::config::MarkdownFlavor::MDG {
+        let (keyword, main_text) = if ctx.flavor == crate::config::MarkdownFlavor::MDG {
             mdg::keyword_split(main_text).unwrap_or(("", main_text))
         } else {
             ("", main_text)
@@ -2980,15 +3049,23 @@ mod tests {
                 "## compact list {#my-id .my-class}\n",
                 "## Compact List {#my-id .my-class}\n",
             ),
-            // Braces that hold no attribute list are heading text
-            ("## plain braces { some text }\n", "## Plain Braces { Some Text }\n"),
+            // Python-Markdown accepts bare names as boolean attributes.
+            ("## plain braces { some text }\n", "## Plain Braces { some text }\n"),
+            (
+                "## hidden title { #my-id hidden }\n",
+                "## Hidden Title { #my-id hidden }\n",
+            ),
+            (
+                "## hidden title { #abc{def hidden }\n",
+                "## Hidden Title { #abc{def hidden }\n",
+            ),
             (
                 "## half a list { #my-id some text }\n",
-                "## Half a List { #My-Id Some Text }\n",
+                "## Half a List { #my-id some text }\n",
             ),
             (
                 "## compare braces { left==right }\n",
-                "## Compare Braces { Left==right }\n",
+                "## Compare Braces { left==right }\n",
             ),
             // A list does not start in a code span or a link
             ("## use `foo {.x` here {#my-id}\n", "## Use `foo {.x` Here {#my-id}\n"),
@@ -3020,6 +3097,52 @@ mod tests {
                 "## styled heading { #my-id }\n",
                 "## STYLED HEADING { #my-id }\n",
             ),
+            (
+                HeadingCapStyle::AllCaps,
+                "## price guide { #safe data-label=\"cost ($) [net]\" }\n",
+                "## PRICE GUIDE { #safe data-label=\"cost ($) [net]\" }\n",
+            ),
+            // Python-Markdown parses inline Markdown before looking for a trailing attribute list.
+            (
+                HeadingCapStyle::AllCaps,
+                "## see { key [link](URL) }\n",
+                "## SEE { KEY [LINK](URL) }\n",
+            ),
+            (
+                HeadingCapStyle::AllCaps,
+                "## see { key *em* }\n",
+                "## SEE { KEY *EM* }\n",
+            ),
+            (
+                HeadingCapStyle::AllCaps,
+                "## see { key `code` }\n",
+                "## SEE { KEY `code` }\n",
+            ),
+            (
+                HeadingCapStyle::AllCaps,
+                "## see *foo { bar* baz }\n",
+                "## SEE *FOO { BAR* BAZ }\n",
+            ),
+            (
+                HeadingCapStyle::AllCaps,
+                "## see { key [link][ref] }\n\n[ref]: https://example.com\n",
+                "## SEE { KEY [LINK][ref] }\n\n[ref]: https://example.com\n",
+            ),
+            (
+                HeadingCapStyle::AllCaps,
+                "## see { key [link] }\n\n[link]: https://example.com\n",
+                "## SEE { KEY [LINK] }\n\n[link]: https://example.com\n",
+            ),
+            (
+                HeadingCapStyle::AllCaps,
+                "## see [foo { here] }\n\n[foo { here]: https://example.com\n",
+                "## SEE [FOO { HERE] }\n\n[foo { here]: https://example.com\n",
+            ),
+            (
+                HeadingCapStyle::AllCaps,
+                "## see { key [link][missing] }\n",
+                "## SEE { key [link][missing] }\n",
+            ),
             // A quoted value does not reach back into a link title or math
             (
                 HeadingCapStyle::AllCaps,
@@ -3035,6 +3158,55 @@ mod tests {
             let rule = create_rule_with_style(style);
             let ctx = LintContext::new(content, crate::config::MarkdownFlavor::MkDocs, None);
             assert_eq!(rule.fix(&ctx).unwrap(), expected, "{content:?}");
+        }
+    }
+
+    #[test]
+    fn test_standard_braces_are_visible_except_for_heading_ids() {
+        let rule = create_rule();
+        for (content, expected) in [
+            ("## guide to {.NET}\n", "## Guide to {.NET}\n"),
+            ("## plain braces { some text }\n", "## Plain Braces { Some Text }\n"),
+            ("## what it is for {#my-id}\n", "## What It Is For {#my-id}\n"),
+            ("## the `{#` marker {#my-id}\n", "## The `{#` Marker {#my-id}\n"),
+            ("## the `{#` marker{#my-id}\n", "## The `{#` Marker{#my-id}\n"),
+            ("## guide { #intro }\n", "## Guide { #intro }\n"),
+            ("## what it is for {: #my-id }\n", "## What It Is For {: #my-id }\n"),
+        ] {
+            let ctx = LintContext::new(content, crate::config::MarkdownFlavor::Standard, None);
+            assert_eq!(rule.fix(&ctx).unwrap(), expected, "{content:?}");
+        }
+    }
+
+    #[test]
+    fn heading_ids_do_not_split_inline_code() {
+        use crate::config::MarkdownFlavor::{MkDocs, Obsidian, Quarto, Standard};
+        let rule = create_rule_with_style(HeadingCapStyle::AllCaps);
+        for flavor in [Standard, Obsidian, MkDocs, Quarto] {
+            for (input, expected) in [
+                ("## setup { #install }\n", "## SETUP { #install }\n"),
+                (
+                    "## setup {#install title=\"open {here\"}\n",
+                    "## SETUP {#install title=\"open {here\"}\n",
+                ),
+                (
+                    "## setup { #install title=\"open {here\" }\n",
+                    "## SETUP { #install title=\"open {here\" }\n",
+                ),
+                (
+                    "## use `if ready { #debug mode` here }\n",
+                    "## USE `if ready { #debug mode` HERE }\n",
+                ),
+                (
+                    "## use `foo {a=\"` here {#my-id title=\"b\"}\n",
+                    "## USE `foo {a=\"` HERE {#my-id title=\"b\"}\n",
+                ),
+            ] {
+                let ctx = LintContext::new(input, flavor, None);
+                assert_eq!(rule.fix(&ctx).unwrap(), expected, "{flavor:?} {input:?}");
+                let fixed = LintContext::new(expected, flavor, None);
+                assert!(rule.check(&fixed).unwrap().is_empty(), "{flavor:?} {expected:?}");
+            }
         }
     }
 
@@ -5410,12 +5582,10 @@ mod shortcode_delimiter_tests {
         });
         for (open, close) in [("{{<", ">}}"), ("{{%", "%}}")] {
             let tag = format!("{open} note title=`literal {close} friend` {close}");
+            let source = format!("hello {tag} world");
+            let ctx = crate::lint_context::LintContext::new(&source, crate::config::MarkdownFlavor::Hugo, None);
             assert_eq!(
-                rule.apply_capitalization(
-                    &format!("hello {tag} world"),
-                    crate::config::MarkdownFlavor::Hugo,
-                    ResolvedStyle::TitleCase
-                ),
+                rule.apply_capitalization(&source, &ctx, ResolvedStyle::TitleCase),
                 format!("Hello {tag} World")
             );
         }
