@@ -193,12 +193,13 @@ impl Rule for MD012NoMultipleBlanks {
             .windows(2)
             .any(|pair| is_blank_line(pair[0]) && is_blank_line(pair[1]));
 
-        // Also check for blanks at EOF (markdownlint behavior). Only the CLI
-        // normalises to LF; a CRLF document's trailing blanks are `\r\n\r\n`,
-        // and the window check above already catches those.
-        let ends_with_multiple_newlines = content.ends_with("\n\n");
+        // Also check for a blank line at EOF (markdownlint behavior). Only the
+        // CLI normalises to LF; a CRLF document's trailing blank is `\r\n\r\n`
+        // and a whitespace-only one is ` \n`, neither of which the window check
+        // above nor a "\n\n" suffix test catches.
+        let trailing_blank_line = lines.last().is_some_and(|l| is_blank_line(l));
 
-        if !has_potential_blanks && !ends_with_multiple_newlines {
+        if !has_potential_blanks && !trailing_blank_line {
             return Ok(Vec::new());
         }
 
@@ -549,6 +550,21 @@ mod tests {
         let result = rule.check(&ctx).unwrap();
         assert_eq!(result.len(), 1);
         assert!(result[0].message.contains("at end of file"));
+    }
+
+    #[test]
+    fn test_single_trailing_blank_line_with_whitespace_or_crlf() {
+        let rule = MD012NoMultipleBlanks::default();
+        for (content, expected) in [("Content\n \n", "Content\n"), ("Content\r\n\r\n", "Content\r\n")] {
+            let ctx = LintContext::new(content, crate::config::MarkdownFlavor::Standard, None);
+            let warnings = rule.check(&ctx).unwrap();
+            assert_eq!(
+                warnings.len(),
+                1,
+                "single trailing blank line at EOF must be reported: {content:?}"
+            );
+            assert_eq!(rule.fix(&ctx).unwrap(), expected, "{content:?}");
+        }
     }
 
     #[test]
