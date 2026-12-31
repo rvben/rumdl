@@ -581,8 +581,8 @@ impl MD063HeadingCapitalization {
     /// Whether `word` holds a URL written without markup, as in `https://example.com/a-b`
     /// or `(www.example.com)`. The case of its scheme, host and path is not prose.
     fn is_bare_url(word: &str) -> bool {
-        let scheme_before = |at: usize| word[..at].ends_with(|c: char| c.is_ascii_alphanumeric());
         let word = word.trim_matches(|c: char| !c.is_alphanumeric());
+        let scheme_before = |at: usize| word[..at].ends_with(|c: char| c.is_ascii_alphanumeric());
         word.match_indices("://").any(|(at, _)| scheme_before(at))
             || word.get(..4).is_some_and(|start| start.eq_ignore_ascii_case("www."))
     }
@@ -2601,6 +2601,9 @@ mod tests {
                 "# see [http://example.com/a](http://example.com/a)\n",
                 "# See [http://example.com/a](http://example.com/a)\n",
             ),
+            // Punctuation of several bytes before the URL
+            ("# see “a://b”\n", "# See “a://b”\n"),
+            ("# see “ftp://example.com/a-b”\n", "# See “ftp://example.com/a-b”\n"),
             // Neither is a URL.
             (
                 "# the www. prefix and :// in text\n",
