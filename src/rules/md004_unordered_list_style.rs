@@ -49,7 +49,9 @@ use crate::LintContext;
 /// ## Rationale
 ///
 /// Consistent list markers improve readability and reduce distraction, especially in large documents or when collaborating with others. This rule helps enforce a uniform style across all unordered lists.
+use crate::lint_context::ParsedListItem;
 use crate::rule::{Fix, LintError, LintResult, LintWarning, Rule, RuleCategory, Severity};
+use crate::utils::blockquote::next_marker_on_line;
 use crate::utils::list_fix_guard::is_inside_literal_code;
 use std::collections::HashMap;
 use toml;
@@ -95,14 +97,8 @@ impl MD004UnorderedListStyle {
         let mut plus_count = 0;
 
         for list_block in ctx.parsed_list_blocks() {
-            for list_item in list_block.items() {
-                if !list_item.is_ordered()
-                    && !is_inside_literal_code(ctx, list_item.marker_byte_offset())
-                    && let Some(marker) = list_item.marker_char()
-                {
-                    // Skip (rather than abort the whole count via `?`) on an
-                    // empty marker, mirroring the guard in check(); aborting
-                    // would return None and suppress all consistency warnings.
+            for (_, offset, marker) in list_block.items().flat_map(|item| bullets(ctx, item)) {
+                if !is_inside_literal_code(ctx, offset) {
                     match marker {
                         '*' => asterisk_count += 1,
                         '-' => dash_count += 1,
@@ -123,6 +119,29 @@ impl MD004UnorderedListStyle {
             '+'
         }
     }
+}
+
+/// The bullets on the line of `item`: its own, then those of the items written
+/// inside it on the same line (`1. - x`). Each comes with the number of items
+/// before it on the line, its byte offset and its marker.
+///
+/// Three or more bullets with nothing after them (`- + +`) give the first one only,
+/// because the same marker in all of them would be a thematic break.
+fn bullets<'a>(ctx: &'a LintContext, item: ParsedListItem<'a>) -> impl Iterator<Item = (usize, usize, char)> + 'a {
+    let line = item.line_info().content(ctx.content);
+    let line_start = item.line_info().byte_offset;
+    let only_bullets = |text: &str| {
+        let mut chars = text.chars().filter(|c| !c.is_whitespace());
+        chars.clone().all(|c| matches!(c, '*' | '+' | '-')) && chars.nth(2).is_some()
+    };
+    std::iter::successors(Some(item.marker_column()), move |&marker| {
+        next_marker_on_line(line, marker).filter(|_| !only_bullets(&line[marker..]))
+    })
+    .enumerate()
+    .filter_map(move |(level, column)| {
+        let marker = line[column..].chars().next()?;
+        matches!(marker, '*' | '+' | '-').then_some((level, line_start + column, marker))
+    })
 }
 
 /// The fix that rewrites the marker at `offset` to `target`, or `None` when
@@ -183,27 +202,14 @@ impl Rule for MD004UnorderedListStyle {
         for list_block in ctx.parsed_list_blocks() {
             // Check each list item in this block
             // We need to check individual items even in mixed lists (ordered with nested unordered)
-            for list_item in list_block.items() {
-                let line_info = list_item.line_info();
+            let items = list_block
+                .items()
+                .flat_map(|item| bullets(ctx, item).map(move |bullet| (item, bullet)));
+            for (list_item, (level, offset, marker)) in items {
                 // Skip lines inside PyMdown blocks
-                if line_info.in_pymdown_block || is_inside_literal_code(ctx, list_item.marker_byte_offset()) {
+                if list_item.line_info().in_pymdown_block || is_inside_literal_code(ctx, offset) {
                     continue;
                 }
-
-                // Skip ordered list items - we only care about unordered ones
-                if list_item.is_ordered() {
-                    continue;
-                }
-
-                // Get the marker character. The parser populates a non-empty
-                // marker for unordered items, but guard defensively so a
-                // future parse path producing an empty marker cannot panic.
-                let Some(marker) = list_item.marker_char() else {
-                    continue;
-                };
-
-                // Calculate offset for the marker position
-                let offset = list_item.marker_byte_offset();
 
                 match self.config.style {
                     UnorderedListStyle::Consistent => {
@@ -227,9 +233,10 @@ impl Rule for MD004UnorderedListStyle {
                     UnorderedListStyle::Sublist => {
                         // The marker follows how many lists enclose the item's list,
                         // not how far the marker is indented.
-                        let Some(&nesting_level) = depths.get(&list_item.line_num()) else {
+                        let Some(&line_level) = depths.get(&list_item.line_num()) else {
                             continue;
                         };
+                        let nesting_level = line_level + level;
                         let expected_marker = match nesting_level % 3 {
                             0 => '*',
                             1 => '+',

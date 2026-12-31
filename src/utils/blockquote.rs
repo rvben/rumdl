@@ -319,6 +319,19 @@ fn list_marker_len(text: &str) -> Option<usize> {
     is_marker.then_some(token.len())
 }
 
+/// The byte offset of the marker of the item written inside the one whose marker is at
+/// `marker`, on the same line (`1. - x`), or `None` when that item holds something else.
+/// Five or more columns of whitespace after a marker make the rest indented code.
+pub(crate) fn next_marker_on_line(line: &str, marker: usize) -> Option<usize> {
+    let end = marker + list_marker_len(&line[marker..])?;
+    let text = line[end..].trim_start_matches([' ', '\t']);
+    let next = line.len() - text.len();
+    let is_item = list_marker_len(text).is_some()
+        && column_at(line, next) - column_at(line, end) < 5
+        && !crate::utils::thematic_break::is_thematic_break(text);
+    is_item.then_some(next)
+}
+
 /// The visual column of byte `offset` in `line`, a tab running to the next multiple of four.
 fn column_at(line: &str, offset: usize) -> usize {
     line[..offset].chars().fold(0, |column, c| match c {
