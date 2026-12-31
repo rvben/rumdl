@@ -11,6 +11,7 @@
 /// enabled = true
 /// style = "title_case"
 /// ```
+use crate::lint_context::character_reference;
 use crate::rule::{Fix, LintError, LintResult, LintWarning, Rule, RuleCategory, Severity};
 use crate::utils::header_id_utils::{HTML_TAG_ATTRIBUTES_PATTERN, HTML_TAG_NAME_PATTERN, is_backslash_escaped};
 use crate::utils::html_elements::is_void_element;
@@ -1756,6 +1757,65 @@ impl MD063HeadingCapitalization {
         result
     }
 
+    /// The emoji shortcode opening `source`, which starts with `:`, or `None`. Its
+    /// name is lowercase, as in `:rocket:` or `:+1:`.
+    fn emoji_shortcode(source: &str) -> Option<usize> {
+        let is_name = |b: &u8| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'+' | b'-');
+        let name_end = 1 + source.as_bytes()[1..].iter().take_while(|b| is_name(b)).count();
+        (name_end > 1 && source[name_end..].starts_with(':')).then_some(name_end + 1)
+    }
+
+    /// `text` recased by `recase`, with its character references and emoji shortcodes
+    /// as they are: their names are case-sensitive, so `&Amp;` is no ampersand and
+    /// `:Rocket:` no emoji. Meanwhile each is one character absent from `text`: a letter
+    /// without case for a reference to a letter, so the letters around it stay one
+    /// word, and a symbol for any other.
+    fn recase_around_names(text: &str, recase: impl Fn(&str) -> String) -> String {
+        if !text.contains(['&', ':']) {
+            return recase(text);
+        }
+        let absent = |mut candidates: std::ops::RangeInclusive<char>| candidates.find(|&c| !text.contains(c));
+        let (Some(letter), Some(symbol)) = (absent('\u{4e00}'..='\u{9fff}'), absent('\u{e000}'..='\u{f8ff}')) else {
+            return text.to_string();
+        };
+
+        let mut masked = String::with_capacity(text.len());
+        let mut names: Vec<&str> = Vec::new();
+        let mut rest = text;
+        while let Some(at) = rest.find(['&', ':']) {
+            masked.push_str(&rest[..at]);
+            rest = &rest[at..];
+            let name = if rest.starts_with('&') {
+                character_reference(rest).map(|(length, value)| (length, value.chars().all(char::is_alphabetic)))
+            } else if masked.ends_with(|c: char| c.is_alphanumeric() || c == ':') {
+                // The colons of `10:30:45` or `std::fmt::Write`
+                None
+            } else {
+                Self::emoji_shortcode(rest).map(|length| (length, false))
+            };
+            let length = if let Some((length, is_letter)) = name {
+                masked.push(if is_letter { letter } else { symbol });
+                names.push(&rest[..length]);
+                length
+            } else {
+                masked.push_str(&rest[..1]);
+                1
+            };
+            rest = &rest[length..];
+        }
+        masked.push_str(rest);
+
+        let mut names = names.into_iter();
+        let mut result = String::with_capacity(text.len());
+        for c in recase(&masked).chars() {
+            match (c == letter || c == symbol).then(|| names.next()).flatten() {
+                Some(name) => result.push_str(name),
+                None => result.push(c),
+            }
+        }
+        result
+    }
+
     /// Apply capitalization to heading text after protecting template tags.
     fn apply_capitalization_to_segments(
         &self,
@@ -1831,18 +1891,18 @@ impl MD063HeadingCapitalization {
                     // the last word should respect lowercase-words.
                     let is_last_text = text_segments.last() == Some(&i) && last_segment_is_text;
 
-                    let capitalized = match style {
+                    let capitalized = Self::recase_around_names(t, |t| match style {
                         ResolvedStyle::TitleCase => {
                             let (word_end, rest) = match i.checked_sub(1) {
                                 Some(before) => t.split_at(segments[before].word_end_in(t)),
-                                None => ("", t.as_str()),
+                                None => ("", t),
                             };
                             let is_first = is_first_text && word_end.is_empty();
                             word_end.to_string() + &self.apply_title_case_segment(rest, is_first, is_last_text)
                         }
                         ResolvedStyle::SentenceCase => self.apply_sentence_case_from(t, at_sentence_start),
                         ResolvedStyle::AllCaps => self.apply_all_caps(t),
-                    };
+                    });
                     let ends_sentence = self.ends_sentence(capitalized.trim_end());
                     result_parts.push(capitalized);
                     ends_sentence
@@ -1860,14 +1920,15 @@ impl MD063HeadingCapitalization {
                     // Apply capitalization to link text only
                     let link_text = &full[*text_start..*text_end];
                     let keeps_word_ends = matches!(style, ResolvedStyle::TitleCase);
-                    let capitalized_text =
-                        Self::recase_label(link_text, literals, keeps_word_ends, |label| match style {
+                    let capitalized_text = Self::recase_label(link_text, literals, keeps_word_ends, |label| {
+                        Self::recase_around_names(label, |label| match style {
                             ResolvedStyle::TitleCase => self.apply_title_case(label),
                             // For sentence case, apply same preservation logic as text
                             // This preserves acronyms (API), brand names (iPhone), etc.
                             ResolvedStyle::SentenceCase => self.apply_sentence_case_from(label, at_sentence_start),
                             ResolvedStyle::AllCaps => self.apply_all_caps(label),
-                        });
+                        })
+                    });
                     // The link's own text ends the sentence, not its destination: a reader
                     // sees `[see:](url)` as `see:`, so the boundary is where they read it.
                     let ends_sentence = self.ends_sentence(capitalized_text.trim_end());
@@ -2558,6 +2619,86 @@ mod tests {
             fixed.contains("https://example.com/docs/v(2)beta"),
             "URL with nested parens was corrupted: {fixed:?}"
         );
+    }
+
+    #[test]
+    fn character_references_are_kept_in_every_style() {
+        for (style, expected) in [
+            (
+                HeadingCapStyle::TitleCase,
+                "Terms &amp; Caf&eacute; Rules &#x2014; [A &lt; B](x)",
+            ),
+            (
+                HeadingCapStyle::SentenceCase,
+                "Terms &amp; caf&eacute; rules &#x2014; [a &lt; b](x)",
+            ),
+            (
+                HeadingCapStyle::AllCaps,
+                "TERMS &amp; CAF&eacute; RULES &#x2014; [A &lt; B](x)",
+            ),
+        ] {
+            let content = "# terms &amp; caf&eacute; rules &#x2014; [a &lt; b](x)\n";
+            let ctx = LintContext::new(content, crate::config::MarkdownFlavor::Standard, None);
+            assert_eq!(
+                create_rule_with_style(style).fix(&ctx).unwrap(),
+                format!("# {expected}\n")
+            );
+        }
+    }
+
+    #[test]
+    fn a_word_next_to_a_character_reference_is_recased() {
+        for (content, expected) in [
+            ("# the &quot;big&quot; idea\n", "# The &quot;Big&quot; Idea\n"),
+            // A reference that stands for a letter is the first letter of the word.
+            ("# an &eacute;cole here\n", "# An &eacute;cole Here\n"),
+            // No such reference, so this is text.
+            ("# this &nothing; there\n", "# This &Nothing; There\n"),
+        ] {
+            let ctx = LintContext::new(content, crate::config::MarkdownFlavor::Standard, None);
+            assert_eq!(create_rule().fix(&ctx).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn emoji_shortcodes_are_kept_in_every_style() {
+        for (style, expected) in [
+            (
+                HeadingCapStyle::TitleCase,
+                ":rocket: Quick Start (:star2:) [:book: Docs](x) `a`:bar_chart:",
+            ),
+            (
+                HeadingCapStyle::SentenceCase,
+                ":rocket: quick start (:star2:) [:book: docs](x) `a`:bar_chart:",
+            ),
+            (
+                HeadingCapStyle::AllCaps,
+                ":rocket: QUICK START (:star2:) [:book: DOCS](x) `a`:bar_chart:",
+            ),
+        ] {
+            let content = "# :rocket: quick start (:star2:) [:book: docs](x) `a`:bar_chart:\n";
+            let ctx = LintContext::new(content, crate::config::MarkdownFlavor::Standard, None);
+            assert_eq!(
+                create_rule_with_style(style).fix(&ctx).unwrap(),
+                format!("# {expected}\n")
+            );
+        }
+    }
+
+    #[test]
+    fn colons_that_open_no_emoji_shortcode_are_text() {
+        for (content, expected) in [
+            ("# at 10:30:45 or a:b:c\n", "# AT 10:30:45 OR A:B:C\n"),
+            (
+                "# use std::fmt::write and ::before::\n",
+                "# USE STD::FMT::WRITE AND ::BEFORE::\n",
+            ),
+            ("# :not an emoji:\n", "# :NOT AN EMOJI:\n"),
+        ] {
+            let ctx = LintContext::new(content, crate::config::MarkdownFlavor::Standard, None);
+            let rule = create_rule_with_style(HeadingCapStyle::AllCaps);
+            assert_eq!(rule.fix(&ctx).unwrap(), expected);
+        }
     }
 
     #[test]
