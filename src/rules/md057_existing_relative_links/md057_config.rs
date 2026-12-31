@@ -111,6 +111,7 @@ pub struct MD057Config {
     /// check-frontmatter = true
     /// ignore-frontmatter-fields = ["image", "cover"]
     /// ```
+    #[serde(alias = "check_frontmatter")]
     pub check_frontmatter: bool,
 
     /// Also check inline links written inside HTML comments.
@@ -133,6 +134,7 @@ pub struct MD057Config {
     /// Top-level frontmatter keys whose values are not checked. Matched
     /// case-insensitively. A parent key excludes its whole subtree. Applies
     /// only when `check-frontmatter` is enabled.
+    #[serde(alias = "ignore_frontmatter_fields")]
     pub ignore_frontmatter_fields: Vec<String>,
 
     /// Regular expressions for link destinations that are not validated.
@@ -181,5 +183,18 @@ mod tests {
         assert!(kebab.html_comments && snake.html_comments);
         let unrelated: MD057Config = toml::from_str("check-frontmatter = true").unwrap();
         assert!(!unrelated.html_comments);
+    }
+
+    #[test]
+    fn check_frontmatter_and_ignore_frontmatter_fields_read_both_spellings() {
+        assert!(!MD057Config::default().check_frontmatter);
+        assert!(MD057Config::default().ignore_frontmatter_fields.is_empty());
+        let kebab: MD057Config = toml::from_str("check-frontmatter = true").unwrap();
+        let snake: MD057Config = toml::from_str("check_frontmatter = true").unwrap();
+        assert!(kebab.check_frontmatter && snake.check_frontmatter);
+        let kebab_fields: MD057Config = toml::from_str("ignore-frontmatter-fields = [\"cover\"]").unwrap();
+        let snake_fields: MD057Config = toml::from_str("ignore_frontmatter_fields = [\"cover\"]").unwrap();
+        assert_eq!(kebab_fields.ignore_frontmatter_fields, vec!["cover"]);
+        assert_eq!(snake_fields.ignore_frontmatter_fields, vec!["cover"]);
     }
 }
