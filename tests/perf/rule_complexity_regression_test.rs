@@ -441,6 +441,22 @@ fn test_md049_warning_filter_linear_complexity() {
     }
 }
 
+/// Only the outer levels of nested spans may be parsed again to check a fix.
+#[test]
+fn test_md050_nested_strong_linear_complexity() {
+    let rule = MD050StrongStyle::new(strong_style::StrongStyle::Asterisk);
+    let times: Vec<_> = [400, 800, 1600]
+        .into_iter()
+        .map(|count| {
+            let content = format!("{}x*y{}\n", "__a ".repeat(count), " b__".repeat(count));
+            let ctx = LintContext::new(&content, MarkdownFlavor::Standard, None);
+            assert_eq!(rule.check(&ctx).unwrap().len(), count);
+            measure_rule_time(&rule, &content, 5)
+        })
+        .collect();
+    assert_linear_complexity("MD050 nested strong", &times, 3.0);
+}
+
 /// Workspace extraction must reuse character columns and searches for later
 /// angle destinations, including a failed search over an angle-free suffix.
 #[test]
