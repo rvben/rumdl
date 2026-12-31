@@ -646,7 +646,7 @@ impl Rule for MD048CodeFenceStyle {
                         let fix = opening_warning
                             .and_then(|index| warnings[index].fix.as_mut())
                             .map(|opening| {
-                                let opening_edit = Fix::new(opening.range.clone(), opening.replacement.clone());
+                                let opening_edit = Fix::new(opening.range.clone(), opening.replacement.to_string());
                                 opening
                                     .additional_edits
                                     .push(Fix::new(closing_range.clone(), replacement.clone()));

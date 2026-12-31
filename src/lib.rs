@@ -407,8 +407,9 @@ fn conform_fix_line_endings(content: &str, warnings: &mut [crate::rule::LintWarn
         if fix.replacement.contains('\n')
             && (!mixed || crate::utils::line_ending_before(content, fix.range.start) == "\r\n")
         {
-            fix.replacement =
-                crate::utils::normalize_line_ending(&fix.replacement, crate::utils::LineEnding::Crlf).into_owned();
+            fix.replacement = crate::utils::normalize_line_ending(&fix.replacement, crate::utils::LineEnding::Crlf)
+                .into_owned()
+                .into();
         }
         for extra in &mut fix.additional_edits {
             conform(content, mixed, extra);
@@ -1490,7 +1491,7 @@ mod tests {
             let rule = warning.rule_name.clone().unwrap_or_default();
             let mut stack = vec![fix];
             while let Some(fix) = stack.pop() {
-                out.push((rule.clone(), fix.replacement.clone()));
+                out.push((rule.clone(), fix.replacement.to_string()));
                 stack.extend(fix.additional_edits);
             }
         }
