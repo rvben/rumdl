@@ -22,6 +22,7 @@ pub struct ConfigGroup {
     pub config: rumdl_config::Config,
     pub rule_sets: RuleSets,
     pub cache_hashes: Option<Arc<CacheHashes>>,
+    pub external_tools_blocked: bool,
     pub files: Vec<String>,
 }
 
@@ -69,7 +70,7 @@ pub fn report_only_mode_without_tools(groups: &[ConfigGroup], args: &crate::Chec
 pub fn report_missing_tool_binaries(groups: &[ConfigGroup], args: &crate::CheckArgs) -> bool {
     use rumdl_lib::code_block_tools::{OnMissing, ToolExecutor, ToolRegistry, ToolSlot, is_rumdl_builtin};
 
-    if args.code_block_tools_mode() == crate::CodeBlockToolsMode::Disabled {
+    if !args.allow_external_tools || args.code_block_tools_mode() == crate::CodeBlockToolsMode::Disabled {
         return false;
     }
 
@@ -762,12 +763,22 @@ fn build_group(
     cache: &Option<Arc<LintCache>>,
 ) -> ConfigGroup {
     let rule_sets = crate::file_processor::get_rule_sets_from_checkargs(args, &config);
-    let cache_hashes = cache.as_ref().map(|_| Arc::new(CacheHashes::new(&config, &rule_sets)));
+    let phases = rule_sets.auxiliary;
+    let external_tools_blocked = !args.allow_external_tools
+        && config
+            .code_block_tools
+            .requests_external_tools(phases.lint, phases.format);
+    // Cache construction looks up configured executables to fingerprint them.
+    let cache_hashes = cache
+        .as_ref()
+        .filter(|_| !external_tools_blocked)
+        .map(|_| Arc::new(CacheHashes::new(&config, &rule_sets)));
 
     ConfigGroup {
         config,
         rule_sets,
         cache_hashes,
+        external_tools_blocked,
         files,
     }
 }

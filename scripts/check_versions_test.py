@@ -1,7 +1,8 @@
-"""Verify the release check against the fuzz crate's path dependency."""
+"""Verify release version tracking in examples and the fuzz lockfile."""
 
 import json
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -12,6 +13,43 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 OTHER = '[[package]]\nname = "other"\nversion = "1.2.3"\n\n'
 RUMDL = '[[package]]\nname = "rumdl"\nversion = "1.2.3"\n'
+
+
+class ExampleVersionsTest(unittest.TestCase):
+    def test_examples_follow_the_next_release(self):
+        current = tomllib.loads((ROOT / "Cargo.toml").read_text())["package"]["version"]
+        rules = tomllib.loads((ROOT / "vership.toml").read_text())["version_files"]
+        # Find examples independently of vership.toml so a missing rule fails too.
+        examples = [
+            ROOT / "README.md",
+            *sorted((ROOT / "docs").rglob("*.md")),
+            ROOT / ".github/ISSUE_TEMPLATE/bug_report.yml",
+            ROOT / "scripts/generate-downloads-table.sh",
+        ]
+        pins = re.compile(
+            r'(uses: rvben/rumdl@v\d+\n +with:\n(?: +\S.*\n)*? +version: "'
+            r"|repo: https://github.com/rvben/rumdl-pre-commit\n +rev: v"
+            r"|ghcr.io/rvben/rumdl:|mise use rumdl@"
+            r'|"name": "rumdl",\n +"version": "'
+            r'|placeholder: "|Example: \$0 v)'
+            r"\d+\.\d+\.\d+"
+        )
+        hook = re.compile(r"repo: https://github.com/rvben/rumdl-pre-commit\n(.*)")
+        for path in examples:
+            relative = path.relative_to(ROOT)
+            before = path.read_text()
+            after = before
+            for rule in rules:
+                if "search" in rule and path in ROOT.glob(rule["glob"]):
+                    search = rule["search"].replace("{prev}", current)
+                    replacement = rule["replace"].replace("{version}", "9.8.7")
+                    after = after.replace(search, replacement)
+            # Compare the whole example so unrelated versions and floating tags stay put.
+            expected = pins.sub(r"\g<1>9.8.7", before)
+            with self.subTest(path=relative):
+                for revision in hook.findall(after):
+                    self.assertIn("rev: v9.8.7", revision)
+                self.assertEqual(after.splitlines(), expected.splitlines())
 
 
 class VersionFilesTest(unittest.TestCase):

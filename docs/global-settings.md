@@ -859,10 +859,13 @@ absolute patterns.
 - More specific patterns take precedence over general ones
 - Useful for excluding generated files, dependencies, and temporary files
 
-**Example CLI usage**:
+On `check` and `fmt`, `--exclude` replaces the configured list for one run.
+`--extend-exclude` adds patterns to that list or to the replacement if you supply
+both flags. Use `--no-exclude` to disable all exclude patterns for the run.
 
 ```bash
 rumdl check --exclude "node_modules,build,*.tmp.md" .
+rumdl fmt --extend-exclude "docs/generated,*.tmp.md" .
 ```
 
 **Excluding everything except some files**: `exclude` cannot re-include a file, so a
@@ -1812,7 +1815,7 @@ find . -name "*.md" -o -name "*.markdown" | head -10
 
 ```yaml
 - repo: https://github.com/rvben/rumdl-pre-commit
-  rev: v0.4.4
+  rev: v0.5.0
   hooks:
     - id: rumdl
       args: [--config=.rumdl.toml]

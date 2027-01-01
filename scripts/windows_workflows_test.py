@@ -52,6 +52,17 @@ class WindowsBootstrap(unittest.TestCase):
             )
             self.assertIn(f"cargo nextest run --profile ci{flags} --partition {part}", result.stdout)
 
+    def test_windows_cache_has_one_writer_and_no_test_symbols(self):
+        path = Path(__file__).resolve().parents[1] / ".github/workflows/ci.yml"
+        jobs = yaml.safe_load(path.read_text(encoding="utf-8"))["jobs"]
+        for name in ("test-windows", "code-block-tools-windows"):
+            job = jobs[name]
+            self.assertEqual(job["env"]["CARGO_PROFILE_TEST_DEBUG"], "0")
+            cache = next(s for s in job["steps"] if s.get("uses", "").startswith("Swatinem/rust-cache@"))
+            self.assertEqual(cache["with"]["shared-key"], "ci-windows")
+            if name == "code-block-tools-windows":
+                self.assertEqual(cache["with"]["save-if"], "false")
+
     def test_windows_partitions(self):
         self.check_partitions("test-windows", "ci-windows", "test-ci-no-fail-fast", " --no-fail-fast")
 

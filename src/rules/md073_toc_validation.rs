@@ -2,10 +2,17 @@
 //!
 //! Validates that TOC sections match the actual document headings.
 
+use crate::config::MarkdownFlavor;
+use crate::inline_config::{DisableScope, collect_disable_sites};
 use crate::lint_context::LintContext;
-use crate::rule::{Fix, LintError, LintResult, LintWarning, Rule, RuleCategory, Severity};
+use crate::lint_context::document_parser::blocks::BlockKind;
+use crate::lint_context::types::HeadingContainer;
+use crate::rule::{Fix, FixCapability, LintError, LintResult, LintWarning, Rule, RuleCategory, Severity};
 use crate::utils::anchor_styles::AnchorStyle;
 use crate::utils::header_id_utils::{extract_html_anchor_ids, is_backslash_escaped};
+use crate::utils::mkdocs_tabs::{is_tab_content, is_tab_marker, opens_new_tab_set, opens_tab};
+use crate::utils::pandoc::detect_div_block_ranges;
+use crate::utils::pymdown_blocks::detect_block_ranges;
 use percent_encoding::percent_decode_str;
 use regex::Regex;
 use std::borrow::Cow;
@@ -18,11 +25,28 @@ static TOC_START_MARKER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)<!-
 /// Regex for TOC stop marker: `<!-- tocstop -->` or `<!-- /toc -->`
 static TOC_STOP_MARKER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)<!--\s*(?:tocstop|/toc)\s*-->").unwrap());
 
-/// Regex for extracting TOC entries: `- [text](#anchor)` or `* [text](#anchor)`
-/// with optional leading whitespace for nested items
-/// Handles nested brackets like `[`check [PATHS...]`](#check-paths)`
-static TOC_ENTRY_PATTERN: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^(\s*)[-*]\s+\[([^\[\]]*(?:\[[^\[\]]*\][^\[\]]*)*)\]\(#([^)]+)\)").unwrap());
+/// The opening line of a MyST `{contents}` directive
+static MYST_CONTENTS: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(?::{3,}|`{3,}|~{3,})[ \t]*\{contents\}").unwrap());
+
+/// The TOC formats of other tools, each the whole text of a line, with the name of the format
+static OTHER_TOC_FORMATS: LazyLock<[(&str, Regex); 5]> = LazyLock::new(|| {
+    [
+        ("[TOC]", r"(?i)^\[TOC\]$"),
+        ("[[toc]]", r"(?i)^\[\[toc\]\]$"),
+        ("[[_TOC_]]", r"^\[\[_TOC_\]\]$"),
+        ("{:toc}", r"^\{:(?:[^}]*\s)?toc(?:\s[^}]*)?\}$"),
+        ("doctoc", r"^<!--\s*START doctoc\b.*-->$"),
+    ]
+    .map(|(name, pattern)| (name, Regex::new(pattern).unwrap()))
+});
+
+/// The Markdown parser handles the label, including code spans and escaped brackets.
+static TOC_ENTRY_PREFIX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(\s*)[-*+]\s+").unwrap());
+
+/// A line that holds only an empty `<a>` element with an `id` or a `name`
+static ANCHOR_LINE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)^ {0,3}<a\s+(?:id|name)\s*=[^<>]*>\s*</a>\s*$").unwrap());
 
 /// Represents a detected TOC region in the document
 #[derive(Debug, Clone)]
@@ -31,6 +55,8 @@ struct TocRegion {
     start_line: usize,
     /// 1-indexed end line of the TOC content (before the stop marker)
     end_line: usize,
+    /// 1-indexed line of the stop marker
+    stop_marker_line: usize,
     /// Byte offset where TOC content starts
     content_start: usize,
     /// Byte offset where TOC content ends
@@ -53,8 +79,8 @@ struct TocEntry {
 struct ExpectedTocEntry {
     /// 1-indexed line number of the heading's first line
     heading_line: usize,
-    /// Heading level (1-6)
-    level: u8,
+    /// Spaces before the list marker, based on the headings seen so far.
+    indent_spaces: usize,
     /// Heading text (for display)
     text: String,
     /// The fragment a generated entry links to
@@ -246,17 +272,51 @@ fn strip_links_and_images(text: &str) -> String {
     masked
 }
 
+/// Brackets can close the label or resolve as a shortcut reference. A
+/// trailing backslash can escape the closing bracket the TOC supplies.
+fn toc_label(text: &str, flavor: MarkdownFlavor) -> String {
+    let mut label = strip_links_and_images(text);
+    if is_backslash_escaped(&label, label.len()) {
+        label.push('\\');
+    }
+    if !label.contains(['[', ']']) {
+        return label;
+    }
+    let mut spans = crate::utils::parser_options::inline_verbatim_ranges(&label);
+    if flavor != MarkdownFlavor::Standard {
+        spans.extend(crate::utils::parser_options::inline_math_ranges(&label));
+    }
+    spans.sort_unstable();
+    let mut spans = spans.into_iter().peekable();
+    let mut escaped = String::with_capacity(label.len());
+    let mut start = 0;
+    for (pos, _) in label.match_indices(['[', ']']) {
+        while spans.peek().is_some_and(|&(_, end)| end <= pos) {
+            spans.next();
+        }
+        if spans.peek().is_some_and(|&(start, _)| start <= pos) || is_backslash_escaped(&label, pos) {
+            continue;
+        }
+        escaped.push_str(&label[start..pos]);
+        escaped.push('\\');
+        start = pos;
+    }
+    escaped.push_str(&label[start..]);
+    escaped
+}
+
 /// MD073: Table of Contents Validation
 ///
 /// This rule validates that TOC sections match the actual document headings.
-/// It detects TOC regions via markers (`<!-- toc -->...<!-- tocstop -->`).
-///
-/// To opt into TOC validation, add markers to your document:
+/// It detects TOC regions via markers (`<!-- toc -->...<!-- tocstop -->`):
 /// ```markdown
 /// <!-- toc -->
 /// - [Section](#section)
 /// <!-- tocstop -->
 /// ```
+///
+/// With `required-over-lines = N`, a file with more than N lines also needs a TOC that
+/// ends by line N. The default is 0, which requires no TOC.
 ///
 /// ## Configuration
 ///
@@ -272,6 +332,8 @@ fn strip_links_and_images(text: &str) -> String {
 /// enforce-order = true
 /// # Indent size per nesting level (default: from MD007 config, or 2)
 /// # indent = 2
+/// # Require the TOC of a file longer than this to end by this line (default: 0, disabled)
+/// required-over-lines = 0
 /// ```
 #[derive(Clone)]
 pub struct MD073TocValidation {
@@ -285,6 +347,8 @@ pub struct MD073TocValidation {
     enforce_order: bool,
     /// Indent size per nesting level (reads from MD007 config by default)
     pub indent: usize,
+    /// Files with more lines than this need a TOC that ends by this line (0 disables)
+    required_over_lines: usize,
 }
 
 impl Default for MD073TocValidation {
@@ -295,6 +359,7 @@ impl Default for MD073TocValidation {
             max_level: 4,
             enforce_order: true,
             indent: 2, // Default indent, can be overridden by MD007 config
+            required_over_lines: 0,
         }
     }
 }
@@ -307,6 +372,7 @@ impl std::fmt::Debug for MD073TocValidation {
             .field("max_level", &self.max_level)
             .field("enforce_order", &self.enforce_order)
             .field("indent", &self.indent)
+            .field("required_over_lines", &self.required_over_lines)
             .finish()
     }
 }
@@ -331,6 +397,9 @@ struct MD073Config {
     /// of MD007, or 2.
     #[schemars(range(min = 1, max = 8))]
     pub(super) indent: Option<usize>,
+    /// A file longer than this number of lines needs a table of contents that ends by this
+    /// line. 0 disables the requirement.
+    pub(super) required_over_lines: usize,
 }
 
 impl Default for MD073Config {
@@ -342,6 +411,7 @@ impl Default for MD073Config {
             max_level: rule.max_level,
             enforce_order: rule.enforce_order,
             indent: None,
+            required_over_lines: rule.required_over_lines,
         }
     }
 }
@@ -355,6 +425,49 @@ impl MD073TocValidation {
     /// TOC bounds are limited to the six Markdown heading levels.
     pub fn heading_level(level: i64) -> u8 {
         level.clamp(1, 6) as u8
+    }
+
+    /// A negative limit disables the requirement, as 0 does.
+    pub fn line_limit(limit: i64) -> usize {
+        usize::try_from(limit).unwrap_or(0)
+    }
+
+    /// Return a clone with `required-over-lines` disabled, for a fragment of a file.
+    pub fn without_line_limit(&self) -> Self {
+        Self {
+            required_over_lines: 0,
+            ..self.clone()
+        }
+    }
+
+    /// One message for each number that the rule cannot use as written: it brings a
+    /// number outside the range of its option into the range.
+    fn number_problems(config: &crate::config::Config) -> Vec<String> {
+        const RANGES: [(&str, i64, Option<i64>); 4] = [
+            ("required-over-lines", 0, None),
+            ("indent", 1, Some(8)),
+            ("min-level", 1, Some(6)),
+            ("max-level", 1, Some(6)),
+        ];
+        let Some(section) = config.rules.get("MD073") else {
+            return Vec::new();
+        };
+        RANGES
+            .into_iter()
+            .filter_map(|(option, min, max)| {
+                let number = section.values.get(option)?.as_integer()?;
+                if number >= min && max.is_none_or(|max| number <= max) {
+                    return None;
+                }
+                let shown = if config.withholds_rule_value("MD073", option) {
+                    crate::config::WITHHELD.to_string()
+                } else {
+                    number.to_string()
+                };
+                let expected = max.map_or_else(|| format!("{min} or more"), |max| format!("{min} to {max}"));
+                Some(format!("Invalid {option} for MD073: {shown} (expected {expected})"))
+            })
+            .collect()
     }
 
     /// Returns the effective TOC indent and the rule supplying it.
@@ -382,54 +495,36 @@ impl MD073TocValidation {
         })
     }
 
+    /// The 1-indexed line of the first active `marker` at or below `from_line`, outside
+    /// code blocks and front matter
+    fn find_marker_line(ctx: &LintContext, marker: &Regex, from_line: usize) -> Option<usize> {
+        ctx.lines
+            .iter()
+            .enumerate()
+            .skip(from_line - 1)
+            .filter(|(_, line_info)| !line_info.in_code_block && !line_info.in_front_matter)
+            .find(|(_, line_info)| {
+                Self::has_active_marker(ctx, line_info.content(ctx.content), line_info.byte_offset, marker)
+            })
+            .map(|(idx, _)| idx + 1)
+    }
+
+    fn find_start_marker_line(ctx: &LintContext) -> Option<usize> {
+        Self::find_marker_line(ctx, &TOC_START_MARKER, 1)
+    }
+
     /// Detect TOC region using markers
     fn detect_by_markers(&self, ctx: &LintContext) -> Option<TocRegion> {
-        let mut start_line = None;
-        let mut start_byte = None;
+        let start_line = Self::find_start_marker_line(ctx)? + 1;
+        let stop_marker_line = Self::find_marker_line(ctx, &TOC_STOP_MARKER, start_line)?;
 
-        for (idx, line_info) in ctx.lines.iter().enumerate() {
-            let line_num = idx + 1;
-            let content = line_info.content(ctx.content);
-
-            // Skip if in code block or front matter
-            if line_info.in_code_block || line_info.in_front_matter {
-                continue;
-            }
-
-            // Look for start marker or stop marker
-            if let (Some(s_line), Some(s_byte)) = (start_line, start_byte) {
-                // We have a start, now look for stop marker
-                if Self::has_active_marker(ctx, content, line_info.byte_offset, &TOC_STOP_MARKER) {
-                    let end_line = line_num - 1;
-                    let content_end = line_info.byte_offset;
-
-                    // Handle case where there's no content between markers
-                    if end_line < s_line {
-                        return Some(TocRegion {
-                            start_line: s_line,
-                            end_line: s_line,
-                            content_start: s_byte,
-                            content_end: s_byte,
-                        });
-                    }
-
-                    return Some(TocRegion {
-                        start_line: s_line,
-                        end_line,
-                        content_start: s_byte,
-                        content_end,
-                    });
-                }
-            } else if Self::has_active_marker(ctx, content, line_info.byte_offset, &TOC_START_MARKER) {
-                // TOC content starts on the next line
-                if idx + 1 < ctx.lines.len() {
-                    start_line = Some(line_num + 1);
-                    start_byte = Some(ctx.lines[idx + 1].byte_offset);
-                }
-            }
-        }
-
-        None
+        Some(TocRegion {
+            start_line,
+            end_line: (stop_marker_line - 1).max(start_line),
+            stop_marker_line,
+            content_start: ctx.lines[start_line - 1].byte_offset,
+            content_end: ctx.lines[stop_marker_line - 1].byte_offset,
+        })
     }
 
     /// Detect TOC region using markers
@@ -463,15 +558,33 @@ impl MD073TocValidation {
                 |quote| Self::strip_quote_markers(line_info.content(ctx.content), quote.nesting_level),
             );
 
-            if let Some(caps) = TOC_ENTRY_PATTERN.captures(content) {
-                let indent_spaces = caps.get(1).map_or(0, |m| m.as_str().len());
-                let text = caps.get(2).map_or("", |m| m.as_str()).to_string();
-                let anchor = caps.get(3).map_or("", |m| m.as_str()).to_string();
-
+            let Some(caps) = TOC_ENTRY_PREFIX.captures(content) else {
+                continue;
+            };
+            let entry = &content[caps[0].len()..];
+            let offset = line_info.byte_offset + line_info.content(ctx.content).len() - entry.len();
+            let parsed = if let Some(link) = ctx.link_starting_at(offset) {
+                link.url
+                    .strip_prefix('#')
+                    .filter(|_| !link.is_reference)
+                    .map(|anchor| (link.text.as_ref(), anchor.to_owned()))
+            } else if line_info.in_html_block {
+                // Raw HTML can contain a marked TOC without emitting Markdown link events.
+                entry
+                    .strip_prefix('[')
+                    .and_then(|s| s.split_once("](#"))
+                    .and_then(|(label, rest)| {
+                        rest.split_once(')')
+                            .map(|(anchor, _)| (label, crate::unused_assets::decode_entities(anchor)))
+                    })
+            } else {
+                None
+            };
+            if let Some((text, anchor)) = parsed {
                 entries.push(TocEntry {
-                    text,
+                    text: text.to_string(),
                     anchor,
-                    indent_spaces,
+                    indent_spaces: caps[1].len(),
                 });
             }
         }
@@ -479,10 +592,11 @@ impl MD073TocValidation {
         entries
     }
 
-    /// Build expected TOC entries from document headings
-    fn build_expected_toc(&self, ctx: &LintContext, toc_region: &TocRegion) -> Vec<ExpectedTocEntry> {
+    /// Build expected TOC entries from the document headings below `after_line`
+    fn build_expected_toc(&self, ctx: &LintContext, after_line: usize) -> Vec<ExpectedTocEntry> {
         let mut entries = Vec::new();
         let mut fragment_counts: HashMap<String, usize> = HashMap::new();
+        let mut base_level = u8::MAX;
 
         // Every heading takes a number from the renderer, in document order, whether
         // or not it appears in the TOC, so the duplicate numbering runs over all of
@@ -502,15 +616,18 @@ impl MD073TocValidation {
             // renderer keeps the element's own id, and without a custom ID it
             // still generates the slug from the text, which still counts
             // towards the numbering of later duplicates.
+            // Link destinations and HTML attributes resolve character references.
+            let mut explicit = extract_html_anchor_ids(&heading.raw_text);
+            for id in &mut explicit {
+                if id.contains('&') {
+                    *id = crate::unused_assets::decode_entities(id);
+                }
+            }
             let (anchor, aliases) = match &heading.custom_id {
-                Some(custom_id) => (
-                    Self::deduplicate_fragment(&mut fragment_counts, custom_id),
-                    extract_html_anchor_ids(&heading.raw_text),
-                ),
+                Some(custom_id) => (Self::deduplicate_fragment(&mut fragment_counts, custom_id), explicit),
                 None => {
                     let slug = AnchorStyle::GitHub.generate_fragment(&heading.slug_text);
                     let generated = Self::deduplicate_fragment(&mut fragment_counts, &slug);
-                    let mut explicit = extract_html_anchor_ids(&heading.raw_text);
                     match explicit.first().cloned() {
                         Some(preferred) => {
                             explicit.remove(0);
@@ -529,15 +646,18 @@ impl MD073TocValidation {
 
             // Headings before/within the TOC region are not listed, and the
             // configured level range limits the rest.
-            if line_num <= toc_region.end_line || heading.level < self.min_level || heading.level > self.max_level {
+            if line_num <= after_line || heading.level < self.min_level || heading.level > self.max_level {
                 continue;
             }
 
+            // The first entry has no parent. Letting a later heading indent
+            // it can turn it into an indented code block.
+            base_level = base_level.min(heading.level);
             entries.push(ExpectedTocEntry {
                 // A Setext heading is recorded on the last line of its text,
                 // and a reader looks for it where it starts.
                 heading_line: parsed.first_line_num(),
-                level: heading.level,
+                indent_spaces: usize::from(heading.level - base_level) * self.indent,
                 text: heading.text.clone(),
                 anchor,
                 aliases,
@@ -592,6 +712,7 @@ impl MD073TocValidation {
         actual: &[TocEntry],
         expected: &[ExpectedTocEntry],
         matching: &[Option<usize>],
+        flavor: MarkdownFlavor,
     ) -> Vec<TocMismatch> {
         let mut mismatches = Vec::new();
         let pairs = || {
@@ -623,8 +744,8 @@ impl MD073TocValidation {
         let mut text_mismatched = vec![false; actual.len()];
         for (actual_idx, entry, exp_idx) in pairs() {
             let exp = &expected[exp_idx];
-            let actual_normalized = strip_links_and_images(entry.text.trim());
-            let expected_normalized = strip_links_and_images(exp.text.trim());
+            let actual_normalized = toc_label(entry.text.trim(), flavor);
+            let expected_normalized = toc_label(exp.text.trim(), flavor);
             if actual_normalized != expected_normalized {
                 text_mismatched[actual_idx] = true;
                 mismatches.push(TocMismatch::TextMismatch {
@@ -634,23 +755,15 @@ impl MD073TocValidation {
             }
         }
 
-        // Check for indentation mismatches
-        // Expected indentation is indent spaces per level difference from base level
-        if !expected.is_empty() {
-            let base_level = expected.iter().map(|e| e.level).min().unwrap_or(2);
-
-            for (actual_idx, entry, exp_idx) in pairs() {
-                let level_diff = expected[exp_idx].level.saturating_sub(base_level) as usize;
-                let expected_indent = level_diff * self.indent;
-
-                // An entry already reported for its text is not reported again
-                if entry.indent_spaces != expected_indent && !text_mismatched[actual_idx] {
-                    mismatches.push(TocMismatch::IndentationMismatch {
-                        entry: entry.clone(),
-                        actual_indent: entry.indent_spaces,
-                        expected_indent,
-                    });
-                }
+        for (actual_idx, entry, exp_idx) in pairs() {
+            let expected_indent = expected[exp_idx].indent_spaces;
+            // An entry already reported for its text is not reported again.
+            if entry.indent_spaces != expected_indent && !text_mismatched[actual_idx] {
+                mismatches.push(TocMismatch::IndentationMismatch {
+                    entry: entry.clone(),
+                    actual_indent: entry.indent_spaces,
+                    expected_indent,
+                });
             }
         }
 
@@ -693,24 +806,360 @@ impl MD073TocValidation {
         regenerated
     }
 
+    /// Whether `required-over-lines` applies to the document
+    fn requires_toc(&self, ctx: &LintContext) -> bool {
+        self.required_over_lines > 0 && ctx.lines.len() > self.required_over_lines
+    }
+
+    /// A hand-written contents list counts towards the limit. Only explicit
+    /// markers give the rule permission to replace its entries.
+    fn manual_toc_end(ctx: &LintContext) -> Option<usize> {
+        for parsed in ctx.headings() {
+            let name = parsed.heading.text.trim();
+            if !name.eq_ignore_ascii_case("contents") && !name.eq_ignore_ascii_case("table of contents") {
+                continue;
+            }
+            let after = parsed.line_num + usize::from(parsed.is_setext());
+            let mut end = None;
+            for (index, line) in ctx.lines.iter().enumerate().skip(after) {
+                if line.is_blank {
+                    continue;
+                }
+                if line.heading.is_some() || line.is_setext_heading_text {
+                    break;
+                }
+                if !line.in_list_block && line.list_item.is_none() {
+                    // A standalone bold label can introduce a group of links.
+                    let start = line.byte_offset + line.indent;
+                    let stop = line.byte_offset + line.content(ctx.content).trim_end().len();
+                    if ctx
+                        .emphasis_starting_in(start..stop)
+                        .iter()
+                        .any(|span| span.is_strong && span.byte_offset == start && span.byte_end == stop)
+                    {
+                        continue;
+                    }
+                    break;
+                }
+                // Numbering, emphasis and symbols can introduce a link. A link
+                // after prose can be an incidental reference in a packing list.
+                if line.list_item.is_some()
+                    && let Some(link) = ctx.links_on_line(index + 1).first()
+                    && link.url.starts_with('#')
+                    && link.url.len() > 1
+                    && link.byte_offset >= line.byte_offset
+                    && !ctx.content[line.byte_offset..link.byte_offset].contains(char::is_alphabetic)
+                {
+                    end = Some(link.end_line);
+                }
+            }
+            if end.is_some() {
+                return end;
+            }
+        }
+        None
+    }
+
+    fn late_toc_warning(&self, ctx: &LintContext, line: usize) -> Option<LintWarning> {
+        let limit = self.required_over_lines;
+        (line > limit).then(|| {
+            self.line_warning(
+                ctx,
+                line,
+                format!("TOC ends at line {line}, but must end by line {limit} (required-over-lines = {limit})"),
+                None,
+            )
+        })
+    }
+
+    /// A warning on the whole of `line`
+    fn line_warning(&self, ctx: &LintContext, line: usize, message: String, fix: Option<Fix>) -> LintWarning {
+        let width = ctx
+            .line_info(line)
+            .map_or(0, |info| info.content(ctx.content).chars().count());
+        LintWarning {
+            rule_name: Some(self.name().to_string()),
+            message,
+            line,
+            column: 1,
+            end_line: line,
+            end_column: width + 1,
+            severity: Severity::Warning,
+            fix,
+        }
+    }
+
+    /// The 1-indexed line of the title: a top-level H1 with nothing but front matter, blank
+    /// lines and HTML comments above it
+    fn title_line(ctx: &LintContext) -> Option<usize> {
+        let first = ctx.headings().next()?;
+        let above = &ctx.lines[..first.first_line_num() - 1];
+        let is_title = first.heading.level == 1
+            && ctx.heading_container(first.line_num) == HeadingContainer::Outside
+            && above
+                .iter()
+                .all(|line| line.in_front_matter || line.is_blank || line.in_html_comment);
+        is_title.then_some(first.line_num)
+    }
+
+    /// The 1-indexed first line of the outermost Markdown or flavor container that holds
+    /// `line`, or `line` itself at the top level. An HTML element is not a container.
+    fn top_level_line(ctx: &LintContext, line: usize) -> usize {
+        let info = &ctx.lines[line - 1];
+        let offset = info.byte_offset + info.indent;
+        [
+            Self::parser_block_start(ctx, line),
+            Self::fenced_container_start(ctx, offset),
+        ]
+        .into_iter()
+        .flatten()
+        .map(|start| ctx.offset_to_line_col(start).0)
+        .chain(Self::indented_container_line(ctx, line))
+        .filter(|&start| !Self::is_in_literal_text(ctx, start))
+        .min()
+        .unwrap_or(line)
+    }
+
+    /// Whether text inserted directly above `line` would be in a code block, an HTML comment
+    /// or the front matter. A block that starts on `line` itself does not count.
+    fn is_in_literal_text(ctx: &LintContext, line: usize) -> bool {
+        let info = &ctx.lines[line - 1];
+        let offset = info.byte_offset;
+        info.in_front_matter
+            || ctx
+                .code_blocks
+                .iter()
+                .any(|&(start, end)| start < offset && offset < end)
+            || ctx
+                .html_comment_ranges()
+                .iter()
+                .any(|range| range.start < offset && offset < range.end)
+    }
+
+    /// Keep a generated TOC visible even when the first heading is collapsed.
+    fn enclosing_details(ctx: &LintContext, line: usize) -> Option<usize> {
+        use crate::utils::html_block::TYPE_1_BLOCK_ELEMENTS;
+        let mut open = Vec::new();
+        let mut raw = None;
+        for tag in ctx.html_tags().iter().take_while(|tag| tag.line < line) {
+            if let Some(name) = raw {
+                if tag.is_closing && tag.tag_name.eq_ignore_ascii_case(name) {
+                    raw = None;
+                }
+                continue;
+            }
+            if tag.is_self_closing
+                || ctx.lines[tag.line - 1].in_front_matter
+                || ctx.lines[tag.line - 1].in_code_block
+                || ctx.is_in_html_comment(tag.byte_offset)
+                || ctx.is_in_code_span_byte(tag.byte_offset)
+                || ctx.is_in_link(tag.byte_offset)
+                || ctx.is_in_link_title(tag.byte_offset)
+            {
+                continue;
+            }
+            if !tag.tag_name.eq_ignore_ascii_case("details") {
+                if !tag.is_closing && ctx.lines[tag.line - 1].in_html_block {
+                    raw = TYPE_1_BLOCK_ELEMENTS
+                        .iter()
+                        .copied()
+                        .find(|name| tag.tag_name.eq_ignore_ascii_case(name));
+                }
+                continue;
+            }
+            if tag.is_closing {
+                open.pop();
+            } else {
+                open.push(tag.line);
+            }
+        }
+        open.first().copied()
+    }
+
+    /// The 1-indexed line above which the TOC goes: the outermost container of the first
+    /// listed heading, or the next-line directives and link targets above it
+    fn insertion_line(&self, ctx: &LintContext, heading_line: usize, title_line: usize) -> usize {
+        let sites = collect_disable_sites(ctx.content, &ctx.code_blocks, &ctx.directive_spans());
+        let container = Self::enclosing_details(ctx, heading_line).unwrap_or(heading_line);
+        let mut line = Self::top_level_line(ctx, container);
+        // The warning stays on a line where a directive disables this rule.
+        while !ctx.is_rule_disabled(self.name(), line) {
+            let directive_line = sites
+                .iter()
+                .find(|site| site.kind == "disable-next-line" && site.scope == DisableScope::Line(line))
+                .map(|site| site.line);
+            // The TOC can split the block that a link target is in, but not one with a directive.
+            let attached_line = directive_line
+                .map(|directive| Self::top_level_line(ctx, directive))
+                .or_else(|| Self::link_target_line_above(ctx, line));
+            match attached_line {
+                Some(above) if above > title_line => line = above,
+                _ => break,
+            }
+        }
+        line
+    }
+
+    /// The 1-indexed first line above `line` that is not blank, when it is a link target
+    fn link_target_line_above(ctx: &LintContext, line: usize) -> Option<usize> {
+        let above = (1..line).rev().find(|&number| !ctx.lines[number - 1].is_blank)?;
+        let info = &ctx.lines[above - 1];
+        (info.is_myst_target || ANCHOR_LINE.is_match(info.content(ctx.content))).then_some(above)
+    }
+
+    /// Where the outermost Markdown block that holds the text of `line` starts
+    fn parser_block_start(ctx: &LintContext, line: usize) -> Option<usize> {
+        let info = &ctx.lines[line - 1];
+        let offset = info.byte_offset + info.indent;
+        let events = &ctx.parser_blocks().events;
+        // The parser reads an indented MkDocs body as code or as a part of the paragraph
+        // above it. Such a block has no other blocks in it.
+        let is_misread = |index: usize| {
+            info.in_mkdocs_container()
+                && events[index].0 == BlockKind::BlockStart
+                && events[index + 1..]
+                    .iter()
+                    .find(|(kind, _)| *kind != BlockKind::Other)
+                    .is_some_and(|(kind, _)| *kind == BlockKind::BlockEnd)
+        };
+        // Blocks come in source order, so the first one around the offset is the outermost.
+        let (_, (_, range)) = events.iter().enumerate().find(|(index, (kind, range))| {
+            *kind != BlockKind::BlockEnd && range.contains(&offset) && !is_misread(*index)
+        })?;
+        Some(range.start)
+    }
+
+    /// Where the outermost fenced container of a flavor around `offset` starts: a Pandoc
+    /// div, a MyST directive or a PyMdown block
+    fn fenced_container_start(ctx: &LintContext, offset: usize) -> Option<usize> {
+        if ctx.flavor == MarkdownFlavor::MyST {
+            // The ranges are in source order, so the first one is the outermost.
+            let mut ranges = ctx.myst_directive_ranges().iter();
+            return ranges
+                .find(|(start, end)| (*start..*end).contains(&offset))
+                .map(|(start, _)| *start);
+        }
+        let detect = if ctx.flavor == MarkdownFlavor::MkDocs {
+            detect_block_ranges
+        } else if ctx.flavor.is_pandoc_compatible() {
+            detect_div_block_ranges
+        } else {
+            return None;
+        };
+        let body = ctx.line_start_byte(ctx.front_matter_end_line() + 1)?;
+        detect(&ctx.content[body..])
+            .iter()
+            .map(|range| body + range.start..body + range.end)
+            .find(|range| range.contains(&offset))
+            .map(|range| range.start)
+    }
+
+    /// The opening line of the outermost MkDocs admonition or content tab set that holds `line`
+    fn indented_container_line(ctx: &LintContext, line: usize) -> Option<usize> {
+        // The body is indented by 4 columns or more, so a marker below that is outermost.
+        (1..=line)
+            .rev()
+            .map(|number| (number, &ctx.lines[number - 1]))
+            .take_while(|(_, info)| info.in_admonition || info.in_content_tab)
+            .find(|(_, info)| info.is_container_marker && info.visual_indent < 4)
+            .map(|(number, _)| Self::tab_set_line(ctx, number))
+    }
+
+    /// The first tab of the content tab set that the tab on `line` is in, or `line` itself
+    /// when it opens no tab
+    fn tab_set_line(ctx: &LintContext, line: usize) -> usize {
+        let indent = ctx.lines[line - 1].visual_indent;
+        let mut first = line;
+        for number in (1..=line).rev() {
+            let info = &ctx.lines[number - 1];
+            let text = info.content(ctx.content);
+            // `is_tab_marker` does not know the modifiers `!` and `+`.
+            if info.visual_indent == indent && (is_tab_marker(text) || opens_tab(text)) {
+                first = number;
+                if opens_new_tab_set(text) {
+                    break;
+                }
+            } else if !info.is_blank && !is_tab_content(text, indent) {
+                break;
+            }
+        }
+        first
+    }
+
+    /// The 1-indexed line and the format name of the first TOC that another tool generates
+    fn find_other_toc(ctx: &LintContext) -> Option<(usize, &'static str)> {
+        ctx.lines.iter().enumerate().find_map(|(idx, info)| {
+            let text = info.content(ctx.content).trim();
+            let name = if ctx.flavor == MarkdownFlavor::MyST && MYST_CONTENTS.is_match(text) {
+                "{contents}"
+            } else if info.in_code_block {
+                return None;
+            } else {
+                OTHER_TOC_FORMATS.iter().find(|(_, format)| format.is_match(text))?.0
+            };
+            (!Self::is_in_literal_text(ctx, idx + 1)).then_some((idx + 1, name))
+        })
+    }
+
+    /// The warning for a document that needs a TOC and has no TOC markers. Its fix inserts
+    /// the markers and the TOC. `None` when no heading would be listed, and in MDX, which
+    /// does not permit the HTML comments that the markers are.
+    /// There is no fix for a line indented as list content or code: it is not at the top level.
+    /// A TOC of another tool gets its own warning, with no fix.
+    fn missing_toc_warning(&self, ctx: &LintContext) -> Option<LintWarning> {
+        if ctx.flavor == MarkdownFlavor::MDX {
+            return None;
+        }
+        let title_line = Self::title_line(ctx).unwrap_or(0);
+        let entries = self.build_expected_toc(ctx, title_line);
+        let first_heading_line = entries.first()?.heading_line;
+        let limit = self.required_over_lines;
+        if let Some(end) = Self::manual_toc_end(ctx) {
+            return self.late_toc_warning(ctx, end);
+        }
+        if let Some((line, name)) = Self::find_other_toc(ctx) {
+            let message = format!(
+                "Document has more than {limit} lines and a `{name}` table of contents that MD073 does not read. \
+                 Replace it with `<!-- toc -->` and `<!-- tocstop -->` (required-over-lines = {limit})"
+            );
+            return Some(self.line_warning(ctx, line, message, None));
+        }
+        let line = self.insertion_line(ctx, first_heading_line, title_line);
+        let blank_above = if line == 1 || ctx.lines[line - 2].is_blank {
+            ""
+        } else {
+            "\n"
+        };
+        let toc = self.generate_toc(&entries, ctx.flavor);
+        let offset = ctx.lines[line - 1].byte_offset;
+        let is_top_level = line > title_line && ctx.lines[line - 1].visual_indent < 4;
+        Some(self.line_warning(
+            ctx,
+            line,
+            format!("Document has more than {limit} lines but no table of contents (required-over-lines = {limit})"),
+            is_top_level.then(|| {
+                Fix::new(
+                    offset..offset,
+                    format!("{blank_above}<!-- toc -->\n{toc}<!-- tocstop -->\n\n"),
+                )
+            }),
+        ))
+    }
+
     /// Generate a new TOC from expected entries (always uses nested indentation)
-    fn generate_toc(&self, expected: &[ExpectedTocEntry]) -> String {
+    fn generate_toc(&self, expected: &[ExpectedTocEntry], flavor: MarkdownFlavor) -> String {
         if expected.is_empty() {
             return String::new();
         }
 
         let mut result = String::new();
-        let base_level = expected.iter().map(|e| e.level).min().unwrap_or(2);
-        let indent_str = " ".repeat(self.indent);
-
         for entry in expected {
-            let level_diff = entry.level.saturating_sub(base_level) as usize;
-            let indent = indent_str.repeat(level_diff);
+            let indent = " ".repeat(entry.indent_spaces);
 
             // Build display text: strip only links and images (which would create invalid
             // nested-link syntax inside `[...]`), but preserve code spans and emphasis so
             // the TOC entry reflects the heading's visual appearance.
-            let display_text = strip_links_and_images(&entry.text);
+            let display_text = toc_label(&entry.text, flavor);
             let fragment = encode_fragment(&entry.anchor);
             result.push_str(&format!("{indent}- [{display_text}](#{fragment})\n"));
         }
@@ -729,6 +1178,10 @@ impl Rule for MD073TocValidation {
     }
 
     fn should_skip(&self, ctx: &LintContext) -> bool {
+        if self.required_over_lines > 0 {
+            return false;
+        }
+
         // Quick check: skip if no TOC markers. detect_toc_region() is
         // case-insensitive, so use a case-insensitive containment check here
         // to avoid skipping fix() on documents with uppercase markers like
@@ -742,15 +1195,36 @@ impl Rule for MD073TocValidation {
 
         // Detect TOC region
         let Some(region) = self.detect_toc_region(ctx) else {
-            // No TOC found - nothing to validate
+            if self.requires_toc(ctx) {
+                match Self::find_start_marker_line(ctx) {
+                    Some(line) => {
+                        // With no TOC region, a stop marker found here is on the start marker line.
+                        let place = match Self::find_marker_line(ctx, &TOC_STOP_MARKER, line) {
+                            Some(_) => " on a line below it",
+                            None => "",
+                        };
+                        warnings.push(self.line_warning(
+                            ctx,
+                            line,
+                            format!("TOC start marker at line {line} has no `<!-- tocstop -->`{place}"),
+                            None,
+                        ));
+                    }
+                    None => warnings.extend(self.missing_toc_warning(ctx)),
+                }
+            }
             return Ok(warnings);
         };
+
+        if self.requires_toc(ctx) {
+            warnings.extend(self.late_toc_warning(ctx, region.stop_marker_line));
+        }
 
         // Extract actual TOC entries
         let actual_entries = self.extract_toc_entries(ctx, &region);
 
         // Build expected TOC from headings
-        let expected_entries = self.build_expected_toc(ctx, &region);
+        let expected_entries = self.build_expected_toc(ctx, region.end_line);
 
         // If no expected entries and no actual entries, nothing to validate
         if expected_entries.is_empty() && actual_entries.is_empty() {
@@ -759,7 +1233,7 @@ impl Rule for MD073TocValidation {
 
         // Validate
         let matching = Self::match_entries(&actual_entries, &expected_entries);
-        let mismatches = self.validate_toc(&actual_entries, &expected_entries, &matching);
+        let mismatches = self.validate_toc(&actual_entries, &expected_entries, &matching, ctx.flavor);
 
         if !mismatches.is_empty() {
             // Generate a single warning at the TOC region with details
@@ -812,12 +1286,11 @@ impl Rule for MD073TocValidation {
 
             // Generate fix: replace entire TOC content
             let regenerated = Self::keep_reached_anchors(&actual_entries, &expected_entries, &matching);
-            let new_toc = self.generate_toc(&regenerated);
+            let new_toc = self.generate_toc(&regenerated, ctx.flavor);
             let fix_range = region.content_start..region.content_end;
             // Generated entries carry no container prefix, so a TOC whose markers
             // sit in a blockquote is reported but not rewritten.
-            let (stop_marker_line, _) = ctx.offset_to_line_col(region.content_end);
-            let in_blockquote = [region.start_line - 1, stop_marker_line]
+            let in_blockquote = [region.start_line - 1, region.stop_marker_line]
                 .into_iter()
                 .any(|line| ctx.line_info(line).is_some_and(|info| info.blockquote.is_some()));
 
@@ -828,7 +1301,7 @@ impl Rule for MD073TocValidation {
                 message,
                 line: region.start_line,
                 column: 1,
-                end_line: stop_marker_line,
+                end_line: region.stop_marker_line,
                 end_column: 1,
                 severity: Severity::Warning,
                 fix: (!in_blockquote).then(|| Fix::new(fix_range, new_toc)),
@@ -855,6 +1328,10 @@ impl Rule for MD073TocValidation {
         crate::utils::fix_utils::apply_warning_fixes(ctx.content, &warnings).map_err(LintError::InvalidInput)
     }
 
+    fn fix_capability(&self) -> FixCapability {
+        FixCapability::ConditionallyFixable
+    }
+
     fn category(&self) -> RuleCategory {
         RuleCategory::Other
     }
@@ -868,6 +1345,10 @@ impl Rule for MD073TocValidation {
         // Writing an explicit indent disables inheritance from MD007.
         section.as_table_mut()?.remove("indent");
         Some((name, section))
+    }
+
+    fn config_check(&self) -> Option<crate::rule_config_serde::ConfigCheck> {
+        Some(Self::number_problems)
     }
 
     fn config_json_schema(&self) -> Option<(String, serde_json::Value)> {
@@ -887,6 +1368,8 @@ max-level = 4
 enforce-order = true
 # Indentation per nesting level (defaults to MD007's indent value)
 indent = 2
+# A file longer than this number of lines needs a TOC that ends by this line (0 disables)
+required-over-lines = 0
 "#,
         )
         .ok()?;
@@ -922,6 +1405,15 @@ indent = 2
             if let Some(enforce_order) = rule_config.values.get("enforce-order").and_then(toml::Value::as_bool) {
                 rule.enforce_order = enforce_order;
             }
+
+            // Parse required-over-lines
+            if let Some(limit) = rule_config
+                .values
+                .get("required-over-lines")
+                .and_then(toml::Value::as_integer)
+            {
+                rule.required_over_lines = Self::line_limit(limit);
+            }
         }
 
         Box::new(rule)
@@ -931,7 +1423,6 @@ indent = 2
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::MarkdownFlavor;
     use regex::Regex;
     use std::sync::LazyLock;
 
@@ -1117,6 +1608,26 @@ More content.
     }
 
     #[test]
+    fn test_toc_with_plus_entries_matches_headings() {
+        let rule = create_enabled_rule();
+        let content = r#"# Title
+
+<!-- toc -->
+
++ [Heading 1](#heading-1)
+  + [Heading 2](#heading-2)
+
+<!-- tocstop -->
+
+## Heading 1
+
+### Heading 2
+"#;
+        let result = rule.check(&create_ctx(content)).unwrap();
+        assert!(result.is_empty(), "{result:?}");
+    }
+
+    #[test]
     fn test_missing_entry() {
         let rule = create_enabled_rule();
         let content = r#"# Title
@@ -1205,7 +1716,7 @@ Content.
 "#;
         let ctx = create_ctx(content);
         let region = rule.detect_toc_region(&ctx).unwrap();
-        let expected = rule.build_expected_toc(&ctx, &region);
+        let expected = rule.build_expected_toc(&ctx, region.end_line);
 
         assert_eq!(expected.len(), 1);
         assert_eq!(expected[0].text, "Should Be Included");
@@ -1232,10 +1743,13 @@ Content.
 "#;
         let ctx = create_ctx(content);
         let region = rule.detect_toc_region(&ctx).unwrap();
-        let expected = rule.build_expected_toc(&ctx, &region);
+        let expected = rule.build_expected_toc(&ctx, region.end_line);
 
         assert_eq!(expected.len(), 3);
-        assert!(expected.iter().all(|e| e.level <= 4));
+        assert_eq!(
+            expected.iter().map(|e| e.text.as_str()).collect::<Vec<_>>(),
+            ["Level 2", "Level 3", "Level 4"]
+        );
     }
 
     // ========== Fix Tests ==========
@@ -1399,7 +1913,7 @@ Even more.
 "#;
         let ctx = create_ctx(content);
         let region = rule.detect_toc_region(&ctx).unwrap();
-        let expected = rule.build_expected_toc(&ctx, &region);
+        let expected = rule.build_expected_toc(&ctx, region.end_line);
 
         assert_eq!(expected.len(), 3);
         assert_eq!(expected[0].anchor, "duplicate");
@@ -1469,8 +1983,8 @@ Content.
 "#;
         let ctx = create_ctx(content);
         let region = rule.detect_toc_region(&ctx).unwrap();
-        let expected = rule.build_expected_toc(&ctx, &region);
-        let toc = rule.generate_toc(&expected);
+        let expected = rule.build_expected_toc(&ctx, region.end_line);
+        let toc = rule.generate_toc(&expected, ctx.flavor);
 
         // Check indentation (always nested)
         assert!(toc.contains("- [Level 2](#level-2)"));
@@ -1781,8 +2295,8 @@ Command documentation.
 "#;
         let ctx = create_ctx(content);
         let region = rule.detect_toc_region(&ctx).unwrap();
-        let expected = rule.build_expected_toc(&ctx, &region);
-        let toc = rule.generate_toc(&expected);
+        let expected = rule.build_expected_toc(&ctx, region.end_line);
+        let toc = rule.generate_toc(&expected, ctx.flavor);
 
         // With 4-space indent:
         // Level 2 = 0 spaces (base level)
@@ -2128,7 +2642,7 @@ Content.
 "#;
         let ctx = create_ctx(content);
         let region = rule.detect_toc_region(&ctx).unwrap();
-        let expected = rule.build_expected_toc(&ctx, &region);
+        let expected = rule.build_expected_toc(&ctx, region.end_line);
 
         // GitHub-style anchors preserve underscores
         assert_eq!(expected[0].anchor, "test_with_underscores");
@@ -2321,7 +2835,7 @@ Content here.
 
         let ctx = create_ctx(&content);
         let region = rule.detect_toc_region(&ctx).unwrap();
-        let expected = rule.build_expected_toc(&ctx, &region);
+        let expected = rule.build_expected_toc(&ctx, region.end_line);
 
         // Should generate unique anchors for all 50
         assert_eq!(expected.len(), 50);
@@ -3021,6 +3535,944 @@ Content.
         fn quoted_heading_in_a_quoted_code_block_is_not_listed() {
             let content = "# T\n\n<!-- toc -->\n\n<!-- tocstop -->\n\n> ```\n> ## Q\n> ```\n";
             assert_eq!(warnings(content), 0);
+        }
+    }
+
+    #[test]
+    fn test_fix_capability() {
+        let rule = create_enabled_rule();
+        assert_eq!(rule.fix_capability(), FixCapability::ConditionallyFixable);
+    }
+
+    mod required_over_lines {
+        use super::*;
+
+        fn rule_requiring_toc_over(lines: usize) -> MD073TocValidation {
+            MD073TocValidation {
+                required_over_lines: lines,
+                ..create_enabled_rule()
+            }
+        }
+
+        fn padded_to(line_count: usize, start: &str) -> String {
+            let mut content = start.to_string();
+            while content.lines().count() < line_count {
+                content.push_str("Text.\n");
+            }
+            assert_eq!(content.lines().count(), line_count);
+            content
+        }
+
+        fn document_with_stop_marker_on_line_25() -> String {
+            let introduction = "Text.\n".repeat(19);
+            let content = padded_to(
+                40,
+                &format!(
+                    "# Title\n\n{introduction}\n<!-- toc -->\n- [Usage](#usage)\n<!-- tocstop -->\n\n## Usage\n\n"
+                ),
+            );
+            assert_eq!(content.lines().nth(24), Some("<!-- tocstop -->"));
+            content
+        }
+
+        fn reported(rule: &MD073TocValidation, content: &str) -> Vec<(usize, String)> {
+            rule.check(&create_ctx(content))
+                .unwrap()
+                .into_iter()
+                .map(|warning| (warning.line, warning.message))
+                .collect()
+        }
+
+        #[test]
+        fn manual_contents_can_span_groups_but_end_at_unrelated_prose() {
+            let rule = rule_requiring_toc_over(6);
+            for (separator, late) in [("**Advanced**", true), ("More text.", false), ("## Next", false)] {
+                let content =
+                    format!("# Ref\n\n## Contents\n\n- [A](#a)\n\n{separator}\n\n- [B](#b)\n\n## A\n\n## B\n");
+                let warnings = reported(&rule, &content);
+                assert_eq!(warnings.first().map(|(line, _)| *line), late.then_some(9), "{content}");
+                assert_eq!(rule.fix(&create_ctx(&content)).unwrap(), content);
+            }
+        }
+
+        #[test]
+        fn the_first_entry_has_no_parent_even_when_a_shallower_heading_follows() {
+            let rule = create_enabled_rule();
+            let content = "# Title\n\n<!-- toc -->\n<!-- tocstop -->\n\n#### Deep\n\n## Top\n";
+            let fixed = rule.fix(&create_ctx(content)).unwrap();
+            assert!(fixed.contains("\n- [Deep](#deep)\n- [Top](#top)\n"), "{fixed}");
+            assert!(rule.check(&create_ctx(&fixed)).unwrap().is_empty());
+        }
+
+        #[test]
+        fn marked_toc_in_raw_html_can_be_checked_and_updated() {
+            let rule = create_enabled_rule();
+            let content = "# Title\n\n<details>\n<summary>Contents</summary>\n<!-- toc -->\n- [A](#a)\n<!-- tocstop -->\n</details>\n\n## A\n";
+            assert!(rule.check(&create_ctx(content)).unwrap().is_empty());
+            let annotated = content.replace("[A](#a)", "[A](#a) <!-- keep -->");
+            assert_eq!(rule.fix(&create_ctx(&annotated)).unwrap(), annotated);
+            let stale = content.replace("[A](#a)", "[Old](#old)");
+            assert!(!rule.check(&create_ctx(&stale)).unwrap().is_empty());
+            assert_eq!(rule.fix(&create_ctx(&stale)).unwrap(), content);
+        }
+
+        #[test]
+        fn annotated_fragment_links_keep_their_destinations() {
+            for link in ["[A](#a \"Go to A\")", "[A](<#a>)"] {
+                let content = format!("<!-- toc -->\n- {link}\n<!-- tocstop -->\n\n## A\n");
+                assert!(check_toc(&content).is_empty(), "{content}");
+            }
+        }
+
+        #[test]
+        fn a_link_and_an_html_id_with_the_same_entity_match() {
+            let content = "<!-- toc -->\n- [Topic](#a&amp;b)\n<!-- tocstop -->\n\n## <a id=\"a&amp;b\"></a>Topic\n";
+            assert!(check_toc(content).is_empty());
+        }
+
+        #[test]
+        fn a_dollar_pair_cannot_hide_an_unpaired_bracket_in_standard_markdown() {
+            let content = "<!-- toc -->\n<!-- tocstop -->\n\n## Interval $[0, 1)$\n";
+            assert_eq!(generated_toc(content), r"- [Interval $\[0, 1)$](#interval-0-1)");
+        }
+
+        #[test]
+        fn toc_labels_keep_math_and_html_attributes_verbatim() {
+            let content = "# Title\n\n<!-- toc -->\n<!-- tocstop -->\n\n## Variance of $X[0]$\n\n## <span data-x=\"[t]\">Value</span>\n\n## Use \\` and `a[b]` {#demo}\n";
+            let rule = create_enabled_rule();
+            let ctx = LintContext::new(content, MarkdownFlavor::Quarto, None);
+            let fixed = rule.fix(&ctx).unwrap();
+            assert!(fixed.contains("- [Variance of $X[0]$](#variance-of-x0)"), "{fixed}");
+            assert!(fixed.contains("- [<span data-x=\"[t]\">Value</span>]"), "{fixed}");
+            assert!(fixed.contains(r"- [Use \` and `a[b]`](#demo)"), "{fixed}");
+            assert!(
+                rule.check(&LintContext::new(&fixed, MarkdownFlavor::Quarto, None))
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+
+        #[test]
+        fn manual_contents_include_nested_links_after_group_labels() {
+            let rule = rule_requiring_toc_over(6);
+            let source = "# Ref\n\n## Contents\n\n- [A](#a)\n- More\n  - [B](#b)\n\n## A\n\n## B\n";
+            assert_eq!(
+                reported(&rule, source),
+                [(
+                    7,
+                    "TOC ends at line 7, but must end by line 6 (required-over-lines = 6)".to_owned()
+                )]
+            );
+            assert_eq!(rule.fix(&create_ctx(source)).unwrap(), source);
+        }
+
+        #[test]
+        fn manual_contents_lists_count_up_to_the_last_link() {
+            for entry in ["**[A](#a)**", "1.1 [A](#a)", "🚀 [A](#a)"] {
+                let content = format!("# Ref\n\n## Contents\n\n- {entry}\n\n## A\n");
+                assert_eq!(reported(&rule_requiring_toc_over(6), &content), [], "{entry}");
+            }
+            for name in ["Contents", "Table of contents", "TABLE OF CONTENTS"] {
+                let content = padded_to(
+                    20,
+                    &format!("# Ref\n\n## {name}\n\n- [A](#a)\n  - [B](#b)\n\n## A\n\n### B\n\n"),
+                );
+                assert_eq!(reported(&rule_requiring_toc_over(6), &content), []);
+                let rule = rule_requiring_toc_over(5);
+                assert_eq!(
+                    reported(&rule, &content),
+                    [(
+                        6,
+                        "TOC ends at line 6, but must end by line 5 (required-over-lines = 5)".to_owned()
+                    )]
+                );
+                assert_eq!(rule.fix(&create_ctx(&content)).unwrap(), content);
+            }
+            for start in [
+                "## Contents\n\n- apples\n",
+                "## Links\n\n- [A](#a)\n",
+                "## Contents\n\n- 1 cable, see [A](#a)\n- 2 screws\n",
+            ] {
+                let content = padded_to(20, &format!("# Ref\n\n{start}\n## A\n\n"));
+                assert!(
+                    rule_requiring_toc_over(10)
+                        .fix(&create_ctx(&content))
+                        .unwrap()
+                        .contains("<!-- toc -->")
+                );
+            }
+        }
+
+        #[test]
+        fn a_toc_that_ends_below_the_limit_is_reported_on_the_stop_marker() {
+            assert_eq!(
+                reported(&rule_requiring_toc_over(20), &document_with_stop_marker_on_line_25()),
+                [(
+                    25,
+                    "TOC ends at line 25, but must end by line 20 (required-over-lines = 20)".to_string()
+                )]
+            );
+        }
+
+        #[test]
+        fn a_toc_that_ends_below_the_limit_is_not_changed_by_the_fix() {
+            let content = document_with_stop_marker_on_line_25();
+            let fixed = rule_requiring_toc_over(20).fix(&create_ctx(&content)).unwrap();
+            assert_eq!(fixed, content);
+        }
+
+        #[test]
+        fn a_file_of_exactly_the_limit_has_no_new_warnings() {
+            let content = document_with_stop_marker_on_line_25();
+            assert_eq!(reported(&rule_requiring_toc_over(40), &content), []);
+            assert_eq!(reported(&create_enabled_rule(), &content), []);
+        }
+
+        #[test]
+        fn a_toc_that_ends_on_the_limit_is_accepted() {
+            let content = document_with_stop_marker_on_line_25();
+            assert_eq!(reported(&rule_requiring_toc_over(25), &content), []);
+        }
+
+        #[test]
+        fn a_missing_toc_is_reported_where_the_fix_inserts_it() {
+            let content = padded_to(40, "# Title\n\nText.\n\n## Usage\n\n### Setup\n\n## License\n\n");
+            let rule = rule_requiring_toc_over(20);
+            assert_eq!(
+                reported(&rule, &content),
+                [(
+                    5,
+                    "Document has more than 20 lines but no table of contents (required-over-lines = 20)".to_string()
+                )]
+            );
+            assert_eq!(
+                rule.fix(&create_ctx(&content)).unwrap(),
+                content.replace(
+                    "\n## Usage\n",
+                    "\n<!-- toc -->\n- [Usage](#usage)\n  - [Setup](#setup)\n- [License](#license)\n<!-- tocstop -->\n\n## Usage\n"
+                )
+            );
+        }
+
+        #[test]
+        fn the_inserted_toc_uses_the_configured_indent() {
+            let rule = MD073TocValidation {
+                indent: 4,
+                ..rule_requiring_toc_over(20)
+            };
+            let content = padded_to(40, "# Title\n\n## Usage\n\n### Setup\n\n");
+            assert_eq!(
+                inserted_toc(&rule, &content),
+                (
+                    3,
+                    "<!-- toc -->\n- [Usage](#usage)\n    - [Setup](#setup)\n<!-- tocstop -->\n\n".to_string()
+                )
+            );
+        }
+
+        /// The document line on which the missing TOC is reported, with the text that the
+        /// fix inserts there. The rest of the document must not change.
+        fn inserted_toc(rule: &MD073TocValidation, content: &str) -> (usize, String) {
+            let line = match reported(rule, content).as_slice() {
+                [(line, message)] if message.contains("no table of contents") => *line,
+                other => panic!("{content:?}: {other:?}"),
+            };
+            let fixed = rule.fix(&create_ctx(content)).unwrap();
+            let above: usize = content.split_inclusive('\n').take(line - 1).map(str::len).sum();
+            let inserted = fixed
+                .strip_prefix(&content[..above])
+                .and_then(|rest| rest.strip_suffix(&content[above..]))
+                .unwrap_or_else(|| panic!("the fix changed the document: {fixed}"));
+            assert_eq!(rule.fix(&create_ctx(&fixed)).unwrap(), fixed);
+            (line, inserted.to_string())
+        }
+
+        #[test]
+        fn a_toc_after_a_text_line_gets_a_blank_line_above() {
+            let content = padded_to(40, "# Title\nText.\n## Usage\n\n");
+            assert_eq!(
+                inserted_toc(&rule_requiring_toc_over(20), &content),
+                (3, "\n<!-- toc -->\n- [Usage](#usage)\n<!-- tocstop -->\n\n".to_string())
+            );
+        }
+
+        #[test]
+        fn a_file_that_needs_no_toc_is_not_reported() {
+            let rule = rule_requiring_toc_over(20);
+            assert_eq!(reported(&rule, &padded_to(20, "# Title\n\n## Usage\n\n")), []);
+            assert_eq!(reported(&rule, &padded_to(40, "# Title\n\n# Usage\n\n")), []);
+            assert_eq!(reported(&rule, &padded_to(40, "# Title\n\n##### Detail\n\n")), []);
+        }
+
+        #[test]
+        fn front_matter_lines_count_towards_the_limit() {
+            let front_matter = format!("---\n{}---\n", "key: value\n".repeat(8));
+            let content = padded_to(25, &format!("{front_matter}\n## Usage\n\n"));
+            let (line, _) = inserted_toc(&rule_requiring_toc_over(20), &content);
+            assert_eq!(line, 12);
+        }
+
+        #[test]
+        fn a_toc_inserted_below_a_long_introduction_is_reported_on_its_stop_marker() {
+            let content = padded_to(40, &format!("# Title\n\n{}\n## Usage\n\n", "Text.\n".repeat(25)));
+            let rule = rule_requiring_toc_over(20);
+            let fixed = rule.fix(&create_ctx(&content)).unwrap();
+            assert_eq!(fixed.lines().nth(30), Some("<!-- tocstop -->"));
+            assert_eq!(
+                reported(&rule, &fixed),
+                [(
+                    31,
+                    "TOC ends at line 31, but must end by line 20 (required-over-lines = 20)".to_string()
+                )]
+            );
+        }
+
+        #[test]
+        fn the_title_stays_above_the_toc_and_out_of_it() {
+            let rule = MD073TocValidation {
+                min_level: 1,
+                ..rule_requiring_toc_over(20)
+            };
+            let toc = "<!-- toc -->\n- [Usage](#usage)\n<!-- tocstop -->\n\n";
+            for (start, expected_line) in [
+                ("# Title\n\n# Usage\n\n", 3),
+                ("Title\n=====\n\n# Usage\n\n", 4),
+                ("---\nkey: value\n---\n\n<!-- note -->\n\n# Title\n\n# Usage\n\n", 9),
+            ] {
+                assert_eq!(
+                    inserted_toc(&rule, &padded_to(40, start)),
+                    (expected_line, toc.to_string()),
+                    "{start:?}"
+                );
+            }
+            assert_eq!(reported(&rule, &padded_to(40, "# Title\n\n")), []);
+        }
+
+        #[test]
+        fn a_level_1_heading_that_is_not_the_title_is_listed() {
+            let rule = MD073TocValidation {
+                min_level: 1,
+                ..rule_requiring_toc_over(20)
+            };
+            for (start, expected_line) in [("Text.\n\n# First\n\n", 3), ("> # First\n\n", 1)] {
+                assert_eq!(
+                    inserted_toc(&rule, &padded_to(40, start)),
+                    (
+                        expected_line,
+                        "<!-- toc -->\n- [First](#first)\n<!-- tocstop -->\n\n".to_string()
+                    ),
+                    "{start:?}"
+                );
+            }
+        }
+
+        #[test]
+        fn the_toc_goes_above_the_outermost_container_of_the_first_heading() {
+            let toc = "<!-- toc -->\n- [Usage](#usage)\n<!-- tocstop -->\n\n";
+            for container in [
+                "> Text.\n>\n> ## Usage\n\n",
+                "- Text.\n- Text.\n\n  ## Usage\n\n",
+                "1. ## Usage\n\n",
+                "> - Text.\n>\n>   ## Usage\n\n",
+                "- Text.\n\n  > ## Usage\n\n",
+                "- Text.\n  - Text.\n\n    Usage\n    -----\n\n",
+                "[^1]: Text.\n\n    ## Usage\n\n",
+                "Term\n:   Text.\n\n    ## Usage\n\n",
+            ] {
+                assert_eq!(
+                    inserted_toc(
+                        &rule_requiring_toc_over(20),
+                        &padded_to(40, &format!("# Title\n\n{container}"))
+                    ),
+                    (3, toc.to_string()),
+                    "{container:?}"
+                );
+            }
+        }
+
+        #[test]
+        fn the_toc_goes_above_a_flavor_container() {
+            for (flavor, container) in [
+                (MarkdownFlavor::MkDocs, "!!! note\n\n    ## Usage\n\n"),
+                (MarkdownFlavor::Quarto, "::: {.callout-note}\n\n## Usage\n\n:::\n\n"),
+                (
+                    MarkdownFlavor::MkDocs,
+                    "- Text.\n\n    !!! note\n\n        ## Usage\n\n",
+                ),
+                (
+                    MarkdownFlavor::MkDocs,
+                    "[^1]: Text.\n\n    !!! note\n\n        ## Usage\n\n",
+                ),
+            ] {
+                let content = padded_to(40, &format!("# Title\n\n{container}"));
+                let ctx = LintContext::new(&content, flavor, None);
+                assert_eq!(
+                    rule_requiring_toc_over(20).fix(&ctx).unwrap(),
+                    content.replace(
+                        container,
+                        &format!("<!-- toc -->\n- [Usage](#usage)\n<!-- tocstop -->\n\n{container}")
+                    ),
+                    "{flavor:?}"
+                );
+            }
+        }
+
+        #[test]
+        fn the_toc_goes_to_the_expected_line_in_a_flavor() {
+            for (flavor, start, expected_line) in [
+                // The admonition is directly below a paragraph.
+                (
+                    MarkdownFlavor::MkDocs,
+                    "# Title\n\nIntro.\n!!! note\n    ## Usage\n\n",
+                    4,
+                ),
+                (
+                    MarkdownFlavor::MyST,
+                    "# Title\n\n::::{note}\n\n:::{tip}\n\n## Usage\n\n:::\n\n::::\n\n",
+                    3,
+                ),
+                (
+                    MarkdownFlavor::Quarto,
+                    "---\nabstract: |\n  ::: {.a}\n  Text.\n---\n\n# Title\n\n## Usage\n\n",
+                    9,
+                ),
+                (
+                    MarkdownFlavor::Quarto,
+                    "---\nabstract: |\n  ::: {.a}\n  Text.\n---\n\n# Title\n\n::: {.b}\n\n## Usage\n\n:::\n\n",
+                    9,
+                ),
+                (
+                    MarkdownFlavor::Quarto,
+                    "---\nkey: value\n---\n\n# Title\n\n::: {.a}\n\n## Usage\n\n:::\n\n",
+                    7,
+                ),
+                // The `:::` line is a sample, not a div.
+                (
+                    MarkdownFlavor::Quarto,
+                    "# Title\n\n```markdown\n::: {.a}\nText.\n```\n\n## Usage\n\n",
+                    8,
+                ),
+                (
+                    MarkdownFlavor::Pandoc,
+                    "# Title\n\n```markdown\n::: {.a}\nText.\n```\n\n## Usage\n\n",
+                    8,
+                ),
+                (
+                    MarkdownFlavor::Quarto,
+                    "# Title\n\n<!--\n::: {.a}\n-->\n\n## Usage\n\n",
+                    7,
+                ),
+                // The container starts with code or a comment.
+                (
+                    MarkdownFlavor::Quarto,
+                    "# Title\n\n- ```\n  a\n  ```\n\n  ## Usage\n\n",
+                    3,
+                ),
+                (MarkdownFlavor::MyST, "# Title\n\n```{tip}\n\n## Usage\n\n```\n\n", 3),
+            ] {
+                let content = padded_to(40, start);
+                let ctx = LintContext::new(&content, flavor, None);
+                let rule = rule_requiring_toc_over(20);
+                let lines: Vec<usize> = rule.check(&ctx).unwrap().iter().map(|warning| warning.line).collect();
+                assert_eq!(lines, [expected_line], "{flavor:?}: {start:?}");
+
+                let fixed = rule.fix(&ctx).unwrap();
+                assert_eq!(fixed.matches("<!-- toc -->").count(), 1, "{flavor:?}: {start:?}");
+                let ctx = LintContext::new(&fixed, flavor, None);
+                assert_eq!(rule.fix(&ctx).unwrap(), fixed, "{flavor:?}: {start:?}");
+            }
+        }
+
+        #[test]
+        fn a_missing_toc_with_no_top_level_place_is_reported_and_not_fixed() {
+            for list in ["- Card.", "1. Card."] {
+                let content = padded_to(
+                    40,
+                    &format!(
+                        "# Title\n\n<div class=\"grid cards\" markdown>\n{list}\n\n    ## Usage\n\n    Text.\n\n</div>\n\n"
+                    ),
+                );
+                let ctx = LintContext::new(&content, MarkdownFlavor::MkDocs, None);
+                let rule = rule_requiring_toc_over(20);
+                let warnings = rule.check(&ctx).unwrap();
+                assert_eq!(warnings.len(), 1, "{list}");
+                assert!(warnings[0].fix.is_none(), "{list}");
+                assert_eq!(rule.fix(&ctx).unwrap(), content, "{list}");
+            }
+        }
+
+        #[test]
+        fn a_missing_toc_in_an_mdx_file_is_not_reported() {
+            let content = padded_to(40, "# Title\n\n## Usage\n\n");
+            let ctx = LintContext::new(&content, MarkdownFlavor::MDX, None);
+            let rule = rule_requiring_toc_over(20);
+            assert!(rule.check(&ctx).unwrap().is_empty());
+            assert_eq!(rule.fix(&ctx).unwrap(), content);
+        }
+
+        #[test]
+        fn the_markers_in_an_mdx_file_are_still_checked() {
+            let content = document_with_stop_marker_on_line_25();
+            let ctx = LintContext::new(&content, MarkdownFlavor::MDX, None);
+            let warnings = rule_requiring_toc_over(20).check(&ctx).unwrap();
+            assert_eq!(warnings.iter().map(|warning| warning.line).collect::<Vec<_>>(), [25]);
+        }
+
+        #[test]
+        fn a_details_container_moves_the_toc_above_the_outermost_opener() {
+            let toc = "<!-- toc -->\n- [Usage](#usage)\n<!-- tocstop -->\n\n";
+            for (start, expected_line) in [
+                (
+                    "---\ndescription: The <Tabs> component\n---\n\n# Title\n\nText.\n\n## Usage\n\nClose it with </Tabs>.\n\n",
+                    9,
+                ),
+                (
+                    "# The <Tabs> component\n\nText.\n\n## Usage\n\nClose it with </Tabs>.\n\n",
+                    5,
+                ),
+                (
+                    "# Title\n\nThe <Tabs> component.\n\n## Usage\n\nClose it with </Tabs>.\n\n",
+                    5,
+                ),
+                (
+                    "# Title\n\n- The <Tabs> component.\n\n## Usage\n\nClose it with </Tabs>.\n\n",
+                    5,
+                ),
+                (
+                    "# Title\n\n<details>\n<summary>More</summary>\n\n## Usage\n\n</details>\n\n",
+                    3,
+                ),
+                (
+                    "# Title\n\n<DETAILS open>\n\n<details>\n\n## Usage\n\n</details>\n</DETAILS>\n\n",
+                    3,
+                ),
+                ("# Title\n\n<details>\n\nDone\n\n</details>\n\n## Usage\n\n", 9),
+                ("# Title\n\n`<details>`\n\n## Usage\n\n", 5),
+                ("# [Title](<details>)\n\n## Usage\n\n", 3),
+                (
+                    "# Title\n\nAdd the <script> tag last.\n\n<details>\n\n## Usage\n\n</details>\n",
+                    5,
+                ),
+                ("# ![Title](<details>)\n\n## Usage\n\n", 3),
+                ("# [Title](docs \"title <details>\")\n\n## Usage\n\n", 3),
+                ("# Title\n\n<div>\n\n> ## Usage\n\n</div>\n\n", 5),
+                (
+                    "# Title\n\n<script>\nconst tag = '<details>';\n</script>\n\n## Usage\n\n",
+                    7,
+                ),
+                ("# Title\n\n<pre>\n<details>\n</pre>\n\n## Usage\n\n", 7),
+                (
+                    "# Title\n\n<div>\n<script>\nconst tag = '<details>';\n</script>\n</div>\n\n## Usage\n\n",
+                    9,
+                ),
+            ] {
+                assert_eq!(
+                    inserted_toc(&rule_requiring_toc_over(20), &padded_to(40, start)),
+                    (expected_line, toc.to_string()),
+                    "{start:?}"
+                );
+            }
+        }
+
+        #[test]
+        fn the_toc_goes_between_two_fenced_containers_that_touch() {
+            for (flavor, other, container) in [
+                (
+                    MarkdownFlavor::Quarto,
+                    "::: {.a}\nText.\n:::\n",
+                    "::: {.b}\n\n## Usage\n\n:::\n\n",
+                ),
+                (
+                    MarkdownFlavor::MyST,
+                    ":::{note}\nText.\n:::\n",
+                    ":::{tip}\n\n## Usage\n\n:::\n\n",
+                ),
+                (
+                    MarkdownFlavor::MyST,
+                    "```{note}\nText.\n```\n",
+                    "```{tip}\n\n## Usage\n\n```\n\n",
+                ),
+                (
+                    MarkdownFlavor::MkDocs,
+                    "/// note\nText.\n///\n",
+                    "/// tip\n\n## Usage\n\n///\n\n",
+                ),
+            ] {
+                let content = padded_to(40, &format!("# Title\n\n{other}{container}"));
+                let ctx = LintContext::new(&content, flavor, None);
+                let rule = rule_requiring_toc_over(20);
+                let lines: Vec<usize> = rule.check(&ctx).unwrap().iter().map(|warning| warning.line).collect();
+                assert_eq!(lines, [6], "{flavor:?}: {container:?}");
+
+                let fixed = rule.fix(&ctx).unwrap();
+                let toc = "\n<!-- toc -->\n- [Usage](#usage)\n<!-- tocstop -->\n\n";
+                assert_eq!(fixed, content.replace(container, &format!("{toc}{container}")));
+                let ctx = LintContext::new(&fixed, flavor, None);
+                assert_eq!(rule.fix(&ctx).unwrap(), fixed);
+            }
+        }
+
+        #[test]
+        fn the_toc_goes_below_a_flavor_container_that_does_not_hold_the_first_heading() {
+            for (flavor, other, container) in [
+                (
+                    MarkdownFlavor::MkDocs,
+                    "!!! note\n\n    Text.\n\n",
+                    "!!! tip\n\n    ## Usage\n\n",
+                ),
+                (
+                    MarkdownFlavor::MkDocs,
+                    "!!! note\n\n    Text.\n\n",
+                    "!!! tip\n\n    Text.\n\n    !!! note\n\n        ## Usage\n\n",
+                ),
+                (
+                    MarkdownFlavor::MkDocs,
+                    "/// note\nText.\n///\n\n",
+                    "/// tip\n\n## Usage\n\n///\n\n",
+                ),
+                (
+                    MarkdownFlavor::Quarto,
+                    "::: {.note}\nText.\n:::\n\n",
+                    ":::: {.tip}\n\n::: {.a}\nText.\n:::\n::: {.b}\n\n## Usage\n\n:::\n::::\n\n",
+                ),
+                (MarkdownFlavor::Quarto, "Text.\n\n", "::: {.tip}\n\n## Usage\n\n:::\n\n"),
+                (
+                    MarkdownFlavor::MyST,
+                    ":::{note}\nText.\n:::\n\n",
+                    ":::{tip}\n\n## Usage\n\n:::\n\n",
+                ),
+            ] {
+                let content = padded_to(40, &format!("# Title\n\n{other}{container}"));
+                let ctx = LintContext::new(&content, flavor, None);
+                let fixed = rule_requiring_toc_over(20).fix(&ctx).unwrap();
+                assert_eq!(
+                    fixed,
+                    content.replace(
+                        container,
+                        &format!("<!-- toc -->\n- [Usage](#usage)\n<!-- tocstop -->\n\n{container}")
+                    ),
+                    "{flavor:?}: {container:?}"
+                );
+            }
+        }
+
+        #[test]
+        fn the_toc_goes_above_the_whole_content_tab_set_of_the_first_heading() {
+            for (above, set) in [
+                ("", "=== \"A\"\n\n    Text.\n\n=== \"B\"\n\n    ## Usage\n\n"),
+                ("", "=== \"A\"\n    Text.\n=== \"B\"\n\n    ## Usage\n\n"),
+                (
+                    "",
+                    "=== \"A\"\n\n    !!! note\n\n        Text.\n\n=== \"B\"\n\n    Text.\n\n=== \"C\"\n\n    ## Usage\n\n",
+                ),
+                (
+                    "",
+                    "=== \"A\"\n\n    Text.\n\n===+ \"B\"\n\n    Text.\n\n=== \"C\"\n\n    ## Usage\n\n",
+                ),
+                // `!` starts a new set.
+                (
+                    "=== \"A\"\n\n    Text.\n\n",
+                    "===! \"B\"\n\n    Text.\n\n=== \"C\"\n\n    ## Usage\n\n",
+                ),
+                (
+                    "=== \"A\"\n    Text.\n",
+                    "===! \"B\"\n    Text.\n=== \"C\"\n\n    ## Usage\n\n",
+                ),
+                // A block between two tabs ends the set.
+                ("=== \"A\"\n\n    Text.\n\nText.\n\n", "=== \"B\"\n\n    ## Usage\n\n"),
+                ("!!! note\n    Text.\n", "!!! tip\n\n    ## Usage\n\n"),
+                ("=== \"A\"\n\n    Text.\n\n", "!!! note\n\n    ## Usage\n\n"),
+            ] {
+                let content = padded_to(40, &format!("# Title\n\n{above}{set}"));
+                let ctx = LintContext::new(&content, MarkdownFlavor::MkDocs, None);
+                let rule = rule_requiring_toc_over(20);
+                let lines: Vec<usize> = rule.check(&ctx).unwrap().iter().map(|warning| warning.line).collect();
+                assert_eq!(lines, [3 + above.lines().count()], "{above:?}, {set:?}");
+
+                let fixed = rule.fix(&ctx).unwrap();
+                let toc = "<!-- toc -->\n- [Usage](#usage)\n<!-- tocstop -->\n\n";
+                let blank_above = if above.is_empty() || above.ends_with("\n\n") {
+                    ""
+                } else {
+                    "\n"
+                };
+                assert_eq!(fixed, content.replace(set, &format!("{blank_above}{toc}{set}")));
+                let ctx = LintContext::new(&fixed, MarkdownFlavor::MkDocs, None);
+                assert_eq!(rule.fix(&ctx).unwrap(), fixed);
+            }
+        }
+
+        #[test]
+        fn the_toc_goes_above_a_next_line_directive() {
+            let toc = "<!-- toc -->\n- [Usage](#usage)\n<!-- tocstop -->\n\n";
+            for (start, expected_line) in [
+                ("# Title\n\n<!-- rumdl-disable-next-line MD026 -->\n## Usage\n\n", 3),
+                ("# Title\n\n<!-- rumdl-disable-next-line\nMD026 -->\n## Usage\n\n", 3),
+                (
+                    "# Title\n\n<!-- markdownlint-disable-next-line MD027 -->\n>  Text.\n>\n> ## Usage\n\n",
+                    3,
+                ),
+                (
+                    "# Title\n\n<!-- rumdl-disable-next-line MD013 -->\n<!-- rumdl-disable-next-line MD026 -->\n## Usage\n\n",
+                    3,
+                ),
+                // The directive is in a paragraph.
+                (
+                    "# Title\n\nText.\nText. <!-- rumdl-disable-next-line MD026 -->\n## Usage\n\n",
+                    3,
+                ),
+                // These comments do not act on the line below them.
+                ("# Title\n\n<!-- note -->\n## Usage\n\n", 4),
+                ("# Title\n\n<!-- rumdl-disable-next-line MD026 -->\n\n## Usage\n\n", 5),
+            ] {
+                let content = padded_to(40, start);
+                let (line, inserted) = inserted_toc(&rule_requiring_toc_over(20), &content);
+                assert_eq!((line, inserted.trim_start()), (expected_line, toc), "{start:?}");
+            }
+        }
+
+        #[test]
+        fn the_toc_goes_above_a_link_target() {
+            let rule = rule_requiring_toc_over(20);
+            for (flavor, start, expected_line) in [
+                (
+                    MarkdownFlavor::Standard,
+                    "# Title\n\n<a id=\"old-name\"></a>\n## Usage\n\n",
+                    3,
+                ),
+                (
+                    MarkdownFlavor::Standard,
+                    "# Title\n\n<a name=\"old-name\"></a>\n## Usage\n\n",
+                    3,
+                ),
+                (MarkdownFlavor::MyST, "# Title\n\n(my-label)=\n## Usage\n\n", 3),
+                (
+                    MarkdownFlavor::Standard,
+                    "# Title\n\n<!-- rumdl-disable-next-line MD033 -->\n<a id=\"old-name\"></a>\n## Usage\n\n",
+                    3,
+                ),
+                (
+                    MarkdownFlavor::Standard,
+                    "# Title\n\n<a id=\"old-name\"></a>\n<!-- rumdl-disable-next-line MD026 -->\n## Usage\n\n",
+                    3,
+                ),
+                (
+                    MarkdownFlavor::MyST,
+                    "# Title\n\n<!-- rumdl-disable-next-line MD013 -->\n(my-label)=\n## Usage\n\n",
+                    3,
+                ),
+                (
+                    MarkdownFlavor::MyST,
+                    "# Title\n\n(my-label)=\n<!-- rumdl-disable-next-line MD026 -->\n## Usage\n\n",
+                    3,
+                ),
+                // Blank lines are between the target and the heading.
+                (
+                    MarkdownFlavor::Standard,
+                    "# Title\n\n<a id=\"old-name\"></a>\n\n## Usage\n\n",
+                    3,
+                ),
+                (MarkdownFlavor::MyST, "# Title\n\n(my-label)=\n\n## Usage\n\n", 3),
+                (
+                    MarkdownFlavor::Standard,
+                    "# Title\n\n<a id=\"old-name\"></a>\n\n<!-- rumdl-disable-next-line MD026 -->\n## Usage\n\n",
+                    3,
+                ),
+                // The target is directly below a paragraph, a list or a table.
+                (
+                    MarkdownFlavor::Standard,
+                    "# Title\n\nText.\n<a id=\"old-name\"></a>\n## Usage\n\n",
+                    4,
+                ),
+                (
+                    MarkdownFlavor::Standard,
+                    "# Title\n\n- Item\n<a id=\"old-name\"></a>\n## Usage\n\n",
+                    4,
+                ),
+                (
+                    MarkdownFlavor::Standard,
+                    "# Title\n\n| a |\n|---|\n| 1 |\n<a id=\"old-name\"></a>\n## Usage\n\n",
+                    6,
+                ),
+                // These lines are not link targets.
+                (MarkdownFlavor::Standard, "# Title\n\n(my-label)=\n\n## Usage\n\n", 5),
+                (
+                    MarkdownFlavor::Standard,
+                    "# Title\n\n<a href=\"#usage\"></a>\n## Usage\n\n",
+                    4,
+                ),
+                (
+                    MarkdownFlavor::Standard,
+                    "# Title\n\n    <a id=\"old-name\"></a>\n## Usage\n\n",
+                    4,
+                ),
+            ] {
+                let content = padded_to(40, start);
+                let ctx = LintContext::new(&content, flavor, None);
+                let lines: Vec<usize> = rule.check(&ctx).unwrap().iter().map(|warning| warning.line).collect();
+                assert_eq!(lines, [expected_line], "{start:?}");
+
+                let offset = ctx.line_start_byte(expected_line).unwrap();
+                let (above, below) = content.split_at(offset);
+                let blank_above = if above.ends_with("\n\n") { "" } else { "\n" };
+                let fixed = rule.fix(&ctx).unwrap();
+                assert_eq!(
+                    fixed,
+                    format!("{above}{blank_above}<!-- toc -->\n- [Usage](#usage)\n<!-- tocstop -->\n\n{below}"),
+                    "{start:?}"
+                );
+                let ctx = LintContext::new(&fixed, flavor, None);
+                assert_eq!(rule.fix(&ctx).unwrap(), fixed, "{start:?}");
+            }
+        }
+
+        #[test]
+        fn a_next_line_directive_on_the_title_line_keeps_the_title_above_the_toc() {
+            let content = padded_to(40, "# Title <!-- rumdl-disable-next-line MD026 -->\n## Usage\n\n");
+            assert_eq!(inserted_toc(&rule_requiring_toc_over(20), &content).0, 2);
+        }
+
+        #[test]
+        fn a_next_line_directive_can_accept_a_missing_toc() {
+            for directive in ["<!-- rumdl-disable-next-line MD073 -->", "<!-- prettier-ignore -->"] {
+                let content = padded_to(40, &format!("# Title\n\n{directive}\n## Usage\n\n"));
+                assert_eq!(
+                    rule_requiring_toc_over(20).fix(&create_ctx(&content)).unwrap(),
+                    content,
+                    "{directive}"
+                );
+            }
+        }
+
+        #[test]
+        fn a_start_marker_with_no_stop_marker_is_reported_and_not_fixed() {
+            let content = padded_to(40, "# Title\n\nText.\n\n<!-- toc -->\n\n## Usage\n\n");
+            let rule = rule_requiring_toc_over(20);
+            assert_eq!(
+                reported(&rule, &content),
+                [(5, "TOC start marker at line 5 has no `<!-- tocstop -->`".to_string())]
+            );
+            assert_eq!(rule.fix(&create_ctx(&content)).unwrap(), content);
+        }
+
+        #[test]
+        fn a_stop_marker_on_the_line_of_the_start_marker_is_reported_and_not_fixed() {
+            let content = padded_to(40, "# Title\n\n<!-- toc --><!-- tocstop -->\n\n## Usage\n\n");
+            let rule = rule_requiring_toc_over(20);
+            assert_eq!(
+                reported(&rule, &content),
+                [(
+                    3,
+                    "TOC start marker at line 3 has no `<!-- tocstop -->` on a line below it".to_string()
+                )]
+            );
+            assert_eq!(rule.fix(&create_ctx(&content)).unwrap(), content);
+        }
+
+        #[test]
+        fn a_start_marker_on_the_last_line_is_reported() {
+            let content = format!("# Title\n\n{}<!-- toc -->", "Text.\n".repeat(27));
+            assert_eq!(
+                reported(&rule_requiring_toc_over(20), &content),
+                [(30, "TOC start marker at line 30 has no `<!-- tocstop -->`".to_string())]
+            );
+        }
+
+        #[test]
+        fn a_short_file_with_a_start_marker_and_no_stop_marker_is_not_reported() {
+            let content = padded_to(15, "# Title\n\n<!-- toc -->\n\n## Usage\n\n");
+            assert_eq!(reported(&rule_requiring_toc_over(20), &content), []);
+        }
+
+        const OTHER_TOC: &str = "# Title\n\n[TOC]\n\n## Usage\n\n## License\n\n";
+
+        #[test]
+        fn the_toc_of_another_tool_is_named_and_not_fixed() {
+            let doctoc = "<!-- START doctoc generated TOC please keep comment here to allow auto update -->";
+            for (flavor, name, toc) in [
+                (MarkdownFlavor::Standard, "[TOC]", "[TOC]"),
+                (MarkdownFlavor::Standard, "[TOC]", "[toc]"),
+                (MarkdownFlavor::Standard, "[[toc]]", "[[toc]]"),
+                (MarkdownFlavor::Standard, "[[toc]]", "[[TOC]]"),
+                (MarkdownFlavor::Standard, "[[_TOC_]]", "[[_TOC_]]"),
+                (MarkdownFlavor::Kramdown, "{:toc}", "{:toc}"),
+                (MarkdownFlavor::Kramdown, "{:toc}", "{:toc .wide}"),
+                (MarkdownFlavor::Kramdown, "{:toc}", "{: .wide toc}"),
+                (MarkdownFlavor::MyST, "{contents}", "```{contents}\n```"),
+                (MarkdownFlavor::MyST, "{contents}", "``` {contents}\n```"),
+                (
+                    MarkdownFlavor::MyST,
+                    "{contents}",
+                    ":::{contents} Contents\n:depth: 2\n:::",
+                ),
+                (MarkdownFlavor::Standard, "doctoc", doctoc),
+            ] {
+                let content = padded_to(40, &OTHER_TOC.replace("[TOC]", toc));
+                let ctx = LintContext::new(&content, flavor, None);
+                let rule = rule_requiring_toc_over(20);
+                let warnings: Vec<_> = rule
+                    .check(&ctx)
+                    .unwrap()
+                    .into_iter()
+                    .map(|warning| (warning.line, warning.message))
+                    .collect();
+                let message = format!(
+                    "Document has more than 20 lines and a `{name}` table of contents that MD073 does not read. \
+                     Replace it with `<!-- toc -->` and `<!-- tocstop -->` (required-over-lines = 20)"
+                );
+                assert_eq!(warnings, [(3, message)], "{toc}");
+                assert_eq!(rule.fix(&ctx).unwrap(), content, "{toc}");
+            }
+        }
+
+        #[test]
+        fn text_that_only_looks_like_the_toc_of_another_tool_does_not_prevent_the_fix() {
+            let rule = rule_requiring_toc_over(20);
+            for start in [
+                "# Title\n\n```text\n[TOC]\n```\n\n",
+                "# Title\n\n    [TOC]\n\n",
+                "# Title\n\n````text\n```{contents}\n```\n````\n\n",
+                "# Title\n\nPut [TOC] here.\n\n",
+                "# Title\n\n<!--\n[TOC]\n-->\n\n",
+                "---\ntoc: >\n  [TOC]\n---\n\n# Title\n\n",
+            ] {
+                let content = padded_to(40, &format!("{start}## Usage\n\n"));
+                let ctx = LintContext::new(&content, MarkdownFlavor::MyST, None);
+                assert_eq!(
+                    rule.fix(&ctx).unwrap(),
+                    content.replace(
+                        "## Usage\n",
+                        "<!-- toc -->\n- [Usage](#usage)\n<!-- tocstop -->\n\n## Usage\n"
+                    ),
+                    "{start}"
+                );
+            }
+        }
+
+        #[test]
+        fn a_contents_block_is_a_toc_only_in_the_myst_flavor() {
+            let content = padded_to(40, "# Title\n\n```{contents}\n```\n\n## Usage\n\n");
+            let rule = rule_requiring_toc_over(20);
+            assert_eq!(
+                reported(&rule, &content),
+                [(
+                    6,
+                    "Document has more than 20 lines but no table of contents (required-over-lines = 20)".to_string()
+                )]
+            );
+            assert_eq!(
+                rule.fix(&create_ctx(&content)).unwrap(),
+                content.replace(
+                    "## Usage\n",
+                    "<!-- toc -->\n- [Usage](#usage)\n<!-- tocstop -->\n\n## Usage\n"
+                )
+            );
+        }
+
+        #[test]
+        fn the_toc_of_another_tool_is_accepted_in_a_file_that_needs_no_toc() {
+            assert_eq!(reported(&rule_requiring_toc_over(20), &padded_to(20, OTHER_TOC)), []);
+            assert_eq!(reported(&create_enabled_rule(), &padded_to(40, OTHER_TOC)), []);
         }
     }
 }

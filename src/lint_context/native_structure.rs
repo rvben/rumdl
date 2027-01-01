@@ -12,7 +12,7 @@ pub(crate) struct NativePreparedStructure<'a> {
     pub(super) content: &'a str,
     pub(super) flavor: MarkdownFlavor,
     pub(super) line_offsets: Vec<usize>,
-    pub(super) code_blocks: Vec<(usize, usize)>,
+    pub(crate) code_blocks: Vec<(usize, usize)>,
     pub(super) code_block_details: Vec<CodeBlockDetail>,
     pub(super) colon_fence_details: Vec<CodeBlockDetail>,
     pub(super) lines: Vec<LineInfo>,

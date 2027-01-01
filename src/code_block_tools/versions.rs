@@ -105,6 +105,7 @@ impl VersionState {
             key: format!("tool-version:{:?}", (source, binary, &message)),
             message,
         };
+        let permission = executor.permission().map_err(|error| failure(error.to_string()))?;
         let name = Path::new(binary)
             .file_name()
             .and_then(|name| name.to_str())
@@ -122,7 +123,7 @@ impl VersionState {
         }
         let discovered = slot(&self.discovery, (source, root.to_path_buf()));
         let selected = discovered
-            .get_or_init(|| find_metadata(root, source))
+            .get_or_init(|| find_metadata(root, source, permission.workspace()))
             .as_ref()
             .map_err(|problem| VersionFailure {
                 key: format!("tool-version:{:?}", (source, &problem.source, binary, &problem.message)),
@@ -182,7 +183,7 @@ impl VersionState {
         let timeout = if timeout == 0 { 10_000 } else { timeout.min(10_000) };
         let probed = slot(&self.probes, (resolved.clone(), name.clone(), timeout));
         let actual = probed
-            .get_or_init(|| probe_version(&resolved, &name, timeout))
+            .get_or_init(|| probe_version(permission, &resolved, &name, timeout))
             .as_ref()
             .map_err(|message| failure(message.clone()))?;
         match expected {
@@ -208,8 +209,12 @@ impl VersionState {
     }
 }
 
-fn find_metadata(root: &Path, source: ToolVersionDefinition) -> Result<SelectedMetadata, DiscoveryFailure> {
-    let directories = super::binary::project_directories(root);
+fn find_metadata(
+    root: &Path,
+    source: ToolVersionDefinition,
+    workspace: Option<&Path>,
+) -> Result<SelectedMetadata, DiscoveryFailure> {
+    let directories = super::binary::project_directories(root, workspace);
     let candidates = if source == ToolVersionDefinition::Auto {
         &[
             ToolVersionDefinition::UvLock,
@@ -319,14 +324,19 @@ fn parse_lockfile(text: &str) -> Result<ExpectedVersions, String> {
 /// Probes have a finite deadline and bounded pipes independent of normal tools.
 /// Pipe EOF is also bounded by the deadline. Reader threads are abandoned on
 /// failure so descendants retaining a pipe cannot delay the caller further.
-fn probe_version(resolved: &Path, name: &str, timeout: u64) -> Result<ProbedVersion, String> {
+fn probe_version(
+    permission: &super::run_state::ToolPermission,
+    resolved: &Path,
+    name: &str,
+    timeout: u64,
+) -> Result<ProbedVersion, String> {
     let mut command = Command::new(resolved);
     command
         .arg("--version")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = super::spawn::spawn(&mut command)
+    let mut child = super::spawn::spawn(permission, &mut command)
         .map_err(|_| format!("Cannot determine version for '{name}': --version could not start"))?;
     let deadline = Instant::now() + Duration::from_millis(timeout);
     let stdout = child.stdout.take().unwrap();

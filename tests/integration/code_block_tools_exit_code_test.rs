@@ -46,6 +46,7 @@ fn run(dir: &Path, args: &[&str]) -> Output {
         .args(args)
         .arg("--no-cache")
         .arg("t.md")
+        .arg("--allow-code-block-tools")
         .output()
         .unwrap()
 }
@@ -175,6 +176,7 @@ mod tool_errors {
             .args(args)
             .arg("--no-cache")
             .arg("t.md")
+            .arg("--allow-code-block-tools")
             .output()
             .unwrap()
     }
@@ -259,6 +261,7 @@ mod lint_tool_errors {
             .arg("check")
             .args(extra)
             .args(["--no-cache", "t.md"])
+            .arg("--allow-code-block-tools")
             .output()
             .unwrap()
     }
@@ -388,6 +391,7 @@ mod format_tool_error_position {
             .current_dir(dir.path())
             .env("PATH", path)
             .args(["check", "--fix", "--output-format", "json", "--no-cache", "t.md"])
+            .arg("--allow-code-block-tools")
             .output()
             .unwrap();
 
@@ -449,6 +453,7 @@ mod empty_formatter_output {
             .env("PATH", path)
             .args(args)
             .args(["--no-cache", "t.md"])
+            .arg("--allow-code-block-tools")
             .output()
             .unwrap()
     }
@@ -567,6 +572,7 @@ mod cache_and_tool_state {
             .current_dir(dir)
             .env("PATH", path)
             .args(["check", "t.md"])
+            .arg("--allow-code-block-tools")
             .output()
             .unwrap()
     }
@@ -708,6 +714,7 @@ mod broken_pipe {
             .current_dir(dir)
             .env("PATH", path)
             .args([subcommand, "--no-cache", "t.md"])
+            .arg("--allow-code-block-tools")
             .output()
             .unwrap()
     }
@@ -760,6 +767,7 @@ mod native_format_checks {
             .current_dir(dir)
             .env("PATH", std::env::join_paths(paths).unwrap())
             .args(["check", "--no-cache", "t.md"])
+            .arg("--allow-code-block-tools")
             .output()
             .unwrap()
     }
@@ -872,6 +880,7 @@ mod native_format_checks {
             .current_dir(dir.path())
             .env("PATH", std::env::join_paths(paths).unwrap())
             .args(["check", "--no-cache", "t.md", "other.md"])
+            .arg("--allow-code-block-tools")
             .output()
             .unwrap();
         assert!(output.status.success(), "{output:?}");

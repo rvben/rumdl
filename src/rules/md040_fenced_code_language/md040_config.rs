@@ -90,6 +90,13 @@ impl MD040Config {
     /// the user is told is invalid is never one that gets suggested or written.
     pub fn preferred_alias_problem(&self, language: &str, alias: &str) -> Option<String> {
         if let Some(canonical) = resolve_canonical(language) {
+            // Labels are looked up by canonical name, so an alias-shaped key
+            // could never be honored even when its value is a valid alias.
+            if !canonical.eq_ignore_ascii_case(language) {
+                return Some(format!(
+                    "'{language}' is an alias of '{canonical}'; use the canonical language name as the preferred-aliases key."
+                ));
+            }
             if is_valid_alias(canonical, alias) {
                 return None;
             }
@@ -135,20 +142,41 @@ impl MD040Config {
             };
             Some(("custom-languages", message))
         });
+        // TOML keys are case-sensitive, but preferred labels are looked up
+        // case-insensitively. Report a conflict once per folded language.
+        let mut seen = HashMap::new();
+        let conflicts = self.preferred_aliases.iter().filter_map(move |(language, alias)| {
+            let folded = language.to_ascii_lowercase();
+            let first = seen.entry(folded.clone()).or_insert(Some(alias));
+            if first.is_some_and(|previous| previous != alias) {
+                *first = None;
+                return Some((
+                    "preferred-aliases",
+                    format!("Found conflicting preferred aliases for '{folded}'."),
+                ));
+            }
+            None
+        });
         let aliases = self.preferred_aliases.iter().filter_map(|(language, alias)| {
             self.preferred_alias_problem(language, alias)
                 .map(|message| ("preferred-aliases", message))
         });
-        custom.chain(aliases)
+        custom.chain(aliases).chain(conflicts)
     }
 
     /// The label `preferred-aliases` sets for `language`, when it sets a usable one.
     pub fn preferred_label(&self, language: &str) -> Option<&str> {
-        self.preferred_aliases
+        let mut matches = self
+            .preferred_aliases
             .iter()
-            .find(|(configured, _)| configured.eq_ignore_ascii_case(language))
-            .map(|(_, alias)| alias.as_str())
-            .filter(|alias| self.preferred_alias_problem(language, alias).is_none())
+            .filter(|(configured, _)| configured.eq_ignore_ascii_case(language))
+            .map(|(_, alias)| alias.as_str());
+        let first = matches.next()?;
+        // Never let HashMap iteration order decide which spelling gets written.
+        if matches.any(|alias| alias != first) {
+            return None;
+        }
+        self.preferred_alias_problem(language, first).is_none().then_some(first)
     }
 }
 

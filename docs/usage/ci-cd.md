@@ -31,6 +31,11 @@ jobs:
 This workflow checks Markdown and fails when violations are found. It does not
 rewrite files.
 
+Keep external code-block tools disabled for untrusted pull requests. A check
+that requests external commands without approval exits with code 2. To check
+just the outer Markdown, run `rumdl check --no-code-block-tools .` after installing
+rumdl. An approved external linter can change files even during a check.
+
 ## GitHub Actions
 
 ### Official Action
@@ -66,7 +71,7 @@ rumdl to `PATH`, so any later step in the same job can call `rumdl` directly.
 ```yaml
 - uses: rvben/rumdl@v0
   with:
-    version: "0.4.4"
+    version: "0.5.0"
     path: docs/
 ```
 

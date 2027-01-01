@@ -42,7 +42,12 @@ fn project(source: &str) -> tempfile::TempDir {
 fn run(root: &Path, command: &str, files: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_rumdl"))
         .current_dir(root)
-        .args([command, "--only-code-block-tools", "--no-cache"])
+        .args([
+            command,
+            "--only-code-block-tools",
+            "--allow-code-block-tools",
+            "--no-cache",
+        ])
         .args(files)
         .output()
         .unwrap()

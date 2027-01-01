@@ -5,6 +5,7 @@
 
 use rumdl_lib::config as rumdl_config;
 use rumdl_lib::doc_comment_lint::{DocCommentBlock, DocCommentKind, SKIPPED_RULES, extract_doc_comment_blocks};
+use rumdl_lib::embedded_lint::{embedded_config, fragment_rule};
 use rumdl_lib::lint_context::LintContext;
 use rumdl_lib::rule::Rule;
 use rumdl_lib::rules::md013_line_length::MD013LineLength;
@@ -33,6 +34,7 @@ pub fn format_doc_comment_blocks(
         return 0;
     }
 
+    let doc_config = embedded_config(config, config.markdown_flavor());
     let mut formatted_count = 0;
 
     // Process in reverse order to maintain byte offsets
@@ -53,7 +55,7 @@ pub fn format_doc_comment_blocks(
                 {
                     return Box::new(md013.with_code_blocks_disabled()) as Box<dyn Rule>;
                 }
-                dyn_clone::clone_box(&**r)
+                fragment_rule(&**r)
             })
             .collect();
 
@@ -72,7 +74,7 @@ pub fn format_doc_comment_blocks(
 
         // Apply fixes to the markdown
         let mut formatted = block.markdown.clone();
-        let content_changed = super::processing::apply_fixes_to_fragment(&block_rules, &mut formatted, config);
+        let content_changed = super::processing::apply_fixes_to_fragment(&block_rules, &mut formatted, &doc_config);
 
         if !content_changed {
             continue;

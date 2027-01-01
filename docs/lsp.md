@@ -22,6 +22,36 @@ rumdl server --verbose
 rumdl server --port 9257
 ```
 
+The server skips [external code-block tools](code-block-tools.md) by default.
+Markdown diagnostics and language-tag checks still run. To permit commands,
+review the folder, installed tools and configuration first. Pass the absolute
+path of each trusted folder at startup. For example, on macOS or Linux:
+
+```bash
+rumdl server --stdio --allow-code-block-tools "$PWD"
+```
+
+The server records each folder's effective code-block tool settings at startup.
+It runs external checks only for existing local files inside that folder with
+matching settings. A nested folder with different settings needs its own
+`--allow-code-block-tools <ROOT>`. The closest approved folder takes precedence.
+Unsaved edits to an existing file are supported. Untitled buffers, missing files
+and links outside the approved folder cannot use external tools.
+
+Adding an editor workspace or changing client settings cannot grant permission.
+An editor-only `configPath` cannot approve different tools. To use them, put
+their settings in the trusted folder's configuration or pass a reviewed
+`--config` at server startup. A folder whose configuration could not load
+at startup needs a restart after repair.
+
+If tool settings change, review them and restart to approve the changes. Restoring
+the approved settings also resumes checks. Restart without the flag to revoke
+access. For TCP, the same startup approvals apply to every connection.
+
+Tools run with your permissions and can change files. Approval covers the
+folder's tools, including local installations and their own configuration.
+It does not pin executable contents or sandbox their behavior.
+
 ## Capabilities
 
 The rumdl LSP server provides:

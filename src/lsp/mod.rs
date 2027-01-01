@@ -19,6 +19,8 @@ mod position;
 mod relint;
 pub mod server;
 mod symbols;
+mod tool_roots;
+use tool_roots::ToolRoots;
 pub mod types;
 
 pub use server::RumdlLanguageServer;
@@ -136,12 +138,18 @@ pub(crate) fn resolve_uri_spelling(uri: &tower_lsp::lsp_types::Url) -> tower_lsp
 
 /// The server for one connection: one that reads no config file when
 /// `no_config` is set, which outranks `config_path`.
-fn new_server(client: tower_lsp::Client, config_path: Option<&str>, no_config: bool) -> RumdlLanguageServer {
-    if no_config {
-        RumdlLanguageServer::without_config_files(client)
-    } else {
-        RumdlLanguageServer::new(client, config_path)
-    }
+fn new_server(
+    client: tower_lsp::Client,
+    config_path: Option<&str>,
+    no_config: bool,
+    tool_roots: ToolRoots,
+) -> RumdlLanguageServer {
+    RumdlLanguageServer::with_config_files(
+        client,
+        if no_config { None } else { config_path },
+        !no_config,
+        tool_roots,
+    )
 }
 
 /// The service for one connection, with rumdl's own requests registered
@@ -158,10 +166,16 @@ pub(crate) fn build_service(
 /// This is the main entry point for `rumdl server`. `no_config` is
 /// `rumdl server --no-config`: no config file is read, `config_path` included.
 pub async fn start_server(config_path: Option<&str>, no_config: bool) -> Result<()> {
+    start_server_with_tools(config_path, no_config, &[]).await
+}
+
+/// Start a stdio server with a fixed external command policy for its lifetime.
+pub async fn start_server_with_tools(config_path: Option<&str>, no_config: bool, roots: &[PathBuf]) -> Result<()> {
+    let tool_roots = ToolRoots::load(roots, config_path, no_config)?;
     let stdin = tokio::io::stdin();
     let stdout = tokio::io::stdout();
 
-    let (service, socket) = build_service(|client| new_server(client, config_path, no_config));
+    let (service, socket) = build_service(|client| new_server(client, config_path, no_config, tool_roots));
 
     log::info!("Starting rumdl Language Server Protocol server");
 
@@ -185,6 +199,17 @@ pub async fn start_server(config_path: Option<&str>, no_config: bool) -> Result<
 
 /// Start the LSP server over TCP (useful for debugging)
 pub async fn start_tcp_server(port: u16, config_path: Option<&str>, no_config: bool) -> Result<()> {
+    start_tcp_server_with_tools(port, config_path, no_config, &[]).await
+}
+
+/// Start a TCP server with a fixed external command policy for every connection.
+pub async fn start_tcp_server_with_tools(
+    port: u16,
+    config_path: Option<&str>,
+    no_config: bool,
+    roots: &[PathBuf],
+) -> Result<()> {
+    let tool_roots = ToolRoots::load(roots, config_path, no_config)?;
     let listener = TcpListener::bind(format!("127.0.0.1:{port}")).await?;
     log::info!("rumdl LSP server listening on 127.0.0.1:{port}");
 
@@ -194,8 +219,9 @@ pub async fn start_tcp_server(port: u16, config_path: Option<&str>, no_config: b
     loop {
         let (stream, _) = listener.accept().await?;
         let config_path_clone = config_path_owned.clone();
+        let tool_roots = tool_roots.clone();
         let (service, socket) =
-            build_service(move |client| new_server(client, config_path_clone.as_deref(), no_config));
+            build_service(move |client| new_server(client, config_path_clone.as_deref(), no_config, tool_roots));
 
         tokio::spawn(async move {
             let (read, write) = tokio::io::split(stream);

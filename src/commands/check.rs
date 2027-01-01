@@ -278,6 +278,7 @@ pub fn run_check(args: &CheckArgs, global_config_path: Option<&str>, isolated: b
     let workspace_cache_dir = cache_dir.as_deref();
 
     let ctx = crate::check_runner::CheckRunContext {
+        watch_tools: None,
         args,
         config: &config,
         sourced: &sourced,

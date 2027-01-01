@@ -31,6 +31,11 @@ pub(crate) fn opens_tab(line: &str) -> bool {
     line.contains("===") && TAB_HEADER.is_match(line)
 }
 
+/// Whether PyMdown starts a new set of tabs with a line, also directly below another tab.
+pub(crate) fn opens_new_tab_set(line: &str) -> bool {
+    opens_tab(line) && line.split('"').next().is_some_and(|marker| marker.contains('!'))
+}
+
 /// Check if a line is a tab marker
 pub fn is_tab_marker(line: &str) -> bool {
     // First check if it starts like a tab marker
@@ -158,6 +163,16 @@ mod tests {
             "text === \"Tab\"",
         ] {
             assert!(!opens_tab(line), "{line:?}");
+        }
+    }
+
+    #[test]
+    fn only_an_exclamation_mark_in_the_marker_opens_a_new_tab_set() {
+        for line in ["===! \"Tab\"", "===+! \"Tab\"", "    ===!+ \"Tab\""] {
+            assert!(opens_new_tab_set(line), "{line:?}");
+        }
+        for line in ["=== \"Tab!\"", "===+ \"Tab\"", "===! Tab"] {
+            assert!(!opens_new_tab_set(line), "{line:?}");
         }
     }
 

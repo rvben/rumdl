@@ -69,6 +69,10 @@ pub struct SharedCliArgs {
     #[arg(long, help = "Extend the list of disabled rules (additive with config)")]
     pub extend_disable: Option<String>,
 
+    /// Allow external code-block commands from all loaded configs (trusted projects only)
+    #[arg(long = "allow-code-block-tools")]
+    pub allow_external_tools: bool,
+
     /// Skip configured code-block tools while preserving all other configuration
     #[arg(long, conflicts_with_all = ["only_code_block_tools", "stdin"])]
     pub no_code_block_tools: bool,
@@ -85,9 +89,13 @@ pub struct SharedCliArgs {
     #[arg(long, help = "Prevent these rules from being fixed (comma-separated)")]
     pub unfixable: Option<String>,
 
-    /// Exclude specific files or directories (comma-separated glob patterns)
-    #[arg(long, help = "Exclude specific files or directories (comma-separated glob patterns)")]
+    /// Replace configured exclusions with comma-separated glob patterns
+    #[arg(long)]
     pub exclude: Option<String>,
+
+    /// Add comma-separated glob patterns to the configured exclusions or --exclude
+    #[arg(long, value_name = "PATTERNS")]
+    pub extend_exclude: Option<String>,
 
     /// Disable all exclude patterns
     #[arg(long, help = "Disable all exclude patterns")]

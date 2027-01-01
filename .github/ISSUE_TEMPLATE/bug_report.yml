@@ -14,7 +14,7 @@ body:
     attributes:
       label: rumdl version
       description: Run `rumdl version` to get this
-      placeholder: "0.0.221"
+      placeholder: "0.5.0"
     validations:
       required: true
 

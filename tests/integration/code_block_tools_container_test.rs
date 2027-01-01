@@ -21,7 +21,14 @@ fn setup(config: &str, body: &str) -> TempDir {
 fn run(dir: &Path, command: &str) -> Output {
     Command::new(env!("CARGO_BIN_EXE_rumdl"))
         .current_dir(dir)
-        .args([command, "--no-cache", "--disable", "ALL", "t.md"])
+        .args([
+            command,
+            "--allow-code-block-tools",
+            "--no-cache",
+            "--disable",
+            "ALL",
+            "t.md",
+        ])
         .output()
         .unwrap()
 }

@@ -29,8 +29,10 @@ rumdl check --fix .              # Lint and auto-fix issues
 | `--enable <RULES>`           | Enable only specific rules                                |
 | `--extend-enable <RULES>`    | Enable rules in addition to the configured ones           |
 | `--extend-disable <RULES>`   | Disable rules in addition to the configured ones          |
-| `--exclude <PATTERNS>`       | Exclude files matching patterns                           |
+| `--exclude <PATTERNS>`       | Replace the configured exclude patterns                   |
+| `--extend-exclude <GLOBS>`   | Add to the configured exclusions or to `--exclude`        |
 | `--include <PATTERNS>`       | Include only files matching patterns                      |
+| `--allow-code-block-tools`   | Allow external commands from all loaded configurations    |
 | `--no-code-block-tools`      | Skip configured tools; keep checking the outer Markdown   |
 | `--only-code-block-tools`    | Run configured tools; skip the outer Markdown             |
 | `--stdin-batch`              | Read NUL-delimited path/content pairs from stdin          |
@@ -40,7 +42,7 @@ rumdl check --fix .              # Lint and auto-fix issues
 | `--verbose`                  | Show detailed output                                      |
 | `--quiet`                    | Print diagnostics, but suppress summaries                 |
 | `--silent`                   | Suppress diagnostics and summaries                        |
-| `--no-exclude`               | Disable exclude patterns defined in config                |
+| `--no-exclude`               | Disable configured and command-line exclude patterns      |
 | `--stderr`                   | Write diagnostics to stderr instead of stdout             |
 | `--deny-config-warnings`     | Treat configuration warnings as errors (exit code 2)      |
 
@@ -235,20 +237,21 @@ document is checked and formatted like any other.
 
 **Options:**
 
-| Option                    | Description                                                 |
-| ------------------------- | ----------------------------------------------------------- |
-| `--config <PATH>`         | Path to configuration file                                  |
-| `--diff`                  | Show a diff of what would change instead of rewriting files |
-| `--check`                 | Exit 1 if formatting changes would be needed                |
-| `--stdin`                 | Read from stdin                                             |
-| `--stdin-filename <NAME>` | The file stdin holds, for diagnostics and per-file config   |
-| `--no-code-block-tools`   | Skip configured tools; format the outer Markdown            |
-| `--only-code-block-tools` | Format configured fenced blocks only                        |
-| `--output-format <FMT>`   | Output format for any remaining diagnostics                 |
-| `--watch`                 | Re-run formatting when files change                         |
-| `--quiet`                 | Print diagnostics, but suppress summaries                   |
-| `--silent`                | Suppress diagnostics and summaries                          |
-| `--deny-config-warnings`  | Treat configuration warnings as errors (exit code 2)        |
+| Option                     | Description                                                 |
+| -------------------------- | ----------------------------------------------------------- |
+| `--config <PATH>`          | Path to configuration file                                  |
+| `--diff`                   | Show a diff of what would change instead of rewriting files |
+| `--check`                  | Exit 1 if formatting changes would be needed                |
+| `--stdin`                  | Read from stdin                                             |
+| `--stdin-filename <NAME>`  | The file stdin holds, for diagnostics and per-file config   |
+| `--allow-code-block-tools` | Allow external commands from all loaded configurations      |
+| `--no-code-block-tools`    | Skip configured tools; format the outer Markdown            |
+| `--only-code-block-tools`  | Format configured fenced blocks only                        |
+| `--output-format <FMT>`    | Output format for any remaining diagnostics                 |
+| `--watch`                  | Re-run formatting when files change                         |
+| `--quiet`                  | Print diagnostics, but suppress summaries                   |
+| `--silent`                 | Suppress diagnostics and summaries                          |
+| `--deny-config-warnings`   | Treat configuration warnings as errors (exit code 2)        |
 
 Use `--silent` whenever stdout should contain only formatted Markdown. Plain `rumdl fmt -` may also emit remaining diagnostics.
 
@@ -569,9 +572,14 @@ rumdl check --disable all .
 ### Code block tools
 
 [Code block tools](../code-block-tools.md) run external linters and formatters
-over fenced code blocks. They are configured separately from the Markdown rules,
-so either side can be run without the other while the rest of the configuration
-keeps applying:
+over fenced code blocks. These commands require `--allow-code-block-tools`, even
+with `--only-code-block-tools` or an explicit configuration file. Without
+permission a file run that requests them exits 2. Use the flag only if you
+trust every project in the run, including nested configurations. A watch run
+approves the original documents and their tool settings only. Review changes
+and restart to approve new documents or settings. The [language server](../lsp.md)
+requires an absolute folder after each `--allow-code-block-tools` flag.
+The in-process Markdown checker needs no permission.
 
 ```bash
 # Markdown rules only, configured tools skipped
@@ -579,8 +587,8 @@ rumdl check --no-code-block-tools .
 rumdl fmt --no-code-block-tools .
 
 # Configured tools only, outer Markdown left alone
-rumdl check --only-code-block-tools .
-rumdl fmt --only-code-block-tools .
+rumdl check --allow-code-block-tools --only-code-block-tools .
+rumdl fmt --allow-code-block-tools --only-code-block-tools .
 ```
 
 Reach for `--only-code-block-tools` rather than `--disable all` here. The latter
@@ -626,8 +634,16 @@ what is and is not checked.
 
 ### File Filtering
 
+For both `check` and `fmt`, use `--extend-exclude` to skip extra files for one run.
+It accepts the same comma-separated globs as `--exclude`. If you supply both flags,
+`--exclude` replaces the configured list first, regardless of flag order.
+`--no-exclude` disables both lists.
+
 ```bash
-# Exclude directories
+# Keep the project's exclusions and skip generated docs too
+rumdl fmt --extend-exclude "docs/generated,*.tmp.md" .
+
+# Replace the project's exclusions
 rumdl check --exclude "node_modules,dist" .
 
 # Include only specific patterns

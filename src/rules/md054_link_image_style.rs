@@ -140,6 +140,9 @@ impl Rule for MD054LinkImageStyle {
     }
 
     fn check(&self, ctx: &crate::lint_context::LintContext) -> LintResult {
+        if self.should_skip(ctx) {
+            return Ok(Vec::new());
+        }
         let content = ctx.content;
         let mut warnings = Vec::new();
 
@@ -152,11 +155,7 @@ impl Rule for MD054LinkImageStyle {
         // etc.) carry the EOF-appended ref-def as an `additional_edit` on the
         // per-warning Fix, so quick-fix paths that apply a single warning
         // produce a complete result (link rewrite + ref def) atomically.
-        let plan = if self.should_skip(ctx) {
-            transform::FixPlan::default()
-        } else {
-            transform::plan(ctx, &self.config)
-        };
+        let plan = transform::plan(ctx, &self.config);
         let entries_by_offset: HashMap<usize, &transform::PlannedEdit> =
             plan.entries.iter().map(|e| (e.edit.range.start, e)).collect();
         // Reference insertions share the document's line ending and EOF
@@ -286,7 +285,10 @@ impl Rule for MD054LinkImageStyle {
     }
 
     fn should_skip(&self, ctx: &crate::lint_context::LintContext) -> bool {
-        ctx.content.is_empty() || (!ctx.likely_has_links_or_images() && !ctx.likely_has_html())
+        // The preferred style only selects a replacement for a disallowed style.
+        let cfg = &self.config;
+        let all_allowed = cfg.autolink && cfg.collapsed && cfg.full && cfg.inline && cfg.shortcut && cfg.url_inline;
+        all_allowed || ctx.content.is_empty() || (!ctx.likely_has_links_or_images() && !ctx.likely_has_html())
     }
 
     fn as_any(&self) -> &dyn std::any::Any {
@@ -358,6 +360,18 @@ mod tests {
         let result = rule.check(&ctx).unwrap();
 
         assert_eq!(result.len(), 0);
+    }
+
+    #[test]
+    fn skip_only_when_every_style_is_allowed() {
+        let content = "[inline](url) [ref][] [ref] <https://example.com> [full][ref] [url](url)\n\n[ref]: url";
+        let ctx = LintContext::new(content, crate::config::MarkdownFlavor::Standard, None);
+        for mask in 0u8..64 {
+            let [autolink, collapsed, full, inline, shortcut, url_inline] =
+                [1, 2, 4, 8, 16, 32].map(|bit| mask & bit != 0);
+            let rule = MD054LinkImageStyle::new(autolink, collapsed, full, inline, shortcut, url_inline);
+            assert_eq!(rule.should_skip(&ctx), mask == 63, "allowed styles {mask:06b}");
+        }
     }
 
     #[test]

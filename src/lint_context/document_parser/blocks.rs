@@ -72,6 +72,7 @@ pub(crate) struct BlockFacts {
     // Preserve a single separator for consecutive uninteresting events: MD065
     // asks whether a rule is the event immediately after an item opens.
     pub(crate) events: Vec<(BlockKind, Range<usize>)>,
+    pub(in crate::lint_context) has_footnote_definition: bool,
     outer_item_ranges: OnceLock<Vec<Range<usize>>>,
     containers: OnceLock<Vec<Container>>,
 }
@@ -86,6 +87,7 @@ struct Container {
 
 impl BlockFacts {
     pub(crate) fn push(&mut self, event: &Event<'_>, range: &Range<usize>) {
+        self.has_footnote_definition |= matches!(event, Event::Start(Tag::FootnoteDefinition(_)));
         let kind = BlockKind::of(event);
         if kind != BlockKind::Other || self.events.last().is_none_or(|(last, _)| *last != BlockKind::Other) {
             self.events

@@ -12,6 +12,7 @@
 //! literal is part of that text, not a doc comment.
 
 use crate::config as rumdl_config;
+use crate::embedded_lint::{embedded_config, fragment_rule};
 use crate::rule::{LintWarning, Rule};
 use crate::rules::md013_line_length::MD013LineLength;
 use std::path::Path;
@@ -375,7 +376,7 @@ pub fn check_doc_comment_blocks(
     // Inline options recreate rules from configuration. Preserve the doc-comment
     // default there too, so changing only line length does not re-enable checking
     // Rust examples managed by rustfmt. An explicit inline override still wins.
-    let mut doc_config = config.clone();
+    let mut doc_config = embedded_config(config, config.markdown_flavor()).into_owned();
     let md013 = doc_config.rules.entry("MD013".into()).or_default();
     md013.values.remove("code_blocks");
     md013.values.insert("code-blocks".into(), toml::Value::Boolean(false));
@@ -387,7 +388,7 @@ pub fn check_doc_comment_blocks(
             if let Some(md013) = rule.as_any().downcast_ref::<MD013LineLength>() {
                 Box::new(md013.with_code_blocks_disabled()) as Box<dyn Rule>
             } else {
-                dyn_clone::clone_box(&**rule)
+                fragment_rule(&**rule)
             }
         })
         .collect();

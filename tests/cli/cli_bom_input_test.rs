@@ -450,7 +450,7 @@ fn a_first_line_fence_behind_the_mark_is_formatted_and_never_served_from_the_cac
     for _ in 0..2 {
         rumdl()
             .current_dir(dir.path())
-            .args(["check", "doc.md"])
+            .args(["check", "--allow-code-block-tools", "doc.md"])
             .output()
             .expect("run rumdl check");
     }
@@ -460,7 +460,7 @@ fn a_first_line_fence_behind_the_mark_is_formatted_and_never_served_from_the_cac
     fs::remove_file(dir.path().join("runs.txt")).unwrap();
     let output = rumdl()
         .current_dir(dir.path())
-        .args(["fmt", "--no-cache", "doc.md"])
+        .args(["fmt", "--allow-code-block-tools", "--no-cache", "doc.md"])
         .output()
         .expect("run rumdl fmt");
     assert_eq!(
