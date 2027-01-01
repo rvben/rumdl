@@ -5186,8 +5186,27 @@ fn split_at_last_space<'a>(
     length_mode: ReflowLengthMode,
     accepts: impl Fn(&str, &str) -> bool,
 ) -> Option<(&'a str, &'a str)> {
-    let mut best = None;
     let mut groups = groups.peekable();
+    // In a plain byte-counted prefix all whitespace up to the limit is
+    // within budget. Search from the preferred end, including a space at the limit.
+    if length_mode == ReflowLengthMode::Bytes
+        && element_spans.first().is_none_or(|span| span.start > line_length)
+        && groups.peek().is_none_or(|group| group.start > line_length)
+    {
+        let end = text.floor_char_boundary(line_length.saturating_add(1));
+        for (pos, _) in text[..end].rmatch_indices(is_breakable_whitespace) {
+            let first = &text[..pos];
+            if first.is_empty() || first.ends_with(is_breakable_whitespace) {
+                continue;
+            }
+            let rest = text[pos..].trim_start_matches(is_breakable_whitespace);
+            if !rest.is_empty() && accepts(first, rest) {
+                return Some((first, rest));
+            }
+        }
+        return None;
+    }
+    let mut best = None;
     let mut whole: Vec<std::ops::Range<usize>> = Vec::new();
     for (pos, _) in text.match_indices(is_breakable_whitespace) {
         let first = &text[..pos];
@@ -5471,8 +5490,16 @@ fn split_at_clause_punctuation<'a>(
     // over whole, so the search window reaches as far as the exempt measure of a
     // prefix allows; scanning char by char through a discounted URL would stop
     // short of break points that are legal under it.
-    let mut width_acc = LineWidth::default();
-    let mut search_end = 0usize;
+    // A plain byte-counted prefix has no discounted elements. Round down
+    // when the budget would split a multibyte character.
+    let mut search_end = if length_mode == ReflowLengthMode::Bytes
+        && element_spans.first().is_none_or(|span| span.start >= line_length)
+    {
+        text.floor_char_boundary(line_length)
+    } else {
+        0
+    };
+    let mut width_acc = LineWidth::plain(search_end);
     while let Some(c) = text[search_end..].chars().next() {
         let element = element_spans
             .get(element_spans.partition_point(|span| span.start < search_end))
@@ -8384,6 +8411,49 @@ mod tests {
 
         assert!(preserves_content(line, &reflow_line(line, &options)));
         assert_eq!(reflow_line(line, &options), reflow_line_unchecked(line, &options, None));
+    }
+
+    #[test]
+    fn byte_budget_keeps_whole_characters_and_uses_the_last_accepted_space() {
+        let clause = "alpha, beta 🙂 then";
+        for budget in 12..=14 {
+            assert_eq!(
+                split_at_clause_punctuation(
+                    clause,
+                    budget,
+                    std::iter::empty(),
+                    &[],
+                    ReflowLengthMode::Bytes,
+                    CjkSoftBreak::Space,
+                    |_, _| true
+                ),
+                Some(("alpha,", "beta 🙂 then")),
+            );
+        }
+        let text = "one two   three four";
+        for (limit, expected) in [
+            (7, ("one two", "three four")),
+            (9, ("one two", "three four")),
+            (15, ("one two   three", "four")),
+        ] {
+            assert_eq!(
+                split_at_last_space(text, limit, std::iter::empty(), &[], ReflowLengthMode::Bytes, |_, _| {
+                    true
+                }),
+                Some(expected)
+            );
+        }
+        assert_eq!(
+            split_at_last_space(
+                text,
+                15,
+                std::iter::empty(),
+                &[],
+                ReflowLengthMode::Bytes,
+                |_, rest| rest != "four"
+            ),
+            Some(("one two", "three four"))
+        );
     }
 
     #[test]
