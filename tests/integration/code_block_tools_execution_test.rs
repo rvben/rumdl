@@ -33,9 +33,6 @@ use std::path::Path;
 use std::process::Command;
 use tempfile::TempDir;
 
-#[path = "../support/native_tool.rs"]
-mod native_tool;
-
 /// True if `tool` is on PATH and can be executed (not broken).
 fn tool_available(tool: &str) -> bool {
     let finder = if cfg!(windows) { "where" } else { "which" };
@@ -128,7 +125,7 @@ fn run_on_a_runner(dir: &Path, args: &[&str]) -> String {
 
 fn run_with_runner_env(dir: &Path, args: &[&str], github_actions: bool) -> String {
     let mut command = Command::new(env!("CARGO_BIN_EXE_rumdl"));
-    command.current_dir(dir).args(args);
+    command.current_dir(dir).args(args).arg("--allow-code-block-tools");
     // djlint keys off the variable being present at all, so `=false` is not "off".
     if github_actions {
         command.env("GITHUB_ACTIONS", "true");
@@ -348,7 +345,13 @@ fn jq_lint_does_not_parse_valid_json_as_diagnostics() {
         fs::write(dir.path().join("t.md"), content).unwrap();
         let output = Command::new(env!("CARGO_BIN_EXE_rumdl"))
             .current_dir(dir.path())
-            .args(["check", "--only-code-block-tools", "--no-cache", "t.md"])
+            .args([
+                "check",
+                "--only-code-block-tools",
+                "--allow-code-block-tools",
+                "--no-cache",
+                "t.md",
+            ])
             .output()
             .unwrap();
         assert!(output.status.success(), "{tool}: {output:?}");
@@ -371,6 +374,7 @@ fn jq_lint_reports_only_the_error_after_a_valid_json_value() {
             .args([
                 "check",
                 "--only-code-block-tools",
+                "--allow-code-block-tools",
                 "--no-cache",
                 "--output-format",
                 "json",
@@ -900,7 +904,7 @@ fn assert_bun_script_guard(dir: &Path, path: &str, source: &str) {
 }
 
 fn install_recording_bun(dir: &Path) -> std::path::PathBuf {
-    let tool = native_tool::install(dir, "quiet");
+    let tool = crate::native_tool::install(dir, "quiet");
     let bun = tool.with_file_name(format!("bun{}", std::env::consts::EXE_SUFFIX));
     fs::rename(&tool, &bun).unwrap();
     fs::rename(tool.with_extension("mode"), bun.with_extension("mode")).unwrap();

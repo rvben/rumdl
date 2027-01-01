@@ -1434,13 +1434,13 @@ pub fn find_markdown_files(
         // pattern removed has to say so.
         excluded_named_files.sort();
         excluded_named_files.dedup();
+        explicit_files.sort();
+        explicit_files.dedup();
 
         // Nothing to walk when every argument is a file. Returns the explicit
         // set even if exclusions emptied it, so the caller reports "no files"
         // instead of silently falling back to a cwd walk.
         if explicit_dirs.is_empty() {
-            explicit_files.sort();
-            explicit_files.dedup();
             let refused = take_source_code(
                 &mut explicit_files,
                 #[cfg(unix)]
@@ -1679,34 +1679,46 @@ pub fn find_markdown_files(
     }
     let cli2_walk_excluded = before_cli2_walk_filter - file_paths.len();
 
-    // Supplied and walked names survive until per-directory ignores are applied.
-    // The check runner canonicalizes and deduplicates the selected groups.
-    // Only the walked set is separable from the named files here: whatever the
-    // walk matched without being named is skipped, and a file that is also named
-    // goes through `explicit_files` and is refused below.
+    // A wildcard match skips source code. A literal include or an explicit
+    // argument names the file and takes precedence over that skip.
     let walked_source = take_source_code(
         &mut file_paths,
         #[cfg(unix)]
         canonical_walk_root.as_mut(),
     );
     let literal_includes = literal_include_matchers(&final_include_patterns);
-    let (named_by_include, mut skipped): (Vec<String>, Vec<String>) = walked_source
+    let (mut refused, mut skipped): (Vec<String>, Vec<String>) = walked_source
         .into_iter()
         .partition(|file| names_literal_include(&literal_includes, canonical_project_root.as_deref(), Path::new(file)));
     skipped.sort();
     skipped.dedup();
-    file_paths.extend(explicit_files);
-    file_paths.sort();
-    file_paths.dedup();
-    let mut refused = take_source_code(
-        &mut file_paths,
-        #[cfg(unix)]
-        canonical_walk_root.as_mut(),
-    );
-    refused.extend(named_by_include);
+    // The walk already classified its sorted, unique paths. Only named
+    // arguments still need classification, using their own spelling.
+    if !explicit_files.is_empty() {
+        refused.extend(take_source_code(
+            &mut explicit_files,
+            #[cfg(unix)]
+            None,
+        ));
+        file_paths.extend(explicit_files);
+        file_paths.sort();
+        file_paths.dedup();
+    }
     refused.sort();
     refused.dedup();
-    skipped.retain(|file| !refused.contains(file));
+    if !skipped.is_empty() && !refused.is_empty() {
+        // Named files under the cwd are relative, but a walk root can be
+        // absolute. Compare components without resolving symlink aliases,
+        // which can have different ignore rules.
+        fn source_name<'a>(file: &'a str, cwd: Option<&Path>) -> &'a Path {
+            let path = Path::new(file);
+            let path = path.strip_prefix(".").unwrap_or(path);
+            cwd.and_then(|base| path.strip_prefix(base).ok()).unwrap_or(path)
+        }
+        let cwd = std::env::current_dir().ok();
+        let named: HashSet<_> = refused.iter().map(|file| source_name(file, cwd.as_deref())).collect();
+        skipped.retain(|file| !named.contains(source_name(file, cwd.as_deref())));
+    }
 
     // Only an empty result pays for the diagnosis, and only it needs one.
     let empty_reason = (file_paths.is_empty() && refused.is_empty()).then(|| {

@@ -28,9 +28,15 @@ Please include:
 rumdl processes untrusted Markdown, so the security-relevant surface includes:
 
 - crashes, panics, or unbounded resource use (CPU/memory/stack) triggered by
-  crafted input, in the CLI, the language server, or the wasm builds;
-- `--fix` / `fmt` behavior that could lose or corrupt a user's file;
-- path handling in file discovery and configuration resolution.
+  crafted input, in the CLI, the language server, or the wasm builds
+- `--fix` / `fmt` behavior that could lose or corrupt a user's file
+- path handling in file discovery and configuration resolution
+- the authorization of external code-block commands, including version probes,
+  editor sessions and watch-mode configuration changes.
+
+Project configuration can select tools, but only the caller can authorize
+execution. See [code-block tool permissions](docs/code-block-tools.md#permission-to-run-external-commands)
+for the scope of each approval. External tools run with the user's permissions.
 
 Denial-of-service on pathological but non-malicious input (for example an
 enormous single line) is in scope as a robustness issue.

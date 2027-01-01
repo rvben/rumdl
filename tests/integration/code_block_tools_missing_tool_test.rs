@@ -55,6 +55,7 @@ fn run(dir: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_rumdl"))
         .current_dir(dir)
         .args(args)
+        .arg("--allow-code-block-tools")
         .arg("--no-cache")
         .arg("t.md")
         .output()

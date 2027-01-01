@@ -2344,6 +2344,7 @@ fn format_tool_error(err: &ProcessorError, display_path: &str) -> String {
             line: fence_line,
             ..
         } => match error {
+            ExecutorError::PermissionDenied => format!("{display_path}:{fence_line}: {error}"),
             ExecutorError::ExecutionFailed { tool, message } => {
                 let stripped = strip_exit_code_prefix(message);
                 let (location, cleaned) = extract_stdin_location(stripped, *fence_line);

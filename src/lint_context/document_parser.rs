@@ -470,7 +470,7 @@ impl<'a> ParsedDocument<'a> {
         let mut broken_links = Vec::new();
         let mut label_depth = 0usize;
         let mut pending_lines = PendingLineEvents::shared();
-        let mut definition_list = false;
+        let mut needs_line_parse = false;
 
         let mut has_math = false;
         let mut text_start_lines = (body.text().contains("]:") && body.text().contains('|')).then(Vec::new);
@@ -540,7 +540,11 @@ impl<'a> ParsedDocument<'a> {
                     lines.push(line);
                 }
             }
-            definition_list |= matches!(event, Event::Start(Tag::DefinitionList));
+            // Only a heading can consume a trailing attribute block. Its source
+            // range includes the block even when the parser strips it from text.
+            needs_line_parse |= matches!(event, Event::Start(Tag::DefinitionList))
+                || (matches!(event, Event::Start(Tag::Heading { .. }))
+                    && content.as_bytes()[range.clone()].contains(&b'{'));
         });
         let structure = CodeBlockUtils::collect_code_blocks_and_spans(body, line_offsets, options, parser.by_ref());
         // Keep observed facts complete even if the structural collector stops early.
@@ -549,7 +553,7 @@ impl<'a> ParsedDocument<'a> {
             lines.sort_unstable();
             lines.dedup();
         }
-        if definition_list || !compatible_line_view(body, &structure) {
+        if needs_line_parse || !compatible_line_view(body, &structure) {
             pending_lines.disable();
         }
         Self {
@@ -573,7 +577,7 @@ impl<'a> ParsedDocument<'a> {
 }
 
 /// The primary parser's additional extensions cannot change list/emphasis
-/// facts when their trigger bytes are absent outside literal code. Definitions
+/// facts when their trigger bytes are absent outside literal code. Definitions and heading attributes
 /// are handled separately from their actual parser events. Smart punctuation
 /// only changes text values, which line classification does not consume.
 fn compatible_line_view(body: MarkdownBody<'_>, structure: &ParseResult) -> bool {
@@ -600,9 +604,7 @@ fn compatible_line_view(body: MarkdownBody<'_>, structure: &ParseResult) -> bool
 }
 
 fn extension_trigger(bytes: &[u8]) -> bool {
-    memchr::memchr3(b'$', b'^', b'~', bytes).is_some()
-        || memchr::memchr2(b'{', b'}', bytes).is_some()
-        || memchr::memmem::find(bytes, b"[[").is_some()
+    memchr::memchr3(b'$', b'^', b'~', bytes).is_some() || memchr::memmem::find(bytes, b"[[").is_some()
 }
 
 impl<'a> PendingLinks<'a> {
@@ -689,6 +691,23 @@ mod tests {
     }
 
     #[test]
+    fn only_braces_in_headings_require_an_attribute_fallback() {
+        for (content, shared) in [
+            ("# Title\n\n- {{ page.name }} and *text*\n", true),
+            ("# Title {*label*}\n", false),
+            ("> Title {*label*}\n> ===\n", false),
+            ("- # Title {*label*}\n", false),
+            ("Title {*label*}\n---\n", false),
+        ] {
+            let offsets = std::iter::once(0)
+                .chain(content.match_indices('\n').map(|(i, _)| i + 1))
+                .collect::<Vec<_>>();
+            let parsed = ParsedDocument::parse(content, &offsets);
+            assert_eq!(parsed.pending_lines.events.is_some(), shared, "{content:?}");
+        }
+    }
+
+    #[test]
     fn shared_line_facts_preserve_the_independent_reading() {
         for content in [
             "- **bold** and *emphasis*\n- [link](target)\n",
@@ -698,6 +717,11 @@ mod tests {
             "Literal `$*math*` and **outside**.\n",
             "[[note|*text*]] and *outside*\n",
             "# *heading* {#id}\n",
+            "# Title\n\n- {{ page.name }} and *text*\n",
+            "# Title {*label*}\n",
+            "> Title {*label*}\n> ===\n",
+            "- # Title {*label*}\n",
+            "Title {*label*}\n---\n",
             "a^*super*^ and a~*sub*~\n",
             "A \"*quoted*\" word -- and *another*.\n",
             "**first\nsecond**\n",

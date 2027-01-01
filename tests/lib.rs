@@ -7,6 +7,8 @@ mod git_command;
 mod integration;
 #[allow(deprecated)]
 mod lsp;
+#[path = "support/native_tool.rs"]
+mod native_tool;
 mod output;
 mod perf;
 mod regressions;

@@ -330,7 +330,8 @@ mod tests {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        crate::code_block_tools::spawn::spawn(&mut command).expect("sh should spawn")
+        let state = crate::code_block_tools::run_state::RunState::with_external_tools();
+        crate::code_block_tools::spawn::spawn(state.permission().unwrap(), &mut command).expect("sh should spawn")
     }
 
     #[test]

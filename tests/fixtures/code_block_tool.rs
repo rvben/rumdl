@@ -81,6 +81,18 @@ fn concurrent_tool(root: &std::path::Path, mode: &str, input: &str) {
 
 fn main() {
     let executable = std::env::current_exe().unwrap();
+    if executable.with_extension("record-cwd").exists() {
+        let kind = if std::env::args().nth(1).as_deref() == Some("--version") {
+            "probe-cwd"
+        } else {
+            "tool-cwd"
+        };
+        fs::write(
+            executable.with_extension(kind),
+            std::env::current_dir().unwrap().to_string_lossy().as_bytes(),
+        )
+        .unwrap();
+    }
     if std::env::args().nth(1).as_deref() == Some("--version") && executable.with_extension("version").exists() {
         use std::io::Write;
         writeln!(

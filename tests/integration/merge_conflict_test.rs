@@ -195,6 +195,7 @@ testlang = { lint = ["unavailable"], format = ["unavailable"] }
             .current_dir(dir.path())
             .args([
                 mode,
+                "--allow-code-block-tools",
                 "--only-code-block-tools",
                 "--no-cache",
                 "--output-format",
@@ -245,7 +246,7 @@ fn external_formatters_follow_the_cli_rule_selection() {
     let fmt = |dir: &TempDir, args: &[&str]| {
         let output = Command::new(env!("CARGO_BIN_EXE_rumdl"))
             .current_dir(dir.path())
-            .args(["fmt", "--no-cache", "conflict.md"])
+            .args(["fmt", "--allow-code-block-tools", "--no-cache", "conflict.md"])
             .args(args)
             .output()
             .unwrap();

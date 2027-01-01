@@ -5,15 +5,58 @@ use chrono::Local;
 use colored::*;
 use notify::event::ModifyKind;
 use notify::{Config as NotifyConfig, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
+use rumdl_lib::code_block_tools::CodeBlockToolsConfig;
 use rumdl_lib::config as rumdl_config;
 use rumdl_lib::config::MARKDOWNLINT_CONFIG_FILES;
 use rumdl_lib::utils::docs_project::{is_site_config_name, site_search_dirs, too_broad_to_watch};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::ffi::OsStr;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::channel;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
+
+/// Only the initial watch run can approve documents and their tool settings.
+/// Share one snapshot across files with the same configuration.
+#[derive(Default)]
+pub struct ToolApprovals(OnceLock<HashMap<PathBuf, Arc<CodeBlockToolsConfig>>>);
+
+impl ToolApprovals {
+    pub fn accepts(&self, groups: &[crate::resolution::ConfigGroup]) -> bool {
+        let initial = self.0.get();
+        let mut current = HashMap::new();
+        for group in groups {
+            let tools = &group.config.code_block_tools;
+            let phases = group.rule_sets.auxiliary;
+            if !tools.requests_external_tools(phases.lint, phases.format) {
+                continue;
+            }
+            let mut snapshot = None;
+            for file in &group.files {
+                let path = Path::new(file);
+                if rumdl_lib::doc_comment_lint::is_rust_source(path) {
+                    continue;
+                }
+                let Ok(document) = path.canonicalize() else {
+                    return false;
+                };
+                if let Some(approved) = initial {
+                    if !approved
+                        .get(&document)
+                        .is_some_and(|settings| tools.matches_approved_settings(settings))
+                    {
+                        return false;
+                    }
+                } else {
+                    let settings = snapshot.get_or_insert_with(|| Arc::new(tools.clone()));
+                    current.insert(document, Arc::clone(settings));
+                }
+            }
+        }
+        initial.is_some() || self.0.set(current).is_ok()
+    }
+}
 
 pub enum ChangeKind {
     Configuration,
@@ -453,7 +496,10 @@ pub fn run_watch_mode(
     report_config_warnings(&validated, args.silent);
 
     let explicit_config = global_config_path.is_some();
+    let approvals = ToolApprovals::default();
+    let watch_tools = args.allow_external_tools.then_some(&approvals);
     let outcome = perform_check_run(&CheckRunContext {
+        watch_tools,
         args,
         config: &config,
         sourced: &validated,
@@ -469,6 +515,8 @@ pub fn run_watch_mode(
         // --deny-config-warnings decision does not apply here.
         external_config_warning: false,
     });
+    // An empty selection or an early error must not grant the next run permission.
+    approvals.0.get_or_init(HashMap::new);
     if !quiet {
         println!("\n{}", "Watching for file changes...".cyan());
     }
@@ -576,6 +624,7 @@ pub fn run_watch_mode(
                             .clone()
                             .or_else(|| crate::resolution::enclosing_repository_root(None));
                         let outcome = perform_check_run(&CheckRunContext {
+                            watch_tools,
                             args,
                             config: &config,
                             sourced: &validated,

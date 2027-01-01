@@ -260,7 +260,7 @@ update-deps:
 	upd --apply --max-bump minor --min-age 7d --lock --no-color --format text Cargo.toml fuzz/Cargo.toml
 	python3 scripts/update_oxc.py
 	# The fuzz workspace resolves Oxc through its path dependency on rumdl.
-	cargo update --workspace --manifest-path fuzz/Cargo.toml
+	python3 scripts/update_fuzz_lock.py
 
 # Reports of the updates the weekly refresh leaves for a human. upd --dry-run
 # exits 1 when it found updates, which is what these reports exist to list,
@@ -527,13 +527,17 @@ fmt:
 fmt-check:
 	cargo fmt --check
 
+# Pinned because a new zizmor release can add findings, and `make lint` then
+# fails on main with no change in this repository. Bump it deliberately.
+ZIZMOR_VERSION := 1.34.0
+
 lint-actions:
 	bash scripts/lint-actions.sh
-	uvx zizmor --min-severity=medium .github/workflows/
+	uvx zizmor@$(ZIZMOR_VERSION) --min-severity=medium .github/workflows/
 
 lint-actions-all:
 	bash scripts/lint-actions.sh
-	uvx zizmor .github/workflows/
+	uvx zizmor@$(ZIZMOR_VERSION) .github/workflows/
 
 lint:
 	$(HEAVY) cargo clippy --workspace --lib --bins --tests -- -D warnings -D clippy::uninlined_format_args
@@ -612,6 +616,7 @@ test-release-scripts:
 test-dependency-scripts:
 	python3 scripts/deps_branch_test.py
 	python3 scripts/update_oxc_test.py
+	python3 scripts/update_fuzz_lock_test.py
 
 doc:
 	$(HEAVY) cargo doc --no-deps
@@ -629,6 +634,14 @@ dev-install:
 
 # Benchmark targets
 benchmark: benchmark-run benchmark-chart
+
+.PHONY: benchmark-check benchmark-check-test
+benchmark-check: benchmark-check-test
+	@test -n "$(BASELINE)" || { echo "Set BASELINE to a previous rumdl binary" >&2; exit 2; }
+	@$(HEAVY) python3 scripts/benchmark_check.py --baseline "$(BASELINE)" $(ARGS) $(CORPORA)
+
+benchmark-check-test:
+	@python3 scripts/benchmark_check_test.py
 
 benchmark-run:
 	@echo "Running cold start benchmarks..."

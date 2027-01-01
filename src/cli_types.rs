@@ -69,6 +69,10 @@ pub struct SharedCliArgs {
     #[arg(long, help = "Extend the list of disabled rules (additive with config)")]
     pub extend_disable: Option<String>,
 
+    /// Allow external code-block commands from all loaded configs (trusted projects only)
+    #[arg(long = "allow-code-block-tools")]
+    pub allow_external_tools: bool,
+
     /// Skip configured code-block tools while preserving all other configuration
     #[arg(long, conflicts_with_all = ["only_code_block_tools", "stdin"])]
     pub no_code_block_tools: bool,

@@ -84,6 +84,8 @@ pub(crate) struct ConfigResolver {
 /// - Cross-file analysis with workspace indexing
 #[derive(Clone)]
 pub struct RumdlLanguageServer {
+    /// Fixed at startup, independent of workspace and editor configuration.
+    pub(super) tool_roots: super::ToolRoots,
     pub(crate) client: Client,
     /// Configuration for the LSP server
     pub(crate) config: Arc<RwLock<RumdlLspConfig>>,
@@ -179,7 +181,7 @@ pub(super) const WATCHED_CONFIG_GLOBS: &[&str] = &[
 
 impl RumdlLanguageServer {
     pub fn new(client: Client, cli_config_path: Option<&str>) -> Self {
-        Self::with_config_files(client, cli_config_path, true)
+        Self::with_config_files(client, cli_config_path, true, super::ToolRoots::default())
     }
 
     /// A server that reads no config file, as `rumdl server --no-config`
@@ -187,10 +189,15 @@ impl RumdlLanguageServer {
     /// client applies, and documents are linted with the built-in defaults and
     /// the editor's settings.
     pub fn without_config_files(client: Client) -> Self {
-        Self::with_config_files(client, None, false)
+        Self::with_config_files(client, None, false, super::ToolRoots::default())
     }
 
-    fn with_config_files(client: Client, cli_config_path: Option<&str>, read_config_files: bool) -> Self {
+    pub(super) fn with_config_files(
+        client: Client,
+        cli_config_path: Option<&str>,
+        read_config_files: bool,
+        tool_roots: super::ToolRoots,
+    ) -> Self {
         let no_config = !read_config_files;
         let initial_config = RumdlLspConfig::default();
         let cli_config_path = cli_config_path.map(str::to_string);
@@ -224,6 +231,7 @@ impl RumdlLanguageServer {
         let (relint_tx, relint_rx) = mpsc::channel::<RelintRequest>(100);
 
         let server = Self {
+            tool_roots,
             client,
             config,
             rumdl_config,

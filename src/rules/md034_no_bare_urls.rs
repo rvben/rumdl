@@ -2957,6 +2957,29 @@ Parens https://ex.com/a(b and https://en.wikipedia.org/wiki/Foo_(bar).
     }
 
     #[test]
+    fn template_arguments_and_prose_keep_their_own_url_candidates() {
+        let rule = MD034NoBareUrls::default();
+        for address in [
+            "https://example.org",
+            "www.example.org",
+            "mail@example.org",
+            "xmpp:chat@example.org",
+        ] {
+            for text in [address.to_string(), format!("{{{{ {address} }}}}")] {
+                let content = format!("Category: {{{{ page.slug }}}}\n\n{text}\n");
+                let ctx = LintContext::new(&content, MarkdownFlavor::Standard, None);
+                assert!(!ctx.jinja_ranges().is_empty());
+                let warnings = rule.check(&ctx).unwrap();
+                assert_eq!(warnings.len(), 1, "{content}");
+                assert_eq!(warnings[0].line, 3);
+                assert!(warnings[0].message.contains(address), "{content}");
+            }
+        }
+        let ctx = LintContext::new("Category: {{ page.slug }}\n", MarkdownFlavor::Standard, None);
+        assert!(rule.check(&ctx).unwrap().is_empty());
+    }
+
+    #[test]
     fn test_url_not_touching_a_template_is_unchanged() {
         let content = "# Doc\n\nSee https://example.org/plain and {{< meta x >}} next.\n";
         let findings = template_findings(content, MarkdownFlavor::Quarto);

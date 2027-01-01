@@ -228,6 +228,61 @@ fn a_usable_config_reports_nothing() {
     assert_eq!(stderr(&output), "");
 }
 
+#[test]
+fn a_number_outside_the_range_of_an_md073_option_is_reported() {
+    for (option, expected) in [
+        (
+            "required-over-lines = -1",
+            "Invalid required-over-lines for MD073: -1 (expected 0 or more)",
+        ),
+        ("indent = -1", "Invalid indent for MD073: -1 (expected 1 to 8)"),
+        ("indent = 0", "Invalid indent for MD073: 0 (expected 1 to 8)"),
+        ("indent = 9", "Invalid indent for MD073: 9 (expected 1 to 8)"),
+        ("min-level = 0", "Invalid min-level for MD073: 0 (expected 1 to 6)"),
+        ("max-level = 9", "Invalid max-level for MD073: 9 (expected 1 to 6)"),
+    ] {
+        for (name, section) in [(".rumdl.toml", "MD073"), ("pyproject.toml", "tool.rumdl.MD073")] {
+            let config = format!("[{section}]\nenabled = true\n{option}\n");
+            let (output, _) = run("check", &[], name, &config, "# Title\n");
+            assert_eq!(stderr(&output).trim(), format!("[config warning] {expected}"), "{name}");
+        }
+    }
+}
+
+#[test]
+fn numbers_at_the_ends_of_the_md073_ranges_report_nothing() {
+    for config in [
+        "[MD073]\nrequired-over-lines = 0\nindent = 1\nmin-level = 1\nmax-level = 6\n",
+        "[MD073]\nrequired-over-lines = 100\nindent = 8\nmin-level = 6\nmax-level = 6\n",
+    ] {
+        let (output, _) = run("check", &["--deny-config-warnings"], ".rumdl.toml", config, "# Title\n");
+        assert!(output.status.success(), "{}", stderr(&output));
+        assert_eq!(stderr(&output), "");
+    }
+}
+
+/// The project only points at the file that `extends` names, so its text is not shown.
+#[test]
+fn an_unusable_number_from_an_extends_file_is_withheld() {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join(".rumdl.toml"), "extends = \"base.toml\"\n").unwrap();
+    fs::write(dir.path().join("base.toml"), "[MD073]\nrequired-over-lines = -1\n").unwrap();
+    fs::write(dir.path().join("doc.md"), "# Title\n").unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_rumdl"))
+        .current_dir(dir.path())
+        .env_remove("RUST_LOG")
+        .args(["check", "--no-cache", "doc.md"])
+        .output()
+        .unwrap();
+    let stderr = stderr(&output);
+    assert_eq!(stderr.matches("[config warning]").count(), 1, "{stderr}");
+    assert!(
+        stderr.contains("MD073") && stderr.contains("required-over-lines"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("-1"), "{stderr}");
+}
+
 /// `fmt` writes the MD035 style into the document, so text that is no divider must
 /// never get that far.
 #[test]
@@ -1247,11 +1302,16 @@ impl Server {
     /// folders, and sends it `initialize` and `initialized`. `RUST_LOG` is removed,
     /// so only what every client receives counts.
     fn start_for(roots: &[&std::path::Path], options: serde_json::Value) -> Self {
+        Self::start_with_args(roots, options, &[])
+    }
+
+    fn start_with_args(roots: &[&std::path::Path], options: serde_json::Value, args: &[&str]) -> Self {
         use std::io::{BufRead, BufReader, Read};
         use std::process::Stdio;
 
         let mut child = Command::new(env!("CARGO_BIN_EXE_rumdl"))
             .arg("server")
+            .args(args)
             .current_dir(roots[0])
             .env_remove("RUST_LOG")
             .stdin(Stdio::piped())
@@ -1310,10 +1370,17 @@ impl Server {
 
     /// Opens `path` as a document and waits for its diagnostics.
     fn open(&mut self, path: &std::path::Path) {
-        let uri = url::Url::from_file_path(path).unwrap();
+        self.open_text(path, "# Title\n");
+    }
+
+    fn open_text(&mut self, path: &std::path::Path, text: &str) {
+        self.open_uri(url::Url::from_file_path(path).unwrap(), text);
+    }
+
+    fn open_uri(&mut self, uri: url::Url, text: &str) {
         self.send(
             &serde_json::json!({"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {
-                "textDocument": {"uri": uri, "languageId": "markdown", "version": 1, "text": "# Title\n"},
+                "textDocument": {"uri": uri, "languageId": "markdown", "version": 1, "text": text},
             }}),
         );
         self.receive_until(|message, _| {
@@ -1363,6 +1430,193 @@ impl Drop for Server {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+    }
+}
+
+const TOOL_DOCUMENT: &str = "# Title\n\n```python\nbad\n```\n";
+
+/// Each project records launches beside its own executable, independent of the server cwd.
+fn tool_project(root: &std::path::Path, settings: &str, command: &str) -> std::path::PathBuf {
+    fs::create_dir_all(root).unwrap();
+    fs::write(root.join("doc.md"), TOOL_DOCUMENT).unwrap();
+    fs::write(root.join("pyproject.toml"), "").unwrap();
+    fs::write(
+        root.join(".rumdl.toml"),
+        format!(
+            r#"
+[code-block-tools]
+enabled = true
+{settings}
+binary-preferences = {{ rumdl-policy-test = "only-project" }}
+[code-block-tools.tools.test]
+command = {command}
+[code-block-tools.languages.python]
+lint = ["test"]
+"#
+        ),
+    )
+    .unwrap();
+    let tool = crate::native_tool::install(root, "finding");
+    fs::write(tool.with_extension("record"), "").unwrap();
+    tool.with_extension("calls")
+}
+
+#[test]
+fn the_server_requires_startup_permission_for_external_tools() {
+    let dir = tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let doc = root.join("doc.md");
+    let calls = tool_project(&root, "allow-code-block-tools = true", r#"["rumdl-policy-test"]"#);
+    let mut server = Server::start(&root, serde_json::json!({"allowCodeBlockTools": true}));
+    server.open_text(&doc, TOOL_DOCUMENT);
+    assert!(!calls.exists(), "opening a document ran an external tool");
+    assert!(
+        server
+            .warnings(1)
+            .iter()
+            .any(|w| w.contains("--allow-code-block-tools"))
+    );
+    drop(server);
+
+    let args = ["--allow-code-block-tools", root.to_str().unwrap()];
+    let mut trusted = Server::start_with_args(&[&root], serde_json::Value::Null, &args);
+    trusted.open_text(&root.join("missing.md"), TOOL_DOCUMENT);
+    trusted.open_uri(url::Url::parse("untitled:Untitled-1").unwrap(), TOOL_DOCUMENT);
+    assert!(!calls.exists(), "a buffer without a file ran the tool");
+    trusted.open_text(&doc, TOOL_DOCUMENT);
+    assert!(calls.exists(), "authorized tool did not run");
+}
+
+#[test]
+fn the_server_limits_tools_to_explicit_folders_and_their_startup_settings() {
+    let dir = tempdir().unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    let first = base.join("project");
+    let second = base.join("project-other");
+    let nested = first.join("nested");
+    let first_calls = tool_project(&first, "", r#"["rumdl-policy-test"]"#);
+    let second_calls = tool_project(&second, "", r#"["rumdl-policy-test"]"#);
+    let nested_calls = tool_project(&nested, "", r#"["rumdl-policy-test", "finding"]"#);
+    let roots = [first.as_path(), second.as_path()];
+    let args = [
+        "--allow-code-block-tools",
+        first.to_str().unwrap(),
+        "--allow-code-block-tools",
+        second.to_str().unwrap(),
+        "--allow-code-block-tools",
+        nested.to_str().unwrap(),
+    ];
+    let mut server = Server::start_with_args(&roots, serde_json::Value::Null, &args[..2]);
+    server.open_text(&second.join("doc.md"), TOOL_DOCUMENT);
+    server.open_text(&nested.join("doc.md"), TOOL_DOCUMENT);
+    assert!(!second_calls.exists(), "an unapproved sibling ran the tool");
+    assert!(!nested_calls.exists(), "a different nested command ran the tool");
+    assert!(!first_calls.exists(), "a denied document ran the first folder's tool");
+    server.open_text(&first.join("doc.md"), TOOL_DOCUMENT);
+    assert!(first_calls.exists(), "first approved folder was skipped");
+    drop(server);
+
+    // Both other folders must run with their own explicit approvals.
+    let mut server = Server::start_with_args(&roots, serde_json::Value::Null, &args);
+    server.open_text(&second.join("doc.md"), TOOL_DOCUMENT);
+    server.open_text(&nested.join("doc.md"), TOOL_DOCUMENT);
+    assert!(second_calls.exists(), "second approved folder was skipped");
+    assert!(nested_calls.exists(), "nested folder's own approval was skipped");
+}
+
+#[test]
+fn the_server_accepts_inherited_settings_only_when_they_match() {
+    let dir = tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let calls = tool_project(&root, "", r#"["rumdl-policy-test"]"#);
+    // Both child configs use the executable installed at the repository root.
+    fs::create_dir(root.join(".git")).unwrap();
+    let inherited = root.join("inherited");
+    let changed = root.join("changed");
+    for folder in [&inherited, &changed] {
+        fs::create_dir(folder).unwrap();
+        fs::write(folder.join("doc.md"), TOOL_DOCUMENT).unwrap();
+    }
+    fs::write(inherited.join(".rumdl.toml"), r#"extends = "../.rumdl.toml""#).unwrap();
+    let original = fs::read_to_string(root.join(".rumdl.toml")).unwrap();
+    fs::write(
+        root.join("other.toml"),
+        original.replace("enabled = true", "enabled = true\ntimeout = 5000"),
+    )
+    .unwrap();
+    fs::write(changed.join(".rumdl.toml"), r#"extends = "../other.toml""#).unwrap();
+    let args = ["--allow-code-block-tools", root.to_str().unwrap()];
+    let mut server = Server::start_with_args(&[&root], serde_json::Value::Null, &args);
+    server.open_text(&changed.join("doc.md"), TOOL_DOCUMENT);
+    assert!(!calls.exists(), "inherited timeout change must require approval");
+    server.open_text(&inherited.join("doc.md"), TOOL_DOCUMENT);
+    assert!(calls.exists(), "inheriting approved settings must preserve approval");
+}
+
+#[test]
+fn the_server_uses_the_approved_folder_for_commands_and_probes() {
+    let dir = tempdir().unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    let root = base.join("approved");
+    let fixture = crate::native_tool::install(&root, "quiet");
+    let tool = root.join(format!("ruff{}", std::env::consts::EXE_SUFFIX));
+    crate::native_tool::copy_executable(&fixture, &tool);
+    fs::write(tool.with_extension("record-cwd"), "").unwrap();
+    fs::write(tool.with_extension("version"), "ruff 0.11.2\n").unwrap();
+    fs::write(tool.with_extension("mode"), "finding").unwrap();
+    fs::write(
+        root.join("uv.lock"),
+        "version = 1\n[[package]]\nname = \"ruff\"\nversion = \"0.11.2\"\n",
+    )
+    .unwrap();
+    fs::write(root.join("doc.md"), TOOL_DOCUMENT).unwrap();
+    fs::write(
+        root.join(".rumdl.toml"),
+        r#"
+[code-block-tools]
+enabled = true
+tool-version-definition = "uv.lock"
+on-tool-version-mismatch = "fail-fast"
+[code-block-tools.tools.test]
+command = ["./ruff"]
+[code-block-tools.languages.python]
+lint = ["test"]
+"#,
+    )
+    .unwrap();
+    let args = ["--allow-code-block-tools", root.to_str().unwrap()];
+    let mut server = Server::start_with_args(&[&base, &root], serde_json::Value::Null, &args);
+    server.open_text(&root.join("doc.md"), TOOL_DOCUMENT);
+    for marker in ["probe-cwd", "tool-cwd"] {
+        let cwd = fs::read_to_string(tool.with_extension(marker)).unwrap_or_else(|e| panic!("{marker}: {e}"));
+        assert_eq!(std::path::Path::new(&cwd).canonicalize().unwrap(), root);
+    }
+}
+
+#[test]
+fn the_server_rejects_missing_or_invalid_tool_folders() {
+    let dir = tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let file = root.join("doc.md");
+    fs::write(&file, TOOL_DOCUMENT).unwrap();
+    for folder in [
+        None,
+        Some(std::path::PathBuf::from(".")),
+        Some(root.join("missing")),
+        Some(file),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_rumdl"))
+            .current_dir(&root)
+            .args(["server", "--allow-code-block-tools"])
+            .args(&folder)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2), "{folder:?}: {output:?}");
+        assert!(
+            stderr(&output).contains("--allow-code-block-tools"),
+            "{folder:?}: {output:?}"
+        );
     }
 }
 
@@ -1975,4 +2229,68 @@ fn watch_mode_reports_an_unusable_value_after_clearing_the_screen() {
     assert!(screen_with("Watching for file changes", None).contains("'first'"));
     let screen = screen_with("'second'", Some("flavor = \"second\"\n"));
     assert!(!screen.contains("'first'"), "{screen}");
+}
+
+#[test]
+fn watch_approves_only_the_initial_documents_and_tool_settings() {
+    use std::io::BufRead;
+    use std::time::{Duration, Instant};
+
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let calls = tool_project(root, "", r#"["rumdl-policy-test"]"#);
+    let config = root.join(".rumdl.toml");
+    let original = fs::read_to_string(&config).unwrap();
+    let edited = original.replace(r#"["rumdl-policy-test"]"#, r#"["rumdl-policy-test", "count-finding"]"#);
+    assert_ne!(original, edited);
+    fs::write(root.join("common.toml"), &original).unwrap();
+    let log = root.join("run.log");
+    let mut child = KillOnDrop(
+        Command::new(env!("CARGO_BIN_EXE_rumdl"))
+            .current_dir(root)
+            .env_remove("RUST_LOG")
+            .args(["check", "--watch", "--allow-code-block-tools", "--no-cache", "."])
+            .stdout(std::process::Stdio::piped())
+            .stderr(fs::File::create(&log).unwrap())
+            .spawn()
+            .unwrap(),
+    );
+    let stdout = child.0.stdout.take().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in std::io::BufReader::new(stdout).lines().map_while(Result::ok) {
+            if line.contains("Watching for file changes") && tx.send(()).is_err() {
+                break;
+            }
+        }
+    });
+    let count = || fs::read_to_string(&calls).unwrap().lines().count();
+    let wait = |expected: &dyn Fn(&str) -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .expect("watch run did not complete");
+            let errors = fs::read_to_string(&log).unwrap();
+            if expected(&errors) {
+                break;
+            }
+        }
+    };
+    wait(&|_| calls.exists());
+    let notice = "restart with --allow-code-block-tools";
+    let initial = count();
+    fs::write(&config, r#"extends = "common.toml""#).unwrap();
+    wait(&|errors| errors.contains(notice) || count() > initial);
+    assert!(count() > initial, "inherited settings must keep the original approval");
+    let before = count();
+    fs::write(&config, edited).unwrap();
+    wait(&|errors| errors.contains(notice));
+    assert_eq!(count(), before);
+    fs::write(&config, original).unwrap();
+    wait(&|_| count() > before);
+    let after = count();
+    let warnings = fs::read_to_string(&log).unwrap().matches(notice).count();
+    fs::write(root.join("new.md"), TOOL_DOCUMENT).unwrap();
+    wait(&|errors| errors.matches(notice).count() > warnings);
+    assert_eq!(count(), after);
 }

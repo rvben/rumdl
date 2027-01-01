@@ -190,6 +190,7 @@ fn formatter_failure_discards_other_files_planned_changes() {
             dir.path(),
             &[
                 "fmt",
+                "--allow-code-block-tools",
                 "--preflight",
                 "--no-cache",
                 "--output-format",
@@ -209,7 +210,10 @@ fn external_tools_run_once_during_planning_and_are_not_rerun_to_apply() {
     let dir = tempfile::tempdir().unwrap();
     tool_config(dir.path(), "count-echo");
     fs::write(dir.path().join("a.md"), "#  Title\n\n```python\nx\n```\n").unwrap();
-    let output = run(dir.path(), &["fmt", "--preflight", "--no-cache", "a.md"]);
+    let output = run(
+        dir.path(),
+        &["fmt", "--allow-code-block-tools", "--preflight", "--no-cache", "a.md"],
+    );
     assert!(output.status.success(), "{output:?}");
     assert_eq!(fs::read_to_string(dir.path().join("calls")).unwrap(), "ran\n");
     assert!(
@@ -230,6 +234,7 @@ fn edits_during_planning_are_preserved_and_stop_rumdl_writes() {
         dir.path(),
         &[
             "fmt",
+            "--allow-code-block-tools",
             "--preflight",
             "--no-cache",
             "--output-format",
@@ -289,10 +294,19 @@ fn denied_coverage_warning_discards_changes_while_warn_policy_allows_them() {
     .unwrap();
     let original = "#  Title\n\n```pyhton\nx\n```\n";
     fs::write(dir.path().join("a.md"), original).unwrap();
-    let output = run(dir.path(), &["fmt", "--preflight", "--deny-config-warnings", "a.md"]);
+    let output = run(
+        dir.path(),
+        &[
+            "fmt",
+            "--allow-code-block-tools",
+            "--preflight",
+            "--deny-config-warnings",
+            "a.md",
+        ],
+    );
     assert_eq!(output.status.code(), Some(2), "{output:?}");
     assert_unchanged(dir.path(), original.as_bytes());
-    let output = run(dir.path(), &["fmt", "--preflight", "a.md"]);
+    let output = run(dir.path(), &["fmt", "--allow-code-block-tools", "--preflight", "a.md"]);
     assert!(output.status.success(), "{output:?}");
     assert!(
         fs::read_to_string(dir.path().join("a.md"))
@@ -465,6 +479,7 @@ fn denied_static_tool_configuration_discards_preflight_changes() {
         dir.path(),
         &[
             "fmt",
+            "--allow-code-block-tools",
             "--preflight",
             "--deny-config-warnings",
             "--enable",
@@ -560,6 +575,7 @@ fn cross_file_positions_include_external_formatter_edits() {
             dir.path(),
             &[
                 "check",
+                "--allow-code-block-tools",
                 "--fix",
                 "--no-cache",
                 "--enable",

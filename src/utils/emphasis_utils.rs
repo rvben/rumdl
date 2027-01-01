@@ -1,3 +1,5 @@
+use crate::utils::parser_options::rumdl_parser_options_for;
+use pulldown_cmark::{Event, Parser, Tag, TagEnd};
 use regex::Regex;
 use std::sync::LazyLock;
 
@@ -11,6 +13,9 @@ static INLINE_MATH: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\$\$[^$]*\$\
 // Documentation style patterns
 static DOC_METADATA_PATTERN: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^\s*\*?\s*\*\*(?:[^*\s][^*]*[^*\s]|[^*\s])\*\*\s*:").unwrap());
+
+// Block quote markers at the start of a line
+static QUOTE_MARKERS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?m)^[ \t]*(?:>[ \t]*)+").unwrap());
 
 // Bold text pattern (for preserving bold text in documentation) - only match valid bold without spaces
 static BOLD_TEXT_PATTERN: LazyLock<Regex> =
@@ -240,6 +245,51 @@ fn find_single_emphasis_spans_with<T>(
     }
 
     spans
+}
+
+/// Whether an emphasis span formats the same text when `marker` replaces its delimiters.
+///
+/// A literal `*` inside `_..._` cannot end the emphasis. Once the span itself
+/// uses `*`, the same character can become a delimiter: `_required (*)_` turns
+/// into `*required (*)*`, where the emphasis ends before the parenthesis closes.
+/// The same applies to `_` inside `*...*`.
+///
+/// `restyled` is `original` with other delimiters of the same length, so the
+/// two can be compared byte by byte.
+pub(crate) fn restyling_keeps_emphasis(original: &str, restyled: &str, marker: char) -> bool {
+    /// The formatting of each byte: 0 for markup, otherwise 1 for text, plus 2
+    /// in emphasis, plus 4 in strong emphasis.
+    fn formatting(text: &str) -> Vec<u8> {
+        let mut bytes = vec![0; text.len()];
+        let (mut emphasis, mut strong) = (0_usize, 0_usize);
+        for (event, range) in Parser::new_ext(text, rumdl_parser_options_for(text)).into_offset_iter() {
+            match event {
+                Event::Start(Tag::Emphasis) => emphasis += 1,
+                Event::End(TagEnd::Emphasis) => emphasis -= 1,
+                Event::Start(Tag::Strong) => strong += 1,
+                Event::End(TagEnd::Strong) => strong -= 1,
+                Event::Text(_) | Event::Code(_) => {
+                    bytes[range].fill(1 + 2 * u8::from(emphasis > 0) + 4 * u8::from(strong > 0));
+                }
+                _ => {}
+            }
+        }
+        bytes
+    }
+
+    // A backslash as well: the marker that ends the span may be an escaped one.
+    if !original.contains([marker, '\\']) {
+        return true;
+    }
+    // A line inside a span can only start with `>` as a block quote marker.
+    // Without it, the span also continues when it is parsed on its own.
+    let unquote = |text: &str| {
+        QUOTE_MARKERS
+            .replace_all(text, |found: &regex::Captures| found[0].replace('>', " "))
+            .into_owned()
+    };
+    let before = formatting(&unquote(original));
+    before.first() == Some(&0) && before == formatting(&unquote(restyled))
 }
 
 /// Optimized emphasis span finding with reduced complexity (includes both single and strong)
