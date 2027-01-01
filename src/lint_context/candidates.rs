@@ -19,6 +19,7 @@ pub(super) const DOLLAR: u8 = 4;
 pub(super) const EQUALS: u8 = 8;
 
 pub(super) const HASH: u8 = 16;
+pub(super) const TRAILING_SPACE: u8 = 32;
 
 #[derive(Default)]
 pub(super) struct LineCandidates {
@@ -77,10 +78,11 @@ mod tests {
 
     proptest! {
         #[test]
-        fn lossless_candidates_match_independent_source_scan(source in proptest::prop_oneof!["(?s).{0,128}", "[\\r\\n*#_:@$=w.]{0,512}"]) {
+        fn lossless_candidates_match_independent_source_scan(source in proptest::prop_oneof!["(?s).{0,128}", "[ \\r\\n*#_:@$=w.]{0,512}"]) {
             let layout = crate::lint_context::line_computation::source_layout(&source);
             prop_assert_eq!(layout.candidates.has_signal(DOLLAR), source.contains('$'));
             prop_assert_eq!(layout.candidates.has_signal(EQUALS), source.contains('='));
+            prop_assert_eq!(layout.candidates.has_signal(TRAILING_SPACE), source.lines().any(|line| line.ends_with(' ')));
             for kind in [LineCandidateKind::Emphasis, LineCandidateKind::Url,
                  LineCandidateKind::Hash] {
                 let expected: Vec<_> = source.lines().enumerate()

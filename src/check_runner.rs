@@ -851,11 +851,9 @@ pub fn perform_check_run(ctx: &CheckRunContext<'_>) -> CheckRunOutcome {
                         batch_all_files.push(display_path.clone());
                     }
                     if !warnings.is_empty() {
-                        batch_file_warnings.push((display_path, warnings.clone()));
+                        batch_file_warnings.push((display_path, warnings));
                     }
-                }
-
-                if args.statistics {
+                } else if args.statistics {
                     all_warnings_for_stats.extend(warnings);
                 }
 
@@ -981,11 +979,9 @@ pub fn perform_check_run(ctx: &CheckRunContext<'_>) -> CheckRunOutcome {
                         batch_all_files.push(display_path.clone());
                     }
                     if !warnings.is_empty() {
-                        batch_file_warnings.push((display_path, warnings.clone()));
+                        batch_file_warnings.push((display_path, warnings));
                     }
-                }
-
-                if args.statistics {
+                } else if args.statistics {
                     all_warnings_for_stats.extend(warnings);
                 }
             }
@@ -1267,10 +1263,10 @@ pub fn perform_check_run(ctx: &CheckRunContext<'_>) -> CheckRunOutcome {
                     if needs_collection {
                         // Collect cross-file warnings for batch output
                         if let Some(&position) = batch_positions.get(&display_path) {
-                            batch_file_warnings[position].1.extend(cross_file_warnings.clone());
+                            batch_file_warnings[position].1.extend(cross_file_warnings);
                         } else {
                             batch_positions.insert(display_path.clone(), batch_file_warnings.len());
-                            batch_file_warnings.push((display_path, cross_file_warnings.clone()));
+                            batch_file_warnings.push((display_path, cross_file_warnings));
                         }
                     } else {
                         // Stream cross-file warnings immediately
@@ -1290,10 +1286,9 @@ pub fn perform_check_run(ctx: &CheckRunContext<'_>) -> CheckRunOutcome {
                                 });
                             }
                         }
-                    }
-
-                    if args.statistics {
-                        all_warnings_for_stats.extend(cross_file_warnings);
+                        if args.statistics {
+                            all_warnings_for_stats.extend(cross_file_warnings);
+                        }
                     }
                 }
             }
@@ -1327,18 +1322,20 @@ pub fn perform_check_run(ctx: &CheckRunContext<'_>) -> CheckRunOutcome {
     }
 
     // Emit batch output for collection formats
-    if let Some(output) = output_format.format_batch_with_invocation(
-        &batch_file_warnings,
-        &batch_all_files,
-        start_time.elapsed().as_millis() as u64,
-        invocation_error,
-    ) {
+    if !args.silent
+        && let Some(output) = output_format.format_batch_with_invocation(
+            &batch_file_warnings,
+            &batch_all_files,
+            start_time.elapsed().as_millis() as u64,
+            invocation_error,
+        )
+    {
         output_writer.writeln(&output).unwrap_or_else(|e| {
             eprintln!("Error writing output: {e}");
         });
     }
 
-    if args.preflight && !output_format.is_batch() {
+    if args.preflight && !args.silent && !output_format.is_batch() {
         let formatter = output_format.create_formatter();
         for (path, warnings) in &batch_file_warnings {
             let output = formatter.format_warnings(warnings, path);

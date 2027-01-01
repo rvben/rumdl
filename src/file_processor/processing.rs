@@ -369,7 +369,11 @@ fn process_file_with_formatter_inner(
     check_only: bool,
     reflow_hint: Option<&super::ReflowHint>,
 ) -> FileProcessResult {
-    let formatter = std::cell::LazyCell::new(|| output_format.create_formatter());
+    let formatter = std::cell::LazyCell::new(|| {
+        #[cfg(test)]
+        format_check_probe_tests::FILE_FORMATTERS.set(format_check_probe_tests::FILE_FORMATTERS.get() + 1);
+        output_format.create_formatter()
+    });
 
     // The same display path the batch formats show for this file: relative
     // unless --show-full-path is set, normalized either way.
@@ -641,7 +645,9 @@ fn process_file_with_formatter_inner(
     } else {
         fix_mode == crate::FixMode::Check
     };
-    if !silent && lists_every_finding {
+    // Batch reports and preflight render the collected warnings in the runner.
+    // Keep the user's silent flag separate so tool errors stay visible.
+    if !silent && lists_every_finding && !output_format.is_batch() && write_plan.is_none() {
         let mut display_warnings = all_warnings.clone();
         strip_unavailable_fixes(&mut display_warnings);
         let formatted = formatter.format_warnings_with_content(&display_warnings, &display_path, &content);
@@ -2570,6 +2576,56 @@ fn process_rust_file_doc_comments(
 #[cfg(test)]
 mod format_check_probe_tests {
     use super::*;
+
+    thread_local! {
+        pub(super) static FILE_FORMATTERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[test]
+    fn only_streaming_formats_render_findings_in_the_worker() {
+        use rumdl_lib::output::{OutputFormat, OutputWriter};
+
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("test.md");
+        std::fs::write(&path, "# Title\n\nProse. \n").unwrap();
+        let config = rumdl_config::Config::default();
+        let rules = default_rules(&config);
+        for (format, expected) in [
+            (OutputFormat::JsonLines, 1),
+            (OutputFormat::Json, 0),
+            (OutputFormat::Sarif, 0),
+            (OutputFormat::GitLab, 0),
+            (OutputFormat::Junit, 0),
+        ] {
+            FILE_FORMATTERS.set(0);
+            let result = process_file_with_formatter(
+                &path.to_string_lossy(),
+                &rules,
+                crate::FixMode::Check,
+                false,
+                false,
+                false,
+                false,
+                &format,
+                &OutputWriter::new(false, true),
+                &config,
+                None,
+                None,
+                None,
+                false,
+                None,
+                None,
+                false,
+                false,
+                None,
+            );
+            assert!(!result.errored);
+            assert_eq!(result.warnings.len(), 1);
+            assert_eq!(result.warnings[0].rule_name.as_deref(), Some("MD009"));
+            assert!(result.warnings[0].fix.is_some());
+            assert_eq!(FILE_FORMATTERS.get(), expected, "{format:?}");
+        }
+    }
 
     fn default_rules(config: &rumdl_config::Config) -> RuleSets {
         let opt_in = rumdl_lib::rules::opt_in_rules();

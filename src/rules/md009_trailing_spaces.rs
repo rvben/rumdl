@@ -64,6 +64,8 @@ impl HardBreaks {
     }
 
     fn parse(ctx: &crate::lint_context::LintContext, tab_code: &SkipRegions) -> Self {
+        #[cfg(test)]
+        tests::BREAK_PARSES.set(tests::BREAK_PARSES.get() + 1);
         let body = MarkdownBody::new(ctx.parser_input(), &ctx.line_offsets, ctx.front_matter_end_line());
         let content = body.text();
         let mut literal_regions = Vec::new();
@@ -546,8 +548,7 @@ impl Rule for MD009TrailingSpaces {
         // Preserve mode rarely needs a second reading. Defer it until
         // there is trailing whitespace and markup that could enclose it.
         let literals = std::cell::LazyCell::new(|| {
-            content
-                .contains(['<', '[', '$'])
+            ctx.trailing_space_may_be_literal
                 .then(|| HardBreaks::parse(ctx, &tab_code))
         });
 
@@ -663,12 +664,12 @@ impl Rule for MD009TrailingSpaces {
             // Whitespace in raw markup, math, and titles can be content.
             // A parsed hard or soft break in a label is separate from its title.
             if !use_backslash
-                && parsed.as_ref().or_else(|| literals.as_ref()).is_some_and(|breaks| {
-                    (breaks.literal_regions.contains(whitespace_start)
-                        && !breaks.soft_starts.contains(&whitespace_end)
-                        && !breaks.hard_starts.contains(&whitespace_start))
-                        || ctx.is_in_link_title(whitespace_start)
-                })
+                && (ctx.is_in_link_title(whitespace_start)
+                    || parsed.as_ref().or_else(|| literals.as_ref()).is_some_and(|breaks| {
+                        breaks.literal_regions.contains(whitespace_start)
+                            && !breaks.soft_starts.contains(&whitespace_end)
+                            && !breaks.hard_starts.contains(&whitespace_start)
+                    }))
             {
                 continue;
             }
@@ -813,9 +814,9 @@ impl Rule for MD009TrailingSpaces {
     }
 
     fn should_skip(&self, ctx: &crate::lint_context::LintContext) -> bool {
-        // Skip if content is empty.
-        // The per-line is_ascii fast path in check()/fix() handles performance.
+        // Other modes can report backslash breaks even without trailing spaces.
         ctx.content.is_empty()
+            || (self.config.hard_break_style == HardBreakStyle::Preserve && !ctx.has_trailing_space())
     }
 
     fn category(&self) -> RuleCategory {
@@ -830,6 +831,49 @@ mod tests {
     use super::*;
     use crate::lint_context::LintContext;
     use crate::rule::Rule;
+
+    thread_local! {
+        pub(super) static BREAK_PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[test]
+    fn only_preserve_skips_documents_without_space_endings() {
+        let rule = MD009TrailingSpaces::default();
+        for source in ["text ", "text \nnext", "text \r\nnext", "text\t \r\n"] {
+            let ctx = LintContext::new(source, MarkdownFlavor::Standard, None);
+            assert!(!rule.should_skip(&ctx), "{source:?}");
+        }
+        let ctx = LintContext::new("text\\\nnext\t\n", MarkdownFlavor::Standard, None);
+        assert!(rule.should_skip(&ctx));
+        for hard_break_style in [HardBreakStyle::Backslash, HardBreakStyle::Consistent] {
+            let configured = MD009TrailingSpaces::from_config_struct(MD009Config {
+                hard_break_style,
+                ..Default::default()
+            });
+            assert!(!configured.should_skip(&ctx));
+        }
+    }
+
+    #[test]
+    fn preserve_reuses_single_line_links_and_checks_multiline_literals() {
+        let rule = MD009TrailingSpaces::default();
+        for (source, parses) in [
+            ("[text](url) and ![alt](image.png) \n", 0),
+            ("> [text](url) \n", 0),
+            ("[text](url \"a \nb\")\n\nProse. \n", 1),
+            ("![alt](url \"a \nb\")\n\nProse. \n", 1),
+            ("<span title=\"a \nb\">ok</span>\n\nProse. \n", 1),
+            ("[id]: /url \"a \nb\"\n\nProse. \n", 1),
+            ("[text](url) and $x$ \n", 1),
+        ] {
+            let ctx = LintContext::new(source, MarkdownFlavor::Standard, None);
+            BREAK_PARSES.set(0);
+            let warnings = rule.check(&ctx).unwrap();
+            assert_eq!(warnings.len(), 1, "{source:?}");
+            assert_eq!(warnings[0].line, source.lines().count(), "{source:?}");
+            assert_eq!(BREAK_PARSES.get(), parses, "{source:?}");
+        }
+    }
 
     #[test]
     fn test_mdx_module_trailing_spaces_preserve_template_string_values() {

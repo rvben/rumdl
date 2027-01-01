@@ -608,6 +608,15 @@ fn extension_trigger(bytes: &[u8]) -> bool {
 }
 
 impl<'a> PendingLinks<'a> {
+    /// Check the parser's original spans before dialect filtering can discard
+    /// a link or image. The native parser only accepts single-line links.
+    pub(super) fn has_multiline_link(&self) -> bool {
+        self.events.iter().any(|(event, span)| {
+            matches!(event, Event::Start(Tag::Link { .. } | Tag::Image { .. }))
+                && self.content.as_bytes()[span.clone()].contains(&b'\n')
+        })
+    }
+
     /// MDX already supplies all resolved link facts. Retain the primary parser's
     /// unresolved references without materializing links and images we discard.
     pub(super) fn finish_mdx(self, mdx: &super::mdx::MdxContext, lines: &[LineInfo]) -> ParsedLinks<'a> {

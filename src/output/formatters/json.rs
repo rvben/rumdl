@@ -125,15 +125,20 @@ pub fn remap_fix_ranges_to_original(
 /// In fix mode, only remaining (unfixed) warnings are passed in,
 /// matching ESLint/Ruff convention of reporting only what's left.
 pub fn format_all_warnings_as_json(all_warnings: &[(String, Vec<LintWarning>)]) -> String {
-    let mut json_warnings = Vec::new();
+    // The batch already owns every warning. Build only one JSON view at a time.
+    struct Batch<'a>(&'a [(String, Vec<LintWarning>)]);
 
-    for (file_path, warnings) in all_warnings {
-        for warning in warnings {
-            json_warnings.push(warning_to_json(warning, file_path));
+    impl Serialize for Batch<'_> {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            serializer.collect_seq(
+                self.0
+                    .iter()
+                    .flat_map(|(path, warnings)| warnings.iter().map(move |warning| warning_to_json(warning, path))),
+            )
         }
     }
 
-    serde_json::to_string_pretty(&json_warnings).unwrap_or_default()
+    serde_json::to_string_pretty(&Batch(all_warnings)).unwrap_or_default()
 }
 
 #[cfg(test)]

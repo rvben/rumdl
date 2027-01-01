@@ -677,6 +677,9 @@ pub(super) fn source_layout(content: &str) -> SourceLayout<'_> {
                 } else {
                     index
                 };
+                if end > start && bytes[end - 1] == b' ' {
+                    signals |= super::candidates::TRAILING_SPACE;
+                }
                 layout.candidates.record(layout.lines.len(), signals);
                 signals = 0;
                 layout.lines.push(&content[start..end]);
@@ -687,6 +690,9 @@ pub(super) fn source_layout(content: &str) -> SourceLayout<'_> {
         }
     }
     if start < content.len() {
+        if bytes.last() == Some(&b' ') {
+            signals |= super::candidates::TRAILING_SPACE;
+        }
         layout.candidates.record(layout.lines.len(), signals);
         layout.lines.push(&content[start..]);
     }

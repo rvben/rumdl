@@ -415,6 +415,8 @@ pub struct LintContext<'a> {
     math_byte_ranges_cache: OnceLock<Vec<(usize, usize)>>, // Lazy-loaded math byte ranges for is_in_math_context
 
     parser_has_math: bool,
+    /// Whether a trailing space could be enclosed by a link, title, raw markup or math.
+    pub(crate) trailing_space_may_be_literal: bool,
     /// See [`Self::parser_input`]. `None` when it is the content itself.
     highlight_mask: Option<String>,
     /// The byte range between the tags of each `highlight` shortcode whose body
@@ -1714,6 +1716,18 @@ impl<'a> LintContext<'a> {
             flavor_detection::detect_myst_role_ranges(scanned, &lines, flavor, &code_blocks)
         );
 
+        // A single-line link ends at its closing delimiter, before any
+        // trailing whitespace. Keep the independent reading for other views,
+        // definitions, and syntax whose interpretation can change with math.
+        let trailing_space_may_be_literal = line_candidates.has_signal(candidates::TRAILING_SPACE)
+            && (char_frequency.lt_count != 0
+                || line_candidates.has_signal(candidates::DOLLAR)
+                || (char_frequency.bracket_count != 0
+                    && (flavor != MarkdownFlavor::Standard
+                        || highlight_mask.is_some()
+                        || !parser_definitions.is_empty()
+                        || pending_links.has_multiline_link())));
+
         // Read links, images, and link byte ranges from the shared parse.
         // Link byte ranges are needed for heading detection; links/images are finalized later
         // after code_spans are available.
@@ -2467,6 +2481,7 @@ impl<'a> LintContext<'a> {
                 math_byte_ranges_cache: OnceLock::new(), // Lazy-loaded on first access
 
                 parser_has_math,
+                trailing_space_may_be_literal,
                 code_spans_without_math_cache,
                 list_blocks,
                 char_frequency,
@@ -4015,6 +4030,10 @@ impl<'a> LintContext<'a> {
     /// Check if a byte position is within a link reference definition title. O(log n).
     pub fn is_in_link_title(&self, byte_pos: usize) -> bool {
         Self::binary_search_ranges(&self.link_title_ranges, byte_pos)
+    }
+
+    pub(crate) fn has_trailing_space(&self) -> bool {
+        self.line_candidates.has_signal(candidates::TRAILING_SPACE)
     }
 
     /// Check if content has any instances of a specific character (fast)

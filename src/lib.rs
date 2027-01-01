@@ -127,101 +127,76 @@ fn has_potential_indented_code_indent(line: &str) -> bool {
 }
 
 impl ContentCharacteristics {
-    fn analyze(content: &str) -> Self {
-        let mut chars = Self { ..Default::default() };
+    fn analyze(ctx: &LintContext<'_>) -> Self {
+        // Use the source markers, including malformed syntax that the parser
+        // does not recognize. A single pipe or emphasis marker is sufficient.
+        let has_bracket = ctx.has_char('[');
+        let mut chars = Self {
+            has_links: has_bracket
+                || ctx
+                    .candidate_line_indices(lint_context::LineCandidateKind::Url)
+                    .iter()
+                    .any(|&i| {
+                        let line = ctx.raw_lines()[i];
+                        line.contains("http://")
+                            || line.contains("https://")
+                            || line.contains("ftp://")
+                            || line.contains("www.")
+                    }),
+            has_images: has_bracket && ctx.has_char('!') && ctx.content.contains("!["),
+            has_code: ctx.has_char('`') || ctx.content.contains("~~~"),
+            has_emphasis: ctx.has_char('*') || ctx.has_char('_'),
+            has_html: ctx.has_char('<'),
+            has_tables: ctx.has_char('|'),
+            ..Self::default()
+        };
+        let headings = ctx.likely_has_headings();
+        let bullets = ctx.likely_has_lists();
+        let quotes = ctx.likely_has_blockquotes();
 
-        // Quick single-pass analysis
-        let mut has_atx_heading = false;
-        let mut has_setext_heading = false;
-
-        for line in content.lines() {
-            let trimmed = line.trim();
-
-            // Headings: ATX (#) or Setext (underlines). A blockquoted ATX
-            // heading (`> ## Title`) still emits a fragment anchor, so rules
-            // like MD051/MD080 must run for blockquote-only documents too.
-            // An ATX heading may also follow the marker of a list item the line
-            // opens (`- ## Title`, `1. # Title`), so list marker characters are
-            // stripped as well.
-            // Stripping `>`/space/tab and marker characters is a coarse,
-            // deliberately over-inclusive prefilter check (it must never skip a
-            // rule that has work; `parse_blockquote_prefix` also accepts a tab
-            // marker).
-            if !has_atx_heading
-                && (trimmed.starts_with('#')
-                    || trimmed
-                        .trim_start_matches([
-                            '>', ' ', '\t', '-', '+', '*', '.', ')', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9',
-                        ])
-                        .starts_with('#'))
+        for &line in ctx.raw_lines() {
+            if chars.has_lists
+                && chars.has_code
+                && (!headings || chars.has_headings)
+                && (!quotes || chars.has_blockquotes)
             {
-                has_atx_heading = true;
+                break;
             }
-            // A setext underline can be a single `=` or `-`, and one inside a
-            // blockquote follows the quote's markers.
-            let underline = trimmed.trim_start_matches(['>', ' ', '\t']);
-            if !has_setext_heading && !underline.is_empty() && underline.chars().all(|c| c == '=' || c == '-') {
-                has_setext_heading = true;
-            }
-
-            // Quick character-based detection (more efficient than regex)
-            // Include patterns without spaces to enable user-intention detection (MD030)
-            if !chars.has_lists
-                && (line.contains("* ")
-                    || line.contains("- ")
-                    || line.contains("+ ")
-                    || trimmed.starts_with("* ")
-                    || trimmed.starts_with("- ")
-                    || trimmed.starts_with("+ ")
-                    || trimmed.starts_with('*')
-                    || trimmed.starts_with('-')
-                    || trimmed.starts_with('+'))
-            {
-                chars.has_lists = true;
-            }
-            // Ordered lists: a line whose text starts with a digit (a marker may
-            // be indented), or a blockquote line holding one, and either marker
-            // delimiter (`.` or `)`) after it
-            if !chars.has_lists
-                && ((trimmed.chars().next().is_some_and(|c| c.is_ascii_digit()) && trimmed.contains(['.', ')']))
-                    || (trimmed.starts_with('>')
-                        && trimmed.chars().any(|c| c.is_ascii_digit())
-                        && trimmed.contains(['.', ')'])))
-            {
-                chars.has_lists = true;
-            }
-            if !chars.has_links
-                && (line.contains('[')
-                    || line.contains("http://")
-                    || line.contains("https://")
-                    || line.contains("ftp://")
-                    || line.contains("www."))
-            {
-                chars.has_links = true;
-            }
-            if !chars.has_images && line.contains("![") {
-                chars.has_images = true;
-            }
-            if !chars.has_code
-                && (line.contains('`') || line.contains("~~~") || has_potential_indented_code_indent(line))
-            {
+            if !chars.has_code && has_potential_indented_code_indent(line) {
                 chars.has_code = true;
             }
-            if !chars.has_emphasis && (line.contains('*') || line.contains('_')) {
-                chars.has_emphasis = true;
-            }
-            if !chars.has_html && line.contains('<') {
-                chars.has_html = true;
-            }
-            if !chars.has_tables && line.contains('|') {
-                chars.has_tables = true;
-            }
-            if !chars.has_blockquotes && line.trim_start_matches([' ', '\t']).starts_with('>') {
+            if quotes && !chars.has_blockquotes && line.trim_start_matches([' ', '\t']).starts_with('>') {
                 chars.has_blockquotes = true;
             }
-        }
+            if chars.has_lists && (!headings || chars.has_headings) {
+                continue;
+            }
 
-        chars.has_headings = has_atx_heading || has_setext_heading;
+            let trimmed = line.trim();
+            if headings && !chars.has_headings {
+                // An ATX heading can follow a quote or a list marker. A
+                // setext underline inside a quote can be a single '=' or '-'.
+                let underline = trimmed.trim_start_matches(['>', ' ', '\t']);
+                chars.has_headings = trimmed
+                    .trim_start_matches([
+                        '>', ' ', '\t', '-', '+', '*', '.', ')', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9',
+                    ])
+                    .starts_with('#')
+                    || (!underline.is_empty() && underline.chars().all(|c| c == '=' || c == '-'));
+            }
+            // Keep markers without spaces for MD030. An ordered list can
+            // appear even in a document without any bullet characters.
+            if !chars.has_lists {
+                chars.has_lists = (bullets
+                    && (trimmed.starts_with(['*', '-', '+'])
+                        || line.contains("* ")
+                        || line.contains("- ")
+                        || line.contains("+ ")))
+                    || ((trimmed.as_bytes().first().is_some_and(u8::is_ascii_digit)
+                        || (trimmed.starts_with('>') && trimmed.bytes().any(|c| c.is_ascii_digit())))
+                        && trimmed.contains(['.', ')']));
+            }
+        }
         chars
     }
 
@@ -807,7 +782,7 @@ fn check_document_context(
     // Analyze content characteristics for rule filtering
     let characteristics = time_function!(
         "lint: analyze content characteristics",
-        ContentCharacteristics::analyze(content)
+        ContentCharacteristics::analyze(lint_ctx)
     );
 
     // Filter rules based on per-file-ignores and content characteristics
@@ -1132,10 +1107,31 @@ mod tests {
     use crate::rule::Rule;
     use crate::rules::{MD001HeadingIncrement, MD009TrailingSpaces};
 
+    fn characteristics(content: &str) -> ContentCharacteristics {
+        ContentCharacteristics::analyze(&LintContext::new(content, config::MarkdownFlavor::Standard, None))
+    }
+
+    #[test]
+    fn prefilter_keeps_unpaired_markers_and_candidates_after_early_exit() {
+        let chars = characteristics("# Title\n> quote\n- item\n    code\n\n| _ ![image] <\n");
+        assert!(chars.has_images && chars.has_links && chars.has_tables && chars.has_emphasis && chars.has_html);
+        for url in [
+            "www.example.org",
+            "ftp://example.org",
+            "http://example.org",
+            "https://example.org",
+        ] {
+            assert!(characteristics(url).has_links);
+        }
+        assert!(!characteristics("plain: x@y").has_links);
+        assert!(characteristics("~~~").has_code);
+        assert!(characteristics("1) first").has_lists);
+    }
+
     #[test]
     fn test_content_characteristics_analyze() {
         // Test empty content
-        let chars = ContentCharacteristics::analyze("");
+        let chars = characteristics("");
         assert!(!chars.has_headings);
         assert!(!chars.has_lists);
         assert!(!chars.has_links);
@@ -1147,92 +1143,92 @@ mod tests {
         assert!(!chars.has_images);
 
         // Test content with headings
-        let chars = ContentCharacteristics::analyze("# Heading");
+        let chars = characteristics("# Heading");
         assert!(chars.has_headings);
 
         // Test setext headings
-        let chars = ContentCharacteristics::analyze("Heading\n=======");
+        let chars = characteristics("Heading\n=======");
         assert!(chars.has_headings);
 
         // Blockquoted ATX headings emit fragment anchors, so Heading-category
         // rules (MD051/MD080) must run for blockquote-only documents.
-        let chars = ContentCharacteristics::analyze("> ## Alpha\n>\n> ## Alpha");
+        let chars = characteristics("> ## Alpha\n>\n> ## Alpha");
         assert!(chars.has_headings, "blockquoted ATX heading must set has_headings");
-        let chars = ContentCharacteristics::analyze(">> # Nested");
+        let chars = characteristics(">> # Nested");
         assert!(
             chars.has_headings,
             "nested-blockquote ATX heading must set has_headings"
         );
         // A tab after the blockquote marker is also a valid heading
         // (`parse_blockquote_prefix` accepts it).
-        let chars = ContentCharacteristics::analyze(">\t## Tabbed");
+        let chars = characteristics(">\t## Tabbed");
         assert!(
             chars.has_headings,
             "tab-separated blockquote ATX heading must set has_headings"
         );
 
         // Test lists
-        let chars = ContentCharacteristics::analyze("* Item\n- Item 2\n+ Item 3");
+        let chars = characteristics("* Item\n- Item 2\n+ Item 3");
         assert!(chars.has_lists);
 
         // Test ordered lists
-        let chars = ContentCharacteristics::analyze("1. First\n2. Second");
+        let chars = characteristics("1. First\n2. Second");
         assert!(chars.has_lists);
 
         // Test links
-        let chars = ContentCharacteristics::analyze("[link](url)");
+        let chars = characteristics("[link](url)");
         assert!(chars.has_links);
 
         // Test URLs
-        let chars = ContentCharacteristics::analyze("Visit https://example.com");
+        let chars = characteristics("Visit https://example.com");
         assert!(chars.has_links);
 
         // Test images
-        let chars = ContentCharacteristics::analyze("![alt text](image.png)");
+        let chars = characteristics("![alt text](image.png)");
         assert!(chars.has_images);
 
         // Test code
-        let chars = ContentCharacteristics::analyze("`inline code`");
+        let chars = characteristics("`inline code`");
         assert!(chars.has_code);
 
-        let chars = ContentCharacteristics::analyze("~~~\ncode block\n~~~");
+        let chars = characteristics("~~~\ncode block\n~~~");
         assert!(chars.has_code);
 
         // Test indented code blocks (4 spaces)
-        let chars = ContentCharacteristics::analyze("Text\n\n    indented code\n\nMore text");
+        let chars = characteristics("Text\n\n    indented code\n\nMore text");
         assert!(chars.has_code);
 
         // Test tab-indented code blocks
-        let chars = ContentCharacteristics::analyze("Text\n\n\ttab indented code\n\nMore text");
+        let chars = characteristics("Text\n\n\ttab indented code\n\nMore text");
         assert!(chars.has_code);
 
         // Test mixed whitespace indented code (2 spaces + tab = 4 columns)
-        let chars = ContentCharacteristics::analyze("Text\n\n  \tmixed indent code\n\nMore text");
+        let chars = characteristics("Text\n\n  \tmixed indent code\n\nMore text");
         assert!(chars.has_code);
 
         // Test 1 space + tab (also 4 columns due to tab expansion)
-        let chars = ContentCharacteristics::analyze("Text\n\n \ttab after space\n\nMore text");
+        let chars = characteristics("Text\n\n \ttab after space\n\nMore text");
         assert!(chars.has_code);
 
         // Test emphasis
-        let chars = ContentCharacteristics::analyze("*emphasis* and _more_");
+        let chars = characteristics("*emphasis* and _more_");
         assert!(chars.has_emphasis);
 
         // Test HTML
-        let chars = ContentCharacteristics::analyze("<div>HTML content</div>");
+        let chars = characteristics("<div>HTML content</div>");
         assert!(chars.has_html);
 
         // Test tables
-        let chars = ContentCharacteristics::analyze("| Header | Header |\n|--------|--------|");
+        let chars = characteristics("| Header | Header |\n|--------|--------|");
         assert!(chars.has_tables);
 
         // Test blockquotes
-        let chars = ContentCharacteristics::analyze("> Quote");
+        let chars = characteristics("> Quote");
         assert!(chars.has_blockquotes);
 
         // Test mixed content
         let content = "# Heading\n* List item\n[link](url)\n`code`\n*emphasis*\n<p>html</p>\n| table |\n> quote\n![image](img.png)";
-        let chars = ContentCharacteristics::analyze(content);
+        let chars = characteristics(content);
         assert!(chars.has_headings);
         assert!(chars.has_lists);
         assert!(chars.has_links);
@@ -1246,9 +1242,9 @@ mod tests {
 
     #[test]
     fn test_content_characteristics_parenthesized_ordered_list() {
-        assert!(ContentCharacteristics::analyze("1) first\n2) second").has_lists);
-        assert!(ContentCharacteristics::analyze("  1) indented first\n  2) second").has_lists);
-        assert!(ContentCharacteristics::analyze("> 1) quoted item").has_lists);
+        assert!(characteristics("1) first\n2) second").has_lists);
+        assert!(characteristics("  1) indented first\n  2) second").has_lists);
+        assert!(characteristics("> 1) quoted item").has_lists);
     }
 
     #[test]
@@ -1407,7 +1403,7 @@ mod tests {
     fn indented_blockquote_reaches_blockquote_rules() {
         let content = "# Title\n\n  >  Indented quote\n";
         assert!(
-            ContentCharacteristics::analyze(content).has_blockquotes,
+            characteristics(content).has_blockquotes,
             "an indented blockquote must not be filtered out by category"
         );
 
@@ -1442,26 +1438,26 @@ mod tests {
             ">\tTitle\n>\t-",
             ">> Title\n>>-",
         ] {
-            assert!(ContentCharacteristics::analyze(content).has_headings, "{content:?}");
+            assert!(characteristics(content).has_headings, "{content:?}");
         }
         // An ATX heading after a list marker counts as well.
         for content in ["- ## Title", "1. # Title", "- - # Title", "> - ## Title", "10) # Title"] {
-            assert!(ContentCharacteristics::analyze(content).has_headings, "{content:?}");
+            assert!(characteristics(content).has_headings, "{content:?}");
         }
         for content in ["> Prose\n>", "Prose\n> text", "Prose\n"] {
-            assert!(!ContentCharacteristics::analyze(content).has_headings, "{content:?}");
+            assert!(!characteristics(content).has_headings, "{content:?}");
         }
 
         // Test list detection - we now include potential list patterns (with or without space)
         // to support user-intention detection in MD030
-        let chars = ContentCharacteristics::analyze("*emphasis*"); // Could be list or emphasis
+        let chars = characteristics("*emphasis*"); // Could be list or emphasis
         assert!(chars.has_lists); // Run list rules to be safe
 
-        let chars = ContentCharacteristics::analyze("1.Item"); // Could be list without space
+        let chars = characteristics("1.Item"); // Could be list without space
         assert!(chars.has_lists); // Run list rules for user-intention detection
 
         // Test blockquote must be at start of line
-        let chars = ContentCharacteristics::analyze("text > not a quote");
+        let chars = characteristics("text > not a quote");
         assert!(!chars.has_blockquotes);
     }
 
