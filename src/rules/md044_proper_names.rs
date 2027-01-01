@@ -108,6 +108,7 @@ impl FallbackDelimiters {
 ///   names: []                # List of proper names to check for correct capitalization
 ///   code-blocks: false       # Whether to check code blocks (default: false)
 ///   whole-words: false       # Treat hyphen/snake-case compounds as whole tokens
+///   joined-variants: false   # Also match joined spellings of spaced names
 /// ```
 ///
 /// Example configuration:
@@ -202,6 +203,46 @@ impl MD044ProperNames {
         }
     }
 
+    /// Lowercased spellings a configured name is matched against, starting with
+    /// the configured spelling itself. Dotless and ASCII-normalized variants
+    /// keep the existing behavior; joined variants are opt-in.
+    fn name_variations(name: &str, joined_variants: bool) -> Vec<String> {
+        let lower_name = name.to_lowercase();
+        let mut variations = vec![lower_name.clone()];
+
+        // Add version without dots
+        let lower_name_no_dots = lower_name.replace('.', "");
+        if lower_name != lower_name_no_dots {
+            variations.push(lower_name_no_dots);
+        }
+
+        // Add ASCII-normalized versions for common accented characters
+        let ascii_normalized = Self::ascii_normalize(&lower_name);
+        if ascii_normalized != lower_name {
+            variations.push(ascii_normalized.clone());
+
+            // Also add version without dots
+            let ascii_no_dots = ascii_normalized.replace('.', "");
+            if ascii_normalized != ascii_no_dots {
+                variations.push(ascii_no_dots);
+            }
+        }
+
+        // A name with spaces can be mistyped as one word (`VS Code` -> `VSCode`).
+        // Derive one joined spelling per variation, so dotless and accented names
+        // behave the same way as their spaced spellings.
+        if joined_variants {
+            let joined: Vec<String> = variations
+                .iter()
+                .filter(|variation| variation.contains(' '))
+                .map(|variation| variation.replace(' ', ""))
+                .collect();
+            variations.extend(joined);
+        }
+
+        variations
+    }
+
     // Create a combined regex pattern for all proper names
     fn create_combined_pattern(config: &MD044Config) -> Option<String> {
         if config.names.is_empty() {
@@ -213,32 +254,9 @@ impl MD044ProperNames {
             .names
             .iter()
             .flat_map(|name| {
-                let mut variations = vec![];
-                let lower_name = name.to_lowercase();
-
-                // Add the lowercase version
-                variations.push(escape_regex(&lower_name));
-
-                // Add version without dots
-                let lower_name_no_dots = lower_name.replace('.', "");
-                if lower_name != lower_name_no_dots {
-                    variations.push(escape_regex(&lower_name_no_dots));
-                }
-
-                // Add ASCII-normalized versions for common accented characters
-                let ascii_normalized = Self::ascii_normalize(&lower_name);
-
-                if ascii_normalized != lower_name {
-                    variations.push(escape_regex(&ascii_normalized));
-
-                    // Also add version without dots
-                    let ascii_no_dots = ascii_normalized.replace('.', "");
-                    if ascii_normalized != ascii_no_dots {
-                        variations.push(escape_regex(&ascii_no_dots));
-                    }
-                }
-
-                variations
+                Self::name_variations(name, config.joined_variants)
+                    .into_iter()
+                    .map(|variation| escape_regex(&variation))
             })
             .collect();
 
@@ -253,22 +271,8 @@ impl MD044ProperNames {
     fn build_name_variants(config: &MD044Config) -> HashMap<String, usize> {
         let mut variants = HashMap::new();
         for (index, name) in config.names.iter().enumerate() {
-            let lower_name = name.to_lowercase();
-            variants.entry(lower_name.clone()).or_insert(index);
-
-            let lower_no_dots = lower_name.replace('.', "");
-            if lower_name != lower_no_dots {
-                variants.entry(lower_no_dots).or_insert(index);
-            }
-
-            let ascii_normalized = Self::ascii_normalize(&lower_name);
-            if ascii_normalized != lower_name {
-                variants.entry(ascii_normalized.clone()).or_insert(index);
-
-                let ascii_no_dots = ascii_normalized.replace('.', "");
-                if ascii_normalized != ascii_no_dots {
-                    variants.entry(ascii_no_dots).or_insert(index);
-                }
+            for variation in Self::name_variations(name, config.joined_variants) {
+                variants.entry(variation).or_insert(index);
             }
         }
 
@@ -1200,6 +1204,14 @@ mod tests {
         })
     }
 
+    fn joined_variant_rule(names: &[&str]) -> MD044ProperNames {
+        MD044ProperNames::from_config_struct(MD044Config {
+            names: names.iter().map(|name| (*name).to_string()).collect(),
+            joined_variants: true,
+            ..Default::default()
+        })
+    }
+
     #[test]
     fn file_extension_suffixes_preserve_case_but_prose_is_checked() {
         let content = "I like toml in my favorite.toml file.\n\
@@ -1425,6 +1437,164 @@ mod tests {
             assert_eq!(rule.fix(&ctx).unwrap(), expected);
             assert_eq!(rule.clone().check(&ctx).unwrap(), warnings);
         }
+    }
+
+    #[test]
+    fn joined_variants_report_and_fix_spaced_names_typed_as_one_word() {
+        let rule = joined_variant_rule(&["VS Code", "Tailwind CSS"]);
+        let content = "Open the workspace in VSCode.\n\
+                       \n\
+                       The stylesheet is built with TailwindCSS.\n\
+                       \n\
+                       Install the `tailwindcss` package.\n";
+        let ctx = create_context(content);
+
+        let warnings = rule.check(&ctx).unwrap();
+        assert_eq!(warnings.len(), 2);
+        assert_eq!(warnings[0].message, "Proper name 'VSCode' should be 'VS Code'");
+        assert_eq!(
+            warnings[1].message,
+            "Proper name 'TailwindCSS' should be 'Tailwind CSS'"
+        );
+        let fixed = rule.fix(&ctx).unwrap();
+        assert_eq!(
+            fixed,
+            "Open the workspace in VS Code.\n\
+             \n\
+             The stylesheet is built with Tailwind CSS.\n\
+             \n\
+             Install the `tailwindcss` package.\n"
+        );
+        assert_eq!(rule.fix(&create_context(&fixed)).unwrap(), fixed);
+    }
+
+    #[test]
+    fn joined_variants_are_off_by_default() {
+        let rule = MD044ProperNames::new(["VS Code", "Tailwind CSS"].map(str::to_string).to_vec(), false);
+        let content = "Open the workspace in VSCode.\nThe stylesheet is built with TailwindCSS.\n";
+        let ctx = create_context(content);
+
+        assert!(rule.check(&ctx).unwrap().is_empty());
+        assert_eq!(rule.fix(&ctx).unwrap(), content);
+
+        // Existing spaced-variant behavior stays intact with the option off.
+        let spaced = create_context("Open the workspace in vs code.\n");
+        let warnings = rule.check(&spaced).unwrap();
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(rule.fix(&spaced).unwrap(), "Open the workspace in VS Code.\n");
+    }
+
+    #[test]
+    fn joined_variants_accept_explicitly_listed_joined_spellings() {
+        for (names, content) in [
+            (vec!["VS Code", "VSCode"], "Use VSCode and VS Code.\n"),
+            (vec!["VSCode", "VS Code"], "Use VSCode and VS Code.\n"),
+            (
+                vec!["Tailwind CSS", "tailwindcss"],
+                "Use tailwindcss with Tailwind CSS.\n",
+            ),
+        ] {
+            let rule = joined_variant_rule(&names);
+            let ctx = create_context(content);
+            assert!(rule.check(&ctx).unwrap().is_empty(), "{names:?}");
+            assert_eq!(rule.fix(&ctx).unwrap(), content, "{names:?}");
+        }
+    }
+
+    #[test]
+    fn joined_variants_respect_code_span_and_code_block_exclusions() {
+        let rule = joined_variant_rule(&["Tailwind CSS"]);
+        let content = "Built with TailwindCSS.\n\
+                       \n\
+                       Install the `tailwindcss` package.\n\
+                       \n\
+                       ```\n\
+                       npm install tailwindcss\n\
+                       ```\n";
+        let ctx = create_context(content);
+
+        let warnings = rule.check(&ctx).unwrap();
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(
+            warnings[0].message,
+            "Proper name 'TailwindCSS' should be 'Tailwind CSS'"
+        );
+        let fixed = rule.fix(&ctx).unwrap();
+        assert_eq!(
+            fixed,
+            "Built with Tailwind CSS.\n\
+             \n\
+             Install the `tailwindcss` package.\n\
+             \n\
+             ```\n\
+             npm install tailwindcss\n\
+             ```\n"
+        );
+
+        // code-blocks = true extends the existing option to joined spellings.
+        let checking_code = MD044ProperNames::from_config_struct(MD044Config {
+            names: vec!["Tailwind CSS".to_string()],
+            joined_variants: true,
+            code_blocks: true,
+            ..Default::default()
+        });
+        assert_eq!(checking_code.check(&ctx).unwrap().len(), 3);
+        assert_eq!(
+            checking_code.fix(&ctx).unwrap(),
+            "Built with Tailwind CSS.\n\
+             \n\
+             Install the `Tailwind CSS` package.\n\
+             \n\
+             ```\n\
+             npm install Tailwind CSS\n\
+             ```\n"
+        );
+    }
+
+    #[test]
+    fn joined_variants_keep_word_boundaries_and_exclusions() {
+        let rule = joined_variant_rule(&["VS Code"]);
+        let content = "MyVSCodePlugin and [label](https://example.test/vscode) \
+                       plus https://example.test/VSCode and VSCode.\n";
+        let ctx = create_context(content);
+
+        let warnings = rule.check(&ctx).unwrap();
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0].message, "Proper name 'VSCode' should be 'VS Code'");
+        assert_eq!(
+            rule.fix(&ctx).unwrap(),
+            "MyVSCodePlugin and [label](https://example.test/vscode) \
+             plus https://example.test/VSCode and VS Code.\n"
+        );
+
+        let whole_words = MD044ProperNames::from_config_struct(MD044Config {
+            names: vec!["VS Code".to_string()],
+            joined_variants: true,
+            whole_words: true,
+            ..Default::default()
+        });
+        let compound = create_context("foo-VSCode-bar and VSCode\n");
+        assert_eq!(whole_words.check(&compound).unwrap().len(), 1);
+        assert_eq!(whole_words.fix(&compound).unwrap(), "foo-VSCode-bar and VS Code\n");
+    }
+
+    #[test]
+    fn joined_variants_cover_multiword_accents_and_dots_but_not_the_reverse() {
+        let rule = joined_variant_rule(&["Visual Studio Code", "Café App", "Node.js App"]);
+        let content = "VisualStudioCode, CafeApp and NodejsApp.\n";
+        let ctx = create_context(content);
+
+        assert_eq!(rule.check(&ctx).unwrap().len(), 3);
+        assert_eq!(
+            rule.fix(&ctx).unwrap(),
+            "Visual Studio Code, Café App and Node.js App.\n"
+        );
+
+        // A name configured as one word must never be matched by separate words.
+        let reverse = joined_variant_rule(&["WebSocket"]);
+        let separate = create_context("A web socket is an ordinary phrase.\n");
+        assert!(reverse.check(&separate).unwrap().is_empty());
+        assert_eq!(reverse.fix(&separate).unwrap(), separate.content);
     }
 
     #[test]

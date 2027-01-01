@@ -3894,6 +3894,16 @@
           },
           "default": []
         },
+        "joined-variants": {
+          "description": "Also match joined spellings of names containing spaces, e.g. `VSCode`\nfor `VS Code`, and fix them to the configured spelling. Off by default,\nbecause a lowercase joined spelling can also be a legitimate identifier.",
+          "type": "boolean",
+          "default": false
+        },
+        "joined_variants": {
+          "description": "Also match joined spellings of names containing spaces, e.g. `VSCode`\nfor `VS Code`, and fix them to the configured spelling. Off by default,\nbecause a lowercase joined spelling can also be a legitimate identifier.",
+          "type": "boolean",
+          "default": false
+        },
         "names": {
           "description": "Names with the capitalization they should always have, e.g.\n`[\"JavaScript\", \"GitHub\", \"Node.js\"]`. Every other spelling of the same name\nin the document is reported.",
           "type": "array",
