@@ -235,7 +235,14 @@ fn has_setext_attribute_line(content: &str) -> bool {
     let bytes = content.as_bytes();
     let line_end =
         |from: usize| memchr::memchr2(b'\n', b'\r', &bytes[from..]).map_or(bytes.len(), |offset| from + offset);
-    let mut seek = 0;
+    let Some(first) = memchr::memchr(b'{', bytes) else {
+        return false;
+    };
+    // Template-heavy documents may have many braces and no possible underline.
+    if memchr::memchr2(b'-', b'=', &bytes[first..]).is_none() {
+        return false;
+    }
+    let mut seek = first;
     while let Some(relative) = memchr::memchr(b'{', &bytes[seek..]) {
         let brace = seek + relative;
         let start = memchr::memrchr2(b'\n', b'\r', &bytes[..brace]).map_or(0, |i| i + 1);

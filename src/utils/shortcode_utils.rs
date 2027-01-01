@@ -535,11 +535,14 @@ pub(crate) fn mask_highlight_bodies(content: &str, pairs: &[HighlightPair]) -> S
                 0 => 0,
                 _ => body_prefix(text, depth),
             };
-            for byte in &mut masked[start + kept..start + text.len()] {
-                // A carriage return alone ends a line too.
-                if *byte != b'\r' {
-                    *byte = b'x';
+            // A carriage return alone ends a line too.
+            let body = &mut masked[start + kept..start + text.len()];
+            if body.contains(&b'\r') {
+                for part in body.split_mut(|&byte| byte == b'\r') {
+                    part.fill(b'x');
                 }
+            } else {
+                body.fill(b'x');
             }
             start += line.len();
         }
