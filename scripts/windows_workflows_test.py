@@ -52,7 +52,7 @@ class WindowsBootstrap(unittest.TestCase):
             )
             self.assertIn(f"cargo nextest run --profile ci{flags} --partition {part}", result.stdout)
 
-    def test_windows_cache_has_one_writer_and_no_test_symbols(self):
+    def test_windows_jobs_skip_symbols_and_can_populate_their_caches(self):
         path = Path(__file__).resolve().parents[1] / ".github/workflows/ci.yml"
         jobs = yaml.safe_load(path.read_text(encoding="utf-8"))["jobs"]
         for name in ("test-windows", "code-block-tools-windows"):
@@ -61,7 +61,7 @@ class WindowsBootstrap(unittest.TestCase):
             cache = next(s for s in job["steps"] if s.get("uses", "").startswith("Swatinem/rust-cache@"))
             self.assertEqual(cache["with"]["shared-key"], "ci-windows")
             if name == "code-block-tools-windows":
-                self.assertEqual(cache["with"]["save-if"], "false")
+                self.assertNotIn("save-if", cache["with"])
 
     def test_windows_partitions(self):
         self.check_partitions("test-windows", "ci-windows", "test-ci-no-fail-fast", " --no-fail-fast")

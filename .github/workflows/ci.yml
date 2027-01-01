@@ -337,9 +337,9 @@ jobs:
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          # rust-cache hashes RUSTUP_TOOLCHAIN here and RUST_BACKTRACE on
+          # the test shards, so this job needs to save its own cache.
           shared-key: ci-windows
-          # The full test matrix populates this cache from shard one.
-          save-if: 'false'
 
       - uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
         with:
