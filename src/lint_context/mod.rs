@@ -2831,10 +2831,14 @@ impl<'a> LintContext<'a> {
 
     /// Check if a byte position is within a math span (inline $...$ or display $$...$$)
     pub fn is_in_math_span(&self, byte_pos: usize) -> bool {
-        let math_spans = self.cached_math_spans();
-        // Binary search: find the last span whose byte_offset <= byte_pos
-        let idx = math_spans.partition_point(|span| span.byte_offset <= byte_pos);
-        idx > 0 && byte_pos < math_spans[idx - 1].byte_end
+        self.math_span_at(byte_pos).is_some()
+    }
+
+    pub(crate) fn math_span_at(&self, byte_pos: usize) -> Option<&MathSpan> {
+        let spans = self.cached_math_spans();
+        let idx = spans.partition_point(|span| span.byte_offset <= byte_pos);
+        let span = &spans[idx.checked_sub(1)?];
+        (byte_pos < span.byte_end).then_some(span)
     }
 
     /// Get HTML comment ranges - pre-computed during LintContext construction

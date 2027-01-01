@@ -25,11 +25,12 @@
 /// - Spaces inside HTML comments, HTML tags, or HTML blocks
 /// - Table rows (alignment padding is intentional)
 /// - Front matter content
+/// - Inline math and display math that opens at the start of a content line
 use crate::filtered_lines::FilteredLinesExt;
 use crate::rule::{Fix, LintError, LintResult, LintWarning, Rule, RuleCategory, Severity};
 use crate::rule_config_serde::RuleConfig;
 use crate::utils::blockquote::parse_blockquote_prefix;
-use crate::utils::range_utils::ColumnCursor;
+use crate::utils::range_utils::{ColumnCursor, visual_column_at_byte};
 use crate::utils::sentence_utils::{SentenceEmphasis, get_abbreviations};
 use crate::utils::skip_context::is_table_line;
 use serde::{Deserialize, Serialize};
@@ -520,8 +521,28 @@ impl Rule for MD064NoMultipleConsecutiveSpaces {
                     continue;
                 }
 
-                // Spaces in math are often there to line up a matrix or an equation.
-                if ctx.is_in_math_span(abs_byte_start) {
+                if ctx.math_span_at(abs_byte_start).is_some_and(|span| {
+                    if span.is_display {
+                        // Display math starts a line, possibly inside a list or quote.
+                        // A pair of double dollars in running prose is literal.
+                        let opener = &ctx.lines[span.line - 1];
+                        let prefix = &content[opener.byte_offset..span.byte_offset];
+                        let before = prefix.trim_end_matches([' ', '\t', '>']);
+                        before.is_empty()
+                            || opener.list_item.as_ref().is_some_and(|list| {
+                                // The first marker includes any quote prefix in its byte
+                                // offset. Nested items use visual columns for tab stops.
+                                before.len() < list.content_column
+                                    || list.commonmark_items.last().is_some_and(|item| {
+                                        visual_column_at_byte(prefix, before.len()) < item.content_column
+                                    })
+                            })
+                    } else {
+                        // A closing single dollar before a digit belongs to a price,
+                        // as in "Pay $5 or US$10".
+                        !content.as_bytes().get(span.byte_end).is_some_and(u8::is_ascii_digit)
+                    }
+                }) {
                     continue;
                 }
 
@@ -675,6 +696,63 @@ mod tests {
             let warnings = rule.check(&ctx).unwrap();
             assert_eq!(warnings.len(), 1);
             assert_eq!(rule.fix(&ctx).unwrap(), content.replace("end  prose", "end prose"));
+        }
+    }
+
+    #[test]
+    fn math_spacing_is_preserved_without_hiding_prose() {
+        let rule = MD064NoMultipleConsecutiveSpaces::new();
+        let matrix = "$$\n\\begin{bmatrix}\n1      & \\rho   & 0 \\\\\n\\rho   & 1      & 0 \\\\\n\\end{bmatrix}\n$$\n";
+        let ctx = LintContext::new(matrix, crate::config::MarkdownFlavor::Standard, None);
+        assert!(rule.check(&ctx).unwrap().is_empty());
+        assert_eq!(rule.fix(&ctx).unwrap(), matrix);
+
+        for (input, expected) in [
+            ("é  before $x   y$ after  words", "é before $x   y$ after words"),
+            ("Pay $5  or US$10.", "Pay $5 or US$10."),
+            ("Literal $$a  b$$ end.", "Literal $$a b$$ end."),
+            ("- Literal $$a  b$$ end.", "- Literal $$a b$$ end."),
+            ("-$$a  b$$", "-$$a b$$"),
+            ("-> $$a  b$$", "-> $$a b$$"),
+            ("a\n2. $$b  c$$", "a\n2. $$b c$$"),
+            ("2. $$b  c$$", "2. $$b  c$$"),
+            ("- > $$b  c$$", "- > $$b  c$$"),
+            ("> - $$b  c$$", "> - $$b  c$$"),
+            ("> - > $$b  c$$", "> - > $$b  c$$"),
+            ("- 2. $$b  c$$", "- 2. $$b  c$$"),
+            ("$5  +  3$ and  words", "$5  +  3$ and words"),
+            ("$$x   y$$2", "$$x   y$$2"),
+            ("$$x   y$$ after  words", "$$x   y$$ after words"),
+            ("$$\nx   y\n$$ after  words", "$$\nx   y\n$$ after words"),
+            ("$$\nx   y$$ after  words", "$$\nx   y$$ after words"),
+            (
+                "- $$\n  x   y\n  $$\n\nnormal  words\n\n$$\nx   y\n$$\n",
+                "- $$\n  x   y\n  $$\n\nnormal words\n\n$$\nx   y\n$$\n",
+            ),
+            ("$$\nx   y\n\nnormal  words\n", "$$\nx y\n\nnormal words\n"),
+        ] {
+            let ctx = LintContext::new(input, crate::config::MarkdownFlavor::Standard, None);
+            assert_eq!(rule.fix(&ctx).unwrap(), expected, "{input:?}");
+            let fixed = LintContext::new(expected, crate::config::MarkdownFlavor::Standard, None);
+            assert!(rule.check(&fixed).unwrap().is_empty(), "{expected:?}");
+        }
+    }
+
+    #[test]
+    fn quoted_math_preserves_alignment_and_respects_sentence_spacing() {
+        use crate::config::MarkdownFlavor;
+        let rule = MD064NoMultipleConsecutiveSpaces::from_config_struct(MD064Config {
+            allow_sentence_double_space: true,
+        });
+        let input = "Before  prose.\n\n> $$\n> a   +  b\n> $$\n\nEnd.  Next  word.\n";
+        for flavor in [MarkdownFlavor::Standard, MarkdownFlavor::MkDocs] {
+            let ctx = LintContext::new(input, flavor, None);
+            let warnings = rule.check(&ctx).unwrap();
+            assert_eq!(warnings.iter().map(|w| w.line).collect::<Vec<_>>(), [1, 7]);
+            assert_eq!(
+                rule.fix(&ctx).unwrap(),
+                "Before prose.\n\n> $$\n> a   +  b\n> $$\n\nEnd.  Next word.\n"
+            );
         }
     }
 
