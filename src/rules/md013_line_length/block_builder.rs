@@ -610,7 +610,9 @@ impl BlockBuilder {
                     self.html_tag_stack.push(tag_name);
                 }
             }
-            Some(tag_name) if is_self_closing_tag(content) => {
+            Some(tag_name)
+                if is_self_closing_tag(content) || (tag_name == "!--" && is_html_closing_tag(content, &tag_name)) =>
+            {
                 if ends_at_closing_tag(&tag_name) {
                     self.flush_html();
                 }
@@ -992,6 +994,18 @@ mod tests {
                 html(&["<!-- start", "middle", "end -->"], false),
                 paragraph(&["after"], false),
             ]
+        );
+    }
+
+    #[test]
+    fn single_line_html_comment_ends_where_it_closes() {
+        let mut b = BlockBuilder::new();
+        b.feed_content("<!-- note -->", 0);
+        b.feed_blank_line();
+        b.feed_content("after", 0);
+        assert_eq!(
+            finalize_test(b),
+            vec![html(&["<!-- note -->"], false), paragraph(&["after"], true)]
         );
     }
 
