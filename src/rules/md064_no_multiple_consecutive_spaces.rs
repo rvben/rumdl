@@ -520,6 +520,11 @@ impl Rule for MD064NoMultipleConsecutiveSpaces {
                     continue;
                 }
 
+                // Spaces in math are often there to line up a matrix or an equation.
+                if ctx.is_in_math_span(abs_byte_start) {
+                    continue;
+                }
+
                 // The opening line of an HTML block that follows a quote or list
                 // marker is not skipped above, so that rules can read the marker.
                 if ctx.html_block_range_at(abs_byte_start).is_some() {
@@ -650,6 +655,16 @@ mod tests {
         let ctx = LintContext::new(content, crate::config::MarkdownFlavor::Standard, None);
         let result = rule.check(&ctx).unwrap();
         assert!(result.is_empty());
+    }
+
+    #[test]
+    fn spaces_in_math_are_left_alone_but_prose_beside_it_is_flagged() {
+        let rule = MD064NoMultipleConsecutiveSpaces::new();
+        let content =
+            "$$\n1   & a \\\\\n$$\n\n> $$\n> c   = d\n> $$\n\n$a   + b$ and   prose\n\nIt costs $5   or $10\n";
+        let ctx = LintContext::new(content, crate::config::MarkdownFlavor::Standard, None);
+        let lines: Vec<usize> = rule.check(&ctx).unwrap().iter().map(|w| w.line).collect();
+        assert_eq!(lines, [9, 11]);
     }
 
     #[test]
