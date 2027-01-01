@@ -90,6 +90,20 @@ fn formatting_on_the_first_text_line_of_a_multiline_setext_heading() {
 }
 
 #[test]
+fn multiline_spans_end_after_the_closing_marker() {
+    for newline in ["\n", "\r\n"] {
+        for (marker, end_column) in [("*", 4), ("**", 5), ("`", 4)] {
+            let content = format!("This {marker}spans{newline}é文{marker} words{newline}==={newline}");
+            let warnings = check(&content);
+            assert_eq!(warnings.len(), 1, "{content:?}");
+            let warning = &warnings[0];
+            assert_eq!((warning.line, warning.column), (1, 6));
+            assert_eq!((warning.end_line, warning.end_column), (2, end_column));
+        }
+    }
+}
+
+#[test]
 fn several_constructs_in_one_heading_are_reported_in_source_order() {
     assert_messages(
         "## `first` and **second** and _third_\n",
