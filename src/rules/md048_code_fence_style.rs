@@ -56,6 +56,10 @@ fn parse_fence_marker(line: &str) -> Option<FenceMarker<'_>> {
     if fence_len < 3 {
         return None;
     }
+    // An info string after backticks cannot have one, so this is inline code.
+    if fence_char == '`' && line[end..].contains('`') {
+        return None;
+    }
 
     Some(FenceMarker {
         fence_char,
@@ -1835,5 +1839,34 @@ mod paired_fix_tests {
                 "- item\n\n  ~~~text\n  code\n\n```text\ntwo\n```\n"
             );
         }
+    }
+
+    #[test]
+    fn inline_code_that_starts_a_line_is_no_fence() {
+        let content = "```inline code``` here\n\n~~~sh\nls\n~~~\n\n```sh\nls\n```\n";
+        for (style, expected) in [
+            (
+                CodeFenceStyle::Tilde,
+                "```inline code``` here\n\n~~~sh\nls\n~~~\n\n~~~sh\nls\n~~~\n",
+            ),
+            (
+                CodeFenceStyle::Backtick,
+                "```inline code``` here\n\n```sh\nls\n```\n\n```sh\nls\n```\n",
+            ),
+        ] {
+            let rule = MD048CodeFenceStyle::new(style);
+            let ctx = LintContext::new(content, crate::config::MarkdownFlavor::Standard, None);
+            assert_eq!(rule.check(&ctx).unwrap().len(), 2, "{style:?}");
+            assert_eq!(rule.fix(&ctx).unwrap(), expected, "{style:?}");
+        }
+    }
+
+    #[test]
+    fn inline_code_does_not_count_for_the_consistent_style() {
+        let content = "~~~sh\nls\n~~~\n\n```inline code``` here\n";
+        let rule = MD048CodeFenceStyle::new(CodeFenceStyle::Consistent);
+        let ctx = LintContext::new(content, crate::config::MarkdownFlavor::Standard, None);
+        assert!(rule.check(&ctx).unwrap().is_empty());
+        assert_eq!(rule.fix(&ctx).unwrap(), content);
     }
 }
