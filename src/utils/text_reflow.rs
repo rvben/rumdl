@@ -2986,7 +2986,19 @@ fn contains_all(superset: &[usize], subset: &[usize]) -> bool {
 
 fn reflow_line_unchecked(line: &str, options: &ReflowOptions, footnotes: Option<&HashSet<String>>) -> Vec<String> {
     let lines = keep_first_line_out_of_backtick_fence(line, reflow_lines(line, options, footnotes));
-    keep_first_line_out_of_html_block(lines)
+    keep_first_line_out_of_html_block(keep_first_line_out_of_setext(lines))
+}
+
+/// `=== word` is ordinary text, but wrapping after the `===` leaves a line which
+/// underlines the text above it: the line before a hard break becomes a heading.
+/// A lone `---` or `***` would likewise turn into a thematic break.
+fn keep_first_line_out_of_setext(mut lines: Vec<String>) -> Vec<String> {
+    while lines.len() > 1 && is_setext_or_thematic(lines[0].trim()) {
+        let next = lines.remove(1);
+        lines[0].push(' ');
+        lines[0].push_str(next.trim_start_matches([' ', '\t']));
+    }
+    lines
 }
 
 /// A backtick fence cannot have another backtick in its info string. Such a
@@ -9143,6 +9155,18 @@ mod tests {
             ratio < 20.0,
             "filling a line grows faster than its length: {short:?} for 500, {long:?} for 4000 ({ratio:.2}x)"
         );
+    }
+
+    #[test]
+    fn wrap_keeps_a_leading_marker_run_with_the_next_word() {
+        let options = ReflowOptions {
+            line_length: 20,
+            ..Default::default()
+        };
+        for marker in ["===", "==", "---", "***"] {
+            let line = format!("{marker} bbbbbbbbbbbbbbbbbbbbbbbbb");
+            assert_eq!(reflow_line(&line, &options), [line.as_str()], "{marker}");
+        }
     }
 
     #[test]
