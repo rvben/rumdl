@@ -153,6 +153,14 @@ mod tests {
     }
 
     #[test]
+    fn test_allow_accepts_direct_whitespace_character() {
+        let config: MD088Config = toml::from_str("normalize-spaces = true\nallow = [\"\u{a0}\", \" ’ \"]\n").unwrap();
+
+        assert!(config.normalize_spaces);
+        assert_eq!(config.allow, HashSet::from(['\u{a0}', '\u{2019}']));
+    }
+
+    #[test]
     fn test_invalid_allow_codepoint_rejected() {
         let err = toml::from_str::<MD088Config>(
             r#"

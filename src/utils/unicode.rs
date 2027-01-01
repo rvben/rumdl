@@ -19,7 +19,9 @@ pub fn format_codepoint(c: char) -> String {
 /// Parse a single character from a string, returning `Some(char)` if the string contains exactly one character,
 /// or `None` if the string is empty or contains more than one character.
 pub fn parse_single_char(input: &str) -> Option<char> {
-    let trimmed = input.trim();
+    // Only ASCII padding is stripped: a direct-character entry may itself be a
+    // non-ASCII whitespace character, which `char::is_whitespace` would remove.
+    let trimmed = input.trim_matches(|c: char| c.is_ascii_whitespace());
     let mut chars = trimmed.chars();
     let first = chars.next()?;
     if chars.next().is_some() {
