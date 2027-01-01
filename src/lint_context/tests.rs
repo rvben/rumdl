@@ -2827,6 +2827,22 @@ fn test_a_label_wrapping_inside_a_blockquote_keeps_the_marker() {
 }
 
 #[test]
+fn simple_wiki_and_unresolved_labels_borrow_their_source() {
+    let wiki = LintContext::new("[[here|details]]", MarkdownFlavor::Obsidian, None);
+    assert!(matches!(wiki.links()[0].text, std::borrow::Cow::Borrowed("details")));
+
+    let ctx = LintContext::new("[label][missing] ![alt][missing]", MarkdownFlavor::Standard, None);
+    assert!(matches!(
+        ctx.unresolved_links()[0].text,
+        std::borrow::Cow::Borrowed("label")
+    ));
+    assert!(matches!(
+        ctx.unresolved_images()[0].alt_text,
+        std::borrow::Cow::Borrowed("alt")
+    ));
+}
+
+#[test]
 fn explicitly_empty_wikilink_display_is_not_the_target() {
     let input = "[[here|]] [[here|details]] [[here]]";
     let ctx = LintContext::new(input, MarkdownFlavor::Obsidian, None);

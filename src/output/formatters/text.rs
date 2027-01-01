@@ -3,6 +3,7 @@
 use crate::output::OutputFormatter;
 use crate::rule::LintWarning;
 use colored::*;
+use std::fmt::Write;
 
 /// Default human-readable formatter with colors
 pub struct TextFormatter {
@@ -30,6 +31,8 @@ impl TextFormatter {
 impl OutputFormatter for TextFormatter {
     fn format_warnings(&self, warnings: &[LintWarning], file_path: &str) -> String {
         let mut output = String::new();
+        let color = self.use_colors && control::SHOULD_COLORIZE.should_colorize();
+        let path = color.then(|| file_path.blue().underline());
 
         for warning in warnings {
             let rule_name = warning.rule_name.as_deref().unwrap_or("unknown");
@@ -37,45 +40,27 @@ impl OutputFormatter for TextFormatter {
             // Add fix indicator if this warning has a fix
             let fix_indicator = if warning.fix.is_some() { " [*]" } else { "" };
 
-            // Format: file:line:column: [rule] message [*]
-            let line = format!(
-                "{}:{}:{}: {} {}{}",
-                if self.use_colors {
-                    file_path.blue().underline().to_string()
-                } else {
-                    file_path.to_string()
-                },
-                if self.use_colors {
-                    warning.line.to_string().cyan().to_string()
-                } else {
-                    warning.line.to_string()
-                },
-                if self.use_colors {
-                    warning.column.to_string().cyan().to_string()
-                } else {
-                    warning.column.to_string()
-                },
-                if self.use_colors {
-                    format!("[{rule_name:5}]").yellow().to_string()
-                } else {
-                    format!("[{rule_name:5}]")
-                },
-                warning.message,
-                if self.use_colors {
-                    fix_indicator.green().to_string()
-                } else {
-                    fix_indicator.to_string()
-                }
-            );
-
-            output.push_str(&line);
-            output.push('\n');
+            if let Some(path) = &path {
+                writeln!(
+                    output,
+                    "{path}:{}:{}: {} {}{}",
+                    warning.line.to_string().cyan(),
+                    warning.column.to_string().cyan(),
+                    format!("[{rule_name:5}]").yellow(),
+                    warning.message,
+                    fix_indicator.green()
+                )
+            } else {
+                writeln!(
+                    output,
+                    "{file_path}:{}:{}: [{rule_name:5}] {}{fix_indicator}",
+                    warning.line, warning.column, warning.message
+                )
+            }
+            .expect("writing to a String cannot fail");
         }
 
-        // Remove trailing newline
-        if output.ends_with('\n') {
-            output.pop();
-        }
+        output.pop();
 
         output
     }

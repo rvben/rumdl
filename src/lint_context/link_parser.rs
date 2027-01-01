@@ -272,7 +272,7 @@ pub(super) fn collect_links_images<'a>(
     // Wiki displays include nested image text. An explicit empty display
     // produces an empty Text event, distinct from receiving no text at all.
     let mut in_wikilink = false;
-    let mut wiki_text: Option<String> = None;
+    let mut wiki_text: Option<Cow<'a, str>> = None;
 
     for (event, range) in events {
         // Record the full child span in its parent before opening a child.
@@ -327,10 +327,14 @@ pub(super) fn collect_links_images<'a>(
                 }
             }
             Event::Text(text) if in_wikilink => {
-                wiki_text.get_or_insert_with(String::new).push_str(&text);
+                if let Some(display) = &mut wiki_text {
+                    display.to_mut().push_str(&text);
+                } else {
+                    wiki_text = Some(source_cow(text));
+                }
             }
             Event::Code(code) if in_wikilink => {
-                let display = wiki_text.get_or_insert_with(String::new);
+                let display = wiki_text.get_or_insert_with(Cow::default).to_mut();
                 display.push('`');
                 display.push_str(&code);
                 display.push('`');
@@ -352,7 +356,7 @@ pub(super) fn collect_links_images<'a>(
                 let wiki = matches!(link_type, LinkType::WikiLink { .. });
                 let display = if wiki && !image {
                     in_wikilink = false;
-                    Some(wiki_text.take().unwrap_or_else(|| url.to_string()))
+                    Some(wiki_text.take().unwrap_or_else(|| source_cow(url.clone())))
                 } else {
                     None
                 };
@@ -382,7 +386,7 @@ pub(super) fn collect_links_images<'a>(
                     link_found_positions.insert(start);
                 }
                 let text = if let Some(display) = display {
-                    Cow::Owned(display)
+                    display
                 } else if wiki || matches!(link_type, LinkType::Autolink | LinkType::Email) {
                     // A wiki embed's display can specify dimensions.
                     // An autolink has no label.
@@ -539,6 +543,8 @@ fn is_literal_html_context(line_info: &LineInfo) -> bool {
 pub(super) struct LinkExclusions<'a> {
     /// See [`LintContext::parser_input`](super::LintContext::parser_input).
     pub parser_input: &'a str,
+    /// Both fallback patterns require `](` or `][` at the end of the label.
+    pub has_link_target: bool,
     pub code_blocks: &'a [(usize, usize)],
     pub code_spans: &'a [(usize, usize)],
     pub container_targets: &'a [(usize, usize)],
@@ -761,7 +767,8 @@ impl<'c> ReferenceResolver<'c> {
     /// `parser_reported_missing` is true for a label the parser's resolution
     /// callback already rejected, which makes the parser lookup redundant.
     fn is_defined(&self, label: &str, parser_reported_missing: bool) -> bool {
-        if self.container_defs().contains(&fold_label(label)) {
+        let container_defs = self.container_defs();
+        if !container_defs.is_empty() && container_defs.contains(&fold_label(label)) {
             return true;
         }
         if self.flavor.is_pandoc_compatible()
@@ -803,6 +810,7 @@ pub(super) fn finalize_links_and_images<'a>(
 
     let LinkExclusions {
         parser_input,
+        has_link_target,
         code_blocks,
         code_spans,
         container_targets,
@@ -887,7 +895,7 @@ pub(super) fn finalize_links_and_images<'a>(
                 end_col: col_end,
                 byte_offset: start_pos,
                 byte_end: span_end,
-                alt_text: Cow::Owned(link_text.to_string()),
+                alt_text: Cow::Borrowed(link_text),
                 url: Cow::Borrowed(""),
                 title: None,
                 is_reference,
@@ -908,7 +916,7 @@ pub(super) fn finalize_links_and_images<'a>(
                 end_col: col_end,
                 byte_offset: start_pos,
                 byte_end: span_end,
-                text: Cow::Owned(link_text.to_string()),
+                text: Cow::Borrowed(link_text),
                 url: Cow::Borrowed(""),
                 title: None,
                 is_reference,
@@ -921,10 +929,11 @@ pub(super) fn finalize_links_and_images<'a>(
 
     // Regex fallback for links: find undefined references missed by pulldown-cmark
 
-    let needs_links = memchr::memchr_iter(b'[', content.as_bytes()).any(|start| {
-        !result.link_found_positions.contains(&start)
-            && (start == 0 || !matches!(content.as_bytes()[start - 1], b'\\' | b'!'))
-    });
+    let needs_links = has_link_target
+        && memchr::memchr_iter(b'[', content.as_bytes()).any(|start| {
+            !result.link_found_positions.contains(&start)
+                && (start == 0 || !matches!(content.as_bytes()[start - 1], b'\\' | b'!'))
+        });
     // Every regex match starts at '['. If every possible start is already
     // handled by the parser or rejected by the native prefix checks, the
     // fallback cannot add a link. Keep all other cases on the native regex.
@@ -1047,11 +1056,12 @@ pub(super) fn finalize_links_and_images<'a>(
 
     // Regex fallback for images: find undefined references missed by pulldown-cmark
 
-    let needs_images = memchr::memchr_iter(b'!', content.as_bytes()).any(|start| {
-        content.as_bytes().get(start + 1) == Some(&b'[')
-            && !result.image_found_positions.contains(&start)
-            && (start == 0 || content.as_bytes()[start - 1] != b'\\')
-    });
+    let needs_images = has_link_target
+        && memchr::memchr_iter(b'!', content.as_bytes()).any(|start| {
+            content.as_bytes().get(start + 1) == Some(&b'[')
+                && !result.image_found_positions.contains(&start)
+                && (start == 0 || content.as_bytes()[start - 1] != b'\\')
+        });
 
     let matches = needs_images
         .then(|| IMAGE_PATTERN.find_iter(content))

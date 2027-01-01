@@ -250,6 +250,21 @@ pub fn is_rule_cli_fixable_in(
         .is_none_or(|r| r.fix_capability() != FixCapability::Unfixable)
 }
 
+/// Most reports can display the original findings. Copy only if the CLI has
+/// to hide a fix that other consumers of the warnings still need.
+fn warnings_for_display<'a>(
+    warnings: &'a [LintWarning],
+    unavailable: impl Fn(&LintWarning) -> bool,
+) -> Cow<'a, [LintWarning]> {
+    let mut display = Cow::Borrowed(warnings);
+    for (index, warning) in warnings.iter().enumerate() {
+        if unavailable(warning) {
+            display.to_mut()[index].fix = None;
+        }
+    }
+    display
+}
+
 /// Lint (and, per `fix_mode`, fix) one file and report the outcome.
 ///
 /// A panic while processing the file does not unwind into the caller: the other
@@ -455,13 +470,9 @@ fn process_file_with_formatter_inner(
         )
     });
 
-    let strip_unavailable_fixes = |warnings: &mut [LintWarning]| {
-        for warning in warnings {
-            let name = warning.rule_name.as_deref().unwrap_or("");
-            if warning.fix.is_some() && !is_rule_cli_fixable_in(&rule_sets.document, &document_rules, config, name) {
-                warning.fix = None;
-            }
-        }
+    let unavailable = |warning: &LintWarning| {
+        let name = warning.rule_name.as_deref().unwrap_or("");
+        warning.fix.is_some() && !is_rule_cli_fixable_in(&rule_sets.document, &document_rules, config, name)
     };
 
     let pending = workspace
@@ -485,7 +496,11 @@ fn process_file_with_formatter_inner(
         let deferred = if fix_mode == crate::FixMode::Check && !diff && write_plan.is_none() {
             let mut report = std::mem::take(&mut all_warnings);
             if !output_format.is_batch() {
-                strip_unavailable_fixes(&mut report);
+                for warning in &mut report {
+                    if unavailable(warning) {
+                        warning.fix = None;
+                    }
+                }
             }
             warnings_for_output(report, output_format, &line_ending_map)
         } else {
@@ -648,8 +663,7 @@ fn process_file_with_formatter_inner(
     // Batch reports and preflight render the collected warnings in the runner.
     // Keep the user's silent flag separate so tool errors stay visible.
     if !silent && lists_every_finding && !output_format.is_batch() && write_plan.is_none() {
-        let mut display_warnings = all_warnings.clone();
-        strip_unavailable_fixes(&mut display_warnings);
+        let display_warnings = warnings_for_display(&all_warnings, unavailable);
         let formatted = formatter.format_warnings_with_content(&display_warnings, &display_path, &content);
         if !formatted.is_empty() {
             output_writer.writeln(&formatted).unwrap_or_else(|e| {
@@ -2579,6 +2593,25 @@ mod format_check_probe_tests {
 
     thread_local! {
         pub(super) static FILE_FORMATTERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[test]
+    fn display_borrows_findings_until_a_fix_is_hidden() {
+        let warning = LintWarning {
+            line: 1,
+            column: 1,
+            end_line: 1,
+            end_column: 2,
+            message: "Trailing space".into(),
+            severity: rumdl_lib::rule::Severity::Warning,
+            rule_name: Some("MD009".into()),
+            fix: Some(rumdl_lib::rule::Fix::new(0..1, String::new())),
+        };
+        let warnings = [warning.clone(), warning];
+        assert!(matches!(warnings_for_display(&warnings, |_| false), Cow::Borrowed(_)));
+        let display = warnings_for_display(&warnings, |_| true);
+        assert!(display.iter().all(|w| w.fix.is_none()));
+        assert!(warnings.iter().all(|w| w.fix.is_some()));
     }
 
     #[test]

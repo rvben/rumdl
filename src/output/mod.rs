@@ -145,6 +145,18 @@ impl OutputWriter {
         Self { use_stderr, silent }
     }
 
+    /// Keep a single lock for the entire JSON document, including its final newline.
+    pub fn write_json_batch(&self, warnings: &[(String, Vec<LintWarning>)]) -> io::Result<()> {
+        if self.silent {
+            return Ok(());
+        }
+        if self.use_stderr {
+            formatters::json::write_batch(&mut io::stderr().lock(), warnings)
+        } else {
+            formatters::json::write_batch(&mut io::stdout().lock(), warnings)
+        }
+    }
+
     /// Write output to appropriate stream
     pub fn write(&self, content: &str) -> io::Result<()> {
         if self.silent {

@@ -2,6 +2,7 @@
 
 use crate::output::OutputFormatter;
 use crate::rule::LintWarning;
+use std::fmt::Write;
 
 /// Concise formatter: `file:line:col: [RULE] message`
 pub struct ConciseFormatter;
@@ -26,19 +27,15 @@ impl OutputFormatter for ConciseFormatter {
             let rule_name = warning.rule_name.as_deref().unwrap_or("unknown");
 
             // Simple format without colors: file:line:col: [RULE] message
-            let line = format!(
-                "{}:{}:{}: [{}] {}",
-                file_path, warning.line, warning.column, rule_name, warning.message
-            );
-
-            output.push_str(&line);
-            output.push('\n');
+            writeln!(
+                output,
+                "{file_path}:{}:{}: [{rule_name}] {}",
+                warning.line, warning.column, warning.message
+            )
+            .expect("writing to a String cannot fail");
         }
 
-        // Remove trailing newline
-        if output.ends_with('\n') {
-            output.pop();
-        }
+        output.pop();
 
         output
     }

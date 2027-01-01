@@ -2,6 +2,7 @@ use crate::config::MarkdownFlavor;
 use crate::utils::code_block_utils::CodeBlockUtils;
 use crate::utils::skip_context::SkipRegions;
 use crate::utils::table_utils::TableUtils;
+use std::borrow::Cow;
 use std::cell::LazyCell;
 use std::sync::LazyLock;
 
@@ -1129,7 +1130,7 @@ fn atx_heading_info(
     let marker_column = base + indent;
 
     // Check for closing sequence, but handle custom IDs that might come after
-    let (text, has_closing, closing_seq) = parse_atx_remainder(rest);
+    let (text, closing_seq) = parse_atx_remainder(rest);
 
     let content_column = marker_column + hashes.len() + whitespace;
 
@@ -1160,8 +1161,8 @@ fn atx_heading_info(
         custom_id,
         raw_text,
         text_lines: 1,
-        has_closing_sequence: has_closing,
-        closing_sequence: closing_seq,
+        has_closing_sequence: !closing_seq.is_empty(),
+        closing_sequence: closing_seq.to_string(),
     }
 }
 
@@ -1698,7 +1699,7 @@ fn ends_highlight(lines: &[LineInfo], highlight_ends: &[usize]) -> bool {
 
 /// Parse the source after an ATX marker, preserving a trailing custom ID while
 /// removing an optional CommonMark closing hash sequence.
-fn parse_atx_remainder(rest: &str) -> (String, bool, String) {
+fn parse_atx_remainder(rest: &str) -> (Cow<'_, str>, &str) {
     let (rest_without_id, custom_id_part) = if let Some(id_start) = rest.rfind(" {#") {
         if rest[id_start..].trim_end().ends_with('}') {
             (&rest[..id_start], &rest[id_start..])
@@ -1712,39 +1713,36 @@ fn parse_atx_remainder(rest: &str) -> (String, bool, String) {
     // CommonMark 4.2: only spaces and tabs separate the closing sequence from the
     // text and from the end of the line; any other whitespace is text.
     let trimmed_rest = rest_without_id.trim_end_matches([' ', '\t']);
-    let Some(last_hash_byte_pos) = trimmed_rest.rfind('#') else {
-        return (rest.to_string(), false, String::new());
-    };
-    let char_positions: Vec<(usize, char)> = trimmed_rest.char_indices().collect();
-    let Some(mut char_idx) = char_positions
-        .iter()
-        .position(|(byte_pos, _)| *byte_pos == last_hash_byte_pos)
-    else {
-        return (rest.to_string(), false, String::new());
-    };
-    while char_idx > 0 && char_positions[char_idx - 1].1 == '#' {
-        char_idx -= 1;
-    }
-    let start_of_hashes = char_positions[char_idx].0;
-    let potential_closing = &trimmed_rest[start_of_hashes..];
-    let is_closing = potential_closing.chars().all(|c| c == '#')
-        && (char_idx == 0 || matches!(char_positions[char_idx - 1].1, ' ' | '\t'));
-    if !is_closing {
-        return (rest.to_string(), false, String::new());
+    let prefix = trimmed_rest.trim_end_matches('#');
+    let closing = &trimmed_rest[prefix.len()..];
+    if closing.is_empty() || (!prefix.is_empty() && !prefix.ends_with([' ', '\t'])) {
+        return (Cow::Borrowed(rest), "");
     }
 
+    let body = prefix.trim_end_matches([' ', '\t']);
     let text = if custom_id_part.is_empty() {
-        trimmed_rest[..start_of_hashes]
-            .trim_end_matches([' ', '\t'])
-            .to_string()
+        Cow::Borrowed(body)
     } else {
-        format!(
-            "{}{}",
-            trimmed_rest[..start_of_hashes].trim_end_matches([' ', '\t']),
-            custom_id_part
-        )
+        Cow::Owned(format!("{body}{custom_id_part}"))
     };
-    (text, true, potential_closing.to_string())
+    (text, closing)
+}
+
+#[test]
+fn heading_text_borrows_contiguous_source() {
+    for (rest, body, closing) in [
+        ("café #tag", "café #tag", ""),
+        ("café\u{a0}##", "café\u{a0}##", ""),
+        ("café\t##  ", "café", "##"),
+        ("###", "", "###"),
+        ("title {#id}", "title {#id}", ""),
+    ] {
+        let (text, hashes) = parse_atx_remainder(rest);
+        assert!(matches!(text, Cow::Borrowed(_)));
+        assert_eq!((text.as_ref(), hashes), (body, closing));
+    }
+    let (text, hashes) = parse_atx_remainder("café ### {#id}");
+    assert_eq!((text.as_ref(), hashes), ("café {#id}", "###"));
 }
 
 /// Read the display text of an already-confirmed root ATX heading with the
@@ -1754,7 +1752,7 @@ pub(crate) fn atx_display_text_for_proof(line: &str) -> Option<String> {
     let AtxOpening::Heading(marker) = atx_opening(line)? else {
         return None;
     };
-    let (text, _, _) = parse_atx_remainder(marker.rest);
+    let (text, _) = parse_atx_remainder(marker.rest);
     Some(crate::utils::header_id_utils::extract_heading_text(text.trim()).text)
 }
 
@@ -1838,7 +1836,7 @@ fn detect_blockquote_atx_heading(
     }
 
     let rest = &after_marker[spaces_len..];
-    let (text, has_closing_sequence, closing_sequence) = parse_atx_remainder(rest);
+    let (text, closing_sequence) = parse_atx_remainder(rest);
     let raw_text = text.trim_matches([' ', '\t']).to_string();
     let heading_text = crate::utils::header_id_utils::extract_heading_text_with_flavor(raw_text.trim(), flavor);
     Some(Box::new(HeadingInfo {
@@ -1852,8 +1850,8 @@ fn detect_blockquote_atx_heading(
         custom_id: heading_text.custom_id,
         raw_text,
         text_lines: 1,
-        has_closing_sequence,
-        closing_sequence,
+        has_closing_sequence: !closing_sequence.is_empty(),
+        closing_sequence: closing_sequence.to_string(),
     }))
 }
 

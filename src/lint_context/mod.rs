@@ -1971,6 +1971,7 @@ impl<'a> LintContext<'a> {
                     flavor,
                     &link_parser::LinkExclusions {
                         parser_input: scanned,
+                        has_link_target: line_candidates.has_signal(candidates::LINK_TARGET),
                         code_blocks: &code_blocks,
                         code_spans: &inline_code_ranges,
                         container_targets: &container_targets,
@@ -1984,8 +1985,10 @@ impl<'a> LintContext<'a> {
             let mut reference_defs = profile_section!("Reference defs", profile, {
                 if let Some(mdx) = &mdx_context {
                     mdx.reference_defs(content)
-                } else {
+                } else if line_candidates.has_signal(candidates::REFERENCE_DEFINITION) {
                     link_parser::parse_reference_defs(content, scanned, &lines, flavor, &parser_definitions)
+                } else {
+                    Vec::new()
                 }
             });
 

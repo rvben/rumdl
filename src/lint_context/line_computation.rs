@@ -608,7 +608,7 @@ pub(super) fn list_item_info(line: &str, prefix_len: usize, ordered: bool) -> Op
 // Most prose bytes need no action. Filter them with one indexed load
 // before dispatching to the marker-specific branches in source_layout.
 const SOURCE_MARKERS: [bool; 256] = {
-    let markers = b"#*_-+>|[`<!$=:@w\n";
+    let markers = b"#*_-+>|[]`<!$=:@w\n";
     let mut found = [false; 256];
     let mut i = 0;
     while i < markers.len() {
@@ -663,6 +663,11 @@ pub(super) fn source_layout(content: &str) -> SourceLayout<'_> {
             b'>' => layout.frequency.gt_count += 1,
             b'|' => layout.frequency.pipe_count += 1,
             b'[' => layout.frequency.bracket_count += 1,
+            b']' => match bytes.get(index + 1) {
+                Some(b':') => signals |= super::candidates::REFERENCE_DEFINITION,
+                Some(b'(' | b'[') => signals |= super::candidates::LINK_TARGET,
+                _ => {}
+            },
             b'`' => layout.frequency.backtick_count += 1,
             b'<' => layout.frequency.lt_count += 1,
             b'!' => layout.frequency.exclamation_count += 1,

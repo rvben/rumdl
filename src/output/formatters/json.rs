@@ -4,6 +4,7 @@ use crate::output::OutputFormatter;
 use crate::rule::{LintWarning, Severity};
 use serde::Serialize;
 use std::borrow::Cow;
+use std::io::{self, Write};
 
 /// JSON formatter for machine-readable output
 #[derive(Default)]
@@ -120,25 +121,33 @@ pub fn remap_fix_ranges_to_original(
     }
 }
 
+// The batch already owns every warning. Build only one JSON view at a time.
+struct Batch<'a>(&'a [(String, Vec<LintWarning>)]);
+
+impl Serialize for Batch<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(
+            self.0
+                .iter()
+                .flat_map(|(path, warnings)| warnings.iter().map(move |warning| warning_to_json(warning, path))),
+        )
+    }
+}
+
 /// Format all warnings from multiple files as a single JSON array.
 ///
 /// In fix mode, only remaining (unfixed) warnings are passed in,
 /// matching ESLint/Ruff convention of reporting only what's left.
 pub fn format_all_warnings_as_json(all_warnings: &[(String, Vec<LintWarning>)]) -> String {
-    // The batch already owns every warning. Build only one JSON view at a time.
-    struct Batch<'a>(&'a [(String, Vec<LintWarning>)]);
-
-    impl Serialize for Batch<'_> {
-        fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-            serializer.collect_seq(
-                self.0
-                    .iter()
-                    .flat_map(|(path, warnings)| warnings.iter().map(move |warning| warning_to_json(warning, path))),
-            )
-        }
-    }
-
     serde_json::to_string_pretty(&Batch(all_warnings)).unwrap_or_default()
+}
+
+/// Buffer the serializer's small writes without retaining the whole report.
+pub(crate) fn write_batch(writer: &mut dyn Write, warnings: &[(String, Vec<LintWarning>)]) -> io::Result<()> {
+    let mut output = io::BufWriter::with_capacity(64 * 1024, writer);
+    serde_json::to_writer_pretty(&mut output, &Batch(warnings))?;
+    output.write_all(b"\n")?;
+    output.flush()
 }
 
 #[cfg(test)]
@@ -430,6 +439,54 @@ mod tests {
         let parsed: Vec<Value> = serde_json::from_str(&output).unwrap();
 
         assert_eq!(parsed[0]["rule"], "unknown");
+    }
+
+    #[test]
+    fn streamed_batch_matches_pretty_json_and_flushes_in_chunks() {
+        #[derive(Default)]
+        struct Sink {
+            bytes: Vec<u8>,
+            writes: usize,
+        }
+
+        impl Write for Sink {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.writes += 1;
+                self.bytes.extend_from_slice(buf);
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Err(io::Error::other("flush failed"))
+            }
+        }
+
+        let mut empty = Vec::new();
+        write_batch(&mut empty, &[]).unwrap();
+        assert_eq!(empty, b"[]\n");
+
+        let warning = LintWarning {
+            line: 1,
+            column: 3,
+            end_line: 1,
+            end_column: 4,
+            rule_name: Some("MD009".into()),
+            message: "Whitespace after \"é\"".into(),
+            severity: Severity::Warning,
+            fix: Some(Fix::new(4..5, String::new())),
+        };
+        let files = vec![
+            ("a.md".into(), vec![warning.clone(); 1000]),
+            ("b.md".into(), vec![warning]),
+        ];
+        let mut sink = Sink::default();
+        let error = write_batch(&mut sink, &files).unwrap_err();
+        assert_eq!(error.to_string(), "flush failed");
+        assert!(sink.writes > 1 && sink.writes < 1000);
+        assert_eq!(
+            sink.bytes,
+            format!("{}\n", format_all_warnings_as_json(&files)).as_bytes()
+        );
     }
 
     #[test]

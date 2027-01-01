@@ -771,7 +771,7 @@ pub fn perform_check_run(ctx: &CheckRunContext<'_>) -> CheckRunOutcome {
                         args.check,
                         reflow_hint.as_ref(),
                     );
-                    (file_path.to_string(), result)
+                    (*file_path, result)
                 })
                 .collect()
         );
@@ -825,7 +825,7 @@ pub fn perform_check_run(ctx: &CheckRunContext<'_>) -> CheckRunOutcome {
                 if file_has_issues {
                     has_issues = true;
                     files_with_issues += 1;
-                    files_already_with_issues.insert(PathBuf::from(&file_path));
+                    files_already_with_issues.insert(PathBuf::from(file_path));
                 }
 
                 if warnings
@@ -843,7 +843,7 @@ pub fn perform_check_run(ctx: &CheckRunContext<'_>) -> CheckRunOutcome {
                 // checked file so passing files appear in the report.
                 if needs_collection && (collect_all_files || !warnings.is_empty()) {
                     let display_path = crate::file_processor::resolve_discovered_display_path(
-                        &file_path,
+                        file_path,
                         args.show_full_path,
                         project_root,
                     );
@@ -858,7 +858,7 @@ pub fn perform_check_run(ctx: &CheckRunContext<'_>) -> CheckRunOutcome {
                 }
 
                 if needs_cross_file && !file_index_reused {
-                    file_indices.push((PathBuf::from(&file_path), file_index));
+                    file_indices.push((PathBuf::from(file_path), file_index));
                 }
             }
         });
@@ -1322,7 +1322,12 @@ pub fn perform_check_run(ctx: &CheckRunContext<'_>) -> CheckRunOutcome {
     }
 
     // Emit batch output for collection formats
-    if !args.silent
+    if output_format == OutputFormat::Json {
+        if let Err(e) = output_writer.write_json_batch(&batch_file_warnings) {
+            eprintln!("Error writing output: {e}");
+            had_tool_error = true;
+        }
+    } else if !args.silent
         && let Some(output) = output_format.format_batch_with_invocation(
             &batch_file_warnings,
             &batch_all_files,
