@@ -181,6 +181,9 @@ enum Commands {
     /// Start the Language Server Protocol server
     #[cfg(feature = "native")]
     Server {
+        /// Approve the startup code-block settings of a trusted absolute directory (repeatable)
+        #[arg(long = "allow-code-block-tools", value_name = "ROOT")]
+        tool_roots: Vec<std::path::PathBuf>,
         /// TCP port to listen on (for debugging)
         #[arg(long)]
         port: Option<u16>,
@@ -453,10 +456,15 @@ fn main() -> Result<(), Box<dyn Error>> {
                 commands::code_block_tools_docs::handle_code_block_tools_docs(action);
             }
             #[cfg(feature = "native")]
-            Commands::Server { port, stdio, verbose } => {
+            Commands::Server {
+                port,
+                stdio,
+                verbose,
+                tool_roots,
+            } => {
                 let no_config = cli.no_config || cli.isolated;
                 let config_path = if no_config { None } else { config_path.clone() };
-                commands::server::handle_server(port, stdio, verbose, config_path, no_config);
+                commands::server::handle_server(port, stdio, verbose, config_path, no_config, tool_roots);
             }
             Commands::Import {
                 file,

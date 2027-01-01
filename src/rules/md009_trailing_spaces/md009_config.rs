@@ -25,7 +25,7 @@ pub struct MD009Config {
     pub br_spaces: BrSpaces,
 
     /// Source spelling of hard line breaks (default: preserve).
-    #[serde(default)]
+    #[serde(default, alias = "hard_break_style")]
     pub hard_break_style: HardBreakStyle,
 
     /// Strict mode - also flag a line-break run where it renders no `<br>` (default: false)
@@ -54,6 +54,12 @@ mod tests {
         let config: MD009Config = toml::from_str(toml_str).unwrap();
         assert_eq!(config.br_spaces.get(), 3);
         assert!(config.list_item_empty_lines);
+    }
+
+    #[test]
+    fn test_hard_break_style_snake_case_backwards_compatibility() {
+        let config: MD009Config = toml::from_str("hard_break_style = \"backslash\"").unwrap();
+        assert_eq!(config.hard_break_style, HardBreakStyle::Backslash);
     }
 
     #[test]

@@ -4,6 +4,7 @@
 //! with timeout support and lazy tool availability checking.
 
 use super::config::ToolDefinition;
+use super::run_state::{RunState, ToolPermission};
 use super::spawn::spawn;
 use super::wait;
 use std::collections::HashMap;
@@ -158,6 +159,8 @@ pub struct ToolOutput {
 /// Error during tool execution.
 #[derive(Debug, Clone)]
 pub enum ExecutorError {
+    /// The caller did not grant permission to run external commands.
+    PermissionDenied,
     /// Tool binary not found in allowed lookup locations.
     ToolNotFound { tool: String },
     /// Tool execution failed.
@@ -177,6 +180,7 @@ pub enum ExecutorError {
 impl std::fmt::Display for ExecutorError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::PermissionDenied => write!(f, "External tools require explicit permission"),
             Self::ToolNotFound { tool } => {
                 write!(f, "Tool '{tool}' not found in allowed lookup locations")
             }
@@ -207,7 +211,8 @@ impl std::error::Error for ExecutorError {}
 
 /// Executor for running external tools.
 ///
-/// Caches tool availability checks for efficiency.
+/// All constructors deny execution until [`Self::with_run_state`] supplies
+/// an explicit grant from [`RunState::with_external_tools`].
 pub struct ToolExecutor {
     /// Cache of tool availability checks (tool name -> available).
     tool_cache: Arc<Mutex<HashMap<String, bool>>>,
@@ -217,7 +222,7 @@ pub struct ToolExecutor {
     default_timeout_ms: u64,
     binary_preferences: std::collections::BTreeMap<String, super::config::BinaryPreference>,
     project_root: std::path::PathBuf,
-    run_state: Option<Arc<super::run_state::RunState>>,
+    run_state: Arc<RunState>,
 }
 
 impl ToolExecutor {
@@ -232,7 +237,7 @@ impl ToolExecutor {
             default_timeout_ms,
             binary_preferences: std::collections::BTreeMap::new(),
             project_root: std::env::current_dir().unwrap_or_default(),
-            run_state: None,
+            run_state: Arc::default(),
         }
     }
 
@@ -248,7 +253,7 @@ impl ToolExecutor {
             default_timeout_ms,
             binary_preferences: std::collections::BTreeMap::new(),
             project_root: std::env::current_dir().unwrap_or_default(),
-            run_state: None,
+            run_state: Arc::default(),
         }
     }
 
@@ -264,17 +269,23 @@ impl ToolExecutor {
         self
     }
 
-    pub fn with_run_state(mut self, state: Arc<super::run_state::RunState>) -> Self {
-        self.run_state = Some(state);
+    pub fn with_run_state(mut self, state: Arc<RunState>) -> Self {
+        self.tool_cache.lock().unwrap().clear();
+        self.run_state = state;
         self
     }
 
+    pub(super) fn permission(&self) -> Result<&ToolPermission, ExecutorError> {
+        self.run_state.permission().ok_or(ExecutorError::PermissionDenied)
+    }
+
     pub fn resolve_binary(&self, binary: &str) -> Option<std::path::PathBuf> {
-        super::binary::resolve(
+        super::binary::resolve_in_workspace(
             binary,
             &self.binary_preferences,
             &self.project_root,
             std::env::var_os("PATH").as_deref(),
+            self.run_state.permission().and_then(ToolPermission::workspace),
         )
     }
 
@@ -364,6 +375,7 @@ impl ToolExecutor {
         is_format_mode: bool,
         timeout_ms: Option<u64>,
     ) -> Result<ToolOutput, ExecutorError> {
+        let permission = self.permission()?;
         if tool_def.command.is_empty() {
             return Err(ExecutorError::ExecutionFailed {
                 tool: "unknown".to_string(),
@@ -374,9 +386,12 @@ impl ToolExecutor {
         let tool_name = &tool_def.command[0];
 
         if tool_name == "bun" && tool_def.command.get(1).is_some_and(|arg| arg == "fmt") {
-            let cwd = std::env::current_dir().map_err(|error| ExecutorError::IoError {
-                message: error.to_string(),
-            })?;
+            let cwd = permission
+                .workspace()
+                .map_or_else(std::env::current_dir, |path| Ok(path.to_owned()))
+                .map_err(|error| ExecutorError::IoError {
+                    message: error.to_string(),
+                })?;
             check_bun_fmt_scripts(&cwd).map_err(|message| ExecutorError::ExecutionFailed {
                 tool: tool_name.clone(),
                 message,
@@ -436,13 +451,11 @@ impl ToolExecutor {
         cmd.stderr(Stdio::piped());
 
         // Spawn process
-        let mut child = spawn(&mut cmd).map_err(|e| ExecutorError::IoError {
+        let mut child = spawn(permission, &mut cmd).map_err(|e| ExecutorError::IoError {
             message: format!("Failed to spawn '{tool_name}': {e}"),
         })?;
 
-        if let Some(state) = &self.run_state {
-            state.record_execution();
-        }
+        self.run_state.record_execution();
 
         let mut stdout_handle = child
             .stdout
@@ -747,6 +760,27 @@ mod tests {
     }
 
     #[test]
+    fn direct_executor_requires_runtime_permission() {
+        let tool = ToolDefinition {
+            command: vec!["rumdl-absent-test-tool".into()],
+            ..Default::default()
+        };
+        for executor in [
+            ToolExecutor::default(),
+            ToolExecutor::new(500),
+            ToolExecutor::isolated(500),
+            ToolExecutor::new(500).with_run_state(Arc::default()),
+        ] {
+            let error = executor.lint(&tool, "", None).unwrap_err();
+            assert!(error.to_string().contains("permission"), "{error}");
+        }
+    }
+
+    fn authorized(timeout: u64) -> ToolExecutor {
+        ToolExecutor::isolated(timeout).with_run_state(Arc::new(RunState::with_external_tools()))
+    }
+
+    #[test]
     fn test_executor_creation() {
         let executor = ToolExecutor::new(10_000);
         // Just verify it creates successfully
@@ -755,7 +789,7 @@ mod tests {
 
     #[test]
     fn test_tool_not_found() {
-        let executor = ToolExecutor::default();
+        let executor = authorized(30_000);
         let tool_def = ToolDefinition {
             command: vec!["nonexistent-tool-xyz123".to_string()],
             stdin: true,
@@ -770,7 +804,7 @@ mod tests {
 
     #[test]
     fn test_empty_command() {
-        let executor = ToolExecutor::default();
+        let executor = authorized(30_000);
         let tool_def = ToolDefinition {
             command: vec![],
             stdin: true,
@@ -786,7 +820,7 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn test_execute_cat() {
-        let executor = ToolExecutor::isolated(30_000);
+        let executor = authorized(30_000);
         let tool_def = ToolDefinition {
             command: vec!["cat".to_string()],
             stdin: true,
@@ -804,7 +838,7 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn test_timeout() {
-        let executor = ToolExecutor::isolated(5);
+        let executor = authorized(5);
         let tool_def = ToolDefinition {
             command: vec!["sleep".to_string(), "1".to_string()],
             stdin: false,
@@ -825,7 +859,7 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn test_performance_exit_is_noticed_without_a_poll_interval() {
-        let executor = ToolExecutor::isolated(30_000);
+        let executor = authorized(30_000);
         let tool_def = ToolDefinition {
             command: vec!["true".to_string()],
             stdin: false,
@@ -873,7 +907,7 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn test_timeout_bounds_execution_when_a_descendant_holds_stdout() {
-        let executor = ToolExecutor::isolated(200);
+        let executor = authorized(200);
         let (tx, rx) = std::sync::mpsc::channel();
         thread::spawn(move || {
             let started = Instant::now();
@@ -898,7 +932,7 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn test_a_hanging_tool_is_skipped_after_repeated_timeouts() {
-        let executor = ToolExecutor::isolated(50);
+        let executor = authorized(50);
         let tool_def = ToolDefinition {
             command: vec!["sh".to_string(), "-c".to_string(), "exec sleep 30".to_string()],
             stdin: true,
@@ -939,7 +973,7 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn test_exiting_normally_clears_earlier_timeouts() {
-        let executor = ToolExecutor::isolated(50);
+        let executor = authorized(50);
         // Both definitions run through `sh`, which is what the tally is keyed on.
         let hangs = ToolDefinition {
             command: vec!["sh".to_string(), "-c".to_string(), "exec sleep 30".to_string()],

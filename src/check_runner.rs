@@ -18,6 +18,7 @@ use std::time::Instant;
 /// Context for a single check run, grouping parameters to avoid too many function arguments.
 pub struct CheckRunContext<'a> {
     pub args: &'a crate::CheckArgs,
+    pub watch_tools: Option<&'a crate::watch::ToolApprovals>,
     pub config: &'a rumdl_config::Config,
     /// The same configuration with provenance intact. `.editorconfig` layers
     /// into it, which is what lets it fill in a setting no rumdl config mentions
@@ -254,6 +255,7 @@ fn report_empty_selection(
 pub fn perform_check_run(ctx: &CheckRunContext<'_>) -> CheckRunOutcome {
     let CheckRunContext {
         args,
+        watch_tools,
         config,
         sourced,
         quiet,
@@ -494,6 +496,33 @@ pub fn perform_check_run(ctx: &CheckRunContext<'_>) -> CheckRunOutcome {
         return report_empty_selection(args, output_format, config, &reason);
     }
 
+    // Decide for the entire selected batch before processing or writing any file.
+    if config_groups.iter().any(|group| {
+        group.external_tools_blocked
+            && group
+                .files
+                .iter()
+                .any(|file| !rumdl_lib::doc_comment_lint::is_rust_source(Path::new(file)))
+    }) {
+        if !args.silent {
+            eprintln!(
+                "Error: External code-block tools require permission. Use --no-code-block-tools to skip them, or --allow-code-block-tools only if you trust all projects and commands in this run."
+            );
+        }
+        return CheckRunOutcome::tool_error();
+    }
+
+    if let Some(approved) = watch_tools
+        && !approved.accepts(&config_groups)
+    {
+        if !args.silent {
+            eprintln!(
+                "Error: The watched files or their code-block tool settings changed. Review them and restart with --allow-code-block-tools to approve the changes."
+            );
+        }
+        return CheckRunOutcome::tool_error();
+    }
+
     // Read and decode the entire selected batch before running any formatter.
     let preflight = if args.preflight {
         match crate::file_processor::PreflightPlan::read(&file_paths) {
@@ -517,7 +546,12 @@ pub fn perform_check_run(ctx: &CheckRunContext<'_>) -> CheckRunOutcome {
     };
 
     // One invocation context across configuration groups, files, and phases.
-    let tool_run_state = Arc::new(rumdl_lib::code_block_tools::run_state::RunState::default());
+    use rumdl_lib::code_block_tools::run_state::RunState;
+    let tool_run_state = Arc::new(if args.allow_external_tools {
+        RunState::with_external_tools()
+    } else {
+        RunState::default()
+    });
     for group in &mut config_groups {
         group.config.code_block_tools.run_state = Some(Arc::clone(&tool_run_state));
     }

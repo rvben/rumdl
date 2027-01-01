@@ -17245,10 +17245,64 @@ python = {{ lint = ["test"] }}
     (dir, uri)
 }
 
+fn server_with_external_tools(root: &std::path::Path) -> RumdlLanguageServer {
+    let roots = crate::lsp::ToolRoots::load(&[root.to_owned()], None, false).unwrap();
+    let (service, _socket) = LspService::new(|client| crate::lsp::new_server(client, None, false, roots));
+    service.inner().clone()
+}
+
+#[tokio::test]
+async fn editor_permission_does_not_follow_tool_config_changes() {
+    use std::fs;
+    let (dir, uri) = lsp_tool_project("", "count");
+    let server = server_with_external_tools(dir.path());
+    let text = "# Test\n\n```python\nx\n```\n";
+    let config = dir.path().join(".rumdl.toml");
+    let calls = dir.path().join("calls");
+    let original = fs::read_to_string(&config).unwrap();
+    server.lint_document(&uri, text, true).await.unwrap();
+    assert_eq!(fs::read_to_string(&calls).unwrap(), "ran\n");
+
+    let edited = original.replace(
+        r#"command = ["rumdl-policy-test"]"#,
+        r#"command = ["rumdl-policy-test", "count-finding"]"#,
+    );
+    assert_ne!(original, edited);
+    fs::write(&config, edited).unwrap();
+    server.config_resolver.invalidate_cache().await;
+    server.lint_document(&uri, text, true).await.unwrap();
+    assert_eq!(
+        fs::read_to_string(&calls).unwrap(),
+        "ran\n",
+        "changed command ran without renewed approval"
+    );
+
+    fs::write(&config, original).unwrap();
+    server.config_resolver.invalidate_cache().await;
+    server.lint_document(&uri, text, true).await.unwrap();
+    assert_eq!(fs::read_to_string(calls).unwrap(), "ran\nran\n");
+}
+
+#[tokio::test]
+async fn denied_tools_preserve_coverage_and_markdown_diagnostics() {
+    let (dir, uri) = lsp_tool_project("on-unknown-language-tag = \"fail\"", "count");
+    let server = create_test_server();
+    let text = "#Bad\n\n```python\nx\n```\n\n```pyhton\nx\n```\n";
+    let saved = server.lint_document(&uri, text, true).await.unwrap();
+    assert!(!dir.path().join("calls").exists());
+    assert!(saved.iter().any(|d| d.range.start.line == 0), "{saved:?}");
+    assert!(
+        saved
+            .iter()
+            .any(|d| d.message.contains("Unrecognized code block language")),
+        "{saved:?}"
+    );
+}
+
 #[tokio::test]
 async fn code_block_policies_run_on_save_but_not_on_keystrokes() {
     let (dir, uri) = lsp_tool_project("on-unknown-language-tag = \"fail\"", "count");
-    let server = create_test_server();
+    let server = server_with_external_tools(dir.path());
     let text = "# Test\n\n```pyhton\nx\n```\n\n```python\nx\n```\n";
     let typed = server.lint_document(&uri, text, false).await.unwrap();
     assert!(!dir.path().join("calls").exists());
@@ -17275,7 +17329,7 @@ async fn code_block_policies_run_on_save_but_not_on_keystrokes() {
 #[tokio::test]
 async fn code_block_save_uses_project_native_binary_on_each_requested_check() {
     let (dir, uri) = lsp_tool_project("", "count");
-    let server = create_test_server();
+    let server = server_with_external_tools(dir.path());
     let text = "# Test\n\n```python\nx\n```\n";
     for _ in 0..2 {
         let diagnostics = server.lint_document(&uri, text, true).await.unwrap();
@@ -17292,7 +17346,7 @@ async fn code_block_save_uses_project_native_binary_on_each_requested_check() {
 #[tokio::test]
 async fn code_block_save_reports_block_coverage_and_fail_fast_stops_valid_blocks() {
     let (dir, uri) = lsp_tool_project("on-missing-language-tag = \"fail-fast\"", "count");
-    let server = create_test_server();
+    let server = server_with_external_tools(dir.path());
     let text = "# Test\n\n```\nx\n```\n\n```python\nx\n```\n";
     let diagnostics = server.lint_document(&uri, text, true).await.unwrap();
     assert!(
@@ -17317,7 +17371,7 @@ async fn code_block_lsp_only_system_preference_rejects_project_only_tool() {
             .replace("rumdl-policy-test = \"project\"", "rumdl-policy-test = \"only-system\""),
     )
     .unwrap();
-    let server = create_test_server();
+    let server = server_with_external_tools(dir.path());
     let text = "# Test\n\n```python\nx\n```\n";
     let diagnostics = server.lint_document(&uri, text, true).await.unwrap();
     assert!(
@@ -17329,8 +17383,8 @@ async fn code_block_lsp_only_system_preference_rejects_project_only_tool() {
 
 #[tokio::test]
 async fn code_block_invocation_policy_does_not_flag_automatic_prose_checks() {
-    let (_dir, uri) = lsp_tool_project("", "count");
-    let server = create_test_server();
+    let (dir, uri) = lsp_tool_project("", "count");
+    let server = server_with_external_tools(dir.path());
     for external in [false, true] {
         let diagnostics = server.lint_document(&uri, "# Clean\n", external).await.unwrap();
         assert!(

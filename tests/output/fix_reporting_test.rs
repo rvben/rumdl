@@ -287,6 +287,7 @@ fn an_external_code_block_tool_fix_is_reported_as_fixed() {
         dir.path(),
         &[
             "fmt",
+            "--allow-code-block-tools",
             "--color",
             "never",
             "--no-cache",
@@ -372,6 +373,7 @@ fn a_run_that_fixed_nothing_does_not_lint_the_file_twice() {
         dir.path(),
         &[
             "fmt",
+            "--allow-code-block-tools",
             "--color",
             "never",
             "--no-cache",
@@ -526,14 +528,18 @@ fn a_missing_external_tool_is_reported_in_diff_mode_unless_silenced() {
     fs::write(dir.path().join("doc.md"), "# T\n\nText.\n\n```python\nx=1\n```\n").unwrap();
     let args = ["--color", "never", "--no-cache", "--config", "rumdl.toml", "doc.md"];
 
-    let loud = rumdl_with(dir.path(), &["check", "--diff"], &args);
+    let loud = rumdl_with(dir.path(), &["check", "--allow-code-block-tools", "--diff"], &args);
     let loud_err = String::from_utf8_lossy(&loud.stderr);
     assert!(
         loud_err.contains("Tool binary 'rumdl-no-such-binary-xyz' not found in allowed lookup locations for language 'python' at line 5"),
         "a formatter that could not run is reported in diff mode too.\nstderr:\n{loud_err}"
     );
 
-    let quiet = rumdl_with(dir.path(), &["check", "--diff", "--silent"], &args);
+    let quiet = rumdl_with(
+        dir.path(),
+        &["check", "--allow-code-block-tools", "--diff", "--silent"],
+        &args,
+    );
     let quiet_err = String::from_utf8_lossy(&quiet.stderr);
     assert!(
         !quiet_err.contains("rumdl-no-such-binary-xyz"),

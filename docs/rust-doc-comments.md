@@ -105,7 +105,7 @@ Rust files to them as well, override both `types` and `types_or`:
 ```yaml
 repos:
   - repo: https://github.com/rvben/rumdl-pre-commit
-    rev: vX.Y.Z
+    rev: v0.5.0
     hooks:
       - id: rumdl-check
         types: [file]
@@ -141,6 +141,10 @@ Some rules conflict with rustdoc conventions and never run on doc comments:
 | [MD052](md052.md) | Intra-doc links such as `[crate::io]` are resolved by rustdoc, not by reference definitions |
 | [MD054](md054.md) | The shortcut form `[crate::module]` is the canonical intra-doc link syntax                  |
 | [MD102](md102.md) | A doc block has no file path to match the link boundaries against                           |
+
+The `required-over-lines` limit of [MD073](md073.md) from the configuration file
+does not apply to a doc comment. An inline limit in the doc comment applies,
+but `--fix` does not always insert the missing TOC there.
 
 To turn off other rules for Rust files only, use
 [`per-file-ignores`](global-settings.md#per-file-ignores):

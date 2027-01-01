@@ -93,7 +93,7 @@ fn format_embedded_markdown_blocks_recursive(
         let block_rules: Vec<Box<dyn Rule>> = rules
             .iter()
             .filter(|rule| !inline_config.is_rule_disabled(rule.name(), block.start_line + 2))
-            .map(|r| dyn_clone::clone_box(&**r))
+            .map(|r| rumdl_lib::embedded_lint::fragment_rule(&**r))
             .collect();
 
         let had_trailing_newline = block.code.ends_with('\n');

@@ -17,6 +17,35 @@ Code block tools let you lint and format code embedded in markdown:
 
 This is similar to [mdsf](https://github.com/hougesen/mdsf) but integrated directly into rumdl.
 
+## Permission to run external commands
+
+Add `--allow-code-block-tools` to `rumdl check` or `rumdl fmt` only after reviewing
+the project, its configuration and the tools it uses. This includes built-in
+definitions such as `ruff:check`, custom commands and version probes. Commands
+run with your permissions. Even a lint command can change files.
+
+The flag grants permission for the selected batch, including nested projects
+and inherited settings. Avoid it on untrusted checkouts or
+pull requests. Neither `enabled = true`, `--config` nor `--only-code-block-tools`
+grants permission. The flag alone leaves disabled tools off.
+
+Without permission, a file run exits with code 2 before writing any file if a
+selected Markdown file has external tools configured for an active phase. This
+applies even when no fence matches. Use `--no-code-block-tools` to skip all
+code-block tools and keep the outer Markdown checks. In-process `rumdl` checks
+of fenced Markdown need no permission.
+
+In watch mode, approval covers only documents selected for external tools
+on the initial run and their original tool settings. If a new file needs tools
+or the settings change, rumdl stops that batch before writing and keeps
+watching. Restore the original selection and settings to resume, or review the
+changes and restart the watcher.
+
+The [language server](lsp.md) keeps Markdown diagnostics active and warns the
+client when it skips external lint tools. Pass `--allow-code-block-tools <ROOT>`
+at startup for each trusted absolute directory. Only files within an approved
+folder that match its startup tool settings can use external tools.
+
 ## Quick Start
 
 Add to your `.rumdl.toml`:
@@ -46,10 +75,10 @@ Then run:
 
 ```bash
 # Lint code blocks
-rumdl check file.md
+rumdl check --allow-code-block-tools file.md
 
 # Format code blocks
-rumdl check --fix file.md
+rumdl check --allow-code-block-tools --fix file.md
 ```
 
 ## Per-run control
@@ -61,10 +90,10 @@ Use the CLI to override the configured master switch for one invocation:
 rumdl check --no-code-block-tools file.md
 
 # Run configured code-block tools without checking the outer Markdown
-rumdl check --only-code-block-tools file.md
+rumdl check --allow-code-block-tools --only-code-block-tools file.md
 
 # Format fenced code blocks only; leave the outer Markdown alone
-rumdl fmt --only-code-block-tools file.md
+rumdl fmt --allow-code-block-tools --only-code-block-tools file.md
 ```
 
 `--no-code-block-tools` forces the master switch off but preserves and validates
@@ -92,10 +121,10 @@ inline `--config` snippet, which takes precedence over the config files:
 rumdl check --config 'code-block-tools.enabled = false' file.md
 
 # Turn the tools on for one run when the config leaves them off
-rumdl check --config 'code-block-tools.enabled = true' file.md
+rumdl check --allow-code-block-tools --config 'code-block-tools.enabled = true' file.md
 
 # Raise the timeout for one run
-rumdl check --config 'code-block-tools.timeout = 60000' file.md
+rumdl check --allow-code-block-tools --config 'code-block-tools.timeout = 60000' file.md
 ```
 
 An override sets the settings it names, so overriding `enabled` or `timeout`
@@ -108,7 +137,7 @@ rule set, and that same set is what fenced Markdown configured with
 `lint = ["rumdl"]` is linted with, so the built-in tool goes silent while every
 external tool keeps reporting.
 
-These per-run flags operate on files and directories. They are rejected with
+The two mode flags operate on files and directories. They are rejected with
 `--stdin`, `--stdin-batch`, and the `-` stdin path.
 
 ## Configuration
@@ -501,7 +530,7 @@ prettier = "only-system"
 
 Preferences name the executable, so `ruff` controls both `ruff:check` and
 `ruff:format`. Explicit absolute or relative executable paths bypass preferences;
-relative paths retain their meaning relative to rumdl's working directory.
+relative paths resolve from the command's working directory.
 System lookup follows Rust's process spawning behavior: PATH on Unix, and the
 executable/system directories plus PATH on Windows. Windows bare-name lookup
 does not use PATHEXT; use a native executable or configure a shell explicitly for
@@ -510,10 +539,12 @@ not selected by project lookup on Windows. Project discovery never installs or
 downloads a tool.
 
 The selected executable is shared by availability checks, version probes,
-execution, and cache identity. Selecting a project binary does not change the
-child process working directory: tools inherit rumdl's working directory and use
-their own configuration discovery rules. Configured commands execute with the
-user's permissions; they are not sandboxed by rumdl.
+execution, and cache identity. CLI tools inherit rumdl's working directory.
+The language server runs tools and version probes from the nearest approved
+folder. It limits project binary and version metadata searches to that folder
+and its descendants. Tools can still read their own configuration. They run
+with your permissions, without a sandbox. Approvals do not pin executable
+contents.
 
 ## Tool Version Verification
 
@@ -769,7 +800,7 @@ In a lint-only `check`, block coverage under `fail` is an error finding (normall
 exit 1), subject to `--fail-on`, including `never`. In formatting phases, the same
 gap prevents complete formatting and exits 2; `fail-fast` stops processing and
 also exits 2. Invocation errors and denied configuration warnings exit 2 even
-with `--fail-on never`. Diff previews never write files. LSP runs external tools on document open/save,
+with `--fail-on never`. Diff previews never write files. With permission, the language server runs external tools on document open/save,
 explicit checks, and configuration changes, not on keystrokes. Coverage warnings go to the server log and block failures become diagnostics.
 The invocation-wide `on-no-tools-run` assertion is not evaluated independently
 on LSP document checks, including explicit requests. Code block tools are not executed through stdin processing.
@@ -861,8 +892,8 @@ plaintext = { enabled = false }
 Use the configuration with denied warnings so invalid tool definitions also fail CI:
 
 ```bash
-rumdl check --deny-config-warnings docs/
-rumdl fmt --preflight --deny-config-warnings docs/
+rumdl check --allow-code-block-tools --deny-config-warnings docs/
+rumdl fmt --allow-code-block-tools --preflight --deny-config-warnings docs/
 ```
 
 With this configuration:
@@ -1056,6 +1087,8 @@ zsh = "shell"
 rumdl focuses on common tools with the ability to add custom ones. mdsf has broader tool coverage but only formats (no linting).
 
 ## Execution boundaries
+
+The table assumes `--allow-code-block-tools` for every external command.
 
 | Surface                                      | External lint tools  | External formatters  | Coverage policies          | Writes                                           |
 | -------------------------------------------- | -------------------- | -------------------- | -------------------------- | ------------------------------------------------ |

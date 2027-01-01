@@ -28,17 +28,22 @@ pub fn lint_tools_fingerprint_for_path(config: &CodeBlockToolsConfig, path: &Pat
     }
 
     let registry = ToolRegistry::new(config.tools.clone());
-    let binaries: BTreeSet<&str> = config
-        .languages
-        .values()
-        .filter(|language| language.enabled)
-        .flat_map(|language| &language.lint)
-        // A `rumdl` id is rumdl itself only in a markdown block and a user tool
-        // anywhere else, so it is fingerprinted like any other id: an extra
-        // lookup costs a metadata read and reflects executable availability.
-        .filter_map(|tool_id| registry.resolve(tool_id, ToolSlot::Lint))
-        .filter_map(|tool_def| tool_def.command.first().map(String::as_str))
-        .collect();
+    let mut binaries = BTreeSet::new();
+    for (name, language) in config.normalized_languages() {
+        if !language.enabled {
+            continue;
+        }
+        for id in &language.lint {
+            if let Some(tool) = registry.resolve_external(&name, id, ToolSlot::Lint)
+                && let Some(binary) = tool.command.first()
+            {
+                binaries.insert(binary.as_str());
+            }
+        }
+    }
+    if binaries.is_empty() {
+        return String::new();
+    }
 
     let root = super::binary::project_root(path);
     let search_path = std::env::var_os("PATH");
@@ -167,6 +172,20 @@ mod tests {
             "{:?}",
             lint_tools_fingerprint(&config)
         );
+    }
+
+    #[test]
+    fn embedded_and_shadowed_tools_have_no_binary_fingerprint() {
+        let mut config = config_with_lint_tool("/nonexistent/custom-rumdl");
+        let tool = config.tools.remove("t").unwrap();
+        config.tools.insert("rumdl".into(), tool);
+        let mut language = config.languages.remove("json").unwrap();
+        language.lint = vec!["rumdl".into()];
+        config.languages.insert("markdown".into(), language.clone());
+        config.languages.insert("JSON".into(), language.clone());
+        language.enabled = false;
+        config.languages.insert("json".into(), language);
+        assert!(lint_tools_fingerprint(&config).is_empty());
     }
 
     #[test]

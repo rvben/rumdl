@@ -32,6 +32,25 @@ Text[^a].
 ";
 
 #[test]
+fn a_quoted_footnote_example_needs_no_definition_pass() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("doc.md");
+    for (definition, passes) in [("", 0), ("[^a]: A footnote.\n", 1)] {
+        fs::write(&path, format!("# Example\n\n> `[^a]: text`\n\n{definition}")).unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_rumdl"))
+            .env("RUMDL_PROFILE_QUADRATIC", "1")
+            .args(["check", "--isolated", "--no-cache", "--enable", "MD034"])
+            .arg(&path)
+            .output()
+            .unwrap();
+        let log = String::from_utf8(output.stderr).unwrap();
+        assert!(output.status.success(), "{log}");
+        assert_eq!(log.matches("[PROFILE] Source lines & markers:").count(), 1);
+        assert_eq!(log.matches("[PROFILE] Footnote definitions:").count(), passes, "{log}");
+    }
+}
+
+#[test]
 fn fmt_leaves_the_code_in_a_footnote_alone() {
     for flavor in ["standard", "mkdocs", "pandoc", "azure-devops"] {
         let dir = tempdir().unwrap();

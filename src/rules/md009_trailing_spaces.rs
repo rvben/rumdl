@@ -1287,6 +1287,27 @@ mod tests {
     }
 
     #[test]
+    fn test_from_config_hard_break_style_snake_case() {
+        let mut config = crate::config::Config::default();
+        let mut rule_config = crate::config::RuleConfig::default();
+        rule_config.values.insert(
+            "hard_break_style".to_string(),
+            toml::Value::String("backslash".to_string()),
+        );
+        config.rules.insert("MD009".to_string(), rule_config);
+
+        let rule = MD009TrailingSpaces::from_config(&config);
+        let ctx = LintContext::new("text  \nnext\n", MarkdownFlavor::Standard, None);
+        let warnings = rule.check(&ctx).unwrap();
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.message == "Use a backslash for this hard line break"),
+            "expected a backslash hard-break warning, got {warnings:?}"
+        );
+    }
+
+    #[test]
     fn test_list_item_empty_lines() {
         // Create rule with list_item_empty_lines enabled
         let config = MD009Config {

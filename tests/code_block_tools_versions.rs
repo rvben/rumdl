@@ -49,6 +49,12 @@ format = ["test"]
 }
 
 fn run(root: &Path, args: &[&str]) -> Output {
+    let mut trusted = args.to_vec();
+    trusted.push("--allow-code-block-tools");
+    invoke(root, &trusted)
+}
+
+fn invoke(root: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_rumdl"))
         .current_dir(root)
         .args(args)
@@ -742,7 +748,13 @@ fn absent_source_does_not_make_formatting_serial() {
     let output = Command::new(env!("CARGO_BIN_EXE_rumdl"))
         .current_dir(dir.path())
         .env("RAYON_NUM_THREADS", "2")
-        .args(["fmt", "--only-code-block-tools", "--no-cache", "doc.md"])
+        .args([
+            "fmt",
+            "--allow-code-block-tools",
+            "--only-code-block-tools",
+            "--no-cache",
+            "doc.md",
+        ])
         .output()
         .unwrap();
     assert!(output.status.success(), "{}", output_text(&output));
@@ -840,7 +852,7 @@ fn version_options_survive_config_output_aliases_and_reject_unsupported_sources(
     )
     .unwrap();
     for format in ["toml", "json", "text"] {
-        let output = run(dir.path(), &["config", "--output", format]);
+        let output = invoke(dir.path(), &["config", "--output", format]);
         let text = output_text(&output);
         assert!(output.status.success(), "{format}: {text}");
         assert!(
@@ -1190,4 +1202,50 @@ fn a_finished_test_process_leaves_nothing_in_the_temp_directory() {
         .map(|entry| entry.unwrap().file_name())
         .collect();
     assert!(left.is_empty(), "left behind: {left:?}");
+}
+
+#[test]
+fn external_tools_require_permission_before_probing_or_running() {
+    let dir = project("fail-fast");
+    let tool = install(dir.path(), "ruff", "ruff 0.11.2\n", "count-finding");
+    let doc = dir.path().join("doc.md");
+    let original = fs::read(&doc).unwrap();
+    let probes = tool.with_extension("version-calls");
+    let calls = dir.path().join("calls");
+    for args in [
+        &["check", "--no-cache", "."][..],
+        &["check", "--config", ".rumdl.toml", "doc.md"],
+        &["check", "--only-code-block-tools", "doc.md"],
+        &["check", "--fix", "doc.md"],
+        &["fmt", "--preflight", "doc.md"],
+        &["fmt", "doc.md"],
+    ] {
+        let output = invoke(dir.path(), args);
+        assert!(!probes.exists(), "{args:?} probed an external tool");
+        assert!(!calls.exists(), "{args:?} ran an external tool");
+        assert_eq!(output.status.code(), Some(2), "{args:?}: {output:?}");
+        assert!(output_text(&output).contains("--allow-code-block-tools"), "{output:?}");
+        assert_eq!(fs::read(&doc).unwrap(), original);
+    }
+    let from_outside = Command::new(env!("CARGO_BIN_EXE_rumdl"))
+        .args(["check", "--no-cache"])
+        .arg(dir.path())
+        .output()
+        .unwrap();
+    assert_eq!(from_outside.status.code(), Some(2), "{from_outside:?}");
+    assert!(!probes.exists() && !calls.exists());
+
+    let disabled = invoke(dir.path(), &["check", "--no-code-block-tools", "doc.md"]);
+    assert_eq!(disabled.status.code(), Some(1), "{disabled:?}");
+    assert!(output_text(&disabled).contains("MD041"), "{disabled:?}");
+    assert!(!probes.exists() && !calls.exists());
+
+    let allowed = invoke(dir.path(), &["check", "--allow-code-block-tools", "doc.md"]);
+    assert!(output_text(&allowed).contains("project-b-finding"), "{allowed:?}");
+    assert!(probes.exists() && calls.exists());
+
+    let denied_again = invoke(dir.path(), &["check", "doc.md"]);
+    assert_eq!(denied_again.status.code(), Some(2), "{denied_again:?}");
+    assert_eq!(fs::read_to_string(probes).unwrap().lines().count(), 1);
+    assert_eq!(fs::read_to_string(calls).unwrap().lines().count(), 1);
 }

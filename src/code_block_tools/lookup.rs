@@ -9,7 +9,6 @@
 //! one that will spawn and one reported missing is one that would not have.
 
 use std::ffi::OsStr;
-#[cfg(any(unix, windows))]
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -34,14 +33,20 @@ use std::path::PathBuf;
 /// because `Command::new` does not consult it either: a `tool.cmd` shim is not
 /// something the spawn would find under the bare name.
 pub fn resolve_program(program: &OsStr, search_path: Option<&OsStr>) -> Option<PathBuf> {
+    resolve_program_in(program, search_path, None)
+}
+
+/// Resolve relative PATH entries from the child process's working directory.
+/// Filtering empty components follows the native platform's rules.
+pub(super) fn resolve_program_in(program: &OsStr, search_path: Option<&OsStr>, cwd: Option<&Path>) -> Option<PathBuf> {
     if program.is_empty() {
         return None;
     }
-    resolve_for_platform(program, search_path)
+    resolve_for_platform(program, search_path, cwd.unwrap_or(Path::new("")))
 }
 
 #[cfg(unix)]
-fn resolve_for_platform(program: &OsStr, search_path: Option<&OsStr>) -> Option<PathBuf> {
+fn resolve_for_platform(program: &OsStr, search_path: Option<&OsStr>, cwd: &Path) -> Option<PathBuf> {
     use std::os::unix::ffi::OsStrExt;
 
     if program.as_bytes().contains(&b'/') {
@@ -52,7 +57,7 @@ fn resolve_for_platform(program: &OsStr, search_path: Option<&OsStr>) -> Option<
     let default_path = OsStr::new("/usr/bin:/bin");
     let search_path = search_path.unwrap_or(default_path);
     std::env::split_paths(search_path)
-        .map(|dir| dir.join(program))
+        .map(|dir| cwd.join(dir).join(program))
         .find(|candidate| is_executable_file(candidate))
 }
 
@@ -64,7 +69,7 @@ fn is_executable_file(path: &Path) -> bool {
 }
 
 #[cfg(windows)]
-fn resolve_for_platform(program: &OsStr, search_path: Option<&OsStr>) -> Option<PathBuf> {
+fn resolve_for_platform(program: &OsStr, search_path: Option<&OsStr>, cwd: &Path) -> Option<PathBuf> {
     use std::ffi::OsString;
 
     let bytes = program.as_encoded_bytes();
@@ -103,7 +108,11 @@ fn resolve_for_platform(program: &OsStr, search_path: Option<&OsStr>) -> Option<
     }
     dirs.extend(windows_system_directories());
     if let Some(search_path) = search_path {
-        dirs.extend(std::env::split_paths(search_path).filter(|dir| !dir.as_os_str().is_empty()));
+        dirs.extend(
+            std::env::split_paths(search_path)
+                .filter(|dir| !dir.as_os_str().is_empty())
+                .map(|dir| cwd.join(dir)),
+        );
     }
 
     dirs.into_iter().find_map(|dir| {
@@ -150,7 +159,7 @@ fn windows_system_directories() -> Vec<PathBuf> {
 }
 
 #[cfg(not(any(unix, windows)))]
-fn resolve_for_platform(_program: &OsStr, _search_path: Option<&OsStr>) -> Option<PathBuf> {
+fn resolve_for_platform(_program: &OsStr, _search_path: Option<&OsStr>, _cwd: &Path) -> Option<PathBuf> {
     // No process spawning on this platform, so no tool can be run.
     None
 }
