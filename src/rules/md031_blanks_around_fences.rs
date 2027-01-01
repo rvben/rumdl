@@ -559,7 +559,10 @@ impl Rule for MD031BlanksAroundFences {
                     {
                         let (start_line, start_col, end_line, end_col) = calculate_line_range(i + 1, lines[i]);
 
-                        let bq_prefix = ctx.blockquote_prefix_for_blank_line(i);
+                        // The separator belongs where the admonition is. Taking the prefix
+                        // of this line would write `>` above a quote that follows the
+                        // block, which is not a blank line, so the fix never converged.
+                        let bq_prefix = ctx.blockquote_prefix_for_blank_line(i - 1);
                         warnings.push(LintWarning {
                             rule_name: Some(self.name().to_string()),
                             line: start_line,
@@ -669,6 +672,19 @@ mod tests {
                 assert_eq!(membership.contains(*line, &lines), cases[*line].1, "line {line}");
             }
         }
+    }
+
+    #[test]
+    fn test_fix_admonition_followed_by_blockquote_converges() {
+        let rule = MD031BlanksAroundFences::default();
+        let content = "!!! note\n    body\n> quote\n";
+        let ctx = LintContext::new(content, crate::config::MarkdownFlavor::MkDocs, None);
+
+        let fixed = rule.fix(&ctx).unwrap();
+
+        assert_eq!(fixed, "!!! note\n    body\n\n> quote\n");
+        let ctx = LintContext::new(&fixed, crate::config::MarkdownFlavor::MkDocs, None);
+        assert!(rule.check(&ctx).unwrap().is_empty());
     }
 
     #[test]
