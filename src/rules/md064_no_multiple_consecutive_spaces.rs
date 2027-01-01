@@ -588,7 +588,7 @@ impl Rule for MD064NoMultipleConsecutiveSpaces {
         // Collect all fixes and sort by position (reverse order to avoid position shifts)
         let fixes: Vec<(std::ops::Range<usize>, String)> = warnings
             .into_iter()
-            .filter_map(|w| w.fix.map(|f| (f.range, f.replacement)))
+            .filter_map(|w| w.fix.map(|f| (f.range, f.replacement.into())))
             .collect();
 
         Ok(Self::apply_native_fixes(content, fixes))
@@ -606,7 +606,7 @@ impl Rule for MD064NoMultipleConsecutiveSpaces {
             .iter()
             .filter(|warning| crate::utils::fix_utils::warning_is_enabled(warning, ctx.inline_config(), self.name()))
             .filter_map(|warning| warning.fix.as_ref())
-            .map(|fix| (fix.range.clone(), fix.replacement.clone()))
+            .map(|fix| (fix.range.clone(), fix.replacement.to_string()))
             .collect();
         Ok(Self::apply_native_fixes(ctx.content, fixes))
     }

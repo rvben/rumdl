@@ -577,6 +577,88 @@ fn test_relative_path_without_dot() {
     );
 }
 
+#[test]
+fn test_a_tag_with_colon_in_query() {
+    let content = r#"<a href="page.html?since=12:30">Link</a>"#;
+
+    let config = create_config_with_fix();
+    let rule = MD033NoInlineHtml::from_config(&config);
+    let ctx = LintContext::new(content, Default::default(), None);
+
+    let warnings = rule.check(&ctx).unwrap();
+    assert!(
+        warnings[0].fix.is_some(),
+        "Should provide a fix for a relative URL with a colon in the query"
+    );
+
+    let fixed = rule.fix(&ctx).unwrap();
+    assert_eq!(
+        fixed, r#"[Link](page.html?since=12:30)"#,
+        "Should convert a relative URL whose query contains a colon"
+    );
+}
+
+#[test]
+fn test_a_tag_with_colon_in_fragment() {
+    let content = r#"<a href="page.html#t=12:30">Link</a>"#;
+
+    let config = create_config_with_fix();
+    let rule = MD033NoInlineHtml::from_config(&config);
+    let ctx = LintContext::new(content, Default::default(), None);
+
+    let fixed = rule.fix(&ctx).unwrap();
+    assert_eq!(
+        fixed, r#"[Link](page.html#t=12:30)"#,
+        "Should convert a relative URL whose fragment contains a colon"
+    );
+}
+
+#[test]
+fn image_destination_with_a_space_stays_html() {
+    let source = r#"See <img src="page?q=12:30 local" alt="Clock">."#;
+    let rule = MD033NoInlineHtml::from_config(&create_config_with_fix());
+    let ctx = LintContext::new(source, Default::default(), None);
+    assert!(rule.check(&ctx).unwrap()[0].fix.is_none());
+    assert_eq!(rule.fix(&ctx).unwrap(), source);
+}
+
+#[test]
+fn quoted_text_in_the_destination_must_not_become_a_link_title() {
+    let source = r#"See <a href="page#t=12:30 'local'">Clock</a>."#;
+    let rule = MD033NoInlineHtml::from_config(&create_config_with_fix());
+    let ctx = LintContext::new(source, Default::default(), None);
+    assert!(rule.check(&ctx).unwrap()[0].fix.is_none());
+    assert_eq!(rule.fix(&ctx).unwrap(), source);
+}
+
+#[test]
+fn encoded_spaces_in_links_and_images_stay_in_the_destination() {
+    let rule = MD033NoInlineHtml::from_config(&create_config_with_fix());
+    for space in ["%20", "&#32;"] {
+        let url = format!("page?q=12:30{space}local");
+        let source = format!(r#"<a href="{url}">Clock</a> and <img src="{url}" alt="Clock">"#);
+        let ctx = LintContext::new(&source, Default::default(), None);
+        assert_eq!(rule.fix(&ctx).unwrap(), format!("[Clock]({url}) and ![Clock]({url})"));
+    }
+}
+
+#[test]
+fn character_references_in_an_unknown_scheme_do_not_start_a_fragment() {
+    let rule = MD033NoInlineHtml::from_config(&create_config_with_fix());
+    for url in ["custom:abc", "cust&#111;m:abc", "cust&#x6F;m:abc"] {
+        let source = format!(r#"<a href="{url}">Clock</a> and <img src="{url}" alt="Clock">"#);
+        let ctx = LintContext::new(&source, Default::default(), None);
+        let warnings = rule.check(&ctx).unwrap();
+        assert_eq!(warnings.len(), 2);
+        assert!(warnings.iter().all(|warning| warning.fix.is_none()), "{url}");
+        assert_eq!(rule.fix(&ctx).unwrap(), source);
+    }
+
+    let source = r#"<a href="p&#97;ge#t=12:30">Clock</a>"#;
+    let ctx = LintContext::new(source, Default::default(), None);
+    assert_eq!(rule.fix(&ctx).unwrap(), "[Clock](p&#97;ge#t=12:30)");
+}
+
 // =============================================================================
 // URL encoding bypass protection tests
 // =============================================================================

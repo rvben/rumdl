@@ -100,7 +100,7 @@ pub struct Fix {
     /// linting includes any leading BOM; raw `Rule::check` ranges address the
     /// rule's `LintContext::content`.
     pub range: Range<usize>,
-    pub replacement: String,
+    pub replacement: FixText,
     /// Edits applied atomically with the primary `range`/`replacement` pair.
     /// Empty for the common single-edit case. See struct docs for semantics.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -113,7 +113,7 @@ impl Fix {
     pub fn new(range: Range<usize>, replacement: String) -> Self {
         Self {
             range,
-            replacement,
+            replacement: replacement.into(),
             additional_edits: Vec::new(),
         }
     }
@@ -124,9 +124,101 @@ impl Fix {
     pub fn with_additional_edits(range: Range<usize>, replacement: String, additional_edits: Vec<Fix>) -> Self {
         Self {
             range,
-            replacement,
+            replacement: replacement.into(),
             additional_edits,
         }
+    }
+}
+
+/// The text a [`Fix`] writes. Cloning it shares the text instead of copying it, because a rule
+/// can give every warning in a block the same fix for the whole block: with a copy each, a table
+/// of n rows needs memory for n tables.
+#[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct FixText(std::sync::Arc<str>);
+
+impl FixText {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Default for FixText {
+    fn default() -> Self {
+        Self::from("")
+    }
+}
+
+impl From<FixText> for String {
+    fn from(text: FixText) -> Self {
+        text.as_str().to_owned()
+    }
+}
+
+impl std::ops::Deref for FixText {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl AsRef<str> for FixText {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for FixText {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(self.as_str(), f)
+    }
+}
+
+impl std::fmt::Display for FixText {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self)
+    }
+}
+
+impl From<String> for FixText {
+    fn from(text: String) -> Self {
+        Self(text.into())
+    }
+}
+
+impl From<&str> for FixText {
+    fn from(text: &str) -> Self {
+        Self(text.into())
+    }
+}
+
+impl PartialEq<str> for FixText {
+    fn eq(&self, other: &str) -> bool {
+        self.as_str() == other
+    }
+}
+
+impl PartialEq<&str> for FixText {
+    fn eq(&self, other: &&str) -> bool {
+        self.as_str() == *other
+    }
+}
+
+impl PartialEq<String> for FixText {
+    fn eq(&self, other: &String) -> bool {
+        self.as_str() == other
+    }
+}
+
+impl serde::Serialize for FixText {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for FixText {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        String::deserialize(deserializer).map(Self::from)
     }
 }
 
