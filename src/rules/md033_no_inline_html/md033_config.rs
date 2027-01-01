@@ -382,30 +382,18 @@ impl MD033Config {
         result
     }
 
-    /// Decode common HTML entities in URLs.
-    /// This prevents bypass attempts like `javascript&#58;` for `javascript:`.
-    fn decode_html_entities(url: &str) -> String {
-        url.replace("&amp;", "&")
-            .replace("&lt;", "<")
-            .replace("&gt;", ">")
-            .replace("&quot;", "\"")
-            .replace("&apos;", "'")
-            .replace("&#58;", ":")
-            .replace("&#x3a;", ":")
-            .replace("&#x3A;", ":")
-            .replace("&#47;", "/")
-            .replace("&#x2f;", "/")
-            .replace("&#x2F;", "/")
-    }
-
-    /// Check if a URL scheme is safe to convert to Markdown.
-    /// Safe URLs include: absolute URLs with safe schemes, relative URLs, fragments, empty.
-    /// Dangerous schemes (javascript:, data:, etc.) are rejected.
-    /// This function decodes percent-encoding and HTML entities to prevent bypass attacks.
+    /// Check if the URL fits a Markdown destination and uses a supported scheme.
     pub fn is_safe_url(url: &str) -> bool {
-        // Decode URL to catch encoding bypass attempts
+        // Raw whitespace can end a destination or start a title. Encoded
+        // spaces such as %20 and &#32; remain part of the destination.
+        if url.bytes().any(|byte| byte.is_ascii_whitespace()) {
+            return false;
+        }
+
+        // Decode character references before looking for a fragment so the
+        // '#' in a numeric reference is not mistaken for a delimiter.
         let decoded = Self::decode_percent_encoding(url);
-        let decoded = Self::decode_html_entities(&decoded);
+        let decoded = crate::unused_assets::decode_entities(&decoded);
         let url_lower = decoded.to_ascii_lowercase();
         let trimmed = url_lower.trim();
 
