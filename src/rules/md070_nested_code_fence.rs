@@ -101,8 +101,7 @@ impl MD070NestedCodeFence {
         )
     }
 
-    /// A fence-like line of the block's container, with its indentation
-    /// measured from the container's content.
+    /// A fence-like line of the block's container.
     fn fence_line<'l>(line: &'l str, enclosing: &[Enclosure]) -> Option<FenceLine<'l>> {
         let stripped = strip_enclosure(line, enclosing)?;
         let (indent, text) = stripped.indent(line);
@@ -117,7 +116,6 @@ impl MD070NestedCodeFence {
             return None;
         }
         Some(FenceLine {
-            indent,
             ch,
             len,
             run_start,
@@ -147,6 +145,26 @@ impl MD070NestedCodeFence {
     /// on: only spaces and tabs follow the run.
     fn is_closer(fence: &FenceLine<'_>, ch: char, min_length: usize) -> bool {
         fence.ch == ch && fence.len >= min_length && fence.rest.trim_matches([' ', '\t']).is_empty()
+    }
+
+    /// Follow the blocks nested in `block` past one of its fences, keeping the
+    /// length of each opening fence that is still open.
+    fn track_nested(nested: &mut Vec<usize>, fence: &FenceLine<'_>, block: &FenceBlock) {
+        if fence.ch != block.ch || fence.len < block.len {
+            return;
+        }
+        if Self::opens_block(fence) {
+            nested.push(fence.len);
+        } else if nested.last().is_some_and(|&len| fence.len >= len) {
+            nested.pop();
+        }
+    }
+
+    /// Whether the bare fence on `line` reads as an opening one: a blank line
+    /// before it and text right after it.
+    fn opens_bare_block(lines: &[&str], line: usize, enclosing: &[Enclosure]) -> bool {
+        let has_text = |line: &str| strip_enclosure(line, enclosing).is_some_and(|rest| rest.indent(line).1.is_some());
+        !has_text(lines[line - 1]) && lines.get(line + 1).is_some_and(|next| has_text(next))
     }
 
     /// Whether fences are found from the line text instead of the CommonMark
@@ -317,14 +335,17 @@ impl MD070NestedCodeFence {
                 .is_some_and(|fence| fence.ch == block.ch && fence.len >= block.len && Self::is_fence_like(&fence))
         })?;
 
-        // Where the author meant the block to end: the last bare fence before
-        // the container ends, a line stops being part of it, or another fence
-        // with an info string begins at the opener's own indentation.
-        let line_start = ctx.lines[block.open_line].byte_offset;
-        let opener_indent = strip_enclosure(&lines[block.open_line][..block.start - line_start], &block.enclosing)
-            .map_or(0, |prefix| {
-                prefix.indent(&lines[block.open_line][..block.start - line_start]).0
-            });
+        // Where the author meant the block to end: the first bare fence left
+        // over once every block nested in it has taken its own closing fence.
+        // Without one before the container ends, a line stops being part of it
+        // or another block begins that is not nested, the block ends where the
+        // parser ends it.
+        let mut nested: Vec<usize> = Vec::new();
+        for line in &lines[collision..=block.close_line] {
+            if let Some(fence) = Self::fence_line(line, &block.enclosing) {
+                Self::track_nested(&mut nested, &fence, block);
+            }
+        }
         let bound = block.enclosing.last().map(Enclosure::end);
         let depth = block.enclosing.len();
         let mut intended_close = block.close_line;
@@ -363,10 +384,22 @@ impl MD070NestedCodeFence {
             }
             // A blank line or text decides nothing: the container goes on.
             if let Some(fence) = Self::fence_line(line, &block.enclosing) {
-                if Self::is_closer(&fence, block.ch, block.len) {
-                    intended_close = j;
-                } else if fence.ch == block.ch && fence.indent <= opener_indent && Self::opens_block(&fence) {
+                if nested.is_empty() && Self::is_closer(&fence, block.ch, block.len) {
+                    if !Self::opens_bare_block(lines, j, &block.enclosing) {
+                        intended_close = j;
+                        break;
+                    }
+                    nested.push(fence.len);
+                } else if nested.is_empty()
+                    && fence.ch == block.ch
+                    && Self::opens_block(&fence)
+                    && matches!(block.info.trim(), info if info.is_empty() || info == fence.rest.trim())
+                {
+                    // With no info string on the block, or the same on both, this
+                    // is as likely to be the next one as a nested one.
                     break;
+                } else {
+                    Self::track_nested(&mut nested, &fence, block);
                 }
             }
             j += 1;
@@ -439,8 +472,6 @@ struct Nesting<'c> {
 }
 
 struct FenceLine<'l> {
-    /// Columns of indentation past the container's prefix.
-    indent: usize,
     ch: char,
     len: usize,
     /// Byte offset of the first fence character in the line.
@@ -1596,6 +1627,57 @@ b()
         });
         let started = std::time::Instant::now();
         assert!(run_check(&content).unwrap().is_empty());
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    /// The spans of the warnings, and the text after the fix.
+    fn spans_and_fix(content: &str) -> (Vec<(usize, usize)>, String) {
+        let warnings = run_check(content).unwrap();
+        let fixed = run_fix(content).unwrap();
+        assert!(run_check(&fixed).unwrap().is_empty(), "{fixed}");
+        (warnings.iter().map(|w| (w.line, w.end_line)).collect(), fixed)
+    }
+
+    #[test]
+    fn test_a_block_after_the_intended_close_stays_outside() {
+        let content = "```md\n```py\nx\n```\n```\n\nProse.\n\n```\nplain\n```\n";
+        let (spans, fixed) = spans_and_fix(content);
+        assert_eq!(spans, [(1, 5)]);
+        assert_eq!(fixed, "````md\n```py\nx\n```\n````\n\nProse.\n\n```\nplain\n```\n");
+    }
+
+    #[test]
+    fn test_several_nested_blocks_are_all_inside() {
+        let content = "```md\n```py\nx\n```\n\n```json\n{}\n```\ntext\n```\n\nProse.\n";
+        let (spans, fixed) = spans_and_fix(content);
+        assert_eq!(spans, [(1, 10)]);
+        assert_eq!(
+            fixed,
+            "````md\n```py\nx\n```\n\n```json\n{}\n```\ntext\n````\n\nProse.\n"
+        );
+    }
+
+    #[test]
+    fn test_a_nested_block_without_an_info_string_is_inside() {
+        let content = "```md\n```py\nx\n```\n\n```\nplain\n```\n```\n\nProse.\n";
+        let (spans, fixed) = spans_and_fix(content);
+        assert_eq!(spans, [(1, 9)]);
+        assert_eq!(fixed, "````md\n```py\nx\n```\n\n```\nplain\n```\n````\n\nProse.\n");
+    }
+
+    #[test]
+    fn test_a_block_with_no_info_string_does_not_reach_past_the_next_one() {
+        // Nothing says the first block is Markdown, so the next ones are not taken in.
+        let content = "```\nor in bibtex\n```bibtex\n@misc{a}\n```\nor\n```bibtex\n@misc{b}\n```\ntext\n```\nx\n```\n";
+        let (spans, _) = spans_and_fix(content);
+        assert_eq!(spans, [(1, 5)]);
+    }
+
+    #[test]
+    fn test_many_blocks_without_an_intended_close_are_linear() {
+        let content = "```md\n```py\nx\n```\n\n".repeat(3000);
+        let started = std::time::Instant::now();
+        assert_eq!(run_check(&content).unwrap().len(), 3000);
         assert!(started.elapsed() < std::time::Duration::from_secs(5));
     }
 }
