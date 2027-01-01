@@ -213,20 +213,24 @@ fn ends_at_closing_tag(tag_name: &str) -> bool {
 /// Whether `line` is a closing tag for `tag_name`. The sentinel `"!--"`
 /// matches the `-->` comment terminator.
 fn is_html_closing_tag(line: &str, tag_name: &str) -> bool {
-    let trimmed = line.trim();
-
     if tag_name == "!--" {
-        return trimmed.ends_with("-->");
+        // A second comment can start on the same line the first one ends.
+        return line.rsplit_once("-->").is_some_and(|(_, tail)| !tail.contains("<!--"));
     }
 
+    let trimmed = line.trim();
     trimmed.starts_with(&format!("</{tag_name}>"))
         || trimmed.starts_with(&format!("</{tag_name}  "))
         || (trimmed.starts_with("</") && trimmed[2..].trim_start().starts_with(tag_name))
 }
 
-/// Whether `line` is a self-closing tag (`<foo/>`).
-fn is_self_closing_tag(line: &str) -> bool {
-    line.trim().ends_with("/>")
+/// A comment can contain a self-closing tag. Only `-->` ends the comment.
+fn closes_on_opening_line(line: &str, tag_name: &str) -> bool {
+    if tag_name == "!--" {
+        is_html_closing_tag(line, tag_name)
+    } else {
+        line.trim_end().ends_with("/>")
+    }
 }
 
 /// State machine that consumes line events and produces a `Vec<Block>`.
@@ -579,8 +583,9 @@ impl BlockBuilder {
             if self.html_tag_stack.is_empty() && ends_at_closing_tag(&last_tag) {
                 self.flush_html();
             }
-        } else if let Some(new_tag) = block_html_opening_tag(content)
-            && !is_self_closing_tag(content)
+        } else if last_tag != "!--"
+            && let Some(new_tag) = block_html_opening_tag(content)
+            && !closes_on_opening_line(content, &new_tag)
         {
             self.html_tag_stack.push(new_tag);
         }
@@ -610,9 +615,7 @@ impl BlockBuilder {
                     self.html_tag_stack.push(tag_name);
                 }
             }
-            Some(tag_name)
-                if is_self_closing_tag(content) || (tag_name == "!--" && is_html_closing_tag(content, &tag_name)) =>
-            {
+            Some(tag_name) if closes_on_opening_line(content, &tag_name) => {
                 if ends_at_closing_tag(&tag_name) {
                     self.flush_html();
                 }
