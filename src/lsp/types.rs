@@ -346,7 +346,7 @@ pub(super) fn quick_fix_actions(
                 .map(|edit| {
                     Some(TextEdit {
                         range: *positions.get(&edit.range)?,
-                        new_text: edit.replacement.clone(),
+                        new_text: edit.replacement.to_string(),
                     })
                 })
                 .collect();

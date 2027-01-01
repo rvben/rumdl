@@ -1269,7 +1269,7 @@ impl Rule for MD022BlanksAroundHeadings {
                 severity: Severity::Warning,
                 fix: Some(Fix::with_additional_edits(
                     first.range,
-                    first.replacement,
+                    first.replacement.into(),
                     edits.collect(),
                 )),
             });

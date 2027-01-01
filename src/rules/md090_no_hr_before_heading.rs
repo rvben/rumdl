@@ -217,7 +217,7 @@ impl Rule for MD090NoHrBeforeHeading {
                         && let Some(warning) = warnings.last_mut()
                         && let Some(fix) = warning.fix.as_mut()
                     {
-                        fix.replacement = "\n".to_string();
+                        fix.replacement = "\n".into();
                     }
                     break;
                 }
