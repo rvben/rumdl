@@ -100,23 +100,23 @@ impl InlineFormatting {
         construct: Construct,
     ) -> LintWarning {
         let (line_idx, line, column) = positions.position(span.0);
-        let column = column + 1;
         let source = &ctx.content[span.0..span.1];
         // Cache both endpoints so nested spans do not repeatedly count their
-        // contents. Preserve the existing single-line range for multiline spans.
+        // contents. Only spans crossing a line break need a second line lookup.
         let source_line = &ctx.lines[line_idx];
-        let end_column = if span.1 <= source_line.byte_offset + source_line.byte_len {
-            positions.column_on_line(line_idx, span.1) + 1
+        let (end_line, end_column) = if span.1 <= source_line.byte_offset + source_line.byte_len {
+            (line, positions.column_on_line(line_idx, span.1))
         } else {
-            column + source.chars().count()
+            let (_, end_line, end_column) = positions.position(span.1);
+            (end_line, end_column)
         };
         LintWarning {
             rule_name: Some(rule.to_string()),
             severity: Severity::Warning,
             line,
-            column,
-            end_line: line,
-            end_column,
+            column: column + 1,
+            end_line,
+            end_column: end_column + 1,
             message: format!("{} in {context}: {}", construct.noun(), excerpt(source)),
             fix: None,
         }
@@ -168,21 +168,6 @@ mod tests {
                         (line, column, line, column + content[start..end].chars().count())
                     );
                 }
-                // Pin the helper's existing multiline end-column convention too.
-                let start = content.find("**").unwrap();
-                let warning = InlineFormatting::warning(
-                    "MD093",
-                    "heading",
-                    &ctx,
-                    &mut positions,
-                    (start, content.len()),
-                    Construct::Strong,
-                );
-                let (line, column) = ctx.offset_to_line_col(start);
-                assert_eq!(
-                    (warning.end_line, warning.end_column),
-                    (line, column + content[start..].chars().count())
-                );
             }
         }
     }

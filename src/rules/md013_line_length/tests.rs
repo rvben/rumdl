@@ -8948,6 +8948,32 @@ fn then_md030_ul_multi_3(content: &str) -> String {
 }
 
 #[test]
+fn list_reflow_preserves_html_comments_and_wraps_following_prose() {
+    let rule = MD013LineLength::from_config_struct(reflow_config(36));
+    let prose = "The brown dog followed the trail to the wide field where it found its favorite toy.";
+    for html in [
+        "  <!-- note -->\n  <!-- <br/>\n  This comment is long enough to wrap but must stay intact.\n  -->",
+        "  <!-- note --> trailing text",
+        "  <!-- first --> <!-- next\n  This comment is long enough to wrap but must stay intact.\n  -->",
+        "  <!-- first\n  --> <!-- next\n  This comment is long enough to wrap but must stay intact.\n  -->",
+        "  <!-- note\n  <div>\n  -->",
+        "  <div>\n  <!-- note -->\n  </div>",
+    ] {
+        let prefix = format!("- Title\n\n{html}\n\n");
+        let input = format!("{prefix}  {prose}\n");
+        let fixed = rule
+            .fix(&LintContext::new(&input, MarkdownFlavor::Standard, None))
+            .unwrap();
+        let body = fixed
+            .strip_prefix(&prefix)
+            .unwrap_or_else(|| panic!("HTML changed: {fixed:?}"));
+        assert!(body.lines().count() > 1, "{fixed:?}");
+        assert!(body.lines().all(|line| line.starts_with("  ") && line.len() <= 36));
+        assert_eq!(body.split_whitespace().collect::<Vec<_>>().join(" "), prose);
+    }
+}
+
+#[test]
 fn test_reflow_list_default_spacing_unchanged() {
     // Regression guard: with default MD030 (1 space), a wrapped bullet keeps a
     // single space after the marker and a 2-space continuation indent.

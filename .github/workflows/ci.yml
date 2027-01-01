@@ -170,6 +170,9 @@ jobs:
       matrix:
         shard: [1, 2]
     runs-on: windows-latest
+    # Keep debug assertions and overflow checks. Skip symbol files in test builds.
+    env:
+      CARGO_PROFILE_TEST_DEBUG: '0'
     timeout-minutes: 90
     if: github.event_name != 'pull_request'
     defaults:
@@ -310,6 +313,7 @@ jobs:
       run:
         shell: pwsh
     env:
+      CARGO_PROFILE_TEST_DEBUG: '0'
       # Missing or unspawnable tools must fail the selected tests, not skip.
       RUMDL_REQUIRE_CODE_BLOCK_TOOLS: '1'
     steps:
@@ -334,6 +338,8 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: ci-windows
+          # The full test matrix populates this cache from shard one.
+          save-if: 'false'
 
       - uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
         with:

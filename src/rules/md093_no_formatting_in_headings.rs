@@ -85,7 +85,11 @@ impl Rule for MD093NoFormattingInHeadings {
     }
 
     fn check(&self, ctx: &LintContext) -> LintResult {
-        let lines = ctx.headings().map(|heading| heading.line_num);
+        // A setext underline makes every text line of the preceding paragraph
+        // heading text, but a heading is recorded on its last text line only.
+        let lines = ctx
+            .headings()
+            .flat_map(|heading| heading.first_line_num()..=heading.line_num);
         Ok(self.formatting.check(ctx, lines, self.name(), "heading"))
     }
 
