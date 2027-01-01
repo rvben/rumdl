@@ -65,7 +65,7 @@ pub fn has_fenced_code_blocks(content: &str) -> bool {
 /// Fragments have no path of their own. Use the parent's resolved flavor
 /// for extraction, directive suppression and recursive checks and fixes.
 /// Inline options recreate rules from this configuration, so it disables the
-/// line limit of MD073, as [`fragment_rule`] does.
+/// TOC requirements of MD073, as [`fragment_rule`] does.
 pub fn embedded_config(
     config: &rumdl_config::Config,
     flavor: rumdl_config::MarkdownFlavor,
@@ -77,18 +77,18 @@ pub fn embedded_config(
     if config.rules.contains_key("MD073")
         && let Some(md073) = embedded.to_mut().rules.get_mut("MD073")
     {
-        md073
-            .values
-            .insert("required-over-lines".into(), toml::Value::Integer(0));
+        for key in ["required-over-lines", "required-over-headings"] {
+            md073.values.insert(key.into(), toml::Value::Integer(0));
+        }
     }
     embedded
 }
 
-/// The rule as it applies to a fragment: a code block or a doc comment. The
-/// `required-over-lines` of MD073 limits the length of a file, not of a fragment.
+/// The rule as it applies to a fragment: a code block or a doc comment.
+/// MD073's configured TOC requirements apply to whole files.
 pub fn fragment_rule(rule: &(dyn Rule + 'static)) -> Box<dyn Rule> {
     match rule.as_any().downcast_ref::<MD073TocValidation>() {
-        Some(md073) => Box::new(md073.without_line_limit()),
+        Some(md073) => Box::new(md073.without_toc_requirements()),
         None => dyn_clone::clone_box(rule),
     }
 }

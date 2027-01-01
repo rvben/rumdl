@@ -364,7 +364,9 @@ fn query_rule_field(
     if let Some(value) = written.and_then(|rule| rule.values.get(lookup)) {
         let valid = match (section, lookup) {
             (_, "enabled") | ("MD073", "enforce-order") => value.value.is_bool(),
-            ("MD073", "min-level" | "max-level" | "indent" | "required-over-lines") => value.value.is_integer(),
+            ("MD073", "min-level" | "max-level" | "indent" | "required-over-lines" | "required-over-headings") => {
+                value.value.is_integer()
+            }
             _ => true,
         };
         if !valid {
@@ -453,7 +455,7 @@ fn query_rule_field(
             ("MD073", "min-level" | "max-level", toml::Value::Integer(level)) => {
                 toml::Value::Integer(i64::from(MD073TocValidation::heading_level(*level)))
             }
-            ("MD073", "required-over-lines", toml::Value::Integer(limit)) => {
+            ("MD073", "required-over-lines" | "required-over-headings", toml::Value::Integer(limit)) => {
                 toml::Value::Integer(MD073TocValidation::line_limit(*limit) as i64)
             }
             _ => value.clone(),

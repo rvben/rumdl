@@ -3893,19 +3893,20 @@ fn test_md051_linear_complexity() {
 fn test_md073_missing_toc_linear_complexity() {
     let sizes = [500, 1000, 2000];
     let iterations = 5;
-    let mut config = Config::default();
-    config.rules.insert(
-        "MD073".into(),
-        rumdl_lib::config::RuleConfig {
-            severity: None,
-            values: toml::from_str("enabled = true\nrequired-over-lines = 20").unwrap(),
-        },
-    );
-    let rule = MD073TocValidation::from_config(&config);
-
     let durations: Vec<_> = sizes
-        .iter()
-        .map(|&size| {
+        .into_iter()
+        .map(|size| {
+            // Each heading has a paragraph, so the TOC fits within half the document.
+            let limit = size * 2;
+            let mut config = Config::default();
+            config.rules.insert(
+                "MD073".into(),
+                rumdl_lib::config::RuleConfig {
+                    severity: None,
+                    values: toml::from_str(&format!("enabled = true\nrequired-over-lines = {limit}")).unwrap(),
+                },
+            );
+            let rule = MD073TocValidation::from_config(&config);
             let content = generate_heading_document(size);
             let ctx = LintContext::new(&content, MarkdownFlavor::Standard, None);
             let warnings = rule.check(&ctx).unwrap();

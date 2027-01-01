@@ -150,7 +150,7 @@ more columns, or inside blockquotes are not recognized.
 | MD040 | Require language on code fences     | Accept `{name}` as valid directive info string                 |
 | MD046 | Detect code block style             | Skip colon directives from style detection                     |
 | MD048 | Detect fence style                  | Skip colon/backtick directives from fence style detection      |
-| MD073 | With `required-over-lines`, insert a missing TOC above the first listed heading | Insert no second TOC next to `{contents}`; insert above a `(label)=` target of the heading |
+| MD073 | Insert a missing required TOC above the first listed heading | Insert no second TOC next to `{contents}`; insert above a `(label)=` target of the heading |
 
 ## Content vs Code Directives
 

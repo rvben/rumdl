@@ -5244,6 +5244,18 @@
           "minimum": 1,
           "maximum": 6
         },
+        "required-over-headings": {
+          "description": "A file with more eligible headings than this needs a table of contents.\n0 disables the requirement.",
+          "type": "integer",
+          "default": 0,
+          "minimum": 0
+        },
+        "required_over_headings": {
+          "description": "A file with more eligible headings than this needs a table of contents.\n0 disables the requirement.",
+          "type": "integer",
+          "default": 0,
+          "minimum": 0
+        },
         "required-over-lines": {
           "description": "A file longer than this number of lines needs a table of contents that ends by this\nline. 0 disables the requirement.",
           "type": "integer",

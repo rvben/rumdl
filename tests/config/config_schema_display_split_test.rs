@@ -472,6 +472,7 @@ fn config_listing_shows_effective_toc_indent() {
         "indent = 2 [from default]",
         "max-level = 4 [from default]",
         "min-level = 2 [from default]",
+        "required-over-headings = 0 [from default]",
         "required-over-lines = 0 [from default]",
     ];
     for (config, full, non_default) in [
@@ -485,6 +486,7 @@ fn config_listing_shows_effective_toc_indent() {
                 unset[3],
                 unset[4],
                 unset[5],
+                unset[6],
             ][..],
             &[][..],
         ),

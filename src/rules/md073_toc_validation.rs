@@ -316,7 +316,8 @@ fn toc_label(text: &str, flavor: MarkdownFlavor) -> String {
 /// ```
 ///
 /// With `required-over-lines = N`, a file with more than N lines also needs a TOC that
-/// ends by line N. The default is 0, which requires no TOC.
+/// ends by line N. With `required-over-headings = N`, a file with more than N headings
+/// eligible for the TOC needs a TOC anywhere in the file. Both options default to 0.
 ///
 /// ## Configuration
 ///
@@ -334,6 +335,8 @@ fn toc_label(text: &str, flavor: MarkdownFlavor) -> String {
 /// # indent = 2
 /// # Require the TOC of a file longer than this to end by this line (default: 0, disabled)
 /// required-over-lines = 0
+/// # Require a TOC when the file has more than this many eligible headings (default: 0, disabled)
+/// required-over-headings = 0
 /// ```
 #[derive(Clone)]
 pub struct MD073TocValidation {
@@ -349,6 +352,8 @@ pub struct MD073TocValidation {
     pub indent: usize,
     /// Files with more lines than this need a TOC that ends by this line (0 disables)
     required_over_lines: usize,
+    /// Files with more eligible headings than this need a TOC (0 disables)
+    required_over_headings: usize,
 }
 
 impl Default for MD073TocValidation {
@@ -360,6 +365,7 @@ impl Default for MD073TocValidation {
             enforce_order: true,
             indent: 2, // Default indent, can be overridden by MD007 config
             required_over_lines: 0,
+            required_over_headings: 0,
         }
     }
 }
@@ -373,6 +379,7 @@ impl std::fmt::Debug for MD073TocValidation {
             .field("enforce_order", &self.enforce_order)
             .field("indent", &self.indent)
             .field("required_over_lines", &self.required_over_lines)
+            .field("required_over_headings", &self.required_over_headings)
             .finish()
     }
 }
@@ -400,6 +407,9 @@ struct MD073Config {
     /// A file longer than this number of lines needs a table of contents that ends by this
     /// line. 0 disables the requirement.
     pub(super) required_over_lines: usize,
+    /// A file with more eligible headings than this needs a table of contents.
+    /// 0 disables the requirement.
+    pub(super) required_over_headings: usize,
 }
 
 impl Default for MD073Config {
@@ -412,6 +422,7 @@ impl Default for MD073Config {
             enforce_order: rule.enforce_order,
             indent: None,
             required_over_lines: rule.required_over_lines,
+            required_over_headings: rule.required_over_headings,
         }
     }
 }
@@ -440,11 +451,19 @@ impl MD073TocValidation {
         }
     }
 
+    pub(crate) fn without_toc_requirements(&self) -> Self {
+        Self {
+            required_over_headings: 0,
+            ..self.without_line_limit()
+        }
+    }
+
     /// One message for each number that the rule cannot use as written: it brings a
     /// number outside the range of its option into the range.
     fn number_problems(config: &crate::config::Config) -> Vec<String> {
-        const RANGES: [(&str, i64, Option<i64>); 4] = [
+        const RANGES: [(&str, i64, Option<i64>); 5] = [
             ("required-over-lines", 0, None),
+            ("required-over-headings", 0, None),
             ("indent", 1, Some(8)),
             ("min-level", 1, Some(6)),
             ("max-level", 1, Some(6)),
@@ -807,7 +826,7 @@ impl MD073TocValidation {
     }
 
     /// Whether `required-over-lines` applies to the document
-    fn requires_toc(&self, ctx: &LintContext) -> bool {
+    fn requires_early_toc(&self, ctx: &LintContext) -> bool {
         self.required_over_lines > 0 && ctx.lines.len() > self.required_over_lines
     }
 
@@ -1101,49 +1120,75 @@ impl MD073TocValidation {
         })
     }
 
-    /// The warning for a document that needs a TOC and has no TOC markers. Its fix inserts
-    /// the markers and the TOC. `None` when no heading would be listed, and in MDX, which
-    /// does not permit the HTML comments that the markers are.
-    /// There is no fix for a line indented as list content or code: it is not at the top level.
-    /// A TOC of another tool gets its own warning, with no fix.
+    /// Check the TOC requirements when there is no complete marker pair.
     fn missing_toc_warning(&self, ctx: &LintContext) -> Option<LintWarning> {
-        if ctx.flavor == MarkdownFlavor::MDX {
+        let needs_early_toc = self.requires_early_toc(ctx);
+        let line_limit = self.required_over_lines;
+        let heading_limit = self.required_over_headings;
+        if !needs_early_toc && heading_limit == 0 {
             return None;
         }
         let title_line = Self::title_line(ctx).unwrap_or(0);
         let entries = self.build_expected_toc(ctx, title_line);
-        let first_heading_line = entries.first()?.heading_line;
-        let limit = self.required_over_lines;
-        if let Some(end) = Self::manual_toc_end(ctx) {
-            return self.late_toc_warning(ctx, end);
+        let (measure, key, limit) = if needs_early_toc {
+            ("lines", "required-over-lines", line_limit)
+        } else if heading_limit > 0 && entries.len() > heading_limit {
+            ("headings eligible for the TOC", "required-over-headings", heading_limit)
+        } else {
+            return None;
+        };
+        if let Some(line) = Self::find_start_marker_line(ctx) {
+            // With no complete region, a stop marker found here is on the start marker line.
+            let place = match Self::find_marker_line(ctx, &TOC_STOP_MARKER, line) {
+                Some(_) => " on a line below it",
+                None => "",
+            };
+            let message = format!("TOC start marker at line {line} has no `<!-- tocstop -->`{place}");
+            return Some(self.line_warning(ctx, line, message, None));
         }
+        if ctx.flavor == MarkdownFlavor::MDX {
+            return None;
+        }
+        let first_heading_line = entries.first()?.heading_line;
+        if let Some(end) = Self::manual_toc_end(ctx) {
+            return if needs_early_toc {
+                self.late_toc_warning(ctx, end)
+            } else {
+                None
+            };
+        }
+        let reason = format!("Document has more than {limit} {measure}");
         if let Some((line, name)) = Self::find_other_toc(ctx) {
             let message = format!(
-                "Document has more than {limit} lines and a `{name}` table of contents that MD073 does not read. \
-                 Replace it with `<!-- toc -->` and `<!-- tocstop -->` (required-over-lines = {limit})"
+                "{reason} and a `{name}` table of contents that MD073 does not read. \
+                 Replace it with `<!-- toc -->` and `<!-- tocstop -->` ({key} = {limit})"
             );
             return Some(self.line_warning(ctx, line, message, None));
         }
         let line = self.insertion_line(ctx, first_heading_line, title_line);
-        let blank_above = if line == 1 || ctx.lines[line - 2].is_blank {
-            ""
-        } else {
-            "\n"
-        };
-        let toc = self.generate_toc(&entries, ctx.flavor);
-        let offset = ctx.lines[line - 1].byte_offset;
+        let mut message = format!("{reason} but no table of contents ({key} = {limit})");
         let is_top_level = line > title_line && ctx.lines[line - 1].visual_indent < 4;
-        Some(self.line_warning(
-            ctx,
-            line,
-            format!("Document has more than {limit} lines but no table of contents (required-over-lines = {limit})"),
-            is_top_level.then(|| {
-                Fix::new(
+        let fix = if is_top_level {
+            let needs_blank = line > 1 && !ctx.lines[line - 2].is_blank;
+            let toc = self.generate_toc(&entries, ctx.flavor);
+            let end_line = line + usize::from(needs_blank) + toc.lines().count() + 1;
+            if line_limit > 0 && end_line > line_limit {
+                message.push_str(&format!(
+                    ". Inserting one before the first section would end at line {end_line}, past the line limit of {line_limit}. Place it earlier or raise required-over-lines."
+                ));
+                None
+            } else {
+                let offset = ctx.lines[line - 1].byte_offset;
+                let blank_above = if needs_blank { "\n" } else { "" };
+                Some(Fix::new(
                     offset..offset,
                     format!("{blank_above}<!-- toc -->\n{toc}<!-- tocstop -->\n\n"),
-                )
-            }),
-        ))
+                ))
+            }
+        } else {
+            None
+        };
+        Some(self.line_warning(ctx, line, message, fix))
     }
 
     /// Generate a new TOC from expected entries (always uses nested indentation)
@@ -1178,7 +1223,7 @@ impl Rule for MD073TocValidation {
     }
 
     fn should_skip(&self, ctx: &LintContext) -> bool {
-        if self.required_over_lines > 0 {
+        if self.required_over_lines > 0 || self.required_over_headings > 0 {
             return false;
         }
 
@@ -1195,28 +1240,11 @@ impl Rule for MD073TocValidation {
 
         // Detect TOC region
         let Some(region) = self.detect_toc_region(ctx) else {
-            if self.requires_toc(ctx) {
-                match Self::find_start_marker_line(ctx) {
-                    Some(line) => {
-                        // With no TOC region, a stop marker found here is on the start marker line.
-                        let place = match Self::find_marker_line(ctx, &TOC_STOP_MARKER, line) {
-                            Some(_) => " on a line below it",
-                            None => "",
-                        };
-                        warnings.push(self.line_warning(
-                            ctx,
-                            line,
-                            format!("TOC start marker at line {line} has no `<!-- tocstop -->`{place}"),
-                            None,
-                        ));
-                    }
-                    None => warnings.extend(self.missing_toc_warning(ctx)),
-                }
-            }
+            warnings.extend(self.missing_toc_warning(ctx));
             return Ok(warnings);
         };
 
-        if self.requires_toc(ctx) {
+        if self.requires_early_toc(ctx) {
             warnings.extend(self.late_toc_warning(ctx, region.stop_marker_line));
         }
 
@@ -1370,6 +1398,8 @@ enforce-order = true
 indent = 2
 # A file longer than this number of lines needs a TOC that ends by this line (0 disables)
 required-over-lines = 0
+# A file with more eligible headings than this needs a TOC (0 disables)
+required-over-headings = 0
 "#,
         )
         .ok()?;
@@ -1406,13 +1436,20 @@ required-over-lines = 0
                 rule.enforce_order = enforce_order;
             }
 
-            // Parse required-over-lines
+            // Parse TOC requirements
             if let Some(limit) = rule_config
                 .values
                 .get("required-over-lines")
                 .and_then(toml::Value::as_integer)
             {
                 rule.required_over_lines = Self::line_limit(limit);
+            }
+            if let Some(limit) = rule_config
+                .values
+                .get("required-over-headings")
+                .and_then(toml::Value::as_integer)
+            {
+                rule.required_over_headings = Self::line_limit(limit);
             }
         }
 
@@ -3813,18 +3850,14 @@ Content.
         }
 
         #[test]
-        fn a_toc_inserted_below_a_long_introduction_is_reported_on_its_stop_marker() {
+        fn a_toc_that_would_end_too_late_is_not_inserted() {
             let content = padded_to(40, &format!("# Title\n\n{}\n## Usage\n\n", "Text.\n".repeat(25)));
             let rule = rule_requiring_toc_over(20);
-            let fixed = rule.fix(&create_ctx(&content)).unwrap();
-            assert_eq!(fixed.lines().nth(30), Some("<!-- tocstop -->"));
-            assert_eq!(
-                reported(&rule, &fixed),
-                [(
-                    31,
-                    "TOC ends at line 31, but must end by line 20 (required-over-lines = 20)".to_string()
-                )]
-            );
+            let ctx = create_ctx(&content);
+            let warnings = rule.check(&ctx).unwrap();
+            assert_eq!(warnings.len(), 1);
+            assert!(warnings[0].message.contains("would end at line 31"));
+            assert_eq!(rule.fix(&ctx).unwrap(), content);
         }
 
         #[test]

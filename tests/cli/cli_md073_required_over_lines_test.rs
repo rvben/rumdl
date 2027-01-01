@@ -1,4 +1,4 @@
-//! MD073 `required-over-lines` through the binary on a temporary workspace.
+//! MD073 TOC requirements through the binary on a temporary workspace.
 
 use std::fs;
 use std::io::Write;
@@ -8,6 +8,7 @@ use tempfile::TempDir;
 const EMBEDDED_MARKDOWN: &str = r#"[MD073]
 enabled = true
 required-over-lines = 20
+required-over-headings = 1
 
 [code-block-tools]
 enabled = true
@@ -204,6 +205,94 @@ fn the_inserted_toc_is_clean_and_stable() {
 }
 
 #[test]
+fn autofix_inserts_a_missing_toc_only_if_its_stop_marker_fits() {
+    let content = format!(
+        "# Title\n\n{}\n## Usage\n\n## License\n\nText.\n",
+        "Intro text.\n".repeat(11)
+    );
+    for (limit, expected_code) in [(17, 1), (18, 0)] {
+        let config = format!("[MD073]\nenabled = true\nrequired-over-lines = {limit}\n");
+        let dir = workspace(&config, &content);
+
+        let (code, output) = check_in(&dir, &["--fix", "-e", "MD073"]);
+        let fixed = fs::read_to_string(dir.path().join("reference.md")).unwrap();
+        assert_eq!(code, Some(expected_code), "{output}\n{fixed}");
+        if expected_code == 1 {
+            assert_eq!(fixed, content);
+            assert!(output.contains("would end at line 18"), "{output}");
+        } else {
+            assert_eq!(fixed.lines().nth(17), Some("<!-- tocstop -->"), "{fixed}");
+            let (code, output) = check_in(&dir, &["-e", "MD073"]);
+            assert_eq!(code, Some(0), "{output}");
+        }
+    }
+}
+
+#[test]
+fn a_heading_limit_counts_only_headings_that_would_be_listed() {
+    let intro = format!("# Title\n\n{}\n", "Intro text.\n".repeat(110));
+    let sections =
+        "## Usage\n\nDetails.\n\n### Setup\n\nDetails.\n\n#### Deep detail\n\n```markdown\n## Example\n```\n";
+    let config = "[MD073]\nenabled = true\nmin-level = 1\nmax-level = 3\nrequired-over-headings = 2\n";
+    let (code, output) = check(config, &format!("{intro}{sections}"));
+    assert_eq!(code, Some(0), "{output}");
+    assert!(!output.contains("Unknown option"), "{output}");
+
+    let content = format!("{intro}{sections}\n## License\n");
+    let dir = workspace(config, &content);
+    let (code, output) = check_in(&dir, &["-e", "MD073"]);
+    assert_eq!(code, Some(1), "{output}");
+    assert!(output.contains("required-over-headings = 2"), "{output}");
+
+    let (code, output) = check_in(&dir, &["--fix", "-e", "MD073"]);
+    let fixed = fs::read_to_string(dir.path().join("reference.md")).unwrap();
+    assert_eq!(code, Some(0), "{output}\n{fixed}");
+    assert!(fixed.starts_with(&format!(
+        "{intro}<!-- toc -->\n- [Usage](#usage)\n  - [Setup](#setup)\n- [License](#license)\n<!-- tocstop -->\n"
+    )));
+    let (code, output) = check_in(&dir, &["-e", "MD073"]);
+    assert_eq!(code, Some(0), "{output}");
+}
+
+#[test]
+fn either_requirement_can_trigger_a_missing_toc() {
+    let config = "[MD073]\nenabled = true\nrequired-over-lines = 20\nrequired-over-headings = 2\n";
+    for (content, option) in [
+        (
+            "# Title\n\n## Usage\n\n## Setup\n\n## License\n".to_string(),
+            "required-over-headings = 2",
+        ),
+        (document_with_no_toc(), "required-over-lines = 20"),
+    ] {
+        let (code, output) = check(config, &content);
+        assert_eq!(code, Some(1), "{output}");
+        assert_eq!(md073_lines(&output).len(), 1, "{output}");
+        assert!(output.contains(option), "{output}");
+    }
+
+    let late = document_with_late_toc("<!-- tocstop -->");
+    let (code, output) = check(config, &late);
+    assert_eq!(code, Some(1), "{output}");
+    assert!(
+        output.contains("TOC ends at line 25, but must end by line 20"),
+        "{output}"
+    );
+}
+
+#[test]
+fn heading_based_autofix_does_not_create_a_line_based_violation() {
+    let content = "# Title\n\nIntro.\n\n## Usage\n\n## License\n";
+    let dir = workspace(
+        "[MD073]\nenabled = true\nrequired-over-headings = 1\nrequired-over-lines = 7\n",
+        content,
+    );
+    let (code, output) = check_in(&dir, &["--fix", "-e", "MD073"]);
+    assert_eq!(code, Some(1), "{output}");
+    assert!(output.contains("would end at line 8"), "{output}");
+    assert_eq!(fs::read_to_string(dir.path().join("reference.md")).unwrap(), content);
+}
+
+#[test]
 fn the_inserted_toc_goes_above_a_link_target_with_the_default_rules() {
     let content = document_with_no_toc().replace("Text.\n\n## Usage", "<a id=\"old\"></a>\n## Usage");
     let dir = workspace("[MD073]\nenabled = true\nrequired-over-lines = 20\n", &content);
@@ -309,9 +398,11 @@ fn document_with_example(example: &str) -> String {
 fn a_long_markdown_example_needs_no_toc() {
     let text = "Text.\n".repeat(23);
     for example in [
-        format!("## Example\n\n{text}"),
+        format!("## Example\n\n### Details\n\n{text}"),
         // An inline option makes rumdl build the rule again from the configuration.
-        format!("<!-- rumdl-configure-file {{\"MD073\":{{\"min-level\":2}}}} -->\n\n## Example\n\n{text}"),
+        format!(
+            "<!-- rumdl-configure-file {{\"MD073\":{{\"min-level\":2}}}} -->\n\n## Example\n\n### Details\n\n{text}"
+        ),
     ] {
         let content = document_with_example(&example);
         for lint_only in [true, false] {
@@ -347,7 +438,7 @@ fn a_stale_toc_in_a_markdown_example_is_reported() {
 
 #[test]
 fn a_long_rust_doc_comment_needs_no_toc() {
-    let text = "//! Text.\n".repeat(25);
+    let text = format!("//! ### Details\n//!\n{}", "//! Text.\n".repeat(25));
     for first_line in [
         "Module.",
         // An inline option makes rumdl build the rule again from the configuration.
@@ -356,7 +447,7 @@ fn a_long_rust_doc_comment_needs_no_toc() {
         let content = format!("//! {first_line}\n//!\n//! ## Usage\n//!\n{text}pub fn f() {{}}\n");
         let dir = workspace_with(
             "lib.rs",
-            "[MD073]\nenabled = true\nrequired-over-lines = 20\n",
+            "[MD073]\nenabled = true\nrequired-over-lines = 20\nrequired-over-headings = 1\n",
             &content,
         );
 
