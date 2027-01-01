@@ -92,10 +92,12 @@ unicase = "2.10"
 # Identifier classification for the bundled markdown-rs parser.
 unicode-id = { version = "0.3", features = ["no_std"] }
 # MDX JavaScript boundaries. Oxc 0.160 needs Rust 1.98, which sets our minimum;
-# regular-expression validation is unnecessary for boundaries.
-oxc_parser = { version = "0.164.0", default-features = false }
-oxc_allocator = "0.164.0"
-oxc_span = "0.164.0"
+# regular-expression validation is unnecessary for boundaries. Oxc 0.165 needs Rust
+# 1.100, so the lockfile stays on 0.164; the range lets projects that embed rumdl
+# next to Oxc 0.165 link one copy of the parser.
+oxc_parser = { version = ">=0.164.0, <0.166.0", default-features = false }
+oxc_allocator = ">=0.164.0, <0.166.0"
+oxc_span = ">=0.164.0, <0.166.0"
 regex = "1.13"
 toml_edit = "0.25"
 dyn-clone = "1"
