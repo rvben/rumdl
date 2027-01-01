@@ -328,7 +328,7 @@ impl Rule for MD042NoEmptyLinks {
         // Collect all fixes with their ranges
         let mut fixes: Vec<(std::ops::Range<usize>, String)> = warnings
             .iter()
-            .filter_map(|w| w.fix.as_ref().map(|f| (f.range.clone(), f.replacement.clone())))
+            .filter_map(|w| w.fix.as_ref().map(|f| (f.range.clone(), f.replacement.to_string())))
             .collect();
 
         // Sort fixes by position (descending) to apply from end to start

@@ -104,7 +104,7 @@ pub fn remap_fix_ranges_to_original(
         let start = fix.range.start;
         let end = fix.range.end;
         if let Cow::Owned(replacement) = line_endings.original_text_at(&fix.replacement, start) {
-            fix.replacement = replacement;
+            fix.replacement = replacement.into();
         }
         fix.range.start = line_endings.original_offset(start);
         fix.range.end = line_endings.original_offset(end);

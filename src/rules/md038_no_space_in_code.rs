@@ -669,7 +669,7 @@ impl Rule for MD038NoSpaceInCode {
         // Collect all fixes and sort by position (reverse order to avoid position shifts)
         let mut fixes: Vec<(std::ops::Range<usize>, String)> = warnings
             .into_iter()
-            .filter_map(|w| w.fix.map(|f| (f.range, f.replacement)))
+            .filter_map(|w| w.fix.map(|f| (f.range, f.replacement.into())))
             .collect();
 
         fixes.sort_by_key(|(range, _)| std::cmp::Reverse(range.start));

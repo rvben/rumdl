@@ -1282,7 +1282,7 @@ impl Rule for MD060TableFormat {
                     fixed_table_lines.push(fixed_line.clone());
                 }
             }
-            let table_replacement = fixed_table_lines.concat();
+            let table_replacement = crate::rule::FixText::from(fixed_table_lines.concat());
             let table_range = ctx.line_span_byte_range(table_start_line, table_end_line);
 
             for (i, &line_idx) in table_line_indices.iter().enumerate() {
@@ -1306,7 +1306,7 @@ impl Rule for MD060TableFormat {
                         "Table columns should be aligned".to_string()
                     };
 
-                    // Each warning uses the same whole-table fix
+                    // Each warning uses the same whole-table fix, and shares its text
                     // This ensures Quick Fix on any row aligns the entire table
                     warnings.push(LintWarning {
                         rule_name: Some(self.name().to_string()),
@@ -1316,7 +1316,11 @@ impl Rule for MD060TableFormat {
                         column: start_col,
                         end_line,
                         end_column: end_col,
-                        fix: Some(crate::rule::Fix::new(table_range.clone(), table_replacement.clone())),
+                        fix: Some(crate::rule::Fix {
+                            range: table_range.clone(),
+                            replacement: table_replacement.clone(),
+                            additional_edits: Vec::new(),
+                        }),
                     });
                 }
             }
@@ -3254,5 +3258,20 @@ Cell 1     Cell 2
             let fixed_ctx = LintContext::new(&mdg, crate::config::MarkdownFlavor::MDG, None);
             assert_eq!(rule.fix(&fixed_ctx).unwrap(), mdg, "MD060 fix must converge");
         }
+    }
+
+    #[test]
+    fn test_md060_warnings_share_one_fix_text() {
+        // With a copy in each, a table of 10,000 rows needed over 10 GB.
+        let rule = MD060TableFormat::new(true, "aligned".to_string());
+        let content = "| Name | Value |\n|---|---|\n| a | b |\n| longer | c |\n";
+        let ctx = LintContext::new(content, crate::config::MarkdownFlavor::Standard, None);
+        let warnings = rule.check(&ctx).unwrap();
+        assert!(warnings.len() > 1, "expected several warnings, got {warnings:?}");
+        let texts: Vec<_> = warnings
+            .iter()
+            .map(|warning| warning.fix.as_ref().unwrap().replacement.as_ptr())
+            .collect();
+        assert!(texts.iter().all(|text| *text == texts[0]));
     }
 }

@@ -148,14 +148,14 @@ pub(crate) fn apply_edits<'a, 'f>(
                     && prefix == next_prefix
                 {
                     if next_count > count {
-                        combined = Some(next.replacement.clone());
+                        combined = Some(next.replacement.to_string());
                     }
                     j += 1;
                     continue;
                 }
             }
             // Zero-width inserts at the same offset: concatenate.
-            let buf = combined.get_or_insert_with(|| current.replacement.clone());
+            let buf = combined.get_or_insert_with(|| current.replacement.to_string());
             buf.push_str(&next.replacement);
             j += 1;
         }
@@ -270,7 +270,7 @@ pub fn warning_fix_to_edit(content: &str, warning: &LintWarning) -> Result<(usiz
             ));
         }
 
-        Ok((fix.range.start, fix.range.end, fix.replacement.clone()))
+        Ok((fix.range.start, fix.range.end, fix.replacement.to_string()))
     } else {
         Err("Warning has no fix".to_string())
     }
