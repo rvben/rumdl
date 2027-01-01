@@ -342,8 +342,8 @@ pub(super) struct SkipByteRanges<'a> {
 
 use std::sync::{Arc, OnceLock};
 
-/// Map from line byte offset to list item data: (is_ordered, marker, marker_column, content_column, number)
-pub(super) type ListItemMap = std::collections::HashMap<usize, ListItemInfo>;
+/// List markers in parser order, paired with their zero-based line index.
+pub(super) type ListItems = Vec<(usize, ListItemInfo)>;
 
 /// Type alias for byte ranges used in JSX expression and MDX comment detection
 pub(super) type ByteRanges = Vec<(usize, usize)>;

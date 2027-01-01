@@ -7,7 +7,7 @@ use crate::utils::code_block_utils::CodeBlockUtils;
 use pulldown_cmark::Options;
 
 use super::types::*;
-use super::{ListItemMap, SkipByteRanges};
+use super::{ListItems, SkipByteRanges};
 
 /// The indices of the lines a byte range touches.
 pub(super) fn spanned_lines(lines: &[LineInfo], start: usize, end: usize) -> std::ops::Range<usize> {
@@ -80,7 +80,7 @@ pub(super) fn compute_basic_line_info(
     };
 
     // Consume shared list/emphasis facts when the input has the same reading.
-    let (mut list_item_map, emphasis_spans) = pending_lines.finish(
+    let (list_items, emphasis_spans) = pending_lines.finish(
         pulldown_input,
         line_offsets,
         front_matter_end,
@@ -91,22 +91,22 @@ pub(super) fn compute_basic_line_info(
 
     for (i, line) in content_lines.iter().enumerate() {
         let byte_offset = line_offsets.get(i).copied().unwrap_or(0);
-        // Indentation is spaces and tabs only; any other whitespace is content.
-        let indent = line.len() - line.trim_start_matches([' ', '\t']).len();
-        // Compute visual indent with proper CommonMark tab expansion
-        let visual_indent = calculate_indentation_width_default(line);
-
-        // Parse blockquote prefix once and reuse it (avoid redundant parsing)
-        let blockquote_parse = parse_blockquote_prefix(line);
-
-        // For blank detection, consider blockquote context. CommonMark's blank line holds
-        // only spaces and tabs; U+00A0 and the other Unicode spaces are paragraph text.
-        let is_blank_text = |text: &str| text.trim_matches([' ', '\t', '\r']).is_empty();
-        let is_blank = if let Some(parsed) = blockquote_parse {
-            is_blank_text(parsed.content)
+        // A space takes one byte and one column. Only tabs need expansion.
+        let indent = line
+            .as_bytes()
+            .iter()
+            .position(|&b| !matches!(b, b' ' | b'\t'))
+            .unwrap_or(line.len());
+        let visual_indent = if line.as_bytes()[..indent].contains(&b'\t') {
+            calculate_indentation_width_default(line)
         } else {
-            is_blank_text(line)
+            indent
         };
+
+        // A quote with no text is blank. Unicode spaces remain paragraph text.
+        let text = &line[indent..];
+        let text = parse_blockquote_prefix(text).map_or(text, |quote| quote.content);
+        let is_blank = text.bytes().all(|b| matches!(b, b' ' | b'\t' | b'\r'));
 
         // Use pre-computed map for O(1) lookup instead of O(m) iteration
         let in_code_block = code_block_map.get(i).copied().unwrap_or(false);
@@ -117,13 +117,12 @@ pub(super) fn compute_basic_line_info(
         // Use the line's content bounds (indent and trailing whitespace trimmed) so an
         // indented HTML comment, whose `<!--` begins after the leading whitespace, is
         // still recognised as being inside the comment range.
-        let content_start = byte_offset + indent;
-        let content_end = byte_offset + line.trim_end().len();
-        let in_html_comment = crate::utils::skip_context::is_line_entirely_in_sorted_html_comment(
-            skip_ranges.html_comment_ranges,
-            content_start,
-            content_end,
-        );
+        let in_html_comment = !skip_ranges.html_comment_ranges.is_empty()
+            && crate::utils::skip_context::is_line_entirely_in_sorted_html_comment(
+                skip_ranges.html_comment_ranges,
+                byte_offset + indent,
+                byte_offset + line.trim_end().len(),
+            );
 
         let in_front_matter = front_matter_end > 0 && i < front_matter_end;
 
@@ -131,11 +130,6 @@ pub(super) fn compute_basic_line_info(
         // are not misidentified as list items due to leading +/- operators.
         let in_math_block = math_block_map.get(i).copied().unwrap_or(false);
 
-        let list_item = if in_math_block || in_front_matter || in_html_comment || in_mkdocstrings {
-            None
-        } else {
-            list_item_map.remove(&byte_offset).map(Box::new)
-        };
         let is_hr = !in_code_block && !in_front_matter && is_horizontal_rule_line(line);
 
         let in_pandoc_div = flavor.is_pandoc_compatible()
@@ -166,7 +160,7 @@ pub(super) fn compute_basic_line_info(
             in_list_block: false,
             in_table_block: false,
             in_html_comment,
-            list_item,
+            list_item: None,
             heading: None,
             atx_missing_space: None,
             is_setext_heading_text: false,
@@ -201,6 +195,19 @@ pub(super) fn compute_basic_line_info(
             is_myst_target: false,
             is_myst_block_break: false,
         });
+    }
+
+    // A line like `- 1. item` opens two items. Keep its outermost marker.
+    for (index, item) in list_items {
+        if let Some(line) = lines.get_mut(index)
+            && line.list_item.is_none()
+            && !line.in_math_block
+            && !line.in_front_matter
+            && !line.in_html_comment
+            && !line.in_mkdocstrings
+        {
+            line.list_item = Some(Box::new(item));
+        }
     }
 
     (lines, emphasis_spans)
@@ -464,7 +471,7 @@ pub(super) fn detect_list_items_and_emphasis_with_pulldown(
     flavor: MarkdownFlavor,
     front_matter_end: usize,
     code_blocks: &[(usize, usize)],
-) -> (ListItemMap, Vec<SourceEmphasisSpan>) {
+) -> (ListItems, Vec<SourceEmphasisSpan>) {
     let mut options = Options::empty();
     options.insert(Options::ENABLE_TABLES);
     options.insert(Options::ENABLE_FOOTNOTES);
@@ -492,8 +499,8 @@ pub(super) fn collect_list_items_and_emphasis(
     front_matter_end: usize,
     code_blocks: &[(usize, usize)],
     events: impl Iterator<Item = LineEvent>,
-) -> (ListItemMap, Vec<SourceEmphasisSpan>) {
-    let mut list_items = ListItemMap::new();
+) -> (ListItems, Vec<SourceEmphasisSpan>) {
+    let mut list_items = ListItems::new();
     let mut emphasis_spans = Vec::new();
     let mut list_depth: usize = 0;
     let mut list_stack: Vec<bool> = Vec::new();
@@ -556,6 +563,10 @@ pub(super) fn collect_list_items_and_emphasis(
                     continue;
                 }
 
+                // Nested items on the same line share its outer marker.
+                if list_items.last().is_some_and(|(index, _)| *index == line_idx) {
+                    continue;
+                }
                 if line_idx < line_offsets.len() {
                     let line_start_byte = line_offsets[line_idx];
                     let line_end = line_offsets.get(line_idx + 1).copied().unwrap_or(content.len());
@@ -574,7 +585,7 @@ pub(super) fn collect_list_items_and_emphasis(
                     };
 
                     if let Some(item) = list_item_info(line_to_parse, blockquote_prefix_len, current_list_is_ordered) {
-                        list_items.entry(line_start_byte).or_insert(item);
+                        list_items.push((line_idx, item));
                     }
                 }
             }

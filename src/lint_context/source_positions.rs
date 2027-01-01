@@ -60,6 +60,7 @@ pub(crate) struct SourcePositions<'a> {
     content: &'a str,
     lines: &'a [LineInfo],
     columns: HashMap<usize, LineColumns>,
+    last_line: usize,
 }
 
 impl<'a> SourcePositions<'a> {
@@ -68,12 +69,20 @@ impl<'a> SourcePositions<'a> {
             content,
             lines,
             columns: HashMap::new(),
+            last_line: 0,
         }
     }
 
     /// Return (0-based line index, 1-based line number, 0-based character column).
     pub(crate) fn position(&mut self, byte_offset: usize) -> (usize, usize, usize) {
-        let idx = line_index(self.lines, byte_offset);
+        // Link endpoints often share a line. Bound the forward scan so
+        // nested links and out-of-order lookups still cost at most a binary search.
+        let idx = self.lines[self.last_line..]
+            .iter()
+            .take(5)
+            .position(|line| byte_offset >= line.byte_offset && byte_offset <= line.byte_offset + line.byte_len)
+            .map_or_else(|| line_index(self.lines, byte_offset), |delta| self.last_line + delta);
+        self.last_line = idx;
         (idx, idx + 1, self.column_on_line(idx, byte_offset))
     }
 

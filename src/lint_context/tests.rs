@@ -1452,6 +1452,43 @@ fn test_line_info() {
 }
 
 #[test]
+fn list_markers_follow_their_lines_across_skipped_regions() {
+    for newline in ["\n", "\r\n"] {
+        let text = [
+            "- 1. nested",
+            "",
+            "<!--",
+            "- hidden",
+            "-->",
+            "",
+            "$$",
+            "- math",
+            "$$",
+            "",
+            "> 2. - quoted",
+            "",
+            "    ",
+            "   >\t",
+            "   >\u{a0}",
+            "",
+            "- last",
+        ]
+        .join(newline);
+        let ctx = LintContext::new(&text, MarkdownFlavor::Standard, None);
+        let items: Vec<_> = ctx
+            .lines
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, line)| line.list_item.as_ref().map(|item| (idx, item.marker.as_str())))
+            .collect();
+        assert_eq!(items, [(0, "-"), (10, "2."), (16, "-")]);
+        assert!(ctx.lines[12].is_blank);
+        assert!(ctx.lines[13].is_blank);
+        assert!(!ctx.lines[14].is_blank);
+    }
+}
+
+#[test]
 fn test_list_item_detection() {
     let content = "- Unordered item\n  * Nested item\n1. Ordered item\n   2) Nested ordered\n\nNot a list";
     let ctx = LintContext::new(content, MarkdownFlavor::Standard, None);

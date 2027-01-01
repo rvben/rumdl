@@ -196,7 +196,7 @@ impl PendingLineEvents {
         code_blocks: &[(usize, usize)],
         flavor: MarkdownFlavor,
         original_input: bool,
-    ) -> (super::ListItemMap, Vec<SourceEmphasisSpan>) {
+    ) -> (super::ListItems, Vec<SourceEmphasisSpan>) {
         if original_input && let Some(mut events) = self.events.take() {
             let result = super::line_computation::collect_list_items_and_emphasis(
                 content,
