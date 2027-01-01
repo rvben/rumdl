@@ -28,6 +28,12 @@ pub struct MD044Config {
     #[serde(default, rename = "whole-words", alias = "whole_words")]
     pub whole_words: bool,
 
+    /// Also match joined spellings of names containing spaces, e.g. `VSCode`
+    /// for `VS Code`, and fix them to the configured spelling. Off by default,
+    /// because a lowercase joined spelling can also be a legitimate identifier.
+    #[serde(default, rename = "joined-variants", alias = "joined_variants")]
+    pub joined_variants: bool,
+
     /// Top-level frontmatter keys whose values are not checked. Matched
     /// case-insensitively. A parent key excludes its whole subtree.
     #[serde(default, rename = "ignore-frontmatter-fields", alias = "ignore_frontmatter_fields")]
@@ -42,6 +48,7 @@ impl Default for MD044Config {
             html_elements: default_html_elements(),
             html_comments: default_html_comments(),
             whole_words: false,
+            joined_variants: false,
             ignore_frontmatter_fields: Vec::new(),
         }
     }
@@ -115,6 +122,7 @@ mod tests {
         assert!(config.html_elements);
         assert!(config.html_comments);
         assert!(!config.whole_words);
+        assert!(!config.joined_variants);
     }
 
     #[test]
@@ -142,5 +150,17 @@ mod tests {
 
         let snake: MD044Config = toml::from_str("whole_words = true").unwrap();
         assert!(snake.whole_words);
+    }
+
+    #[test]
+    fn test_joined_variants_kebab_and_snake() {
+        let kebab: MD044Config = toml::from_str("joined-variants = true").unwrap();
+        assert!(kebab.joined_variants);
+
+        let snake: MD044Config = toml::from_str("joined_variants = true").unwrap();
+        assert!(snake.joined_variants);
+
+        let omitted: MD044Config = toml::from_str(r#"names = ["VS Code"]"#).unwrap();
+        assert!(!omitted.joined_variants);
     }
 }
