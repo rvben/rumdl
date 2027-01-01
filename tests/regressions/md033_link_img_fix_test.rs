@@ -577,6 +577,42 @@ fn test_relative_path_without_dot() {
     );
 }
 
+#[test]
+fn test_a_tag_with_colon_in_query() {
+    let content = r#"<a href="page.html?since=12:30">Link</a>"#;
+
+    let config = create_config_with_fix();
+    let rule = MD033NoInlineHtml::from_config(&config);
+    let ctx = LintContext::new(content, Default::default(), None);
+
+    let warnings = rule.check(&ctx).unwrap();
+    assert!(
+        warnings[0].fix.is_some(),
+        "Should provide a fix for a relative URL with a colon in the query"
+    );
+
+    let fixed = rule.fix(&ctx).unwrap();
+    assert_eq!(
+        fixed, r#"[Link](page.html?since=12:30)"#,
+        "Should convert a relative URL whose query contains a colon"
+    );
+}
+
+#[test]
+fn test_a_tag_with_colon_in_fragment() {
+    let content = r#"<a href="page.html#t=12:30">Link</a>"#;
+
+    let config = create_config_with_fix();
+    let rule = MD033NoInlineHtml::from_config(&config);
+    let ctx = LintContext::new(content, Default::default(), None);
+
+    let fixed = rule.fix(&ctx).unwrap();
+    assert_eq!(
+        fixed, r#"[Link](page.html#t=12:30)"#,
+        "Should convert a relative URL whose fragment contains a colon"
+    );
+}
+
 // =============================================================================
 // URL encoding bypass protection tests
 // =============================================================================
