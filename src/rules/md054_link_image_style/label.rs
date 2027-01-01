@@ -111,6 +111,11 @@ struct ExistingTarget {
     /// folds case fully: Python-Markdown and kramdown tell apart labels that fold
     /// to the same CommonMark key.
     lowercased: String,
+    /// A ref def for this label was emitted earlier in this fix pass, as
+    /// opposed to coming from a definition already in the document. CommonMark
+    /// §4.7 matches labels case-insensitively, so a later caller whose label
+    /// text differs only by case already resolves to that def.
+    def_emitted: bool,
 }
 
 impl ExistingTarget {
@@ -187,6 +192,7 @@ impl LabelGenerator {
                     url,
                     title,
                     lowercased: normalize_label(label),
+                    def_emitted: false,
                 })
             });
         }
@@ -305,7 +311,10 @@ impl LabelGenerator {
         let key: DefKey = (url.to_string(), title.map(str::to_string));
         match self.by_label.get(&normalized) {
             Some(Some(existing)) if existing.resolves_to(label, url, title, self.folds_case) => {
-                let is_new = !self.existing_defs.contains(&key);
+                // Only CommonMark-style readers fold the by_label key exactly as
+                // they match labels; others can tell apart differently written
+                // labels that share the key, so keep emitting a def there.
+                let is_new = !self.existing_defs.contains(&key) && !(self.folds_case && existing.def_emitted);
                 self.insert_def(key, label);
                 Some(LabelChoice {
                     label: label.to_string(),
@@ -320,6 +329,7 @@ impl LabelGenerator {
                         url: url.to_string(),
                         title: title.map(str::to_string),
                         lowercased: normalize_label(label),
+                        def_emitted: true,
                     },
                 );
                 self.insert_def(key, label);
@@ -386,6 +396,7 @@ impl LabelGenerator {
                             url: url.to_string(),
                             title: title.map(str::to_string),
                             lowercased: normalize_label(&candidate),
+                            def_emitted: true,
                         },
                     );
                     self.insert_def(key, &candidate);
@@ -661,6 +672,18 @@ mod tests {
         assert_ne!(choice.label, "docs");
         assert_ne!(choice.label, "DOCS");
         assert!(choice.is_new);
+    }
+
+    #[test]
+    fn reserve_exact_does_not_report_an_in_pass_def_as_new() {
+        // Standard and MDX fold case as CommonMark does, so both labels share
+        // one definition and only the first call may emit it.
+        let mut g = no_existing().folding_case(true);
+        let a = g.reserve_exact("Foo", "https://x.com", None).unwrap();
+        assert!(a.is_new);
+        let b = g.reserve_exact("foo", "https://x.com", None).unwrap();
+        assert_eq!(b.label, "foo");
+        assert!(!b.is_new, "normalized-equivalent def was already emitted this pass");
     }
 
     #[test]

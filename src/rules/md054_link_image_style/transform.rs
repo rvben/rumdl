@@ -2413,4 +2413,16 @@ mod literal_title_tests {
             }
         }
     }
+
+    #[test]
+    fn shortcut_conversion_emits_one_def_for_normalized_equivalent_labels() {
+        let cfg =
+            toml::from_str::<super::super::md054_config::MD054Config>("inline = false\npreferred-style = \"shortcut\"")
+                .unwrap();
+        let rule = super::super::MD054LinkImageStyle::from_config_struct(cfg);
+        let content = "[Foo](https://x.com) and [foo](https://x.com)\n";
+        let ctx = crate::lint_context::LintContext::new(content, crate::config::MarkdownFlavor::Standard, None);
+        let fixed = rule.fix(&ctx).unwrap();
+        assert_eq!(fixed.matches(": https://x.com").count(), 1, "{fixed}");
+    }
 }
