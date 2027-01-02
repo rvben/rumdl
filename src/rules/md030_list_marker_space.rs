@@ -278,7 +278,7 @@ impl MD030ListMarkerSpace {
 
                 // Push this item's frame so the lines it owns move with it, and space any
                 // inline nested bullet (`1. - x`), which gets its own frame.
-                let own = expected_spaces as isize - actual_spaces as isize;
+                let own = Self::content_shift(ctx, actual_spaces, expected_spaces);
                 if let Some(frame) = OwnerFrame::for_item(ctx, line_num_1based, own, warning) {
                     stack.push(frame);
                     if list_info.is_ordered {
@@ -460,6 +460,17 @@ impl MD030ListMarkerSpace {
         false
     }
 
+    /// How far the lines an item owns move when the spaces after its marker go from
+    /// `actual` to `expected`. Python-Markdown nests content by four columns per
+    /// level, whatever the marker's width, so under the MkDocs flavor they stay.
+    fn content_shift(ctx: &crate::lint_context::LintContext, actual: usize, expected: usize) -> isize {
+        if ctx.flavor.requires_strict_list_indent() {
+            0
+        } else {
+            expected as isize - actual as isize
+        }
+    }
+
     /// The first item of a nested unordered list shares the ordered marker's line
     /// (`1. - x`), where the parser exposes only the outer marker. Space that inline
     /// bullet like a sibling bullet on its own line, and push a frame so its own
@@ -498,7 +509,7 @@ impl MD030ListMarkerSpace {
             marker_column: content_column,
             bq_level: 0,
             min_indent: bullet_content_col,
-            own: want as isize - spaces as isize,
+            own: Self::content_shift(ctx, spaces, want),
             warning: Some(warnings.len() - 1),
         });
     }
@@ -1546,5 +1557,38 @@ mod tests {
         assert!(MD030ListMarkerSpace::has_content_after_marker("1. item", 2));
         assert!(!MD030ListMarkerSpace::has_content_after_marker("1.", 2));
         assert!(!MD030ListMarkerSpace::has_content_after_marker("1. ", 2));
+    }
+
+    #[test]
+    fn test_mkdocs_fix_keeps_item_content_at_four_columns() {
+        // Python-Markdown nests content by four columns per level, whatever the marker's width.
+        let fix = |rule: &MD030ListMarkerSpace, content: &str| {
+            let ctx = LintContext::new(content, crate::config::MarkdownFlavor::MkDocs, None);
+            rule.fix(&ctx).unwrap()
+        };
+        let narrow = MD030ListMarkerSpace::default();
+        let wide = MD030ListMarkerSpace::new(3, 3, 2, 2);
+        for (wide_text, narrow_text) in [
+            (
+                "-   A table:\n\n    | A |\n    | --- |\n    | 1 |\n\n-   Next\n",
+                "- A table:\n\n    | A |\n    | --- |\n    | 1 |\n\n- Next\n",
+            ),
+            (
+                "1.  Step\n\n    ```sh\n    echo hi\n    ```\n\n2.  Next\n",
+                "1. Step\n\n    ```sh\n    echo hi\n    ```\n\n2. Next\n",
+            ),
+            (
+                "-   Outer\n\n    -   Inner\n\n        Text.\n",
+                "- Outer\n\n    - Inner\n\n        Text.\n",
+            ),
+            ("1.  -   Inline\n\n        Text.\n", "1. - Inline\n\n        Text.\n"),
+        ] {
+            assert_eq!(fix(&narrow, wide_text), narrow_text);
+            assert_eq!(fix(&wide, narrow_text), wide_text);
+        }
+        // An admonition's body would read as text of another indent in CommonMark,
+        // so the warning stays without a fix.
+        let admonition = "-   Item\n\n    !!! note\n\n        Body.\n";
+        assert_eq!(fix(&narrow, admonition), admonition);
     }
 }

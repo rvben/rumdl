@@ -89,8 +89,14 @@ fn list_fixes_keep_the_column_before_a_trailing_tab() {
         ("MD030", "-   First.\n\n    One\t\n    next.\n"),
     ] {
         for flavor in ["pandoc", "quarto", "mkdocs"] {
+            // MkDocs content stays put when its marker narrows, and so does the tab.
+            let expected = if flavor == "mkdocs" && input.starts_with("-   First") {
+                input.replacen("-   ", "- ", 1)
+            } else {
+                input.to_string()
+            };
             let option = format!("global.flavor='{flavor}'");
-            assert_eq!(format("md", rule, &[&option], input), input, "{rule} {flavor}");
+            assert_eq!(format("md", rule, &[&option], input), expected, "{rule} {flavor}");
         }
     }
 }
@@ -109,7 +115,13 @@ fn list_fixes_isolate_tab_sensitive_items() {
                 "-   Parent\n    - One\t\n      next.\n- Last.\n",
             ),
         ] {
-            for source in [input, expected] {
+            // A MkDocs parent can narrow alone: its nested item does not move.
+            let expected = if flavor == "mkdocs" {
+                expected.replace("-   Parent", "- Parent")
+            } else {
+                expected.to_string()
+            };
+            for source in [input, &expected] {
                 assert_eq!(format("md", "MD030", &[&option], source), expected, "{flavor}");
             }
         }
