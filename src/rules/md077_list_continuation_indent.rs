@@ -457,7 +457,13 @@ impl MD077ListContinuationIndent {
             // The line that opens a colon fence can end the item, or a nested
             // one, as the opener of any other fence does.
             let opens_colon_fence = ctx.colon_fence_opens_on_line(info);
-            if !opens_colon_fence && Self::should_skip_line(ctx, info, trimmed) {
+            // A nested item can begin with a block whose lines are skipped, such
+            // as a fence. The line that opens it still opens the item.
+            let opens_item = info
+                .list_item
+                .as_ref()
+                .is_some_and(|li| !li.commonmark_items.is_empty());
+            if !opens_colon_fence && !opens_item && Self::should_skip_line(ctx, info, trimmed) {
                 continue;
             }
 
@@ -3164,6 +3170,27 @@ mod tests {
         let content = "- L1\n  - L2\n     over-indented continuation of L2\n";
         let fixed = fix(content);
         assert_eq!(fixed, "- L1\n  - L2\n    over-indented continuation of L2\n");
+    }
+
+    #[test]
+    fn text_below_a_code_block_that_opens_a_nested_item_is_the_nested_items() {
+        for content in [
+            "- One\n  - ```sh\n    make\n    ```\n    Run it.\n",
+            "- One\n  - ```sh\n    make\n    ```\n\n    Run it.\n",
+            "1. One\n   - ~~~\n     make\n     ~~~\n\n     Run it.\n",
+            "- One\n  -     make\n\n    Run it.\n",
+        ] {
+            assert!(check(content).is_empty(), "{content:?}");
+            assert_eq!(fix(content), content);
+        }
+        // A deeper line is measured against the nested item, not its parent.
+        assert_eq!(
+            fix("- One\n  - ```sh\n    make\n    ```\n\n      Run it.\n"),
+            "- One\n  - ```sh\n    make\n    ```\n\n    Run it.\n"
+        );
+        // Text of the parent below the nested item stays the parent's.
+        let content = "- One\n  - ```sh\n    make\n    ```\n\n  Run it.\n";
+        assert!(check(content).is_empty());
     }
 
     #[test]
