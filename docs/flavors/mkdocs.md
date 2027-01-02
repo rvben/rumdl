@@ -198,7 +198,7 @@ MkDocs extensions for special formatting:
 | Rule  | Standard Behavior                | MkDocs Behavior                         |
 | ----- | -------------------------------- | --------------------------------------- |
 | MD024 | Flag duplicate headings          | Skip headings in snippet sections       |
-| MD030 | Check list marker spacing        | Skip inside markdown-enabled HTML       |
+| MD030 | Check list marker spacing        | Skip markdown HTML, keep content indent |
 | MD031 | Require blanks around all fences | Respect admonition/tab/mkdocstrings     |
 | MD033 | Flag all inline HTML             | Allow `markdown` attribute on elements  |
 | MD007 | Nest list items 2 spaces deep    | Nest list items 4 spaces deep           |
