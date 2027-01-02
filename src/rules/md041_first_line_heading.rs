@@ -324,6 +324,23 @@ impl MD041FirstLineHeading {
         }
     }
 
+    /// A MkDocs page that opens with a snippet include takes its title from the
+    /// included file.
+    fn opens_with_snippet_include(ctx: &crate::lint_context::LintContext) -> bool {
+        if ctx.flavor != crate::config::MarkdownFlavor::MkDocs {
+            return false;
+        }
+        let Some(idx) = Self::first_content_line_idx(ctx) else {
+            return false;
+        };
+        let line = &ctx.lines[idx];
+        !line.in_code_block
+            && crate::utils::mkdocs_snippets::opens_snippet_include(
+                line.content(ctx.content),
+                ctx.lines[idx + 1..].iter().map(|next| next.content(ctx.content)),
+            )
+    }
+
     /// Check if a line consists only of badge/shield images
     /// Common patterns:
     /// - `![badge](url)`
@@ -1077,6 +1094,7 @@ impl Rule for MD041FirstLineHeading {
         ctx.content.is_empty()
             || (self.front_matter_title && self.has_front_matter_title(ctx.content))
             || only_directives
+            || Self::opens_with_snippet_include(ctx)
     }
 
     fn as_any(&self) -> &dyn std::any::Any {
@@ -1965,6 +1983,47 @@ mod tests {
 
     // Integration tests for MkDocs anchor line detection (issue #365)
     // Unit tests for is_mkdocs_anchor_line are in utils/mkdocs_attr_list.rs
+
+    #[test]
+    fn test_mkdocs_page_opening_with_snippet_include_is_not_reported() {
+        let rule = MD041FirstLineHeading::default();
+        for content in [
+            "--8<-- \"CONTRIBUTING.md\"\n",
+            "<!-- Includes CONTRIBUTING.md. -->\n\n--8<-- 'CONTRIBUTING.md'\n",
+            "-8<- \"CONTRIBUTING.md\"\n\nMore text\n",
+            "--8<--\nCONTRIBUTING.md\n--8<--\n",
+        ] {
+            let ctx = LintContext::new(content, crate::config::MarkdownFlavor::MkDocs, None);
+            assert!(rule.check(&ctx).unwrap().is_empty(), "{content:?}");
+            assert_eq!(rule.fix(&ctx).unwrap(), content);
+        }
+    }
+
+    #[test]
+    fn test_mkdocs_snippet_lines_that_include_nothing_are_reported() {
+        let rule = MD041FirstLineHeading::default();
+        for content in [
+            ";--8<-- \"CONTRIBUTING.md\"\n",
+            "--8<-- [start:intro]\n",
+            "--8<--\nnever closed\n",
+            "Text\n\n--8<-- \"CONTRIBUTING.md\"\n",
+            "    --8<-- \"CONTRIBUTING.md\"\n",
+        ] {
+            let ctx = LintContext::new(content, crate::config::MarkdownFlavor::MkDocs, None);
+            assert_eq!(rule.check(&ctx).unwrap().len(), 1, "{content:?}");
+        }
+    }
+
+    #[test]
+    fn test_snippet_include_is_reported_outside_mkdocs_flavor() {
+        let rule = MD041FirstLineHeading::default();
+        let ctx = LintContext::new(
+            "--8<-- \"CONTRIBUTING.md\"\n",
+            crate::config::MarkdownFlavor::Standard,
+            None,
+        );
+        assert_eq!(rule.check(&ctx).unwrap().len(), 1);
+    }
 
     #[test]
     fn test_mkdocs_anchor_before_heading_in_mkdocs_flavor() {
