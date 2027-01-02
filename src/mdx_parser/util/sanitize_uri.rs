@@ -113,8 +113,8 @@ fn normalize(value: &str) -> String {
         // A correct percent encoded value.
         if char == '%'
             && index + 2 < chars.len()
-            && chars[index + 1].is_ascii_alphanumeric()
-            && chars[index + 2].is_ascii_alphanumeric()
+            && chars[index + 1].is_ascii_hexdigit()
+            && chars[index + 2].is_ascii_hexdigit()
         {
             index += 3;
             continue;
@@ -144,4 +144,23 @@ fn normalize(value: &str) -> String {
     result.push_str(&chars[start..].iter().collect::<String>());
 
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_valid_hex_escapes_are_skipped() {
+        assert_eq!(sanitize("%GG"), "%25GG");
+        assert_eq!(sanitize("https://a/%20/%GG"), "https://a/%20/%25GG");
+        assert_eq!(sanitize("%Z1"), "%25Z1");
+        assert_eq!(sanitize("%aZ"), "%25aZ");
+        assert_eq!(sanitize("https://a👍b.c/%20/%"), "https://a%F0%9F%91%8Db.c/%20/%25");
+    }
+
+    #[test]
+    fn invalid_hex_escapes_are_encoded_in_rendered_links() {
+        assert_eq!(crate::mdx_parser::to_html("[x](%GG)"), "<p><a href=\"%25GG\">x</a></p>");
+    }
 }
