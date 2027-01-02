@@ -132,12 +132,23 @@ impl<'de> Deserialize<'de> for HeadingLevelConfig {
         #[derive(Deserialize)]
         #[serde(untagged)]
         enum Helper {
-            Scalar(HeadingBlankRequirement),
-            Array(Vec<HeadingBlankRequirement>),
+            Scalar(i64),
+            Array(Vec<i64>),
         }
 
+        // Validate outside the untagged enum so serde does not discard the per-variant error.
+        let requirement = |value: i64| -> Result<HeadingBlankRequirement, D::Error> {
+            match value {
+                -1 => Ok(HeadingBlankRequirement::unlimited()),
+                0.. => Ok(HeadingBlankRequirement::limited(value as usize)),
+                _ => Err(D::Error::custom(format!(
+                    "Invalid blank line requirement {value}. Use -1 for unlimited or a non-negative integer."
+                ))),
+            }
+        };
+
         match Helper::deserialize(deserializer)? {
-            Helper::Scalar(value) => Ok(HeadingLevelConfig::Scalar(value)),
+            Helper::Scalar(value) => Ok(HeadingLevelConfig::Scalar(requirement(value)?)),
             Helper::Array(values) => {
                 if values.len() != 6 {
                     return Err(D::Error::custom(format!(
@@ -145,8 +156,9 @@ impl<'de> Deserialize<'de> for HeadingLevelConfig {
                         values.len()
                     )));
                 }
+                let requirements = values.into_iter().map(requirement).collect::<Result<Vec<_>, _>>()?;
                 let mut array = [HeadingBlankRequirement::default(); 6];
-                array.copy_from_slice(&values);
+                array.copy_from_slice(&requirements);
                 Ok(HeadingLevelConfig::PerLevel(array))
             }
         }
@@ -390,6 +402,22 @@ mod tests {
         let config: MD022Config = toml::from_str(toml_str).unwrap();
         assert!(config.lines_above.get_for_level(1).is_unlimited());
         assert_eq!(config.lines_below.get_for_level(1).required_count(), Some(0));
+    }
+
+    #[test]
+    fn invalid_scalar_requirement_reports_actionable_error() {
+        let err = toml::from_str::<MD022Config>("lines-above = -2")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Use -1 for unlimited or a non-negative integer"), "{err}");
+    }
+
+    #[test]
+    fn invalid_array_requirement_reports_actionable_error() {
+        let err = toml::from_str::<MD022Config>("lines-above = [1, -2, 1, 1, 1, 1]")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Use -1 for unlimited or a non-negative integer"), "{err}");
     }
 
     #[test]
