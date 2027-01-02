@@ -104,7 +104,7 @@ mod tests {
         let state = Arc::new(roots.for_document(Some(&path), settings).unwrap());
         let executor = ToolExecutor::new(5000).with_run_state(state.clone());
         let tool = ToolDefinition {
-            command: vec!["/bin/pwd".into()],
+            command: ["/bin/sh", "-c", "pwd -P"].map(String::from).to_vec(),
             stdin: false,
             ..Default::default()
         };
