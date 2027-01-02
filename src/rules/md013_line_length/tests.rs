@@ -13469,3 +13469,37 @@ fn mkdocs_prose_with_slashes_does_not_become_a_pymdown_block() {
         "Some text /// and\nmore of it.\n"
     );
 }
+
+#[test]
+fn reflow_keeps_a_paragraph_after_code_in_an_outer_item() {
+    let rule = MD013LineLength::from_config_struct(MD013Config {
+        reflow: true,
+        reflow_mode: ReflowMode::SemanticLineBreaks,
+        ..Default::default()
+    });
+    for flavor in [
+        MarkdownFlavor::Standard,
+        MarkdownFlavor::MkDocs,
+        MarkdownFlavor::MDX,
+        MarkdownFlavor::Pandoc,
+        MarkdownFlavor::Quarto,
+        MarkdownFlavor::Obsidian,
+        MarkdownFlavor::Kramdown,
+        MarkdownFlavor::MyST,
+    ] {
+        let item = "1.  Step:\n    - first\n    - second\n\n    ```sh\n    echo hi\n    ```\n\n";
+        let content = format!("{item}    After the code:\n    it continues.\n");
+        let ctx = LintContext::new(&content, flavor, None);
+        let fixed = rule.fix(&ctx).unwrap();
+        assert_eq!(
+            fixed,
+            format!("{item}    After the code: it continues.\n"),
+            "{flavor:?}"
+        );
+
+        // Already one sentence per line, so there is nothing to report.
+        let content = format!("{item}    One sentence.\n    Another one.\n");
+        let ctx = LintContext::new(&content, flavor, None);
+        assert!(rule.check(&ctx).unwrap().is_empty(), "{flavor:?}");
+    }
+}

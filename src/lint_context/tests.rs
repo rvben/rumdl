@@ -9945,3 +9945,21 @@ mod highlight_bodies {
         }
     }
 }
+
+#[test]
+fn list_block_continues_past_code_in_an_outer_item() {
+    // A nested list that ends before a code block does not end the item it is in.
+    for (content, end_line) in [
+        ("1. a\n   - b\n\n   ```\n   x\n   ```\n\n   after\n", 8),
+        ("- a\n  - b\n\n  ```\n  x\n  ```\n\n  after\n", 8),
+        ("- a\n  - b\n    - c\n\n  ```\n  x\n  ```\n\n  after\n", 9),
+    ] {
+        let ctx = LintContext::new(content, MarkdownFlavor::Standard, None);
+        let spans: Vec<_> = ctx.list_blocks.iter().map(|b| (b.start_line, b.end_line)).collect();
+        assert_eq!(spans, vec![(1, end_line)], "{content:?}");
+    }
+    // Code left of the outer item's content still ends the list.
+    let content = "1. a\n   - b\n\n```\nx\n```\n\nafter\n";
+    let ctx = LintContext::new(content, MarkdownFlavor::Standard, None);
+    assert!(!ctx.is_in_list_block(8), "{:?}", ctx.list_blocks);
+}

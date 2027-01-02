@@ -565,7 +565,13 @@ pub(super) fn parse_list_blocks(content: &str, lines: &[LineInfo]) -> Vec<ListBl
                 *scanned_to = line_idx;
 
                 // Analyze code block context using the three-tier classification
-                let context = CodeBlockUtils::analyze_code_block_context(lines, line_idx, *min_continuation_indent);
+                // Code at the outer item's content column continues that item,
+                // even when it sits left of the last nested item's content.
+                let context = CodeBlockUtils::analyze_code_block_context(
+                    lines,
+                    line_idx,
+                    (*min_continuation_indent).min(root_content_indent),
+                );
 
                 match context {
                     CodeBlockContext::Indented => {
