@@ -123,6 +123,31 @@ pub fn is_snippet_marker(line: &str) -> bool {
     false
 }
 
+/// Whether `line` starts a snippet include: `--8<-- "file"`, or the bare marker
+/// of a block of file names that a second bare marker in `following` closes.
+/// Section markers and escaped markers (`;--8<--`) include nothing.
+pub fn opens_snippet_include<'a>(line: &str, following: impl IntoIterator<Item = &'a str>) -> bool {
+    fn after_marker(line: &str) -> Option<&str> {
+        let rest = line.strip_prefix('-')?.trim_start_matches('-');
+        Some(rest.strip_prefix("8<-")?.trim_start_matches('-'))
+    }
+
+    let Some(rest) = after_marker(line.trim_start()) else {
+        return false;
+    };
+    if rest.is_empty() {
+        return following
+            .into_iter()
+            .any(|next| after_marker(next.trim_start()) == Some(""));
+    }
+    let file = rest.trim_start_matches([' ', '\t']);
+    let quoted = file.trim_end();
+    file.len() < rest.len()
+        && ['"', '\'']
+            .iter()
+            .any(|&quote| quoted.len() > 2 && quoted.starts_with(quote) && quoted.ends_with(quote))
+}
+
 /// Check if a line is a snippet section start marker
 pub fn is_snippet_section_start(line: &str) -> bool {
     // Check for patterns like:
