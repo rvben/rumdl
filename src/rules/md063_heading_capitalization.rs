@@ -578,8 +578,21 @@ impl MD063HeadingCapitalization {
         max_consecutive >= 2
     }
 
+    /// Whether `word` holds a URL written without markup, as in `https://example.com/a-b`
+    /// or `(www.example.com)`. The case of its scheme, host and path is not prose.
+    fn is_bare_url(word: &str) -> bool {
+        let word = word.trim_matches(|c: char| !c.is_alphanumeric());
+        let scheme_before = |at: usize| word[..at].ends_with(|c: char| c.is_ascii_alphanumeric());
+        word.match_indices("://").any(|(at, _)| scheme_before(at))
+            || word.get(..4).is_some_and(|start| start.eq_ignore_ascii_case("www."))
+    }
+
     /// Check if a word should be preserved as-is
     fn should_preserve_word(&self, word: &str) -> bool {
+        if Self::is_bare_url(word) {
+            return true;
+        }
+
         // Check ignore_words list (case-sensitive exact match)
         if self.is_ignored_word(word) {
             return true;
@@ -1942,8 +1955,8 @@ impl MD063HeadingCapitalization {
                     return Self::apply_canonical_form_to_word(word, canonical);
                 }
 
-                // An ignore-words entry is kept whole, hyphens included
-                if self.is_ignored_word(word) {
+                // An ignore-words entry and a URL are kept whole, hyphens included
+                if self.is_ignored_word(word) || Self::is_bare_url(word) {
                     return (*word).to_string();
                 }
 
@@ -2558,6 +2571,48 @@ mod tests {
             fixed.contains("https://example.com/docs/v(2)beta"),
             "URL with nested parens was corrupted: {fixed:?}"
         );
+    }
+
+    #[test]
+    fn bare_urls_are_kept_in_every_style() {
+        for (style, expected) in [
+            (HeadingCapStyle::TitleCase, "Get https://example.com/a-b/c.tar.gz Now"),
+            (
+                HeadingCapStyle::SentenceCase,
+                "Get https://example.com/a-b/c.tar.gz now",
+            ),
+            (HeadingCapStyle::AllCaps, "GET https://example.com/a-b/c.tar.gz NOW"),
+        ] {
+            let content = "# get https://example.com/a-b/c.tar.gz now\n";
+            let ctx = LintContext::new(content, crate::config::MarkdownFlavor::Standard, None);
+            assert_eq!(
+                create_rule_with_style(style).fix(&ctx).unwrap(),
+                format!("# {expected}\n")
+            );
+        }
+    }
+
+    #[test]
+    fn bare_urls_are_kept_at_the_ends_in_punctuation_and_in_link_labels() {
+        for (content, expected) in [
+            ("# https://example.com/a\n", "# https://example.com/a\n"),
+            ("# see (www.example.com/a-b)\n", "# See (www.example.com/a-b)\n"),
+            (
+                "# see [http://example.com/a](http://example.com/a)\n",
+                "# See [http://example.com/a](http://example.com/a)\n",
+            ),
+            // Punctuation of several bytes before the URL
+            ("# see “a://b”\n", "# See “a://b”\n"),
+            ("# see “ftp://example.com/a-b”\n", "# See “ftp://example.com/a-b”\n"),
+            // Neither is a URL.
+            (
+                "# the www. prefix and :// in text\n",
+                "# The Www. Prefix and :// in Text\n",
+            ),
+        ] {
+            let ctx = LintContext::new(content, crate::config::MarkdownFlavor::Standard, None);
+            assert_eq!(create_rule().fix(&ctx).unwrap(), expected);
+        }
     }
 
     #[test]

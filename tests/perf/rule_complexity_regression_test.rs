@@ -1350,7 +1350,7 @@ fn test_md063_heading_regions_linear_complexity() {
         ("unclosed destinations", "[word](", 1),
         ("unclosed bracketed destinations", "[word](<", 1),
         ("unclosed titles", "[word](target (", 1),
-        ("separators in a URL", "$a://", 1),
+        ("separators in a URL", "$a://", 0),
     ] {
         let times: Vec<_> = [2048, 4096, 8192]
             .into_iter()
