@@ -84,7 +84,7 @@ fn md004_still_rewrites_markers_that_stay_list_markers() {
         (DASH, "* a\n+ b\n", "- a\n- b\n"),
         (DASH, "* * *\n\n+ a\n", "* * *\n\n- a\n"),
         (ASTERISK, "- + +\n", "* + +\n"),
-        (ASTERISK, "- - x\n", "* - x\n"),
+        (ASTERISK, "- - x\n", "* * x\n"),
     ];
     for (config, source, expected) in cases {
         let fixed = fmt(config, "MD004", source);

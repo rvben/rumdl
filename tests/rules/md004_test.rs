@@ -1020,3 +1020,68 @@ fn test_math_block_inside_blockquote_not_flagged() {
         "MD004 should not flag math operators inside blockquote math blocks: {warnings:?}"
     );
 }
+
+#[test]
+fn test_nested_list_on_the_line_of_its_parent() {
+    // The first item of the nested list sits behind the marker of its parent. It
+    // has to change with its siblings, or the nested list is split in two.
+    for (style, content, expected, columns) in [
+        (
+            UnorderedListStyle::Consistent,
+            "- One\n- Two\n\n1. * Foo\n   * Bar\n2. * Baz\n   * Qux\n- Three\n- Four\n",
+            "- One\n- Two\n\n1. - Foo\n   - Bar\n2. - Baz\n   - Qux\n- Three\n- Four\n",
+            vec![(4, 4), (5, 4), (6, 4), (7, 4)],
+        ),
+        (
+            UnorderedListStyle::Dash,
+            "* 1. + Foo\n     + Bar\n",
+            "- 1. - Foo\n     - Bar\n",
+            vec![(1, 1), (1, 6), (2, 6)],
+        ),
+        (
+            UnorderedListStyle::Asterisk,
+            "> 1. - Foo\n>    - Bar\n",
+            "> 1. * Foo\n>    * Bar\n",
+            vec![(1, 6), (2, 6)],
+        ),
+        (
+            UnorderedListStyle::Sublist,
+            "1. - Foo\n   - Bar\n     - Baz\n",
+            "1. + Foo\n   + Bar\n     - Baz\n",
+            vec![(1, 4), (2, 4)],
+        ),
+    ] {
+        let rule = MD004UnorderedListStyle::new(style);
+        let ctx = LintContext::new(content, rumdl_lib::config::MarkdownFlavor::Standard, None);
+        let warnings = rule.check(&ctx).unwrap();
+        let found: Vec<_> = warnings.iter().map(|w| (w.line, w.column)).collect();
+        assert_eq!(found, columns, "{content}");
+        assert_eq!(rule.fix(&ctx).unwrap(), expected, "{content}");
+    }
+}
+
+#[test]
+fn test_nested_list_on_the_line_of_its_parent_sets_the_style() {
+    let content = "1. * Foo\n2. * Bar\n\nText\n\n- Baz\n";
+    let ctx = LintContext::new(content, rumdl_lib::config::MarkdownFlavor::Standard, None);
+    let rule = MD004UnorderedListStyle::new(UnorderedListStyle::Consistent);
+    assert_eq!(rule.fix(&ctx).unwrap(), "1. * Foo\n2. * Bar\n\nText\n\n* Baz\n");
+}
+
+#[test]
+fn test_text_after_a_marker_is_not_a_nested_bullet() {
+    // Emphasis, a thematic break, indented code and the text of a task.
+    let content = "- *Foo* bar\n- * * *\n-      * code\n- [ ] * Foo\n- Foo * bar\n1. **Foo**\n";
+    let ctx = LintContext::new(content, rumdl_lib::config::MarkdownFlavor::Standard, None);
+    let rule = MD004UnorderedListStyle::new(UnorderedListStyle::Dash);
+    let warnings = rule.check(&ctx).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+}
+
+#[test]
+fn test_nested_empty_items_do_not_become_a_thematic_break() {
+    let content = "- Foo\n- Bar\n\nText\n\n+ * -\n";
+    let ctx = LintContext::new(content, rumdl_lib::config::MarkdownFlavor::Standard, None);
+    let rule = MD004UnorderedListStyle::new(UnorderedListStyle::Dash);
+    assert_eq!(rule.fix(&ctx).unwrap(), "- Foo\n- Bar\n\nText\n\n- * -\n");
+}
