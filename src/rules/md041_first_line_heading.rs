@@ -89,7 +89,9 @@ impl MD041FirstLineHeading {
 
     pub fn with_pattern(level: usize, front_matter_title: bool, pattern: Option<String>, fix_enabled: bool) -> Self {
         Self {
-            front_matter_title_pattern: pattern.and_then(|pattern| Regex::new(&pattern).ok()),
+            front_matter_title_pattern: pattern
+                .filter(|pattern| !pattern.is_empty())
+                .and_then(|pattern| Regex::new(&pattern).ok()),
             fix_enabled,
             ..Self::new(level, front_matter_title)
         }
@@ -1094,6 +1096,7 @@ impl Rule for MD041FirstLineHeading {
         let pattern = md041_config
             .front_matter_title_pattern
             .as_deref()
+            .filter(|pattern| !pattern.is_empty())
             .and_then(|pattern| Regex::new(pattern).ok());
 
         Box::new(Self {
@@ -3222,5 +3225,47 @@ mod tests {
             "later quoted headings are not checked"
         );
         assert_eq!(check("# Title\n\n> ## Quoted\n\n> # Again\n"), 0);
+    }
+
+    #[test]
+    fn test_empty_front_matter_title_pattern_means_no_pattern() {
+        use crate::config::{Config, RuleConfig};
+
+        let config_with_pattern = |pattern: &str| {
+            let mut config = Config::default();
+            config.rules.insert(
+                "MD041".into(),
+                RuleConfig {
+                    severity: None,
+                    values: toml::from_str(&format!("front-matter-title-pattern = '{pattern}'")).unwrap(),
+                },
+            );
+            config
+        };
+
+        let rule = <MD041FirstLineHeading as Rule>::from_config(&config_with_pattern(""));
+        let ctx = LintContext::new(
+            "---\nname: My Document\n---\nSome content",
+            crate::config::MarkdownFlavor::Standard,
+            None,
+        );
+        assert_eq!(
+            rule.check(&ctx).unwrap().len(),
+            1,
+            "an empty pattern must not skip the file"
+        );
+        let rule = rule.as_any().downcast_ref::<MD041FirstLineHeading>().unwrap();
+        assert!(!rule.has_front_matter_title("---\nname: X\n---\nContent"));
+
+        let rule = <MD041FirstLineHeading as Rule>::from_config(&config_with_pattern("^(title|header):"));
+        let ctx = LintContext::new(
+            "---\ntitle: X\n---\nContent",
+            crate::config::MarkdownFlavor::Standard,
+            None,
+        );
+        assert!(rule.check(&ctx).unwrap().is_empty(), "a valid override still applies");
+
+        let rule = MD041FirstLineHeading::with_pattern(1, true, Some(String::new()), false);
+        assert!(!rule.has_front_matter_title("---\nname: X\n---\nContent"));
     }
 }
