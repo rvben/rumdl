@@ -392,6 +392,23 @@ impl MD044ProperNames {
                 continue;
             }
 
+            // An ID can follow the heading on a separate line, after the
+            // underline for a setext heading.
+            if crate::utils::header_id_utils::is_standalone_attr_list(line)
+                && (ctx
+                    .heading_on_line(line_idx)
+                    .is_some_and(|h| !h.is_setext() && h.heading.custom_id.is_some())
+                    || ctx
+                        .heading_on_line(line_idx.saturating_sub(1))
+                        .is_some_and(|h| h.is_setext() && h.heading.custom_id.is_some()))
+            {
+                continue;
+            }
+            let heading_end = ctx
+                .heading_on_line(line_num)
+                .filter(|h| h.heading.custom_id.is_some())
+                .map(|h| h.text_byte_range_with_flavor(content, ctx.flavor).end);
+
             // Reuse fallback ranges across all matches on this line.
             let mut angle_urls = None;
             let mut fallback_code = None;
@@ -405,8 +422,8 @@ impl MD044ProperNames {
                 let start_pos = cap.start();
                 let end_pos = cap.end();
 
-                // Skip matches in the key portion of frontmatter lines
-                if start_pos < fm_value_offset {
+                // Keep frontmatter keys and the attribute list of a heading ID intact.
+                if start_pos < fm_value_offset || heading_end.is_some_and(|end| line_info.byte_offset + end_pos > end) {
                     continue;
                 }
 
@@ -1210,6 +1227,31 @@ mod tests {
             joined_variants: true,
             ..Default::default()
         })
+    }
+
+    #[test]
+    fn proper_names_in_heading_text_are_fixed_without_changing_custom_ids() {
+        use crate::config::MarkdownFlavor::{MDX, MkDocs, Standard};
+
+        let rule = MD044ProperNames::new(vec!["GitHub".to_string()], false);
+        for (flavor, content) in [
+            (MkDocs, "# Install github {#github-setup}\n\n[Go](#github-setup)\n"),
+            (MkDocs, "> ## github { #github-home }\n"),
+            (Standard, "## github ## {#github-id}\n"),
+            (Standard, "Using\ngithub {#github-docs}\n========\n"),
+            (Standard, "## github\n{: #github-next }\n"),
+            (Standard, "github manual\n-------------\n{#github-more}\n"),
+            (MDX, "## github ||github-api||\n"),
+        ] {
+            let ctx = LintContext::new(content, flavor, None);
+            let expected = content.replacen("github", "GitHub", 1);
+            assert_eq!(rule.fix(&ctx).unwrap(), expected, "{content}");
+            assert!(
+                rule.check(&LintContext::new(&expected, flavor, None))
+                    .unwrap()
+                    .is_empty()
+            );
+        }
     }
 
     #[test]
